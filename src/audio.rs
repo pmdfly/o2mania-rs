@@ -165,6 +165,15 @@ impl AudioEngine {
         self.handle.is_none()
     }
 
+    /// Called from the in-game settings screen. Newly fired keysounds pick up
+    /// the value on their own; the long-running BGM sink has to be updated too.
+    pub fn set_master_volume(&mut self, v: f32) {
+        self.master_volume = v.clamp(0.0, 1.0);
+        if let Some(sink) = self.bgm.borrow().as_ref() {
+            sink.set_volume(self.master_volume);
+        }
+    }
+
     /// Replace the current sample bank (called when a song starts).
     pub fn load_bank(&mut self, bank: &SampleBank, _mode: M30Mode) {
         self.stop_bgm();

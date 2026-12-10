@@ -4,7 +4,7 @@
 //! O2Game `OJN.h`. The header is exactly 300 bytes; the last four offsets are
 //! [easy, normal, hard, cover] and delimit the three note sections.
 
-use crate::binary::{decode_text, Reader};
+use crate::binary::{decode_text_with, detect_encoding, Reader};
 use crate::error::{parse_err, Error, Result};
 use std::path::Path;
 
@@ -94,31 +94,37 @@ impl OjnHeader {
 /// offsets at 284) agree; only the string block differs. Score both readings
 /// by printable characters and keep the better one.
 fn read_strings(raw: &[u8]) -> (String, String, String, String) {
-    fn score(s: &str) -> usize {
-        s.chars().filter(|c| !c.is_control() && *c != '\u{fffd}').count()
+    // Pick the layout from RAW bytes. Decoded mojibake is just as printable as
+    // real text, so the old "count non-control characters" test could pick the
+    // wrong layout; raw non-NUL byte counts cannot be fooled that way.
+    fn field_len(field: &[u8]) -> usize {
+        field.iter().take_while(|&&b| b != 0).count()
     }
-    fn quality(t: &(String, String, String, String)) -> usize {
-        score(&t.0) + score(&t.1) + score(&t.2) + score(&t.3)
+    fn layout_score(ranges: &[(usize, usize)]) -> usize {
+        ranges.iter().map(|&(a, z)| field_len(&raw[a..z])).sum()
     }
-    let noter = decode_text(&raw[204..236]);
-    let ojm = decode_text(&raw[236..268]);
-    let open2jam = (
-        decode_text(&raw[108..172]),
-        decode_text(&raw[172..204]),
-        noter.clone(),
-        ojm.clone(),
-    );
-    let wiki = (
-        decode_text(&raw[82..140]),
-        decode_text(&raw[140..204]),
-        noter,
-        ojm,
-    );
-    if quality(&wiki) > quality(&open2jam) {
-        wiki
+    let open_ranges = [(108, 172), (172, 204), (204, 236), (236, 268)];
+    let wiki_ranges = [(82, 140), (140, 204), (204, 236), (236, 268)];
+    let ranges = if layout_score(&wiki_ranges) > layout_score(&open_ranges) {
+        wiki_ranges
     } else {
-        open2jam
-    }
+        open_ranges
+    };
+    let fields: Vec<&[u8]> = ranges.iter().map(|&(a, z)| &raw[a..z]).collect();
+
+    // One encoding for the whole song. Guessing per field is what made short
+    // artist/noter strings turn into Korean while the long title stayed right.
+    let enc = detect_encoding(&fields);
+    let decoded: Vec<String> = fields
+        .iter()
+        .map(|f| decode_text_with(f, enc))
+        .collect();
+    (
+        decoded[0].clone(),
+        decoded[1].clone(),
+        decoded[2].clone(),
+        decoded[3].clone(),
+    )
 }
 
 fn parse_header(raw: &[u8]) -> Result<OjnHeader> {

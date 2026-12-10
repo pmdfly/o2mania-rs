@@ -8,7 +8,7 @@
 //! call, with all blending done by the GPU in submission order.
 
 use crate::color::Color;
-use crate::draw::{BgaImage, Draw, Viewport};
+use crate::draw::{BgaImage, CoverState, Draw, Viewport};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,6 +18,14 @@ const ATLAS_W: u32 = 2048;
 const ATLAS_H: u32 = 2048;
 const BGA_Y: u32 = 1024;
 const BGA_MAX: u32 = 1024;
+/// The full-screen BGA occupies x 0..1024 of the lower atlas half. The right
+/// half is a grid of 160px cover tiles; both can be live in the same frame
+/// without overwriting each other.
+const THUMB_X0: u32 = 1024;
+const THUMB_Y0: u32 = BGA_Y;
+const THUMB_TILE: u32 = 160;
+const THUMB_COLS: u32 = 6;
+const THUMB_SLOTS: u32 = 36;
 const WHITE_UV: [f32; 4] = {
     let u = 0.5 / ATLAS_W as f32;
     let v = 0.5 / ATLAS_H as f32;
@@ -105,6 +113,9 @@ pub struct Gfx {
     row_h: u32,
     /// Last uploaded cover (pointer-compared) and its rect inside the atlas.
     bga: Option<(Arc<BgaImage>, (u32, u32, u32, u32))>,
+    /// Song-list covers: pointer -> (uv rect, scaled w, scaled h).
+    thumbs: HashMap<usize, (Arc<BgaImage>, [f32; 4], u32, u32)>,
+    thumb_next: u32,
 }
 
 impl Gfx {
@@ -361,6 +372,8 @@ impl Gfx {
             cursor_y: 2,
             row_h: 0,
             bga: None,
+            thumbs: HashMap::new(),
+            thumb_next: 0,
         };
         gfx.write_uniforms(size.width.max(1) as f32, size.height.max(1) as f32);
         Ok(gfx)
@@ -425,11 +438,17 @@ impl Gfx {
         Some(pos)
     }
 
-    fn ensure_glyph(&mut self, font: &fontdue::Font, ch: char, px: u16) -> Option<Glyph> {
+    fn ensure_glyph(&mut self, fonts: &[fontdue::Font], ch: char, px: u16) -> Option<Glyph> {
         let key = (ch, px);
         if let Some(g) = self.glyphs.get(&key) {
             return Some(*g);
         }
+        // A missing glyph must not be rasterised as .notdef and cached as a
+        // box: try the next font in the chain. This is what makes mixed Han /
+        // Hangul / traditional / symbol titles render correctly.
+        let Some(font) = fonts.iter().find(|f| f.has_glyph(ch)) else {
+            return None;
+        };
         let (metrics, coverage) = font.rasterize(ch, px as f32);
         let (w, h) = (metrics.width as u32, metrics.height as u32);
         if w == 0 || h == 0 {
@@ -487,6 +506,41 @@ impl Gfx {
         Some(rect)
     }
 
+    /// Upload a song cover into one 160px tile of the right-hand atlas half.
+    /// Covers are small and few (only visible rows), so a round-robin cache
+    /// with a full reset on wrap is enough -- no LRU bookkeeping.
+    fn ensure_thumb(&mut self, img: &Arc<BgaImage>) -> Option<([f32; 4], u32, u32)> {
+        let key = Arc::as_ptr(img) as usize;
+        if let Some((cached, uv, w, h)) = self.thumbs.get(&key) {
+            if Arc::ptr_eq(cached, img) {
+                return Some((*uv, *w, *h));
+            }
+        }
+        if self.thumb_next >= THUMB_SLOTS {
+            self.thumbs.clear();
+            self.thumb_next = 0;
+        }
+        let slot = self.thumb_next;
+        self.thumb_next += 1;
+        let tx = THUMB_X0 + (slot % THUMB_COLS) * THUMB_TILE;
+        let ty = THUMB_Y0 + (slot / THUMB_COLS) * THUMB_TILE;
+        let src = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())
+            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+        let scaled = image::DynamicImage::ImageRgba8(src)
+            .resize(THUMB_TILE, THUMB_TILE, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        let (w, h) = (scaled.width(), scaled.height());
+        self.write_region(tx, ty, w, h, &scaled.into_raw());
+        let uv = [
+            (tx as f32 + 0.5) / ATLAS_W as f32,
+            (ty as f32 + 0.5) / ATLAS_H as f32,
+            (tx as f32 + w as f32 - 0.5) / ATLAS_W as f32,
+            (ty as f32 + h as f32 - 0.5) / ATLAS_H as f32,
+        ];
+        self.thumbs.insert(key, (Arc::clone(img), uv, w, h));
+        Some((uv, w, h))
+    }
+
     /// Centre-crop the cover to the window's aspect ratio, in atlas UV space.
     fn bga_uv(rect: (u32, u32, u32, u32), vp: Viewport) -> [f32; 4] {
         let (x, y, w, h) = rect;
@@ -529,28 +583,35 @@ impl Gfx {
         size: f32,
         color: Color,
         centered: bool,
-        font: Option<&fontdue::Font>,
+        fonts: &[fontdue::Font],
         vp: Viewport,
     ) {
-        let Some(font) = font else { return };
         let px = (size.round().max(6.0).min(96.0)) as u16;
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         for ch in text.chars() {
-            if let Some(g) = self.ensure_glyph(font, ch, px) {
+            if let Some(g) = self.ensure_glyph(fonts, ch, px) {
                 total += g.advance;
                 glyphs.push(Some(g));
             } else {
+                // No font covers it: advance by one em so the rest of the line
+                // keeps its alignment instead of collapsing.
+                total += px as f32 * 0.5;
                 glyphs.push(None);
             }
         }
         let mut cx = if centered { (vp.w - total) * 0.5 } else { x };
-        for g in glyphs.into_iter().flatten() {
-            if g.w > 0.0 && g.h > 0.0 {
-                let top = y - (g.ymin + g.h);
-                self.push_quad(cx + g.xmin, top, g.w, g.h, g.uv, color);
+        for item in glyphs {
+            match item {
+                Some(g) => {
+                    if g.w > 0.0 && g.h > 0.0 {
+                        let top = y - (g.ymin + g.h);
+                        self.push_quad(cx + g.xmin, top, g.w, g.h, g.uv, color);
+                    }
+                    cx += g.advance;
+                }
+                None => cx += px as f32 * 0.5,
             }
-            cx += g.advance;
         }
     }
 
@@ -576,8 +637,9 @@ impl Gfx {
     pub fn draw(
         &mut self,
         frame: &[Draw],
-        font: Option<&fontdue::Font>,
+        fonts: &[fontdue::Font],
         bga: Option<&Arc<BgaImage>>,
+        covers: &[CoverState],
         vp: Viewport,
     ) -> Result<(), String> {
         self.quads.clear();
@@ -630,10 +692,10 @@ impl Gfx {
                     }
                 }
                 Draw::Text { text, x, y, size, color } => {
-                    self.push_text(text, *x, *y, *size, *color, false, font, vp);
+                    self.push_text(text, *x, *y, *size, *color, false, fonts, vp);
                 }
                 Draw::Center { text, y, size, color } => {
-                    self.push_text(text, 0.0, *y, *size, *color, true, font, vp);
+                    self.push_text(text, 0.0, *y, *size, *color, true, fonts, vp);
                 }
                 Draw::Bga { alpha } => {
                     if let Some(img) = bga {
@@ -641,6 +703,25 @@ impl Gfx {
                             let uv = Gfx::bga_uv(rect, vp);
                             let tint = Color::new(1.0, 1.0, 1.0, *alpha);
                             self.push_quad(0.0, 0.0, vp.w, vp.h, uv, tint);
+                        }
+                    }
+                }
+                Draw::Cover { song, x, y, size } => {
+                    if let Some(CoverState::Ready(img)) = covers.get(*song) {
+                        if let Some((uv, sw, sh)) = self.ensure_thumb(img) {
+                            // Letterbox instead of stretching a non-square
+                            // cover into the square slot.
+                            let k = *size / (sw.max(sh) as f32).max(1.0);
+                            let dw = sw as f32 * k;
+                            let dh = sh as f32 * k;
+                            self.push_quad(
+                                *x + (*size - dw) * 0.5,
+                                *y + (*size - dh) * 0.5,
+                                dw,
+                                dh,
+                                uv,
+                                Color::new(1.0, 1.0, 1.0, 1.0),
+                            );
                         }
                     }
                 }

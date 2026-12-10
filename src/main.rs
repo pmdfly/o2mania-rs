@@ -3,13 +3,16 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use o2mania_rs::chart::LANE_COUNT;
-use o2mania_rs::config::{Config, HELP};
+use o2mania_rs::config::Config;
 use o2mania_rs::draw::Viewport;
 use o2mania_rs::game::{self, App, Input, Screen};
 use o2mania_rs::gfx::Gfx;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use winit::event::{ElementState, Event, KeyboardInput, VirtualKeyCode as Vk, WindowEvent};
+use winit::event::{
+    ElementState, Event, KeyboardInput, MouseButton, MouseScrollDelta, VirtualKeyCode as Vk,
+    WindowEvent,
+};
 use winit::event_loop::{ControlFlow, EventLoop};
 use winit::window::WindowBuilder;
 
@@ -38,17 +41,12 @@ fn log_line(line: &str) {
 }
 
 fn main() {
-    let config: Config = match Config::parse_args() {
-        Ok(Some(c)) => c,
-        Ok(None) => return,
-        Err(e) => {
-            log_line(&format!("{e}\n\n{HELP}"));
-            return;
-        }
-    };
+    // No command-line flags at all. Offset / volume / speed live in the GUI
+    // settings, song folders in the library manager, auto-play on a button.
+    let config = Config::load();
     if !config.songs_dir.exists() {
         log_line(&format!(
-            "[songs] folder not found: {} (use --songs <DIR>)",
+            "[songs] default folder not found: {} (add one in the library manager)",
             config.songs_dir.display()
         ));
     }
@@ -78,6 +76,13 @@ fn main() {
     let mut app = App::new(config);
     let mut held: HashSet<Vk> = HashSet::new();
     let mut just: Vec<Vk> = Vec::new();
+    let mut typed: Vec<char> = Vec::new();
+    let mut mouse: (f32, f32) = (0.0, 0.0);
+    let mut clicks: Vec<(f32, f32)> = Vec::new();
+    let mut double_clicks: Vec<(f32, f32)> = Vec::new();
+    let mut wheel = 0i32;
+    let mut right_click = false;
+    let mut last_click: Option<(Instant, f32, f32)> = None;
     let mut frame_input = Input::default();
     let mut gpu_error_logged = false;
 
@@ -111,18 +116,95 @@ fn main() {
                     held.remove(&vk);
                 }
             }
+            Event::WindowEvent {
+                event: WindowEvent::CursorMoved { position, .. },
+                ..
+            } => {
+                // CursorMoved and inner_size() are both in physical pixels on
+                // winit 0.28, so these coordinates match the render viewport.
+                mouse = (position.x as f32, position.y as f32);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::MouseInput { state: ElementState::Pressed, button, .. },
+                ..
+            } => match button {
+                MouseButton::Left => {
+                    let now = Instant::now();
+                    let is_double = last_click.map_or(false, |(t, x, y)| {
+                        now.duration_since(t) < Duration::from_millis(350)
+                            && (mouse.0 - x).abs() < 8.0
+                            && (mouse.1 - y).abs() < 8.0
+                    });
+                    if is_double {
+                        double_clicks.push(mouse);
+                        last_click = None;
+                    } else {
+                        clicks.push(mouse);
+                        last_click = Some((now, mouse.0, mouse.1));
+                    }
+                }
+                MouseButton::Right => right_click = true,
+                _ => {}
+            },
+            Event::WindowEvent {
+                event: WindowEvent::MouseWheel { delta, .. },
+                ..
+            } => {
+                // Wheels report LineDelta, touchpads PixelDelta; both occur in
+                // practice and must move the list. Positive = scroll up.
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+                wheel += if d > 0.0 { -1 } else if d < 0.0 { 1 } else { 0 };
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ReceivedCharacter(c),
+                ..
+            } => {
+                // Enter / Backspace / Tab also emit a control character; those
+                // are handled as key edges, so only real text reaches the
+                // rename field. IME commits arrive here as ordinary chars.
+                if !c.is_control() {
+                    typed.push(c);
+                }
+            }
             Event::MainEventsCleared => {
                 let mut input = Input::default();
+                input.typed = std::mem::take(&mut typed);
+                input.mouse = mouse;
+                input.click = clicks.drain(..).next();
+                input.double_click = double_clicks.drain(..).next();
+                input.wheel = std::mem::take(&mut wheel);
+                input.right_click = std::mem::take(&mut right_click);
+                if input.right_click {
+                    // Right click is the mouse equivalent of Esc: resume when
+                    // paused, leave a panel, or go back to the song list.
+                    input.pause = true;
+                    input.escape = true;
+                }
                 for (lane, key) in LANE_VK.iter().enumerate() {
                     input.lane_down[lane] = held.contains(key);
                 }
                 for vk in just.drain(..) {
+                    // A tap shorter than one frame is invisible in `held`, but
+                    // it still happened: record it as an edge so the keysound
+                    // is not swallowed.
+                    if let Some(lane) = LANE_VK.iter().position(|&k| k == vk) {
+                        input.lane_pressed[lane] = true;
+                    }
                     match vk {
                         Vk::Up => input.up = true,
                         Vk::Down => input.down_key = true,
                         Vk::Left => input.left = true,
                         Vk::Right => input.right = true,
                         Vk::Return | Vk::NumpadEnter => input.enter = true,
+                        Vk::Tab => input.tab = true,
+                        Vk::A => input.add = true,
+                        Vk::R => input.rename = true,
+                        Vk::E => input.toggle = true,
+                        Vk::Delete => input.delete = true,
+                        Vk::Back => input.backspace = true,
                         Vk::P => input.pause = true,
                         Vk::Escape => {
                             input.pause = true;
@@ -141,13 +223,20 @@ fn main() {
                     w: size.width.max(1) as f32,
                     h: size.height.max(1) as f32,
                 };
-                game::update(&mut app, &frame_input);
-                let frame = o2mania_rs::render::build(&app, vp);
+                // Decode covers for rows that are about to be drawn. The cache
+                // lives in App so render::build stays a pure scene builder.
+                app.ensure_covers();
+                // Hits come from the SAME layout pass that draws the scene.
+                // A click can switch screen, so rebuild afterwards to keep the
+                // displayed frame and the next frame's hit regions in sync.
+                let scene = o2mania_rs::render::build(&app, vp, mouse);
+                game::update(&mut app, &frame_input, &scene.hits);
+                let scene = o2mania_rs::render::build(&app, vp, mouse);
                 let bga = match &app.screen {
                     Screen::Playing(p) => p.bga.as_ref(),
                     _ => None,
                 };
-                if let Err(e) = gfx.draw(&frame, app.font.as_ref(), bga, vp) {
+                if let Err(e) = gfx.draw(&scene.draws, &app.font, bga, &app.covers, vp) {
                     if !gpu_error_logged {
                         log_line(&format!("[wgpu] {e}"));
                         gpu_error_logged = true;

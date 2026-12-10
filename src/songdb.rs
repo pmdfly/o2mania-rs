@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub struct SongEntry {
     pub path: PathBuf,
     pub ojm_path: PathBuf,
+    /// Name of the library this song came from (shown in the song list).
+    pub library: String,
     pub title: String,
     pub artist: String,
     pub noter: String,
@@ -44,7 +46,7 @@ fn resolve_ojm(ojn_path: &Path, declared: &str) -> PathBuf {
     parent.join(declared.trim())
 }
 
-fn from_file(path: &Path) -> Option<SongEntry> {
+fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
     let ojn = OjnFile::load(path).ok()?;
     let h = &ojn.header;
     let mut sections = [false; 3];
@@ -54,6 +56,7 @@ fn from_file(path: &Path) -> Option<SongEntry> {
     Some(SongEntry {
         path: path.to_path_buf(),
         ojm_path: resolve_ojm(path, &h.ojm_file),
+        library: library.to_string(),
         title: if h.title.is_empty() {
             path.file_stem()?.to_string_lossy().into_owned()
         } else {
@@ -70,7 +73,7 @@ fn from_file(path: &Path) -> Option<SongEntry> {
     })
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<SongEntry>) {
+fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
     if depth > 4 {
         return;
     }
@@ -78,21 +81,21 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<SongEntry>) {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk(&p, depth + 1, out);
+            walk(&p, depth + 1, library, out);
         } else if p.extension().and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("ojn"))
             .unwrap_or(false)
         {
-            if let Some(song) = from_file(&p) {
+            if let Some(song) = from_file(&p, library) {
                 out.push(song);
             }
         }
     }
 }
 
-pub fn scan(dir: &Path) -> Vec<SongEntry> {
+pub fn scan(dir: &Path, library: &str) -> Vec<SongEntry> {
     let mut songs = Vec::new();
-    walk(dir, 0, &mut songs);
+    walk(dir, 0, library, &mut songs);
     songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     songs
 }

@@ -12,10 +12,13 @@ pub mod binary;
 pub mod chart;
 pub mod config;
 pub mod error;
+pub mod filter;
 pub mod judge;
+pub mod library;
 pub mod ojn;
 pub mod ojm;
 pub mod rearrange;
+pub mod settings;
 pub mod songdb;
 
 #[cfg(feature = "game")]

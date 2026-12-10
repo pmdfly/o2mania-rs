@@ -43,7 +43,7 @@ impl OjmFormat {
 ///
 /// open2jam and O2Game apply the `0412` XOR; RenderOJN's corpus work reports
 /// flag-32 packages as plain Ogg. Both readings exist in the wild, so the CLI
-/// exposes `--m30-32-plain` for the rare package that fails to decode.
+/// exposes `ojninfo --m30-32-plain` for the rare package that fails to decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M30Mode {
     Auto,
@@ -167,7 +167,7 @@ fn parse_m30(raw: &[u8], mode: M30Mode) -> Result<SampleBank> {
         }
         if !data.starts_with(b"OggS") {
             bank.warnings.push(format!(
-                "sample `{name}` (ref {ref_id}) did not decode to OggS; try --m30-32-plain"
+                "sample `{name}` (ref {ref_id}) did not decode to OggS; try ojninfo --m30-32-plain"
             ));
         }
         bank.samples

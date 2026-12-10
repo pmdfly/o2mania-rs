@@ -149,19 +149,8 @@ fn is_kana(c: char) -> bool {
     ('\u{3040}'..='\u{30ff}').contains(&c)
 }
 
-/// A real DBCS string is one script. Hangul mixed with Han (or kana mixed with
-/// Han) is the signature of decoding Chinese bytes as EUC-KR: EUC-KR happily
-/// accepts the bytes, so `had_errors` alone cannot catch it.
-fn mixed_scripts(s: &str) -> bool {
-    let (mut han, mut hangul, mut kana) = (false, false, false);
-    for c in s.chars() {
-        han |= is_han(c);
-        hangul |= is_hangul(c);
-        kana |= is_kana(c);
-    }
-    (han && hangul) || (han && kana)
-}
-
+/// Reward one coherent script, punish mixed scripts (Chinese bytes decoded as
+/// EUC-KR produce Han+Hangul soup) and replacement/control characters.
 fn score(s: &str) -> i32 {
     let (mut han, mut hangul, mut kana, mut ascii, mut other) = (0, 0, 0, 0, 0);
     for c in s.chars() {
@@ -204,67 +193,96 @@ fn decode_with(enc: &'static encoding_rs::Encoding, raw: &[u8]) -> Option<String
     Some(text.trim().to_string())
 }
 
-/// OJN/OJM string fields are NUL-padded. Charts in the wild are mostly EUC-KR
-/// (Korean) or GBK (Chinese), with occasional UTF-8 / Big5 / Shift-JIS.
-///
-/// Both DBCS encodings accept each other's bytes without reporting an error, so
-/// we keep EUC-KR as the baseline (legacy behaviour, correct for Korean songs)
-/// and only re-evaluate when its output mixes Hangul with Han -- the tell-tale
-/// of Chinese bytes. `--encoding` overrides the guess for mixed libraries.
-pub fn decode_text(bytes: &[u8]) -> String {
+fn trim_nul(bytes: &[u8]) -> &[u8] {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let raw = &bytes[..end];
+    &bytes[..end]
+}
+
+fn decode_raw(raw: &[u8], enc: TextEncoding) -> String {
+    match enc {
+        TextEncoding::Utf8 => std::str::from_utf8(raw)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| latin1(raw)),
+        TextEncoding::Gbk => decode_with(encoding_rs::GBK, raw).unwrap_or_else(|| latin1(raw)),
+        TextEncoding::EucKr => {
+            decode_with(encoding_rs::EUC_KR, raw).unwrap_or_else(|| latin1(raw))
+        }
+        TextEncoding::Big5 => decode_with(encoding_rs::BIG5, raw).unwrap_or_else(|| latin1(raw)),
+        TextEncoding::ShiftJis => {
+            decode_with(encoding_rs::SHIFT_JIS, raw).unwrap_or_else(|| latin1(raw))
+        }
+        TextEncoding::Latin1 | TextEncoding::Auto => latin1(raw),
+    }
+}
+
+/// Decode one field with a *known* encoding. `Auto` falls back to detecting
+/// from that single field (used for OJM sample names, where there is no song
+/// context to borrow).
+pub fn decode_text_with(bytes: &[u8], enc: TextEncoding) -> String {
+    let raw = trim_nul(bytes);
     if raw.is_ascii() {
         return String::from_utf8_lossy(raw).trim().to_string();
     }
+    let e = if enc == TextEncoding::Auto {
+        detect_encoding(&[raw])
+    } else {
+        enc
+    };
+    decode_raw(raw, e)
+}
 
+/// Choose ONE encoding for a whole song, scoring every string field together.
+///
+/// A short field is genuinely ambiguous on its own: GBK `国服` and EUC-KR
+/// `벌릩` are the same four bytes and both score identically. The old code
+/// guessed per field, so a long title was corrected to GBK while a short
+/// artist/noter stayed as Korean garbage -- exactly the "some text is still
+/// mojibake" symptom. Deciding once per file lets the long fields carry the
+/// short ones, and applying it uniformly keeps a song's metadata consistent.
+///
+/// `ojninfo --encoding` short-circuits the guess. On a score tie GBK wins
+/// (candidate order), which is right for Chinese libraries; Korean libraries
+/// can be inspected with `ojninfo --encoding euc-kr`.
+pub fn detect_encoding(fields: &[&[u8]]) -> TextEncoding {
     let forced = current_encoding();
     if forced != TextEncoding::Auto {
-        return match forced {
-            TextEncoding::Utf8 => std::str::from_utf8(raw)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| latin1(raw)),
-            TextEncoding::Gbk => decode_with(encoding_rs::GBK, raw).unwrap_or_else(|| latin1(raw)),
-            TextEncoding::EucKr => {
-                decode_with(encoding_rs::EUC_KR, raw).unwrap_or_else(|| latin1(raw))
-            }
-            TextEncoding::Big5 => decode_with(encoding_rs::BIG5, raw).unwrap_or_else(|| latin1(raw)),
-            TextEncoding::ShiftJis => {
-                decode_with(encoding_rs::SHIFT_JIS, raw).unwrap_or_else(|| latin1(raw))
-            }
-            TextEncoding::Latin1 => latin1(raw),
-            TextEncoding::Auto => unreachable!(),
-        };
+        return forced;
+    }
+    let raws: Vec<&[u8]> = fields.iter().map(|f| trim_nul(f)).collect();
+    if raws.iter().all(|r| r.is_ascii()) {
+        return TextEncoding::Utf8;
+    }
+    if raws.iter().all(|r| std::str::from_utf8(r).is_ok()) {
+        return TextEncoding::Utf8;
     }
 
-    if let Ok(s) = std::str::from_utf8(raw) {
-        return s.trim().to_string();
-    }
-
-    let kr = decode_with(encoding_rs::EUC_KR, raw).unwrap_or_else(|| latin1(raw));
-    if !mixed_scripts(&kr) {
-        return kr;
-    }
-
-    // Suspicious baseline: score the alternatives. Strict `>` keeps the first
-    // candidate on a tie, which resolves GBK-vs-Big5 in favour of GBK.
-    let mut best = (score(&kr), kr);
-    for enc in [
-        encoding_rs::GBK,
-        encoding_rs::BIG5,
-        encoding_rs::SHIFT_JIS,
-        encoding_rs::EUC_KR,
-    ] {
-        if let Some(s) = decode_with(enc, raw) {
-            let sc = score(&s);
-            if sc > best.0 {
-                best = (sc, s);
+    let candidates = [
+        (TextEncoding::Gbk, encoding_rs::GBK),
+        (TextEncoding::EucKr, encoding_rs::EUC_KR),
+        (TextEncoding::Big5, encoding_rs::BIG5),
+        (TextEncoding::ShiftJis, encoding_rs::SHIFT_JIS),
+    ];
+    let mut best: Option<(i32, TextEncoding)> = None;
+    for (e, enc) in candidates {
+        let mut total = 0i32;
+        let mut all_ok = true;
+        for raw in &raws {
+            match decode_with(enc, raw) {
+                Some(s) => total += score(&s),
+                None => {
+                    all_ok = false;
+                    break;
+                }
             }
         }
+        if all_ok && best.as_ref().map_or(true, |&(b, _)| total > b) {
+            best = Some((total, e));
+        }
     }
-    if best.0 <= 0 {
-        latin1(raw)
-    } else {
-        best.1
-    }
+    best.map(|(_, e)| e).unwrap_or(TextEncoding::Latin1)
+}
+
+/// Convenience wrapper for a single field (no song-level context).
+pub fn decode_text(bytes: &[u8]) -> String {
+    decode_text_with(bytes, current_encoding())
 }

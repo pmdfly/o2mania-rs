@@ -1,0 +1,117 @@
+//! Pure song-select filter rules. This lives in the feature-free core so the
+//! headless `cargo test --no-default-features` run covers the search and
+//! filtering behaviour without a window or an audio device.
+
+use crate::ojn::Difficulty;
+use crate::songdb::SongEntry;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    /// Match the .ojn file name.
+    File,
+    /// Match the decoded song title.
+    Title,
+    Both,
+}
+
+impl SearchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchMode::File => "File",
+            SearchMode::Title => "Title",
+            SearchMode::Both => "Both",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SearchMode::File => SearchMode::Title,
+            SearchMode::Title => SearchMode::Both,
+            SearchMode::Both => SearchMode::File,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectFilter {
+    /// Checkbox per difficulty, indexed by `Difficulty::index()`.
+    /// A song passes when ANY checked difficulty has a note section whose
+    /// Level is in range. Unchecking all means "no difficulty restriction"
+    /// (all three are considered), so the list can never dead-end on an empty
+    /// checkbox set.
+    pub difficulties: [bool; 3],
+    /// Inclusive level range; 0..99 with 99 meaning "no upper bound".
+    pub level_min: u16,
+    pub level_max: u16,
+    /// Index into `App::libraries`; `None` = all libraries.
+    pub library: Option<usize>,
+    pub search: String,
+    pub mode: SearchMode,
+    /// Whether the search box consumes typed characters.
+    pub focused: bool,
+}
+
+impl Default for SelectFilter {
+    fn default() -> Self {
+        Self {
+            difficulties: [true, true, true],
+            level_min: 0,
+            level_max: 99,
+            library: None,
+            search: String::new(),
+            mode: SearchMode::Both,
+            focused: false,
+        }
+    }
+}
+
+impl SelectFilter {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.difficulties.iter().all(|&b| b)
+            && self.level_min == 0
+            && self.level_max == 99
+            && self.library.is_none()
+            && self.search.is_empty()
+    }
+}
+
+fn in_level_range(v: u16, f: &SelectFilter) -> bool {
+    v >= f.level_min && (f.level_max >= 99 || v <= f.level_max)
+}
+
+/// `q` must already be trimmed and lower-cased by the caller. `lib_path` is
+/// the resolved path of the selected library, if any.
+pub fn song_matches(s: &SongEntry, f: &SelectFilter, lib_path: Option<&Path>, q: &str) -> bool {
+    if let Some(p) = lib_path {
+        if !s.path.starts_with(p) {
+            return false;
+        }
+    }
+    let any_checked = f.difficulties.iter().any(|&b| b);
+    let lv_ok = Difficulty::ALL.iter().any(|&d| {
+        let considered = !any_checked || f.difficulties[d.index()];
+        considered && s.has(d) && in_level_range(s.level(d), f)
+    });
+    if !lv_ok {
+        return false;
+    }
+    if q.is_empty() {
+        return true;
+    }
+    let file = s
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let title = s.title.to_lowercase();
+    match f.mode {
+        SearchMode::File => file.contains(q),
+        SearchMode::Title => title.contains(q),
+        SearchMode::Both => file.contains(q) || title.contains(q),
+    }
+}
