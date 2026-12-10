@@ -7,14 +7,27 @@ description = "A Rust reimplementation of the O2Jam / O2Mania 7-key rhythm game 
 license = "MIT OR Apache-2.0"
 
 # The parser / chart / judgement core is dependency-light and testable on a
-# headless machine. Windowing and audio are behind the `game` feature.
+# headless machine. Windowing, wgpu rendering and audio are behind `game`.
 [features]
 default = ["game"]
-game = ["dep:macroquad", "dep:rodio"]
+game = [
+    "dep:winit",
+    "dep:wgpu",
+    "dep:fontdue",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:image",
+    "dep:rodio",
+]
 
 [dependencies]
 encoding_rs = "0.8"
-macroquad = { version = "0.4", optional = true }
+winit = { version = "0.28", optional = true }
+wgpu = { version = "0.17", optional = true }
+fontdue = { version = "0.9", optional = true }
+pollster = { version = "0.3", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+image = { version = "0.24", optional = true, default-features = false, features = ["jpeg", "bmp", "png"] }
 
 [dependencies.rodio]
 version = "=0.17.3"

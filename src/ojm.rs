@@ -65,6 +65,11 @@ pub struct SampleBank {
     pub encryption_flag: i32,
     pub samples: HashMap<u32, Sample>,
     pub warnings: Vec<String>,
+    /// Some later OJM packages contain no W-bank keysounds at all, only one
+    /// whole-song Ogg (the BGM). The chart still references W refs 0..N, so
+    /// those triggers can never resolve -- the song is meant to play the Ogg
+    /// as a continuous backing track instead. `1000 + i` is the OGG ref id.
+    pub bgm_ref: Option<u32>,
 }
 
 fn xor4(data: &mut [u8], mask: &[u8; 4]) {
@@ -107,6 +112,7 @@ fn parse_m30(raw: &[u8], mode: M30Mode) -> Result<SampleBank> {
         encryption_flag,
         samples: HashMap::new(),
         warnings: Vec::new(),
+        bgm_ref: None,
     };
     if sample_count > 100_000 {
         return Err(parse_err(format!("implausible M30 sample count {sample_count}")));
@@ -251,6 +257,7 @@ fn parse_omc(raw: &[u8], encrypted: bool, format: OjmFormat) -> Result<SampleBan
         encryption_flag: 0,
         samples: HashMap::new(),
         warnings: Vec::new(),
+        bgm_ref: None,
     };
     let limit = file_size.min(raw.len()).max(OMC_HEADER_SIZE).min(raw.len());
     let mut key_byte: u8 = 0xFF;
@@ -333,6 +340,16 @@ fn parse_omc(raw: &[u8], encrypted: bool, format: OjmFormat) -> Result<SampleBan
         bank.samples.insert(
             ref_id,
             Sample { ref_id, name, data, codec_code: 0 },
+        );
+    }
+
+    // A later O2Jam packaging style: no W-bank samples at all, one whole-song
+    // Ogg. The chart's W refs are dead in this container; play the Ogg as BGM.
+    if wav_count == 0 && ogg_count == 1 {
+        bank.bgm_ref = Some(1000);
+        bank.warnings.push(
+            "BGM-only OJM: no W-bank keysounds in this file; playing the Ogg as backing track"
+                .into(),
         );
     }
     Ok(bank)

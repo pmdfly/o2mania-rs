@@ -1,7 +1,9 @@
 name: Windows build
 
 # Produces a ready-to-run o2mania-rs.exe without needing Rust on your PC.
-# Push to any branch, hit "Run workflow", or publish a Release.
+# Push to main also creates a Release with the portable zip attached
+# (tag = v<date>-<short sha>). Other branches / manual runs only upload the
+# artifact. Publishing a Release by hand still attaches the zip.
 on:
   push:
   release:
@@ -69,4 +71,32 @@ jobs:
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v3
         with:
+          files: o2mania-rs-windows-x86_64.zip
+
+      # A push to main publishes its own Release. GitHub expressions have no
+      # date formatter, so the tag is computed here and written to GITHUB_ENV.
+      - name: Compute release tag
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          $date = [DateTime]::UtcNow.AddHours(8).ToString('yyyy.MM.dd')
+          $tag = 'v{0}-{1}' -f $date, $sha
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release tag: $tag"
+
+      - name: Publish automatic release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          # github.ref_name on a branch push is "main", not a tag, so the tag
+          # must be explicit. GitHub creates the tag from target_commitish;
+          # without it the tag lands on the default branch's current HEAD,
+          # which can be a different commit after concurrent pushes.
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Automated Windows portable build from `${{ github.sha }}`.
+
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           files: o2mania-rs-windows-x86_64.zip

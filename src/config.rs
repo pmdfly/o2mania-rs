@@ -1,6 +1,7 @@
 //! Command-line configuration. No clap dependency: the surface is small and
 //! we want `cargo test --no-default-features` to be dependency-light.
 
+use crate::binary::TextEncoding;
 use crate::error::{parse_err, Error, Result};
 use crate::ojn::Difficulty;
 use std::path::PathBuf;
@@ -21,6 +22,12 @@ OPTIONS
                        Increase it if you must hit EARLY to get PERFECT.
   --speed <F>          Scroll speed multiplier, 0.5..4.0 (default: 1.0)
   --volume <F>         Master volume, 0.0..1.0 (default: 0.8)
+  --encoding <E>       Text encoding for OJN/OJM strings:
+                       auto | utf8 | gbk | euc-kr | big5 | shift-jis | latin1
+                       (default: auto; use gbk for Chinese song libraries)
+  --autoplay           Also fire playable-lane keysounds on the timeline, so
+                       the melody plays without pressing keys (keysound charts
+                       put their tune in the playable lanes, not in BGM)
   --m30-32-plain       Treat M30 encryption_flag=32 as plain Ogg
                        (default applies the `0412` XOR, like open2jam)
   --help               Show this text
@@ -62,6 +69,8 @@ pub struct Config {
     pub scroll_speed: f32,
     pub master_volume: f32,
     pub m30_32_plain: bool,
+    pub encoding: TextEncoding,
+    pub autoplay: bool,
 }
 
 impl Default for Config {
@@ -74,6 +83,8 @@ impl Default for Config {
             scroll_speed: 1.0,
             master_volume: 0.8,
             m30_32_plain: false,
+            encoding: TextEncoding::Auto,
+            autoplay: false,
         }
     }
 }
@@ -124,6 +135,13 @@ impl Config {
                     cfg.master_volume = parse_f64(&v, "--volume")? as f32;
                     cfg.master_volume = cfg.master_volume.clamp(0.0, 1.0);
                 }
+                "--encoding" => {
+                    let v = take_value(&args, &mut i, "--encoding")?;
+                    cfg.encoding = TextEncoding::parse(&v).ok_or_else(|| {
+                        parse_err(format!("unknown encoding `{v}` (see --help)"))
+                    })?;
+                }
+                "--autoplay" => cfg.autoplay = true,
                 "--m30-32-plain" => cfg.m30_32_plain = true,
                 other => return Err(parse_err(format!("unknown argument `{other}`"))),
             }

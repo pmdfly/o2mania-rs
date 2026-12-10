@@ -203,6 +203,44 @@ fn omc_plain_directory_and_riff_rebuild() {
     assert!(bank.get(1000).unwrap().data.starts_with(b"OggS"));
 }
 
+/// Real bytes from a Chinese O2Jam chart header: `[国服]花好月元(圆)` in GBK.
+/// EUC-KR accepts these bytes without reporting an error but produces a
+/// Hangul/Han mixture, so the decoder must re-evaluate and pick GBK.
+const GBK_TITLE: &[u8] = b"\x5b\xb9\xfa\xb7\xfe\x5d\xbb\xa8\xba\xc3\xd4\xc2\xd4\xaa\x28\xd4\xb2\x29";
+
+#[test]
+fn chinese_title_is_not_misread_as_korean() {
+    use o2mania_rs::binary::decode_text;
+    assert_eq!(decode_text(GBK_TITLE), "[国服]花好月元(圆)");
+    // ASCII must remain untouched (bundled demo + all structural fields).
+    assert_eq!(decode_text(b"Rusty Mania\0\0"), "Rusty Mania");
+    assert_eq!(decode_text("测试曲目".as_bytes()), "测试曲目");
+}
+
+#[test]
+fn bgm_only_omc_is_marked() {
+    let ogg = b"OggSdemo".to_vec();
+    let mut b = Vec::new();
+    b.extend_from_slice(b"OMC\0");
+    b.extend_from_slice(&0i16.to_le_bytes()); // wav_count = 0
+    b.extend_from_slice(&1i16.to_le_bytes()); // ogg_count = 1
+    b.extend_from_slice(&20i32.to_le_bytes()); // wav_start
+    b.extend_from_slice(&20i32.to_le_bytes()); // ogg_start
+    b.extend_from_slice(&(20 + 36 + ogg.len() as i32).to_le_bytes());
+    let mut name = [0u8; 32];
+    name[..8].copy_from_slice(b"song.ogg");
+    b.extend_from_slice(&name);
+    b.extend_from_slice(&(ogg.len() as i32).to_le_bytes());
+    b.extend_from_slice(&ogg);
+
+    let bank = SampleBank::from_bytes(b, M30Mode::Auto).unwrap();
+    assert_eq!(bank.format, OjmFormat::Omc);
+    assert_eq!(bank.len(), 1);
+    assert_eq!(bank.bgm_ref, Some(1000));
+    assert!(bank.get(1000).unwrap().data.starts_with(b"OggS"));
+    assert!(bank.warnings.iter().any(|w| w.contains("BGM-only")));
+}
+
 #[test]
 fn judge_windows_and_score() {
     let w = JudgeWindows::default();

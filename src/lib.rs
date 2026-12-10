@@ -1,8 +1,8 @@
 //! o2mania-rs core.
 //!
 //! Pure-Rust, dependency-light implementation of the O2Jam formats and the
-//! rhythm-game logic. Windowing/audio live behind the `game` feature, so the
-//! parser and tests also build on a headless machine:
+//! rhythm-game logic. Windowing, wgpu rendering and audio are behind the
+//! `game` feature, so the parser and tests also build on a headless machine:
 //!
 //! ```text
 //! cargo test --no-default-features
@@ -19,11 +19,19 @@ pub mod rearrange;
 pub mod songdb;
 
 #[cfg(feature = "game")]
+pub mod color;
+#[cfg(feature = "game")]
+pub mod draw;
+#[cfg(feature = "game")]
 pub mod audio;
 #[cfg(feature = "game")]
 pub mod game;
 #[cfg(feature = "game")]
+pub mod gfx;
+#[cfg(feature = "game")]
 pub mod render;
+#[cfg(feature = "game")]
+pub mod skin;
 
 pub use chart::{Chart, Note, NoteKind};
 pub use error::{Error, Result};

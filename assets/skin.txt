@@ -1,0 +1,37 @@
+# o2mania-rs skin. Edit and restart the game; no rebuild needed.
+# Colours: 4 comma-separated floats 0.0..1.0 (r,g,b,a).
+# Unknown keys and malformed lines are ignored, keeping the built-in value.
+# Put this file at assets/skin.txt beside the .exe (or in the working dir).
+
+bg              = 0.035, 0.043, 0.075, 1.0
+field           = 0.075, 0.085, 0.135, 0.88
+dim             = 0.62,  0.67,  0.78,  1.0
+accent          = 0.22,  0.85,  0.95,  1.0
+text            = 1.0,   1.0,   1.0,   1.0
+note_glint      = 1.0,   1.0,   1.0,   1.0
+lane_center     = 1.0,   0.78,  0.25,  1.0
+lane_even       = 0.55,  0.85,  1.0,   1.0
+lane_odd        = 0.82,  0.72,  1.0,   1.0
+lane_down       = 0.16,  0.30,  0.42,  0.55
+key_cap         = 0.14,  0.17,  0.26,  1.0
+divider         = 0.20,  0.24,  0.34,  1.0
+grid_strong     = 0.32,  0.37,  0.50,  0.85
+grid_weak       = 0.18,  0.21,  0.30,  0.7
+select_hi       = 0.13,  0.24,  0.36,  1.0
+progress_track  = 0.16,  0.19,  0.28,  1.0
+warn            = 1.0,   0.62,  0.35,  1.0
+error           = 1.0,   0.45,  0.45,  1.0
+combo           = 1.0,   0.9,   0.55,  1.0
+pause_overlay   = 0.0,   0.0,   0.0,   0.72
+perfect         = 0.35,  0.95,  0.85,  1.0
+great           = 0.45,  0.8,   1.0,   1.0
+good            = 0.95,  0.82,  0.35,  1.0
+bad             = 1.0,   0.55,  0.3,   1.0
+miss            = 1.0,   0.32,  0.38,  1.0
+
+# Layout / behaviour
+judge_y_offset  = 118      # judgement line distance from window bottom, px
+lane_w_ratio    = 0.086    # lane width / window width
+note_height     = 18       # tap note / hold cap height, px
+bga_alpha       = 0.30     # opacity of the OJN cover behind the play field
+show_bga        = 1        # 0 disables the cover backdrop

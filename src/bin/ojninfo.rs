@@ -4,6 +4,7 @@
 //!   ojninfo song.ojn [--difficulty hard] [--extract DIR] [--m30-32-plain]
 //!   ojninfo song.ojm [--extract DIR] [--m30-32-plain]
 
+use o2mania_rs::binary::{set_text_encoding, TextEncoding};
 use o2mania_rs::chart::Chart;
 use o2mania_rs::ojm::{M30Mode, SampleBank};
 use o2mania_rs::ojn::{Difficulty, OjnFile};
@@ -14,6 +15,7 @@ usage: ojninfo <file.ojn|file.ojm> [options]
 
   --difficulty <D>   easy | normal | hard (default: hard)
   --extract <DIR>    write decoded samples to DIR
+  --encoding <E>     auto | utf8 | gbk | euc-kr | big5 | shift-jis | latin1
   --m30-32-plain     treat M30 encryption_flag=32 as plain Ogg
   --help             show this text
 ";
@@ -23,6 +25,7 @@ struct Args {
     difficulty: Difficulty,
     extract: Option<PathBuf>,
     mode: M30Mode,
+    encoding: TextEncoding,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -31,6 +34,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut difficulty = Difficulty::Hard;
     let mut extract = None;
     let mut mode = M30Mode::Auto;
+    let mut encoding = TextEncoding::Auto;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -47,6 +51,11 @@ fn parse_args() -> Result<Option<Args>, String> {
                 i += 1;
                 extract = Some(PathBuf::from(args.get(i).ok_or("--extract needs a value")?));
             }
+            "--encoding" => {
+                i += 1;
+                let v = args.get(i).ok_or("--encoding needs a value")?;
+                encoding = TextEncoding::parse(v).ok_or_else(|| format!("bad encoding `{v}`"))?;
+            }
             "--m30-32-plain" => mode = M30Mode::Plain32,
             other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
             other => file = Some(PathBuf::from(other)),
@@ -58,6 +67,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         difficulty,
         extract,
         mode,
+        encoding,
     }))
 }
 
@@ -84,6 +94,9 @@ fn print_bank(bank: &SampleBank) {
     println!("  format        : {}", bank.format.label());
     println!("  encryption    : flag {}", bank.encryption_flag);
     println!("  samples       : {}", bank.len());
+    if let Some(r) = bank.bgm_ref {
+        println!("  BGM ref       : {r} (whole-song Ogg; no W-bank keysounds)");
+    }
     let mut ids: Vec<u32> = bank.samples.keys().copied().collect();
     ids.sort_unstable();
     for id in ids.iter().take(12) {
@@ -131,6 +144,7 @@ fn print_chart(chart: &Chart) {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    set_text_encoding(args.encoding);
     let ext = args
         .file
         .extension()

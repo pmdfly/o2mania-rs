@@ -1,47 +1,39 @@
-//! macroquad rendering. Deliberately plain shapes + built-in font so the MVP
-//! has zero asset requirements; a skin system is the natural next layer.
+//! Scene builder. Produces `Draw` commands from the game state; it no longer
+//! knows anything about windowing or a GPU API. `gfx.rs` consumes these with
+//! wgpu. All colours and tunable sizes come from `Skin`.
 
 use crate::chart::{NoteKind, LANE_COUNT};
+use crate::color::Color;
+use crate::draw::{Draw, Frame, Viewport};
 use crate::game::{App, NoteState, Play, Screen, LANE_LABELS};
 use crate::judge::Judgement;
-use macroquad::prelude::*;
+use crate::skin::Skin;
 
-fn bg() -> Color {
-    Color::new(0.035, 0.043, 0.075, 1.0)
-}
-fn field() -> Color {
-    Color::new(0.075, 0.085, 0.135, 0.96)
-}
-fn dim() -> Color {
-    Color::new(0.62, 0.67, 0.78, 1.0)
-}
-fn accent() -> Color {
-    Color::new(0.22, 0.85, 0.95, 1.0)
+fn rect(out: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    out.push(Draw::Rect { x, y, w, h, color });
 }
 
-fn lane_color(lane: usize) -> Color {
-    if lane == 3 {
-        Color::new(1.0, 0.78, 0.25, 1.0)
-    } else if lane % 2 == 0 {
-        Color::new(0.55, 0.85, 1.0, 1.0)
-    } else {
-        Color::new(0.82, 0.72, 1.0, 1.0)
-    }
+fn line(out: &mut Frame, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Color) {
+    out.push(Draw::Line { x1, y1, x2, y2, thickness, color });
 }
 
-fn judge_color(j: Judgement) -> Color {
-    match j {
-        Judgement::Perfect => Color::new(0.35, 0.95, 0.85, 1.0),
-        Judgement::Great => Color::new(0.45, 0.8, 1.0, 1.0),
-        Judgement::Good => Color::new(0.95, 0.82, 0.35, 1.0),
-        Judgement::Bad => Color::new(1.0, 0.55, 0.3, 1.0),
-        Judgement::Miss => Color::new(1.0, 0.32, 0.38, 1.0),
-    }
+fn label(out: &mut Frame, text: &str, x: f32, y: f32, size: f32, color: Color) {
+    out.push(Draw::Text {
+        text: text.to_string(),
+        x,
+        y,
+        size,
+        color,
+    });
 }
 
-fn center(text: &str, y: f32, size: f32, color: Color) {
-    let w = text.len() as f32 * size * 0.52;
-    draw_text(text, (screen_width() - w) * 0.5, y, size, color);
+fn center(out: &mut Frame, text: &str, y: f32, size: f32, color: Color) {
+    out.push(Draw::Center {
+        text: text.to_string(),
+        y,
+        size,
+        color,
+    });
 }
 
 struct Layout {
@@ -52,40 +44,39 @@ struct Layout {
     top: f32,
 }
 
-fn layout() -> Layout {
-    let w = screen_width();
-    let h = screen_height();
-    let lane_w = (w * 0.086).clamp(44.0, 92.0);
+fn layout(skin: &Skin, vp: Viewport) -> Layout {
+    let lane_w = (vp.w * skin.lane_w_ratio).clamp(44.0, 92.0);
     let field_w = lane_w * LANE_COUNT as f32;
     Layout {
-        x0: (w - field_w) * 0.5,
+        x0: (vp.w - field_w) * 0.5,
         lane_w,
         field_w,
-        judge_y: h - 118.0,
+        judge_y: vp.h - skin.judge_y_offset,
         top: 62.0,
     }
 }
 
-fn draw_select(app: &App) {
-    clear_background(bg());
-    let w = screen_width();
-    let h = screen_height();
+fn draw_select(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
+    out.push(Draw::Clear(skin.bg));
+    let w = vp.w;
+    let h = vp.h;
 
-    draw_text("O2MANIA-RS", 28.0, 52.0, 38.0, accent());
-    draw_text("O2Jam / O2Mania 7-key  -  Rust rebuild (MVP)", 30.0, 78.0, 17.0, dim());
-    draw_line(28.0, 90.0, w - 28.0, 90.0, 1.0, Color::new(0.25, 0.3, 0.42, 1.0));
+    label(out, "O2MANIA-RS", 28.0, 52.0, 38.0, skin.accent);
+    label(out, "O2Jam / O2Mania 7-key  -  Rust rebuild", 30.0, 78.0, 17.0, skin.dim);
+    line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
 
     if app.songs.is_empty() {
-        draw_text("No .ojn charts found.", 30.0, 140.0, 22.0, WHITE);
-        draw_text("Put your OJN/OJM pair into assets/songs, or pass:", 30.0, 172.0, 18.0, dim());
-        draw_text("cargo run --release -- --songs D:\\O2Jam\\Music", 30.0, 200.0, 18.0, accent());
-        draw_text("A playable demo song is bundled in assets/songs/rustymania.", 30.0, 236.0, 17.0, dim());
-        draw_text(
+        label(out, "No .ojn charts found.", 30.0, 140.0, 22.0, skin.text);
+        label(out, "Put your OJN/OJM pair into assets/songs, or pass:", 30.0, 172.0, 18.0, skin.dim);
+        label(out, "cargo run --release -- --songs D:\\O2Jam\\Music", 30.0, 200.0, 18.0, skin.accent);
+        label(out, "A playable demo song is bundled in assets/songs/rustymania.", 30.0, 236.0, 17.0, skin.dim);
+        label(
+            out,
             &format!("Song folder: {}", app.config.songs_dir.display()),
             30.0,
             264.0,
             14.0,
-            dim(),
+            skin.dim,
         );
         return;
     }
@@ -100,10 +91,10 @@ fn draw_select(app: &App) {
     for (k, song) in app.songs.iter().enumerate().skip(start).take(max_rows) {
         let selected = k == app.select.cursor;
         if selected {
-            draw_rectangle(20.0, y - 19.0, w - 40.0, 28.0, Color::new(0.13, 0.24, 0.36, 1.0));
+            rect(out, 20.0, y - 19.0, w - 40.0, 28.0, skin.select_hi);
         }
         let marker = if selected { ">" } else { " " };
-        let line = format!(
+        let line_text = format!(
             "{} {:38.38}  {:18.18}  BPM {:5.1}  E{:02} N{:02} H{:02}{}",
             marker,
             song.title,
@@ -114,50 +105,48 @@ fn draw_select(app: &App) {
             song.levels[2],
             if song.ojm_path.is_file() { "" } else { "  [no OJM]" }
         );
-        draw_text(&line, 26.0, y, 17.0, if selected { WHITE } else { dim() });
+        label(out, &line_text, 26.0, y, 17.0, if selected { skin.text } else { skin.dim });
         y += 30.0;
     }
 
-    draw_line(28.0, h - 92.0, w - 28.0, h - 92.0, 1.0, Color::new(0.25, 0.3, 0.42, 1.0));
+    line(out, 28.0, h - 92.0, w - 28.0, h - 92.0, 1.0, skin.divider);
     let d = app.select.difficulty;
     let hint = if app.config.difficulty_locked {
         format!("Difficulty {} (locked by --difficulty)", d.label())
     } else {
         format!("Difficulty  < {} >   (Left / Right)", d.label())
     };
-    draw_text(&hint, 28.0, h - 64.0, 19.0, accent());
-    draw_text("Up/Down select    Enter start    S D F SPACE J K L play    P pause", 28.0, h - 38.0, 16.0, dim());
+    label(out, &hint, 28.0, h - 64.0, 19.0, skin.accent);
+    label(out, "Up/Down select    Enter start    S D F SPACE J K L play    P pause", 28.0, h - 38.0, 16.0, skin.dim);
     if let Some(err) = &app.select.error {
-        center(err, h - 118.0, 17.0, Color::new(1.0, 0.45, 0.45, 1.0));
+        center(out, err, h - 118.0, 17.0, skin.error);
     }
     if app.audio.is_silent() {
-        draw_text("[silenced: no audio device]", w - 230.0, 52.0, 14.0, dim());
+        label(out, "[silenced: no audio device]", w - 230.0, 52.0, 14.0, skin.dim);
     }
 }
 
-fn draw_play(play: &Play) {
-    clear_background(bg());
-    let l = layout();
+fn draw_play(out: &mut Frame, play: &Play, skin: &Skin, vp: Viewport) {
+    out.push(Draw::Clear(skin.bg));
+    if skin.show_bga && play.bga.is_some() {
+        out.push(Draw::Bga { alpha: skin.bga_alpha });
+    }
+    let l = layout(skin, vp);
     let now = play.now_ms;
     let approach_ms = 950.0 / play.scroll_speed.max(0.1);
     let px_per_ms = (l.judge_y - l.top) / approach_ms;
+    let note_h = skin.note_height;
 
-    draw_rectangle(l.x0, l.top, l.field_w, l.judge_y - l.top, field());
+    rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
 
     // Lane backgrounds and key-press highlights.
     for lane in 0..LANE_COUNT {
         let x = l.x0 + lane as f32 * l.lane_w;
         if play.down[lane] {
-            draw_rectangle(
-                x,
-                l.top,
-                l.lane_w,
-                l.judge_y - l.top,
-                Color::new(0.16, 0.30, 0.42, 0.55),
-            );
+            rect(out, x, l.top, l.lane_w, l.judge_y - l.top, skin.lane_down);
         }
         if lane > 0 {
-            draw_line(x, l.top, x, l.judge_y, 1.0, Color::new(0.20, 0.24, 0.34, 1.0));
+            line(out, x, l.top, x, l.judge_y, 1.0, skin.divider);
         }
     }
 
@@ -170,11 +159,11 @@ fn draw_play(play: &Play) {
             if y >= l.top && y <= l.judge_y {
                 let strong = ((t - crate::chart::LEAD_IN_MS) / play.chart.beat_ms_at(t)).round() % 4.0;
                 let c = if strong.abs() < 0.5 {
-                    Color::new(0.32, 0.37, 0.50, 0.85)
+                    skin.grid_strong
                 } else {
-                    Color::new(0.18, 0.21, 0.30, 0.7)
+                    skin.grid_weak
                 };
-                draw_line(l.x0, y, l.x0 + l.field_w, y, 1.0, c);
+                line(out, l.x0, y, l.x0 + l.field_w, y, 1.0, c);
             }
         }
         t += play.chart.beat_ms_at(t);
@@ -193,71 +182,57 @@ fn draw_play(play: &Play) {
         }
         let x = l.x0 + pn.note.lane as f32 * l.lane_w + 3.0;
         let w = l.lane_w - 6.0;
-        let c = lane_color(pn.note.lane);
+        let c = skin.lane_color(pn.note.lane);
         match pn.note.kind {
             NoteKind::Hold { .. } => {
                 let top = head_y.min(tail_y).max(l.top);
                 let bottom = head_y.max(tail_y).min(l.judge_y);
                 if bottom > top {
-                    draw_rectangle(
-                        x + w * 0.22,
-                        top,
-                        w * 0.56,
-                        bottom - top,
-                        Color::new(c.r, c.g, c.b, 0.4),
-                    );
+                    rect(out, x + w * 0.22, top, w * 0.56, bottom - top, c.with_alpha(0.4));
                 }
                 if head_y >= l.top && head_y <= l.judge_y + 20.0 {
-                    draw_rectangle(x, head_y - 9.0, w, 18.0, c);
+                    rect(out, x, head_y - note_h * 0.5, w, note_h, c);
                 }
                 if tail_y >= l.top && tail_y <= l.judge_y + 20.0 {
-                    draw_rectangle(x, tail_y - 7.0, w, 14.0, c);
+                    rect(out, x, tail_y - note_h * 0.4, w, note_h * 0.8, c);
                 }
             }
             NoteKind::Tap => {
                 if head_y >= l.top && head_y <= l.judge_y + 20.0 {
-                    draw_rectangle(x, head_y - 9.0, w, 18.0, c);
-                    draw_rectangle(x, head_y - 9.0, w, 3.0, WHITE);
+                    rect(out, x, head_y - note_h * 0.5, w, note_h, c);
+                    rect(out, x, head_y - note_h * 0.5, w, 3.0, skin.note_glint);
                 }
             }
         }
     }
 
     // Judgement line + key caps.
-    draw_line(
-        l.x0 - 6.0,
-        l.judge_y,
-        l.x0 + l.field_w + 6.0,
-        l.judge_y,
-        3.0,
-        accent(),
-    );
+    line(out, l.x0 - 6.0, l.judge_y, l.x0 + l.field_w + 6.0, l.judge_y, 3.0, skin.accent);
     for lane in 0..LANE_COUNT {
         let x = l.x0 + lane as f32 * l.lane_w;
-        draw_rectangle(
+        rect(
+            out,
             x + 2.0,
             l.judge_y + 8.0,
             l.lane_w - 4.0,
             26.0,
-            if play.down[lane] {
-                accent()
-            } else {
-                Color::new(0.14, 0.17, 0.26, 1.0)
-            },
+            if play.down[lane] { skin.accent } else { skin.key_cap },
         );
-        let label = LANE_LABELS[lane];
-        draw_text(
-            label,
-            x + (l.lane_w - label.len() as f32 * 7.0) * 0.5,
+        let text = LANE_LABELS[lane];
+        label(
+            out,
+            text,
+            x + (l.lane_w - text.len() as f32 * 7.0) * 0.5,
             l.judge_y + 27.0,
             15.0,
-            if play.down[lane] { bg() } else { dim() },
+            if play.down[lane] { skin.bg } else { skin.dim },
         );
     }
 
     // HUD.
-    draw_text(&play.chart.title, 24.0, 26.0, 22.0, WHITE);
-    draw_text(
+    label(out, &play.chart.title, 24.0, 26.0, 22.0, skin.text);
+    label(
+        out,
         &format!(
             "{}  Lv.{}  BPM {:.1}  {} samples",
             play.chart.difficulty.label(),
@@ -268,78 +243,72 @@ fn draw_play(play: &Play) {
         24.0,
         46.0,
         15.0,
-        dim(),
+        skin.dim,
     );
-    let score_text = format!("SCORE {:>9}", play.score.score);
-    draw_text(&score_text, screen_width() - 230.0, 26.0, 20.0, WHITE);
-    let acc_text = format!("ACC {:.2}%", play.score.accuracy() * 100.0);
-    draw_text(&acc_text, screen_width() - 230.0, 46.0, 16.0, dim());
+    label(out, &format!("SCORE {:>9}", play.score.score), vp.w - 230.0, 26.0, 20.0, skin.text);
+    label(out, &format!("ACC {:.2}%", play.score.accuracy() * 100.0), vp.w - 230.0, 46.0, 16.0, skin.dim);
 
     if let Some(j) = play.last_judge {
         if now - play.last_judge_ms < 420.0 {
-            center(j.label(), l.judge_y - 96.0, 32.0, judge_color(j));
+            center(out, j.label(), l.judge_y - 96.0, 32.0, skin.judge_color(j));
         }
     }
     if play.score.combo >= 3 {
-        center(
-            &format!("{} COMBO", play.score.combo),
-            l.judge_y - 148.0,
-            26.0,
-            Color::new(1.0, 0.9, 0.55, 1.0),
-        );
+        center(out, &format!("{} COMBO", play.score.combo), l.judge_y - 148.0, 26.0, skin.combo);
     }
 
     // Lead-in countdown / progress / settings.
     if now < crate::chart::LEAD_IN_MS {
         let n = ((crate::chart::LEAD_IN_MS - now) / 500.0).ceil() as i32;
-        center(&format!("READY {}", n.max(1)), l.judge_y - 210.0, 34.0, accent());
+        center(out, &format!("READY {}", n.max(1)), l.judge_y - 210.0, 34.0, skin.accent);
     }
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
-    draw_rectangle(24.0, screen_height() - 20.0, screen_width() - 48.0, 5.0, Color::new(0.16, 0.19, 0.28, 1.0));
-    draw_rectangle(24.0, screen_height() - 20.0, (screen_width() - 48.0) * (prog as f32), 5.0, accent());
-    draw_text(
-        &format!("offset {:+.0}ms   speed x{:.1}   P/Esc pause", play.offset_ms, play.scroll_speed),
+    rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
+    rect(out, 24.0, vp.h - 20.0, (vp.w - 48.0) * (prog as f32), 5.0, skin.accent);
+    label(
+        out,
+        &format!(
+            "offset {:+.0}ms   speed x{:.1}   P/Esc pause{}",
+            play.offset_ms,
+            play.scroll_speed,
+            if play.autoplay { "   AUTOPLAY" } else { "" }
+        ),
         24.0,
-        screen_height() - 30.0,
+        vp.h - 30.0,
         13.0,
-        dim(),
+        skin.dim,
     );
 
     // Warnings (missing OJM etc.) stay visible but unobtrusive.
     if let Some(w) = &play.warning {
-        draw_text(w, 24.0, 66.0, 14.0, Color::new(1.0, 0.62, 0.35, 1.0));
+        label(out, w, 24.0, 66.0, 14.0, skin.warn);
     }
 
     if play.paused {
-        draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.72));
-        center("PAUSED", screen_height() * 0.45, 42.0, WHITE);
-        center("P / Esc resume     Enter back to song list", screen_height() * 0.45 + 40.0, 18.0, dim());
+        rect(out, 0.0, 0.0, vp.w, vp.h, skin.pause_overlay);
+        center(out, "PAUSED", vp.h * 0.45, 42.0, skin.text);
+        center(out, "P / Esc resume     Enter back to song list", vp.h * 0.45 + 40.0, 18.0, skin.dim);
     }
 }
 
-fn draw_results(r: &crate::game::ResultState) {
-    clear_background(bg());
-    let h = screen_height();
-    center("RESULTS", 80.0, 46.0, accent());
-    center(&r.title, 124.0, 26.0, WHITE);
-    center(
-        &format!("{}   Lv.{}", r.difficulty.label(), r.level),
-        152.0,
-        18.0,
-        dim(),
-    );
+fn draw_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin, vp: Viewport) {
+    out.push(Draw::Clear(skin.bg));
+    center(out, "RESULTS", 80.0, 46.0, skin.accent);
+    center(out, &r.title, 124.0, 26.0, skin.text);
+    center(out, &format!("{}   Lv.{}", r.difficulty.label(), r.level), 152.0, 18.0, skin.dim);
 
-    center(&format!("{:>9}", r.score), 224.0, 48.0, WHITE);
+    center(out, &format!("{:>9}", r.score), 224.0, 48.0, skin.text);
     center(
+        out,
         &format!("ACC {:.2}%    MAX COMBO {}    / {} points", r.accuracy * 100.0, r.max_combo, r.total_points),
         262.0,
         20.0,
-        accent(),
+        skin.accent,
     );
 
     let labels = ["PERFECT", "GREAT", "GOOD", "BAD", "MISS"];
     let mut y = 320.0;
-    for (i, label) in labels.iter().enumerate() {
+    for (i, text_label) in labels.iter().enumerate() {
         let j = match i {
             0 => Judgement::Perfect,
             1 => Judgement::Great,
@@ -347,17 +316,19 @@ fn draw_results(r: &crate::game::ResultState) {
             3 => Judgement::Bad,
             _ => Judgement::Miss,
         };
-        let text = format!("{:<8} {:>5}", label, r.counts[i]);
-        center(&text, y, 19.0, judge_color(j));
+        center(out, &format!("{:<8} {:>5}", text_label, r.counts[i]), y, 19.0, skin.judge_color(j));
         y += 28.0;
     }
-    center("Enter / Esc  back to song list", h - 46.0, 17.0, dim());
+    center(out, "Enter / Esc  back to song list", vp.h - 46.0, 17.0, skin.dim);
 }
 
-pub fn draw(app: &App) {
+pub fn build(app: &App, vp: Viewport) -> Frame {
+    let mut out = Frame::new();
+    let skin = &app.skin;
     match &app.screen {
-        Screen::Select => draw_select(app),
-        Screen::Playing(p) => draw_play(p),
-        Screen::Results(r) => draw_results(r),
+        Screen::Select => draw_select(&mut out, app, skin, vp),
+        Screen::Playing(p) => draw_play(&mut out, p, skin, vp),
+        Screen::Results(r) => draw_results(&mut out, r, skin, vp),
     }
+    out
 }

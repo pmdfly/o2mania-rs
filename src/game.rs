@@ -5,26 +5,105 @@
 //! rhythm game without a device-latency API.
 
 use crate::audio::AudioEngine;
-use crate::chart::{Chart, NoteKind, LANE_COUNT};
+use crate::binary::set_text_encoding;
+use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::judge::{judge, JudgeWindows, Judgement, ScoreBoard};
 use crate::ojm::{M30Mode, SampleBank};
 use crate::ojn::{Difficulty, OjnFile};
+use crate::draw::BgaImage;
+use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry};
-use macroquad::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const LANE_KEYS: [KeyCode; LANE_COUNT] = [
-    KeyCode::S,
-    KeyCode::D,
-    KeyCode::F,
-    KeyCode::Space,
-    KeyCode::J,
-    KeyCode::K,
-    KeyCode::L,
-];
+/// Windowing-neutral input snapshot. winit edge events are folded into this by
+/// `main.rs`; the game state machine never sees a `VirtualKeyCode`.
+#[derive(Debug, Clone, Default)]
+pub struct Input {
+    pub lane_down: [bool; LANE_COUNT],
+    pub up: bool,
+    pub down_key: bool,
+    pub left: bool,
+    pub right: bool,
+    pub enter: bool,
+    pub pause: bool,
+    pub escape: bool,
+}
+
+/// The bundled ProggyClean-style bitmap fonts have no CJK glyphs, so any
+/// Korean or Chinese title renders as a row of boxes. Prefer an OS font, then
+/// fall back to the bundled CJK subset; fontdue rasterises it into the atlas.
+pub fn load_cjk_font() -> Option<fontdue::Font> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = windir.join("Fonts");
+        // TTF only: fontdue cannot reliably parse TTC collections.
+        for name in [
+            "malgun.ttf",
+            "simhei.ttf",
+            "msyh.ttf",
+            "simkai.ttf",
+            "simfang.ttf",
+            "arialuni.ttf",
+            "NotoSansCJK-Regular.ttf",
+        ] {
+            paths.push(fonts.join(name));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    for p in [
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ] {
+        paths.push(PathBuf::from(p));
+    }
+
+    // Bundled subset: always shipped next to the exe's assets folder.
+    paths.push(PathBuf::from("assets/fonts/o2mania-cjk.ttf"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("assets/fonts/o2mania-cjk.ttf"));
+        }
+    }
+
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        match fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+            Ok(font) => {
+                eprintln!("[font] CJK font: {}", path.display());
+                return Some(font);
+            }
+            Err(e) => eprintln!("[font] {} rejected: {e:?}", path.display()),
+        }
+    }
+    eprintln!("[font] no CJK font found; non-ASCII titles may show as boxes");
+    None
+}
+
 pub const LANE_LABELS: [&str; LANE_COUNT] = ["S", "D", "F", "SPC", "J", "K", "L"];
+
+/// Decode OJN cover/thumbnail bytes into raw RGBA for the wgpu atlas.
+/// A bad/truncated image means "no backdrop", not a crash.
+pub fn decode_bga(bytes: &[u8]) -> Option<Arc<BgaImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    Some(Arc::new(BgaImage {
+        w: img.width(),
+        h: img.height(),
+        rgba: img.into_raw(),
+    }))
+}
 
 #[derive(Debug, Clone)]
 pub struct Clock {
@@ -109,10 +188,15 @@ pub struct App {
     pub select: SelectState,
     pub screen: Screen,
     pub audio: AudioEngine,
+    pub font: Option<fontdue::Font>,
+    pub skin: Skin,
 }
 
 impl App {
     pub fn new(config: Config) -> Self {
+        set_text_encoding(config.encoding);
+        let font = load_cjk_font();
+        let skin = Skin::load();
         let songs = scan(&config.songs_dir);
         let difficulty = config.difficulty;
         let audio = AudioEngine::new(config.master_volume);
@@ -122,6 +206,8 @@ impl App {
             select: SelectState { cursor: 0, difficulty, error: None },
             screen: Screen::Select,
             audio,
+            font,
+            skin,
         }
     }
 }
@@ -147,6 +233,16 @@ pub struct Play {
     pub scroll_speed: f32,
     pub offset_ms: f64,
     pub now_ms: f64,
+    pub bgm_ref: Option<u32>,
+    /// Fire playable-lane keysounds on the timeline (--autoplay), so a
+    /// keysounded chart can be listened to without pressing keys.
+    pub autoplay: bool,
+    /// One flag per note: has its keysound already been played this run?
+    pub auto_fired: Vec<bool>,
+    /// Monotonic index into the time-sorted notes for --autoplay firing.
+    pub auto_note_cursor: usize,
+    /// OJN cover decoded once at song start, uploaded into the wgpu atlas.
+    pub bga: Option<Arc<BgaImage>>,
 }
 
 impl Play {
@@ -163,14 +259,80 @@ impl Play {
             M30Mode::Auto
         };
         let mut warning = None;
+        let mut bgm_ref = None;
+        let mut available = std::collections::HashSet::new();
         match SampleBank::load_with(&song.ojm_path, mode) {
-            Ok(bank) => audio.load_bank(&bank, mode),
+            Ok(bank) => {
+                bgm_ref = bank.bgm_ref;
+                available = bank.samples.keys().copied().collect();
+                audio.load_bank(&bank, mode);
+            }
             Err(e) => {
                 warning = Some(format!("OJM unavailable ({}): {e}", song.ojm_path.display()));
                 audio.clear_bank();
             }
         }
-        let chart = Chart::build(&ojn, difficulty)?;
+        let mut chart = Chart::build(&ojn, difficulty)?;
+
+        // OJN cover is a full-size JPEG, thumbnail a small BMP. Decode once
+        // here (inside the running window) and keep the GPU texture for the
+        // whole song; a missing/broken image simply means no backdrop.
+        let bga = decode_bga(&ojn.cover).or_else(|| decode_bga(&ojn.thumbnail));
+
+        // A short whole-song Ogg must be looped to cover the full chart.
+        if bgm_ref.is_some() {
+            let one = audio.bgm_seconds();
+            if one > 0.5 {
+                let need_s = ((chart.duration_ms - LEAD_IN_MS) / 1000.0).max(1.0);
+                audio.set_bgm_repeats((need_s / one).ceil().max(1.0) as u32);
+            }
+        }
+
+        // O2Jam charts often reference keysound ids that are absent from the
+        // paired OJM (sparse M30 directories). Report them instead of silently
+        // dropping those notes' sound.
+        let missing: Vec<u32> = chart
+            .notes
+            .iter()
+            .map(|n| n.sample_ref)
+            .filter(|r| !available.contains(r))
+            .collect();
+        if !missing.is_empty() {
+            let mut uniq = missing.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            let note = format!(
+                "{} playable refs missing from OJM ({} unique): {:?}",
+                missing.len(),
+                uniq.len(),
+                &uniq[..uniq.len().min(6)]
+            );
+            eprintln!("[ojm] {note}");
+            warning = Some(match warning {
+                Some(w) => format!("{w} | {note}"),
+                None => note,
+            });
+        }
+
+        if let Some(r) = bgm_ref {
+            // Trigger the whole-song Ogg on the chart's own timeline, so the
+            // --offset calibration applies to the music exactly as it does to
+            // the notes. A BGM-only OJM has no W-bank keysounds to recover.
+            if !chart.auto.iter().any(|a| a.sample_ref == r) {
+                chart.auto.push(AutoSample {
+                    time_ms: LEAD_IN_MS,
+                    sample_ref: r,
+                    volume: 1.0,
+                    pan: 0.0,
+                });
+                chart.auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+            }
+            let note = "BGM-only OJM: no keysound samples in this file; hit sounds unavailable";
+            warning = Some(match warning {
+                Some(w) => format!("{w} | {note}"),
+                None => note.to_string(),
+            });
+        }
         if chart.notes.is_empty() {
             return Err(Error::Parse("this difficulty contains no playable notes".into()));
         }
@@ -189,6 +351,7 @@ impl Play {
         }
         let mut score = ScoreBoard::default();
         score.total_points = chart.total_judgement_points;
+        let notes_len = chart.notes.len();
 
         Ok(Play {
             song,
@@ -211,6 +374,11 @@ impl Play {
             scroll_speed: config.scroll_speed,
             offset_ms: config.offset_ms,
             now_ms: 0.0,
+            bgm_ref,
+            autoplay: config.autoplay,
+            auto_fired: vec![false; notes_len],
+            auto_note_cursor: 0,
+            bga,
         })
     }
 
@@ -249,7 +417,12 @@ impl Play {
         let Some((idx, delta)) = found else { return };
         let j = judge(delta, &self.windows).unwrap_or(Judgement::Bad);
         let n = self.notes[idx].note.clone();
-        audio.play(n.sample_ref, n.volume, n.pan);
+        // --autoplay already fired this note's keysound on the timeline; an
+        // early key press still gets its sound, a late one must not double it.
+        if !self.auto_fired[idx] {
+            audio.play(n.sample_ref, n.volume, n.pan);
+            self.auto_fired[idx] = true;
+        }
         self.score.apply(j);
         self.flash(j);
         match n.kind {
@@ -268,17 +441,17 @@ impl Play {
         }
     }
 
-    pub fn update(&mut self, audio: &AudioEngine, _config: &Config) {
+    pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
         let now = self.clock.now_ms();
         self.now_ms = now;
 
         // Pause toggling is the only input handled while paused.
-        if is_key_pressed(KeyCode::P) || is_key_pressed(KeyCode::Escape) {
+        if input.pause {
             self.paused = !self.paused;
             self.clock.toggle();
         }
         if self.paused {
-            if is_key_pressed(KeyCode::Enter) {
+            if input.enter {
                 self.abort = true;
             }
             return;
@@ -289,15 +462,40 @@ impl Play {
             && self.chart.auto[self.auto_cursor].time_ms <= now
         {
             let a = &self.chart.auto[self.auto_cursor];
-            if now - a.time_ms <= 250.0 {
+            // The whole-song BGM must never be dropped for a slow frame.
+            if now - a.time_ms <= 250.0 || Some(a.sample_ref) == self.bgm_ref {
                 audio.play(a.sample_ref, a.volume, a.pan);
             }
             self.auto_cursor += 1;
         }
 
-        // Input edges derived from is_key_down (no reliance on released events).
+        // --autoplay: keysound charts keep their melody in the playable lanes,
+        // so fire those samples on the timeline too. Judgement still belongs to
+        // the player; this only makes the tune audible without pressing keys.
+        // Chart notes are sorted by time_ms, so one monotonic cursor replaces
+        // scanning every note on every frame (1440 notes x 60 fps x 205 s).
+        if self.autoplay {
+            while self.auto_note_cursor < self.notes.len() {
+                let i = self.auto_note_cursor;
+                if self.notes[i].note.time_ms > now {
+                    break;
+                }
+                self.auto_note_cursor += 1;
+                if self.auto_fired[i] || self.notes[i].state == NoteState::Done {
+                    continue;
+                }
+                let (r, v, p) = {
+                    let n = &self.notes[i].note;
+                    (n.sample_ref, n.volume, n.pan)
+                };
+                audio.play(r, v, p);
+                self.auto_fired[i] = true;
+            }
+        }
+
+        // Input edges derived from the held-key snapshot.
         for lane in 0..LANE_COUNT {
-            let pressed = is_key_down(LANE_KEYS[lane]);
+            let pressed = input.lane_down[lane];
             if pressed && !self.down[lane] {
                 self.on_press(lane, now, audio);
             } else if !pressed && self.down[lane] {
@@ -379,28 +577,28 @@ fn pick_difficulty(song: &SongEntry, wanted: Difficulty) -> Option<Difficulty> {
     Difficulty::ALL.into_iter().find(|&d| song.has(d))
 }
 
-pub fn update(app: &mut App) {
+pub fn update(app: &mut App, input: &Input) {
     let mut next: Option<Screen> = None;
     match &mut app.screen {
         Screen::Select => {
             let s = &mut app.select;
             if !app.songs.is_empty() {
-                if is_key_pressed(KeyCode::Up) {
+                if input.up {
                     s.cursor = s.cursor.saturating_sub(1);
                 }
-                if is_key_pressed(KeyCode::Down) {
+                if input.down_key {
                     s.cursor = (s.cursor + 1).min(app.songs.len() - 1);
                 }
             }
             if !app.config.difficulty_locked {
-                if is_key_pressed(KeyCode::Left) {
+                if input.left {
                     s.difficulty = cycle_difficulty(s.difficulty, -1);
                 }
-                if is_key_pressed(KeyCode::Right) {
+                if input.right {
                     s.difficulty = cycle_difficulty(s.difficulty, 1);
                 }
             }
-            if is_key_pressed(KeyCode::Enter) && !app.songs.is_empty() {
+            if input.enter && !app.songs.is_empty() {
                 let song = app.songs[s.cursor].clone();
                 match pick_difficulty(&song, s.difficulty) {
                     Some(d) => match Play::new(song, d, &app.config, &mut app.audio) {
@@ -415,7 +613,7 @@ pub fn update(app: &mut App) {
             }
         }
         Screen::Playing(p) => {
-            p.update(&app.audio, &app.config);
+            p.update(&app.audio, &app.config, input);
             if p.done {
                 next = Some(Screen::Results(p.to_result()));
             } else if p.abort {
@@ -424,7 +622,7 @@ pub fn update(app: &mut App) {
             }
         }
         Screen::Results(_) => {
-            if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Escape) {
+            if input.enter || input.escape {
                 app.audio.clear_bank();
                 next = Some(Screen::Select);
             }
