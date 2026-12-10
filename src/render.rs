@@ -164,9 +164,9 @@ fn draw_play(play: &Play) {
     // Beat grid, respecting BPM changes.
     let mut t = crate::chart::LEAD_IN_MS;
     let mut guard = 0;
-    while t < now + approach_ms && guard < 500 {
+    while t < now + (approach_ms as f64) && guard < 500 {
         if t > now - 60.0 {
-            let y = l.judge_y - (t - now) * px_per_ms;
+            let y = l.judge_y - ((t - now) as f32) * px_per_ms;
             if y >= l.top && y <= l.judge_y {
                 let strong = ((t - crate::chart::LEAD_IN_MS) / play.chart.beat_ms_at(t)).round() % 4.0;
                 let c = if strong.abs() < 0.5 {
@@ -186,8 +186,8 @@ fn draw_play(play: &Play) {
         if pn.state == NoteState::Done {
             continue;
         }
-        let head_y = l.judge_y - (pn.note.time_ms - now) * px_per_ms;
-        let tail_y = l.judge_y - (pn.note.end_ms() - now) * px_per_ms;
+        let head_y = l.judge_y - ((pn.note.time_ms - now) as f32) * px_per_ms;
+        let tail_y = l.judge_y - ((pn.note.end_ms() - now) as f32) * px_per_ms;
         if head_y < l.top - 60.0 || tail_y > l.judge_y + 40.0 {
             continue;
         }
@@ -296,7 +296,7 @@ fn draw_play(play: &Play) {
     }
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     draw_rectangle(24.0, screen_height() - 20.0, screen_width() - 48.0, 5.0, Color::new(0.16, 0.19, 0.28, 1.0));
-    draw_rectangle(24.0, screen_height() - 20.0, (screen_width() - 48.0) * prog, 5.0, accent());
+    draw_rectangle(24.0, screen_height() - 20.0, (screen_width() - 48.0) * (prog as f32), 5.0, accent());
     draw_text(
         &format!("offset {:+.0}ms   speed x{:.1}   P/Esc pause", play.offset_ms, play.scroll_speed),
         24.0,
