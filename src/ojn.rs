@@ -100,9 +100,11 @@ fn read_strings(raw: &[u8]) -> (String, String, String, String) {
     fn field_len(field: &[u8]) -> usize {
         field.iter().take_while(|&&b| b != 0).count()
     }
-    fn layout_score(ranges: &[(usize, usize)]) -> usize {
+    // A closure, not a nested `fn`: it needs `raw` from the enclosing scope,
+    // which a fn item cannot capture (E0434).
+    let layout_score = |ranges: &[(usize, usize)]| -> usize {
         ranges.iter().map(|&(a, z)| field_len(&raw[a..z])).sum()
-    }
+    };
     let open_ranges = [(108, 172), (172, 204), (204, 236), (236, 268)];
     let wiki_ranges = [(82, 140), (140, 204), (204, 236), (236, 268)];
     let ranges = if layout_score(&wiki_ranges) > layout_score(&open_ranges) {

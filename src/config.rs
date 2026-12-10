@@ -41,7 +41,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
-        let s = Settings::load();
+        let s = settings::load();
         Self {
             songs_dir: default_songs_dir(),
             difficulty: Difficulty::Hard,
