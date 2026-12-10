@@ -1,0 +1,8 @@
+# Windows MSVC builds link the C runtime statically, so o2mania-rs.exe runs on
+# a clean Windows without installing the VC++ redistributable.
+#
+# This file only affects the x86_64-pc-windows-msvc target; Linux/macOS builds
+# are untouched. If your toolchain reports a CRT mismatch, delete this file
+# and rebuild (the resulting exe then needs the VC++ runtime installed).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

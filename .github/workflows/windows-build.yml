@@ -1,0 +1,72 @@
+name: Windows build
+
+# Produces a ready-to-run o2mania-rs.exe without needing Rust on your PC.
+# Push to any branch, hit "Run workflow", or publish a Release.
+on:
+  push:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC host)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Core tests (headless, no window/audio deps)
+        shell: pwsh
+        run: cargo test --no-default-features
+
+      - name: Build game
+        shell: pwsh
+        run: cargo build --release --bin o2mania-rs
+
+      - name: Build headless inspector
+        shell: pwsh
+        run: cargo build --release --no-default-features --bin ojninfo
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $dist = 'dist\o2mania-rs-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item 'target\release\o2mania-rs.exe' $dist
+          Copy-Item 'target\release\ojninfo.exe' $dist
+          Copy-Item -Recurse -Force 'assets' "$dist\assets"
+          $lines = @(
+            'o2mania-rs  --  Windows portable build',
+            '',
+            'Double-click o2mania-rs.exe to play the bundled demo song.',
+            'Keep the assets folder next to the exe, or pass --songs <DIR>.',
+            '',
+            'Examples:',
+            '  o2mania-rs.exe --songs "D:\O2Jam\Music" --difficulty hard --offset -20',
+            '  ojninfo.exe assets\songs\rustymania\rustymania.ojn',
+            '  ojninfo.exe your.ojm --extract .\samples',
+            '',
+            'Keys: S D F SPACE J K L   |   P/Esc pause   |   Enter start/back'
+          )
+          Set-Content -Path "$dist\README.txt" -Value $lines -Encoding UTF8
+          Compress-Archive -Path $dist -DestinationPath 'o2mania-rs-windows-x86_64.zip' -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: o2mania-rs-windows-x86_64
+          path: o2mania-rs-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Attach zip to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: o2mania-rs-windows-x86_64.zip

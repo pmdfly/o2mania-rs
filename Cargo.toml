@@ -1,0 +1,38 @@
+[package]
+name = "o2mania-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "A Rust reimplementation of the O2Jam / O2Mania 7-key rhythm game (playable MVP)"
+license = "MIT OR Apache-2.0"
+
+# The parser / chart / judgement core is dependency-light and testable on a
+# headless machine. Windowing and audio are behind the `game` feature.
+[features]
+default = ["game"]
+game = ["dep:macroquad", "dep:rodio"]
+
+[dependencies]
+encoding_rs = "0.8"
+macroquad = { version = "0.4", optional = true }
+
+[dependencies.rodio]
+version = "=0.17.3"
+optional = true
+default-features = false
+features = ["vorbis", "wav"]
+
+[[bin]]
+name = "o2mania-rs"
+path = "src/main.rs"
+required-features = ["game"]
+
+[[bin]]
+name = "ojninfo"
+path = "src/bin/ojninfo.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

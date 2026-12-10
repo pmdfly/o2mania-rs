@@ -1,0 +1,366 @@
+//! OJN chart container.
+//!
+//! Layout follows open2jam `OJNParser.java` (Artistic License 2.0) and
+//! O2Game `OJN.h`. The header is exactly 300 bytes; the last four offsets are
+//! [easy, normal, hard, cover] and delimit the three note sections.
+
+use crate::binary::{decode_text, Reader};
+use crate::error::{parse_err, Error, Result};
+use std::path::Path;
+
+pub const HEADER_SIZE: usize = 300;
+pub const MAGIC: &[u8; 4] = b"ojn\0";
+pub const MAX_EVENTS_PER_PACKAGE: usize = 192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Difficulty {
+    Easy = 0,
+    Normal = 1,
+    Hard = 2,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "EASY",
+            Difficulty::Normal => "NORMAL",
+            Difficulty::Hard => "HARD",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Difficulty> {
+        match s.to_ascii_lowercase().as_str() {
+            "easy" | "e" | "0" => Some(Difficulty::Easy),
+            "normal" | "n" | "medium" | "1" => Some(Difficulty::Normal),
+            "hard" | "h" | "2" => Some(Difficulty::Hard),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OjnHeader {
+    pub song_id: i32,
+    pub encode_version: f32,
+    pub genre: i32,
+    pub bpm: f32,
+    pub levels: [u16; 3],
+    /// Total events per difficulty (includes autoplay / timing events).
+    pub event_counts: [u32; 3],
+    /// Playable notes per difficulty (display metadata, may disagree with the chart!).
+    pub note_counts: [u32; 3],
+    pub measure_counts: [u32; 3],
+    pub package_counts: [u32; 3],
+    pub title: String,
+    pub artist: String,
+    pub noter: String,
+    pub ojm_file: String,
+    pub thumbnail_size: u32,
+    pub cover_size: u32,
+    pub durations_s: [u32; 3],
+    /// [easy, normal, hard, cover]. Consecutive pairs delimit note sections.
+    pub note_offsets: [u32; 4],
+}
+
+impl OjnHeader {
+    pub fn genre_name(&self) -> &'static str {
+        const GENRES: [&str; 11] = [
+            "Ballad", "Rock", "Dance", "Techno", "Hip-hop", "Soul/R&B", "Jazz",
+            "Funk", "Classical", "Traditional", "Etc",
+        ];
+        let g = self.genre;
+        if (0..GENRES.len() as i32).contains(&g) {
+            GENRES[g as usize]
+        } else {
+            "Etc"
+        }
+    }
+
+    pub fn has_section(&self, d: Difficulty) -> bool {
+        let i = d.index();
+        self.note_offsets[i + 1] > self.note_offsets[i]
+    }
+}
+
+/// Two 300-byte header dialects exist in the wild. open2jam / O2Game put
+/// `title[64] artist[32]` at 108, while the File Formats Wiki describes
+/// `title[58] artist[64]` at 82. All *structural* fields (bpm, counts,
+/// offsets at 284) agree; only the string block differs. Score both readings
+/// by printable characters and keep the better one.
+fn read_strings(raw: &[u8]) -> (String, String, String, String) {
+    fn score(s: &str) -> usize {
+        s.chars().filter(|c| !c.is_control() && *c != '\u{fffd}').count()
+    }
+    fn quality(t: &(String, String, String, String)) -> usize {
+        score(&t.0) + score(&t.1) + score(&t.2) + score(&t.3)
+    }
+    let noter = decode_text(&raw[204..236]);
+    let ojm = decode_text(&raw[236..268]);
+    let open2jam = (
+        decode_text(&raw[108..172]),
+        decode_text(&raw[172..204]),
+        noter.clone(),
+        ojm.clone(),
+    );
+    let wiki = (
+        decode_text(&raw[82..140]),
+        decode_text(&raw[140..204]),
+        noter,
+        ojm,
+    );
+    if quality(&wiki) > quality(&open2jam) {
+        wiki
+    } else {
+        open2jam
+    }
+}
+
+fn parse_header(raw: &[u8]) -> Result<OjnHeader> {
+    if raw.len() < HEADER_SIZE {
+        return Err(parse_err(format!(
+            "OJN header too short: {} < {HEADER_SIZE}",
+            raw.len()
+        )));
+    }
+    let mut r = Reader::new(raw);
+    let song_id = r.i32()?;
+    let magic = r.bytes(4)?;
+    if magic != MAGIC.as_slice() {
+        return Err(parse_err("bad OJN signature (expected `ojn\\0` at offset 4)"));
+    }
+    let encode_version = r.f32()?;
+    let genre = r.i32()?;
+    let bpm = r.f32()?;
+
+    let mut levels = [0u16; 3];
+    for level in &mut levels {
+        *level = r.u16()?;
+    }
+    r.skip(2)?; // always zero
+
+    let mut event_counts = [0u32; 3];
+    let mut note_counts = [0u32; 3];
+    let mut measure_counts = [0u32; 3];
+    let mut package_counts = [0u32; 3];
+    for v in &mut event_counts {
+        *v = r.u32()?;
+    }
+    for v in &mut note_counts {
+        *v = r.u32()?;
+    }
+    for v in &mut measure_counts {
+        *v = r.u32()?;
+    }
+    for v in &mut package_counts {
+        *v = r.u32()?;
+    }
+
+    r.skip(2)?; // old_encode_version
+    r.skip(2)?; // old_song_id
+    r.skip(20)?; // old_genre string
+    let thumbnail_size = r.u32()?;
+    r.skip(4)?; // old_file_version
+
+    // String block: 160 bytes from 108..268. Parsed from `raw` above so both
+    // known layouts are tolerated; the cursor just skips over it.
+    r.skip(160)?;
+    let (title, artist, noter, ojm_file) = read_strings(raw);
+
+    let cover_size = r.u32()?;
+    let mut durations_s = [0u32; 3];
+    for v in &mut durations_s {
+        *v = r.u32()?;
+    }
+    let mut note_offsets = [0u32; 4];
+    for v in &mut note_offsets {
+        *v = r.u32()?;
+    }
+    debug_assert_eq!(r.pos(), HEADER_SIZE);
+
+    Ok(OjnHeader {
+        song_id,
+        encode_version,
+        genre,
+        bpm,
+        levels,
+        event_counts,
+        note_counts,
+        measure_counts,
+        package_counts,
+        title,
+        artist,
+        noter,
+        ojm_file,
+        thumbnail_size,
+        cover_size,
+        durations_s,
+        note_offsets,
+    })
+}
+
+/// Korean-era "new" OJN wrapper: a byte-reversed payload XOR'ed with a key
+/// derived from an 8-byte prefix. Ported from O2Game `OJN::LoadOJNFile`.
+/// A wrong key produces plausible garbage, so we only accept a decrypted
+/// buffer whose magic is `ojn\0`.
+fn decrypt_new_wrapper(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() < 8 || &raw[0..3] != b"new" {
+        return Err(parse_err("not a `new`-wrapped OJN"));
+    }
+    let block = raw[3] as usize;
+    let main_key = raw[4];
+    let mid_key = raw[5];
+    let initial_key = raw[6];
+    if block == 0 || block > 64 {
+        return Err(parse_err(format!("implausible wrapper block size {block}")));
+    }
+    let mut key = vec![main_key; block];
+    key[0] = initial_key;
+    key[block / 2] = mid_key;
+
+    let n = raw.len();
+    let payload_len = n - 7;
+    let mut out = vec![0u8; payload_len];
+    for base in (0..payload_len).step_by(block) {
+        for j in 0..block {
+            let off = base + j;
+            if off >= payload_len {
+                break;
+            }
+            // NOTE: reads the WHOLE file backwards (prefix included), not just
+            // the payload. This is how the original loader does it.
+            out[off] = raw[n - 1 - off] ^ key[j];
+        }
+    }
+    if out.len() < HEADER_SIZE || &out[4..8] != MAGIC.as_slice() {
+        return Err(parse_err("wrapped OJN failed signature check after decrypt"));
+    }
+    Ok(out)
+}
+
+/// Accept plain OJN and transparently unwrap Korea-era encrypted OJN.
+pub fn decode_container(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() >= HEADER_SIZE && &raw[4..8] == MAGIC.as_slice() {
+        return Ok(raw.to_vec());
+    }
+    if raw.len() >= 8 && &raw[0..3] == b"new" {
+        return decrypt_new_wrapper(raw);
+    }
+    Err(parse_err("not an OJN file (bad signature)"))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Event {
+    /// Channel 0: fraction of a full measure this measure occupies.
+    Fraction(f32),
+    /// Channel 1: new BPM from this point on.
+    Bpm(f32),
+    /// Channels 2..=8 (playable lanes) and >=9 (autoplay keysounds).
+    Note {
+        /// 1-based sample reference; 0 means "padding, ignore".
+        value: u16,
+        /// high nibble = volume, low nibble = pan.
+        vol_pan: u8,
+        /// 0 tap, 2 hold start, 3 hold end, 4 (+8n) OGG/M-bank trigger.
+        note_type: u8,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Package {
+    pub measure: u32,
+    pub channel: u16,
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OjnFile {
+    pub raw: Vec<u8>,
+    pub header: OjnHeader,
+    pub cover: Vec<u8>,
+    pub thumbnail: Vec<u8>,
+    pub encrypted: bool,
+}
+
+impl OjnFile {
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let encrypted = !(bytes.len() >= HEADER_SIZE && &bytes[4..8] == MAGIC.as_slice());
+        let raw = decode_container(&bytes)?;
+        let header = parse_header(&raw)?;
+        let mut cover = Vec::new();
+        let mut thumbnail = Vec::new();
+        let cover_at = header.note_offsets[3] as usize;
+        if header.cover_size > 0 && cover_at < raw.len() {
+            let end = (cover_at + header.cover_size as usize).min(raw.len());
+            cover = raw[cover_at..end].to_vec();
+            if header.thumbnail_size > 0 && end < raw.len() {
+                let end2 = (end + header.thumbnail_size as usize).min(raw.len());
+                thumbnail = raw[end..end2].to_vec();
+            }
+        }
+        Ok(Self { raw, header, cover, thumbnail, encrypted })
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let bytes = std::fs::read(path.as_ref()).map_err(|e| {
+            Error::Parse(format!("{}: {e}", path.as_ref().display()))
+        })?;
+        Self::from_bytes(bytes)
+    }
+
+    /// Read the note section delimited by consecutive offsets. We iterate over
+    /// the byte range rather than trusting `package_counts`, because real
+    /// charts occasionally misreport that field.
+    pub fn packages(&self, d: Difficulty) -> Result<Vec<Package>> {
+        let i = d.index();
+        let start = self.header.note_offsets[i] as usize;
+        let end = self.header.note_offsets[i + 1] as usize;
+        if start > self.raw.len() || end < start || end > self.raw.len() {
+            return Err(parse_err(format!(
+                "invalid note section range for {}: {}..{} (file {})",
+                d.label(),
+                start,
+                end,
+                self.raw.len()
+            )));
+        }
+        let mut r = Reader::at(&self.raw[start..end], 0);
+        let mut packages = Vec::new();
+        while r.remaining() >= 8 {
+            let measure = r.u32()?;
+            let channel = r.u16()?;
+            let count = r.u16()? as usize;
+            if count > MAX_EVENTS_PER_PACKAGE {
+                return Err(parse_err(format!(
+                    "measure {measure} channel {channel}: {count} events > {MAX_EVENTS_PER_PACKAGE}"
+                )));
+            }
+            if r.remaining() < count * 4 {
+                // Truncated tail: keep what parsed instead of dropping the song.
+                break;
+            }
+            let mut events = Vec::with_capacity(count);
+            for _ in 0..count {
+                let ev = if channel == 0 {
+                    Event::Fraction(r.f32()?)
+                } else if channel == 1 {
+                    Event::Bpm(r.f32()?)
+                } else {
+                    Event::Note {
+                        value: r.u16()?,
+                        vol_pan: r.u8()?,
+                        note_type: r.u8()?,
+                    }
+                };
+                events.push(ev);
+            }
+            packages.push(Package { measure, channel, events });
+        }
+        Ok(packages)
+    }
+}

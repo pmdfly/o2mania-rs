@@ -1,0 +1,226 @@
+//! Golden tests for the OJN/OJM implementation.
+//!
+//! The bundled demo chart was produced by `tools/make_demo.py`, which also
+//! contains an independent Python implementation of the timeline. The numbers
+//! below come from that reference run, so a Rust regression shows up here.
+
+use o2mania_rs::chart::{Chart, NoteKind};
+use o2mania_rs::judge::{judge, JudgeWindows, Judgement, ScoreBoard};
+use o2mania_rs::ojm::{M30Mode, OjmFormat, SampleBank};
+use o2mania_rs::ojn::{Difficulty, OjnFile};
+
+const OJN: &[u8] = include_bytes!("../assets/songs/rustymania/rustymania.ojn");
+const OJM: &[u8] = include_bytes!("../assets/songs/rustymania/rustymania.ojm");
+
+const MASK_NAMI: [u8; 4] = [0x6E, 0x61, 0x6D, 0x69];
+const MASK_0412: [u8; 4] = [0x30, 0x34, 0x31, 0x32];
+
+fn xor4(data: &mut [u8], mask: &[u8; 4]) {
+    for c in data.chunks_exact_mut(4) {
+        for (b, m) in c.iter_mut().zip(mask.iter()) {
+            *b ^= *m;
+        }
+    }
+}
+
+fn make_m30(flag: i32, payload: &[u8], codec: i16, reference: i16) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"M30\0");
+    for v in [1i32, flag, 1, 28, (52 + payload.len()) as i32, 0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut name = [0u8; 32];
+    name[..4].copy_from_slice(b"s.og");
+    b.extend_from_slice(&name);
+    b.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+    b.extend_from_slice(&codec.to_le_bytes());
+    b.extend_from_slice(&0i16.to_le_bytes());
+    b.extend_from_slice(&0i32.to_le_bytes());
+    b.extend_from_slice(&reference.to_le_bytes());
+    b.extend_from_slice(&0i16.to_le_bytes());
+    b.extend_from_slice(&0i32.to_le_bytes());
+    b.extend_from_slice(payload);
+    assert_eq!(b.len(), 28 + 52 + payload.len());
+    b
+}
+
+#[test]
+fn ojn_header_layout() {
+    let ojn = OjnFile::from_bytes(OJN.to_vec()).unwrap();
+    let h = &ojn.header;
+    assert_eq!(h.song_id, 1000);
+    assert_eq!(h.title, "Rusty Mania");
+    assert_eq!(h.artist, "o2mania-rs");
+    assert_eq!(h.ojm_file, "rustymania.ojm");
+    assert!((h.bpm - 130.0).abs() < 1e-4);
+    assert_eq!(h.levels, [3, 7, 12]);
+    assert_eq!(h.genre_name(), "Dance");
+    assert_eq!(h.note_offsets, [300, 300, 300, 1908]);
+    assert_eq!(OJN.len(), 1908);
+    assert!(!ojn.encrypted);
+    assert!(!h.has_section(Difficulty::Easy));
+    assert!(h.has_section(Difficulty::Hard));
+    assert_eq!(ojn.packages(Difficulty::Hard).unwrap().len(), 67);
+    assert!(ojn.packages(Difficulty::Easy).unwrap().is_empty());
+}
+
+#[test]
+fn chart_timeline_matches_python_reference() {
+    let ojn = OjnFile::from_bytes(OJN.to_vec()).unwrap();
+    let chart = Chart::build(&ojn, Difficulty::Hard).unwrap();
+
+    assert_eq!(chart.notes.len(), 64, "playable notes");
+    assert_eq!(chart.auto.len(), 32, "autoplay keysounds");
+    assert_eq!(chart.total_judgement_points, 66);
+    assert_eq!(chart.timings.len(), 3, "base + two BPM changes");
+    assert!((chart.timings[1].bpm - 160.0).abs() < 1e-4);
+
+    assert!((chart.notes.first().unwrap().time_ms - 1500.0).abs() < 1e-6);
+    assert!((chart.notes.last().unwrap().end_ms() - 14567.3077).abs() < 0.01);
+    assert_eq!(
+        chart
+            .notes
+            .iter()
+            .filter(|n| matches!(n.kind, NoteKind::Hold { .. }))
+            .count(),
+        2
+    );
+    assert!(chart.notes.iter().any(|n| n.sample_ref == 3));
+    assert!(chart.auto.iter().any(|a| a.sample_ref == 1000));
+    assert!(chart.duration_ms > 15_000.0);
+}
+
+#[test]
+fn m30_nami_decrypts_bundled_ogg() {
+    let bank = SampleBank::from_bytes(OJM.to_vec(), M30Mode::Auto).unwrap();
+    assert_eq!(bank.format, OjmFormat::M30);
+    assert_eq!(bank.encryption_flag, 16);
+    assert_eq!(bank.len(), 5);
+    assert!(bank.warnings.is_empty(), "{:?}", bank.warnings);
+
+    for id in [0u32, 1, 2, 3, 1000] {
+        let s = bank.get(id).unwrap_or_else(|| panic!("missing ref {id}"));
+        assert!(s.data.starts_with(b"OggS"), "ref {id} is not Ogg");
+        assert_eq!(s.ref_id, id);
+    }
+    assert_eq!(bank.get(1000).unwrap().codec_code, 0);
+    assert_eq!(bank.get(0).unwrap().codec_code, 5);
+}
+
+#[test]
+fn m30_flags_0_16_32() {
+    let plain = b"OggS....".to_vec();
+
+    let mut nami = plain.clone();
+    xor4(&mut nami, &MASK_NAMI);
+    let bank = SampleBank::from_bytes(make_m30(16, &nami, 5, 7), M30Mode::Auto).unwrap();
+    assert!(bank.get(7).unwrap().data.starts_with(b"OggS"));
+
+    let bank = SampleBank::from_bytes(make_m30(0, &plain, 5, 9), M30Mode::Auto).unwrap();
+    assert!(bank.get(9).unwrap().data.starts_with(b"OggS"));
+
+    let mut f412 = plain.clone();
+    xor4(&mut f412, &MASK_0412);
+    let auto = SampleBank::from_bytes(make_m30(32, &f412, 0, 42), M30Mode::Auto).unwrap();
+    assert!(auto.get(1042).unwrap().data.starts_with(b"OggS"));
+    let plain32 = SampleBank::from_bytes(make_m30(32, &f412, 0, 42), M30Mode::Plain32).unwrap();
+    assert!(!plain32.get(1042).unwrap().data.starts_with(b"OggS"));
+}
+
+#[test]
+fn korean_new_wrapper_roundtrip() {
+    // Build a `new`-wrapped file whose decryption yields the bundled OJN.
+    let block: usize = 8;
+    let (main_key, mid_key, initial_key): (u8, u8, u8) = (0xA5, 0x3C, 0x11);
+    let mut key = vec![main_key; block];
+    key[0] = initial_key;
+    key[block / 2] = mid_key;
+
+    let n = OJN.len() + 7;
+    let mut wrapped = vec![0u8; n];
+    wrapped[0..3].copy_from_slice(b"new");
+    wrapped[3] = block as u8;
+    wrapped[4] = main_key;
+    wrapped[5] = mid_key;
+    wrapped[6] = initial_key;
+    for off in 0..OJN.len() {
+        wrapped[n - 1 - off] = OJN[off] ^ key[off % block];
+    }
+    let ojn = OjnFile::from_bytes(wrapped).unwrap();
+    assert!(ojn.encrypted);
+    assert_eq!(ojn.header.title, "Rusty Mania");
+    assert_eq!(ojn.header.note_offsets[3], 1908);
+    assert_eq!(Chart::build(&ojn, Difficulty::Hard).unwrap().notes.len(), 64);
+}
+
+#[test]
+fn omc_plain_directory_and_riff_rebuild() {
+    let ogg = b"OggSdemo".to_vec();
+    let pcm = [1i16, -2, 3, -4];
+    let mut pcm_bytes = Vec::new();
+    for v in pcm {
+        pcm_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let wav_start = 20i32;
+    let ogg_start = wav_start + 56 + pcm_bytes.len() as i32;
+
+    let mut b = Vec::new();
+    b.extend_from_slice(b"OJM\0"); // plain OMC-style container
+    b.extend_from_slice(&1i16.to_le_bytes()); // wav count
+    b.extend_from_slice(&1i16.to_le_bytes()); // ogg count
+    b.extend_from_slice(&wav_start.to_le_bytes());
+    b.extend_from_slice(&ogg_start.to_le_bytes());
+    let file_size = ogg_start + 36 + ogg.len() as i32;
+    b.extend_from_slice(&file_size.to_le_bytes());
+
+    let mut name = [0u8; 32];
+    name[..4].copy_from_slice(b"wav1");
+    b.extend_from_slice(&name);
+    b.extend_from_slice(&1i16.to_le_bytes()); // PCM
+    b.extend_from_slice(&2i16.to_le_bytes()); // stereo
+    b.extend_from_slice(&44100i32.to_le_bytes());
+    b.extend_from_slice(&176400i32.to_le_bytes());
+    b.extend_from_slice(&4i16.to_le_bytes());
+    b.extend_from_slice(&16i16.to_le_bytes());
+    b.extend_from_slice(&0i32.to_le_bytes());
+    b.extend_from_slice(&(pcm_bytes.len() as i32).to_le_bytes());
+    b.extend_from_slice(&pcm_bytes);
+
+    let mut oname = [0u8; 32];
+    oname[..4].copy_from_slice(b"ogg1");
+    b.extend_from_slice(&oname);
+    b.extend_from_slice(&(ogg.len() as i32).to_le_bytes());
+    b.extend_from_slice(&ogg);
+    assert_eq!(b.len(), file_size as usize);
+
+    let bank = SampleBank::from_bytes(b, M30Mode::Auto).unwrap();
+    assert_eq!(bank.format, OjmFormat::Ojm);
+    assert_eq!(bank.len(), 2);
+    let wav = bank.get(0).unwrap();
+    assert!(wav.data.starts_with(b"RIFF"));
+    assert_eq!(&wav.data[8..12], &b"WAVE"[..]);
+    assert_eq!(&wav.data[40..44], &(pcm_bytes.len() as u32).to_le_bytes()[..]);
+    assert!(bank.get(1000).unwrap().data.starts_with(b"OggS"));
+}
+
+#[test]
+fn judge_windows_and_score() {
+    let w = JudgeWindows::default();
+    assert_eq!(judge(0.0, &w), Some(Judgement::Perfect));
+    assert_eq!(judge(-44.0, &w), Some(Judgement::Perfect));
+    assert_eq!(judge(60.0, &w), Some(Judgement::Great));
+    assert_eq!(judge(120.0, &w), Some(Judgement::Good));
+    assert_eq!(judge(170.0, &w), Some(Judgement::Bad));
+    assert_eq!(judge(300.0, &w), None);
+
+    let mut s = ScoreBoard::default();
+    s.apply(Judgement::Perfect);
+    s.apply(Judgement::Perfect);
+    assert_eq!(s.combo, 2);
+    assert_eq!(s.max_combo, 2);
+    assert!((s.accuracy() - 1.0).abs() < 1e-9);
+    s.apply(Judgement::Miss);
+    assert_eq!(s.combo, 0);
+    assert_eq!(s.max_combo, 2);
+    assert!((s.accuracy() - 2.0 / 3.0).abs() < 1e-9);
+}
