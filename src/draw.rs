@@ -44,6 +44,15 @@ pub enum Draw {
         size: f32,
         color: Color,
     },
+    /// Text centered inside a horizontal box, used for button captions.
+    CenterIn {
+        text: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        size: f32,
+        color: Color,
+    },
     /// Draw the current song's OJN cover full-screen, with the given opacity.
     Bga {
         alpha: f32,
@@ -79,8 +88,8 @@ pub enum Action {
     ToggleDifficulty(u8),
     FocusLevelMin,
     FocusLevelMax,
-    FilterGenre,
-    FilterLibrary,
+    ToggleGenre(u8),
+    ClearGenres,
     SearchMode,
     FocusSearch,
     ClearFilters,

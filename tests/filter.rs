@@ -4,7 +4,7 @@
 use o2mania_rs::filter::{song_matches, SearchMode, SelectFilter};
 use o2mania_rs::ojn::Difficulty;
 use o2mania_rs::songdb::SongEntry;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongEntry {
     SongEntry {
@@ -25,7 +25,7 @@ fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongE
 
 fn matches(s: &SongEntry, f: &SelectFilter) -> bool {
     let q = f.search.trim().to_lowercase();
-    song_matches(s, f, None, &q)
+    song_matches(s, f, &q)
 }
 
 fn only(d: Difficulty) -> [bool; 3] {
@@ -121,28 +121,19 @@ fn level_99_means_no_upper_bound() {
 }
 
 #[test]
-fn library_filter_is_path_based() {
-    let s = song("D:/O2Jam/Music/a.ojn", "A", [5, 12, 25], [true; 3]);
-    let f = SelectFilter::default();
-    assert!(song_matches(&s, &f, Some(Path::new("D:/O2Jam/Music")), ""));
-    assert!(!song_matches(&s, &f, Some(Path::new("D:/Other")), ""));
-}
-
-#[test]
 fn clear_resets_and_mode_cycles() {
     let mut f = SelectFilter::default();
     f.difficulties = [false, true, false];
     f.level_min = 30;
     f.level_max = 40;
-    f.library = Some(2);
     f.search = "abc".into();
-    f.genre = Some(1);
+    f.genres[1] = true;
     assert!(!f.is_default());
     f.clear();
     assert!(f.is_default());
     assert!(f.difficulties.iter().all(|&b| b));
     assert_eq!(f.mode, SearchMode::Both);
-    assert!(f.genre.is_none());
+    assert!(f.genres.iter().all(|&b| !b));
 
     let m = SearchMode::Both.next();
     assert_eq!(m, SearchMode::File);
@@ -154,13 +145,15 @@ fn clear_resets_and_mode_cycles() {
 }
 
 #[test]
-fn genre_filter_matches_the_chinese_genre_name() {
+fn genre_checkboxes_filter_the_chinese_genre_name() {
     let s = song("D:/Music/a.ojn", "A", [5, 12, 25], [true; 3]);
     let mut f = SelectFilter::default();
-    f.genre = Some(0); // 抒情
+    f.genres[0] = true; // 抒情
     assert!(matches(&s, &f));
-    f.genre = Some(2); // 舞曲
+    f.genres[2] = true; // 多选：抒情或舞曲
+    assert!(matches(&s, &f));
+    f.genres[0] = false; // 只选舞曲
     assert!(!matches(&s, &f));
-    f.genre = None;
+    f.genres[2] = false; // 不选流派即全部
     assert!(matches(&s, &f));
 }

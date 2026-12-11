@@ -583,8 +583,8 @@ impl Gfx {
         size: f32,
         color: Color,
         centered: bool,
+        box_w: f32,
         fonts: &[fontdue::Font],
-        vp: Viewport,
     ) {
         let px = (size.round().max(6.0).min(96.0)) as u16;
         let mut glyphs = Vec::with_capacity(text.chars().count());
@@ -600,7 +600,7 @@ impl Gfx {
                 glyphs.push(None);
             }
         }
-        let mut cx = if centered { (vp.w - total) * 0.5 } else { x };
+        let mut cx = if centered { x + (box_w - total) * 0.5 } else { x };
         for item in glyphs {
             match item {
                 Some(g) => {
@@ -692,10 +692,13 @@ impl Gfx {
                     }
                 }
                 Draw::Text { text, x, y, size, color } => {
-                    self.push_text(text, *x, *y, *size, *color, false, fonts, vp);
+                    self.push_text(text, *x, *y, *size, *color, false, vp.w, fonts);
                 }
                 Draw::Center { text, y, size, color } => {
-                    self.push_text(text, 0.0, *y, *size, *color, true, fonts, vp);
+                    self.push_text(text, 0.0, *y, *size, *color, true, vp.w, fonts);
+                }
+                Draw::CenterIn { text, x, y, w, size, color } => {
+                    self.push_text(text, *x, *y, *size, *color, true, *w, fonts);
                 }
                 Draw::Bga { alpha } => {
                     if let Some(img) = bga {

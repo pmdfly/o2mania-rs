@@ -13,7 +13,7 @@ use crate::filter::{song_matches, SelectFilter};
 use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
 use crate::library::{browse, folder_name, load as load_libraries, save as save_libraries, BrowseItem, Library};
 use crate::ojm::{M30Mode, SampleBank};
-use crate::ojn::{Difficulty, OjnFile, OjnHeader};
+use crate::ojn::{Difficulty, OjnFile};
 use crate::draw::BgaImage;
 use crate::settings::{MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
@@ -295,17 +295,12 @@ pub struct ContextMenu {
 /// 通过筛选的行，按当前表头排序。渲染与键盘导航共用这份顺序。
 pub fn visible(app: &App) -> Vec<Row> {
     let f = &app.filter;
-    let lib_path = f
-        .library
-        .and_then(|i| app.libraries.get(i))
-        .filter(|l| l.enabled)
-        .map(|l| l.path.clone());
     let q = f.search.trim().to_lowercase();
     let songs: Vec<usize> = app
         .songs
         .iter()
         .enumerate()
-        .filter(|(_, s)| song_matches(s, f, lib_path.as_deref(), &q))
+        .filter(|(_, s)| song_matches(s, f, &q))
         .map(|(i, _)| i)
         .collect();
 
@@ -661,7 +656,8 @@ pub struct Play {
     pub abort: bool,
     pub warning: Option<String>,
     /// 时间轴速度倍率（O2Mania 的 `global`）。游玩中按 `-` / `=` 修改，
-    /// 同时作用于音符触发、自动音、判定和绘制，不只是下落速度。
+    /// 作用于谱面时间推进、自动音轨、判定和绘制。可击打 keysound 由玩家
+    /// 按键触发，不挂在这条时间轴上，因此不受倍率压缩。
     pub speed: f32,
     pub offset_ms: f64,
     pub now_ms: f64,
@@ -671,8 +667,6 @@ pub struct Play {
     pub bgm_ref: Option<u32>,
     /// Started from the AUTO button: the program plays the chart itself.
     pub autoplay: bool,
-    /// One flag per note: has its keysound already been played this run?
-    pub key_fired: Vec<bool>,
     /// Monotonic index into the time-sorted notes for auto-play firing.
     pub auto_note_cursor: usize,
     /// OJN cover decoded once at song start, uploaded into the wgpu atlas.
@@ -776,7 +770,6 @@ impl Play {
         let rule = JudgeRule::new(config.judge_mode, config.judge_difficulty);
         let mut score = ScoreBoard::with_rule(rule);
         score.total_points = chart.total_judgement_points;
-        let notes_len = chart.notes.len();
 
         Ok(Play {
             song,
@@ -804,7 +797,6 @@ impl Play {
             set_total,
             bgm_ref,
             autoplay,
-            key_fired: vec![false; notes_len],
             auto_note_cursor: 0,
             bga,
         })
@@ -844,11 +836,33 @@ impl Play {
         }
     }
 
+    /// 该轨当前应响的 keysound：从游标起第一个仍 Pending 的音符。
+    /// O2Mania 的按键音由键盘消息直接触发（0x457ed0 读 Key0..Key6，
+    /// 0x45d970 只查样本表），既不查判定窗口，也不做「已播过」去重。
+    /// 音符过期后被 expire 循环置 Done，所以漏掉的音永远不再被取到。
+    fn current_keysound(&self, lane: usize) -> Option<(u32, f32, f32)> {
+        let list = &self.lane_index[lane];
+        for k in self.lane_cursor[lane]..list.len() {
+            let idx = list[k];
+            if self.notes[idx].state == NoteState::Pending {
+                let n = &self.notes[idx].note;
+                return Some((n.sample_ref, n.volume, n.pan));
+            }
+        }
+        None
+    }
+
     fn on_press(&mut self, lane: usize, now: f64, audio: &AudioEngine) {
+        // 发声与判定彻底解耦：按下即响，且每次按下都响（多按多音）；
+        // 不按就没有任何自动触发（漏键少音）。keysound 不挂在时间轴上，
+        // 所以倍速只压缩谱面时间，不会压缩按键音之间的间隔。
+        if let Some((r, v, p)) = self.current_keysound(lane) {
+            audio.play_key(lane, r, v, p);
+        }
+
+        // 判定独立进行，只更新分数 / 连击 / 音符状态，与发声无关。
         let measure_ms = self.measure_ms();
         let w = self.rule.window_ms_at(measure_ms);
-        // Scoped so the immutable borrow of `lane_index` ends before the
-        // `else` branch takes `&mut self` for the extra-keysound fallback.
         let found = {
             let start = self.lane_cursor[lane];
             let list = &self.lane_index[lane];
@@ -870,21 +884,7 @@ impl Play {
             }
             found
         };
-        let Some((idx, delta)) = found else {
-            // Press outside the judgement window is STILL a key press. Sound
-            // the nearest pending note in this lane ("more keys = more sound")
-            // without scoring or consuming it. Notes that expire unpressed
-            // never fire at all ("missed keys = missing notes").
-            self.fire_extra_keysound(lane, now, audio);
-            return;
-        };
-        // Keysounds are driven by the key message, not by the judgement
-        // callback: even a press that lands outside the window makes a sound.
-        if !self.key_fired[idx] {
-            let n = &self.notes[idx].note;
-            audio.play_key(lane, n.sample_ref, n.volume, n.pan);
-            self.key_fired[idx] = true;
-        }
+        let Some((idx, delta)) = found else { return };
         let grade = self.rule.judge_at(delta, measure_ms).unwrap_or(0);
         if grade == 0 {
             // Original grade 0: no score, no display, note NOT consumed.
@@ -902,35 +902,6 @@ impl Play {
         }
     }
 
-    /// A press with no note in the judgement window still sounds the nearest
-    /// pending note's keysound in this lane. The note is NOT scored or marked
-    /// hit -- the player can still hit it properly. Once a note expires past
-    /// the miss window it becomes `Done`, so a genuinely missed key is silent
-    /// forever: that is the "missed keys lose notes" half of keysounding.
-    fn fire_extra_keysound(&mut self, lane: usize, now: f64, audio: &AudioEngine) {
-        const REACH_MS: f64 = 450.0;
-        let best = {
-            let start = self.lane_cursor[lane];
-            let list = &self.lane_index[lane];
-            let mut best: Option<(usize, f64)> = None;
-            for k in start..(start + 8).min(list.len()) {
-                let idx = list[k];
-                if self.notes[idx].state != NoteState::Pending || self.key_fired[idx] {
-                    continue;
-                }
-                let d = (now - self.notes[idx].note.time_ms).abs();
-                if d <= REACH_MS && best.map_or(true, |(_, bd)| d < bd) {
-                    best = Some((idx, d));
-                }
-            }
-            best
-        };
-        let Some((idx, _)) = best else { return };
-        let n = self.notes[idx].note.clone();
-        audio.play_key(lane, n.sample_ref, n.volume, n.pan);
-        self.key_fired[idx] = true;
-    }
-
     fn on_release(&mut self, lane: usize, now: f64) {
         if let Some(idx) = self.holding[lane] {
             let end = self.notes[idx].note.end_ms();
@@ -941,7 +912,8 @@ impl Play {
 
     pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
         // `-` / `=` 每按一次走一步，范围与选曲页的速度设置一致。
-        // 倍数只改时间轴，不重建谱面；音符、自动音、判定、绘制共用这一个 now。
+        // 倍数只改时间轴，不重建谱面；自动音轨、判定、绘制共用这一个 now。
+        // 可击打 keysound 由下面的按键边沿触发，与 now 无关。
         if input.slower || input.faster {
             let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
             self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
@@ -950,7 +922,8 @@ impl Play {
         let now = self.clock.tick();
         self.now_ms = now;
 
-        // Autoplay keysounds (BGM / accompaniment).
+        // 自动音轨（OJN channel >= 9 的伴奏 / 整曲 BGM）：由谱面时间触发。
+        // 可击打轨道 (channel 2..8) 的 keysound 不在这里，PLAY 下只由按键触发。
         while self.auto_cursor < self.chart.auto.len()
             && self.chart.auto[self.auto_cursor].time_ms <= now
         {
@@ -977,10 +950,9 @@ impl Play {
                     continue;
                 }
                 let n = self.notes[i].note.clone();
-                if !self.key_fired[i] {
-                    audio.play_key(n.lane, n.sample_ref, n.volume, n.pan);
-                    self.key_fired[i] = true;
-                }
+                // AUTO 是程序按谱面时间「弹奏」：每个音符到点触发一次自己的
+                // keysound，与 PLAY 的玩家按键触发走同一个 play_key 通道。
+                audio.play_key(n.lane, n.sample_ref, n.volume, n.pan);
                 let g = self.rule.max_grade();
                 self.score.apply(g);
                 self.flash(g, n.lane);
@@ -1595,23 +1567,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             open_edit(app, EditField::LevelMax);
             None
         }
-        Action::FilterGenre => {
-            let n = OjnHeader::GENRES.len();
-            app.filter.genre = match app.filter.genre {
-                None if n > 0 => Some(0),
-                Some(i) if i + 1 < n => Some(i + 1),
-                _ => None,
-            };
+        Action::ToggleGenre(i) => {
+            let i = (i as usize).min(app.filter.genres.len().saturating_sub(1));
+            app.filter.genres[i] = !app.filter.genres[i];
             sync_selection(app);
             None
         }
-        Action::FilterLibrary => {
-            let n = app.libraries.len();
-            app.filter.library = match app.filter.library {
-                None if n > 0 => Some(0),
-                Some(i) if i + 1 < n => Some(i + 1),
-                _ => None,
-            };
+        Action::ClearGenres => {
+            for b in &mut app.filter.genres {
+                *b = false;
+            }
             sync_selection(app);
             None
         }
@@ -1893,8 +1858,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     match &mut app.screen {
         Screen::Select => {
             if let Some((field, mut text)) = app.edit.take() {
-                // ReceivedCharacter 把输入法提交的中文 / 日文 / 韩文字符
-                // 原样送进来；编辑框激活时 Tab / 字母快捷键都不生效。
+                // ReceivedCharacter / Ime::Commit 把输入法提交的中文、日文、
+                // 韩文字符原样送进来；编辑框激活时 Tab / 字母快捷键都不生效。
                 for &ch in &input.typed {
                     text.push(ch);
                 }

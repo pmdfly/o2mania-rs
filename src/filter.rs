@@ -2,9 +2,8 @@
 //! headless `cargo test --no-default-features` run covers the search and
 //! filtering behaviour without a window or an audio device.
 
-use crate::ojn::{Difficulty, OjnHeader};
+use crate::ojn::{Difficulty, OjnHeader, GENRE_COUNT};
 use crate::songdb::SongEntry;
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -44,10 +43,9 @@ pub struct SelectFilter {
     /// Inclusive level range; 0..99 with 99 meaning "no upper bound".
     pub level_min: u16,
     pub level_max: u16,
-    /// `None` = all genres; `Some(i)` = `OjnHeader::GENRES[i]`.
-    pub genre: Option<usize>,
-    /// Index into `App::libraries`; `None` = all libraries.
-    pub library: Option<usize>,
+    /// Checkbox per genre, indexed by `OjnHeader::GENRES`.
+    /// No checked genre means "no genre restriction"; checked genres are OR'ed.
+    pub genres: [bool; GENRE_COUNT],
     pub search: String,
     pub mode: SearchMode,
 }
@@ -58,8 +56,7 @@ impl Default for SelectFilter {
             difficulties: [true, true, true],
             level_min: 0,
             level_max: 99,
-            genre: None,
-            library: None,
+            genres: [false; GENRE_COUNT],
             search: String::new(),
             mode: SearchMode::Both,
         }
@@ -75,8 +72,7 @@ impl SelectFilter {
         self.difficulties.iter().all(|&b| b)
             && self.level_min == 0
             && self.level_max == 99
-            && self.genre.is_none()
-            && self.library.is_none()
+            && self.genres.iter().all(|&b| !b)
             && self.search.is_empty()
     }
 }
@@ -85,16 +81,12 @@ pub fn level_matches(v: u16, f: &SelectFilter) -> bool {
     v >= f.level_min && (f.level_max >= 99 || v <= f.level_max)
 }
 
-/// `q` must already be trimmed and lower-cased by the caller. `lib_path` is
-/// the resolved path of the selected library, if any.
-pub fn song_matches(s: &SongEntry, f: &SelectFilter, lib_path: Option<&Path>, q: &str) -> bool {
-    if let Some(p) = lib_path {
-        if !s.path.starts_with(p) {
-            return false;
-        }
-    }
-    if let Some(g) = f.genre {
-        if OjnHeader::GENRES.get(g).copied() != Some(s.genre.as_str()) {
+/// `q` must already be trimmed and lower-cased by the caller. Disabled
+/// libraries are excluded earlier, when the song list is collected.
+pub fn song_matches(s: &SongEntry, f: &SelectFilter, q: &str) -> bool {
+    if f.genres.iter().any(|&b| b) {
+        let idx = OjnHeader::GENRES.iter().position(|&g| g == s.genre.as_str());
+        if !idx.map(|i| f.genres[i]).unwrap_or(false) {
             return false;
         }
     }

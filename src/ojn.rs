@@ -11,6 +11,7 @@ use std::path::Path;
 pub const HEADER_SIZE: usize = 300;
 pub const MAGIC: &[u8; 4] = b"ojn\0";
 pub const MAX_EVENTS_PER_PACKAGE: usize = 192;
+pub const GENRE_COUNT: usize = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Difficulty {
@@ -34,12 +35,12 @@ impl Difficulty {
         }
     }
 
-    /// 选曲列表里每行难度按钮用的短标签。
+    /// 选曲列表里每行难度按钮用的中文标签。
     pub fn short(self) -> &'static str {
         match self {
-            Difficulty::Easy => "简",
-            Difficulty::Normal => "普",
-            Difficulty::Hard => "困",
+            Difficulty::Easy => "简单",
+            Difficulty::Normal => "普通",
+            Difficulty::Hard => "困难",
         }
     }
 
@@ -79,7 +80,7 @@ pub struct OjnHeader {
 
 impl OjnHeader {
     /// OJN 头的 genre 序号对应的中文流派名。筛选按钮与列表共用这一份表。
-    pub const GENRES: [&'static str; 11] = [
+    pub const GENRES: [&'static str; GENRE_COUNT] = [
         "抒情", "摇滚", "舞曲", "电子", "嘻哈", "灵魂/R&B", "爵士",
         "放克", "古典", "民族", "其他",
     ];

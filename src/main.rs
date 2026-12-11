@@ -7,10 +7,10 @@ use o2mania_rs::config::Config;
 use o2mania_rs::draw::Viewport;
 use o2mania_rs::game::{self, App, Input, Screen};
 use o2mania_rs::gfx::Gfx;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use winit::event::{
-    ElementState, Event, KeyboardInput, MouseButton, MouseScrollDelta, VirtualKeyCode as Vk,
+    ElementState, Event, Ime, KeyboardInput, MouseButton, MouseScrollDelta, VirtualKeyCode as Vk,
     WindowEvent,
 };
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -63,6 +63,9 @@ fn main() {
             return;
         }
     };
+    // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
+    // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
+    window.set_ime_allowed(true);
 
     let mut gfx = match Gfx::new(&window) {
         Ok(g) => g,
@@ -77,6 +80,11 @@ fn main() {
     let mut held: HashSet<Vk> = HashSet::new();
     let mut just: Vec<Vk> = Vec::new();
     let mut typed: Vec<char> = Vec::new();
+    // IME 提交走 Ime::Commit；部分平台还会为同一批字符补发
+    // ReceivedCharacter，用短时队列吞掉重复，避免中文被打两遍。
+    let mut ime_active = false;
+    let mut ime_skip: VecDeque<char> = VecDeque::new();
+    let mut ime_skip_until: Option<Instant> = None;
     let mut mouse: (f32, f32) = (0.0, 0.0);
     let mut clicks: Vec<(f32, f32)> = Vec::new();
     let mut double_clicks: Vec<(f32, f32)> = Vec::new();
@@ -164,13 +172,68 @@ fn main() {
                 ..
             } => {
                 // Enter / Backspace / Tab also emit a control character; those
-                // are handled as key edges, so only real text reaches the
-                // rename field. IME commits arrive here as ordinary chars.
+                // are handled as key edges. Direct Unicode characters reach
+                // here; IME committed text is handled by Ime::Commit below.
                 if !c.is_control() {
-                    typed.push(c);
+                    if let Some(t) = ime_skip_until {
+                        if Instant::now() >= t {
+                            ime_skip.clear();
+                            ime_skip_until = None;
+                        }
+                    }
+                    if !ime_active {
+                        if let Some(&front) = ime_skip.front() {
+                            if front == c {
+                                ime_skip.pop_front();
+                            } else {
+                                ime_skip.clear();
+                                ime_skip_until = None;
+                                typed.push(c);
+                            }
+                        } else {
+                            typed.push(c);
+                        }
+                    }
                 }
             }
+            Event::WindowEvent {
+                event: WindowEvent::Ime(Ime::Enabled),
+                ..
+            } => {
+                ime_active = true;
+                ime_skip.clear();
+                ime_skip_until = None;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Ime(Ime::Preedit(_, _)),
+                ..
+            } => {
+                ime_active = true;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Ime(Ime::Commit(s)),
+                ..
+            } => {
+                ime_skip.clear();
+                for ch in s.chars() {
+                    if !ch.is_control() {
+                        typed.push(ch);
+                        ime_skip.push_back(ch);
+                    }
+                }
+                ime_skip_until = Some(Instant::now() + Duration::from_millis(120));
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Ime(Ime::Disabled),
+                ..
+            } => {
+                ime_active = false;
+            }
             Event::MainEventsCleared => {
+                if ime_skip_until.map_or(false, |t| Instant::now() >= t) {
+                    ime_skip.clear();
+                    ime_skip_until = None;
+                }
                 let mut input = Input::default();
                 input.typed = std::mem::take(&mut typed);
                 input.mouse = mouse;

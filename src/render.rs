@@ -33,12 +33,24 @@ fn center(out: &mut Frame, text: &str, y: f32, size: f32, color: Color) {
     out.push(Draw::Center { text: text.to_string(), y, size, color });
 }
 
+/// 在矩形内水平居中文字，y 沿用原按钮基线，避免所有按钮重新调垂直位置。
+fn center_in(out: &mut Frame, text: &str, r: [f32; 4], size: f32, color: Color) {
+    out.push(Draw::CenterIn {
+        text: text.to_string(),
+        x: r[0],
+        y: r[1] + r[3] - 10.0,
+        w: r[2],
+        size,
+        color,
+    });
+}
+
 fn hovered(r: [f32; 4], mouse: Mouse) -> bool {
     mouse.0 >= r[0] && mouse.0 <= r[0] + r[2] && mouse.1 >= r[1] && mouse.1 <= r[1] + r[3]
 }
 
 /// A clickable button. The hit region is pushed here, at the exact rectangle
-/// that was drawn.
+/// that was drawn. All captions are horizontally centered in that rectangle.
 fn button(
     out: &mut Frame,
     hits: &mut Hits,
@@ -50,19 +62,33 @@ fn button(
 ) {
     let over = hovered(r, mouse);
     rect(out, r[0], r[1], r[2], r[3], if over { skin.select_hi } else { skin.field });
-    label(
-        out,
-        text,
-        r[0] + 8.0,
-        r[1] + r[3] - 10.0,
-        15.0,
-        if over { skin.text } else { skin.dim },
-    );
+    center_in(out, text, r, 15.0, if over { skin.text } else { skin.dim });
+    hits.push(Hit { rect: r, action });
+}
+
+/// 复选筛选用按钮：`on` 时整块背景变色，不再靠 "[√]" 文字区分。
+fn toggle_button(
+    out: &mut Frame,
+    hits: &mut Hits,
+    text: &str,
+    r: [f32; 4],
+    size: f32,
+    on: bool,
+    action: Action,
+    skin: &Skin,
+    mouse: Mouse,
+) {
+    let over = hovered(r, mouse);
+    let bg = if on { skin.accent } else if over { skin.select_hi } else { skin.field };
+    let fg = if on { skin.bg } else if over { skin.text } else { skin.dim };
+    rect(out, r[0], r[1], r[2], r[3], bg);
+    center_in(out, text, r, size, fg);
     hits.push(Hit { rect: r, action });
 }
 
 /// 文本输入框。`focused` 时高亮并画光标；点击后由 `game.rs` 打开对应
-/// `EditField`，输入法提交的字符经 `ReceivedCharacter` 进入。
+/// `EditField`，普通字符经 `ReceivedCharacter` 进入，输入法提交经
+/// `Ime::Commit` 进入。
 fn edit_box(
     out: &mut Frame,
     hits: &mut Hits,
@@ -159,7 +185,7 @@ fn fmt_duration(sec: u32) -> String {
     format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
-/// 三个难度的等级，用中文短标签，缺该难度段时显示「—」。
+/// 三个难度的等级，用中文标签，缺该难度段时显示「—」。
 fn level_text(s: &SongEntry) -> String {
     Difficulty::ALL
         .iter()
@@ -171,7 +197,7 @@ fn level_text(s: &SongEntry) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join("  ")
+        .join(" ")
 }
 
 fn sort_arrow(app: &App, key: SortKey) -> &'static str {
@@ -186,29 +212,6 @@ fn is_favorite(app: &App, song: usize) -> bool {
         .get(song)
         .map(|s| app.favorites.contains(&s.path))
         .unwrap_or(false)
-}
-
-fn genre_label(app: &App) -> String {
-    match app.filter.genre {
-        None => "流派：全部".to_string(),
-        Some(i) => format!(
-            "流派：{}",
-            OjnHeader::GENRES.get(i).copied().unwrap_or("其他")
-        ),
-    }
-}
-
-fn library_label(app: &App) -> String {
-    match app.filter.library {
-        None => "曲库：全部".to_string(),
-        Some(i) => format!(
-            "曲库：{}",
-            app.libraries
-                .get(i)
-                .map(|l| l.name.as_str())
-                .unwrap_or("全部")
-        ),
-    }
 }
 
 fn edit_text(app: &App, field: EditField) -> Option<&str> {
@@ -251,48 +254,46 @@ fn draw_select(
     let fh = 32.0;
     let f = &app.filter;
     label(out, "难度", 24.0, fy + 22.0, 14.0, skin.dim);
+    let diff_w = 72.0;
     for (i, d) in Difficulty::ALL.iter().enumerate() {
-        let on = f.difficulties[i];
-        button(
-            out, hits,
-            &format!("[{}] {}", if on { "√" } else { " " }, d.short()),
-            [64.0 + i as f32 * 56.0, fy, 52.0, fh],
+        toggle_button(
+            out, hits, d.short(),
+            [64.0 + i as f32 * (diff_w + 4.0), fy, diff_w, fh],
+            15.0, f.difficulties[i],
             Action::ToggleDifficulty(i as u8), skin, mouse,
         );
     }
-    button(out, hits, &genre_label(app), [236.0, fy, 116.0, fh], Action::FilterGenre, skin, mouse);
-
-    label(out, "等级", 360.0, fy + 22.0, 14.0, skin.dim);
+    label(out, "等级", 300.0, fy + 22.0, 14.0, skin.dim);
     let min_ph = f.level_min.to_string();
     edit_box(
-        out, hits, [396.0, fy, 46.0, fh],
+        out, hits, [336.0, fy, 40.0, fh],
         edit_text(app, EditField::LevelMin).unwrap_or(""),
         &min_ph,
         edit_text(app, EditField::LevelMin).is_some(),
         Action::FocusLevelMin, skin,
     );
-    label(out, "~", 446.0, fy + 22.0, 14.0, skin.dim);
+    label(out, "~", 380.0, fy + 22.0, 14.0, skin.dim);
     let max_ph = if f.level_max >= 99 {
         "不限".to_string()
     } else {
         f.level_max.to_string()
     };
     edit_box(
-        out, hits, [462.0, fy, 46.0, fh],
+        out, hits, [396.0, fy, 40.0, fh],
         edit_text(app, EditField::LevelMax).unwrap_or(""),
         &max_ph,
         edit_text(app, EditField::LevelMax).is_some(),
         Action::FocusLevelMax, skin,
     );
-    button(out, hits, &library_label(app), [516.0, fy, 116.0, fh], Action::FilterLibrary, skin, mouse);
-
-    let search_x = 640.0;
-    // 最右侧预留 150px 给「符合筛选的歌曲数量」，避免压到重置按钮。
-    let search_w = (w - 150.0 - 16.0 - 96.0 - 8.0 - 60.0 - 8.0 - search_x).max(120.0);
+    // 曲库的启用 / 停用统一在曲库管理里处理，选曲筛选不再重复提供曲库下拉。
+    let search_x = 444.0;
+    // 搜索框按窗口剩余宽度自适应，但最多 180px；右侧留出匹配、重置和数量。
+    let trailing = 8.0 + 96.0 + 8.0 + 60.0 + 16.0;
+    let search_w = (w - 150.0 - search_x - trailing).max(100.0).min(180.0);
     let search_text = edit_text(app, EditField::Search).unwrap_or(&f.search);
     edit_box(
         out, hits, [search_x, fy, search_w, fh],
-        search_text, "搜索歌曲（支持输入法）",
+        search_text, "搜索歌曲",
         edit_text(app, EditField::Search).is_some(),
         Action::FocusSearch, skin,
     );
@@ -314,21 +315,53 @@ fn draw_select(
         w - 142.0, fy + 22.0, 14.0, skin.accent,
     );
 
+    // ---------- 第三行：流派复选 ----------
+    let gy = 118.0;
+    let genre_bw = 96.0;
+    let genre_gap = 4.0;
+    let genre_x = 200.0;
+    let per_row = ((w - 90.0 - genre_x) / (genre_bw + genre_gap))
+        .floor()
+        .max(1.0) as usize;
+    let rows = (OjnHeader::GENRES.len() + per_row - 1) / per_row;
+    let genre_h = 8.0 + rows as f32 * 26.0 + rows.saturating_sub(1) as f32 * 2.0;
+    rect(out, 20.0, gy, w - 40.0, genre_h, skin.field);
+    label(out, "流派", 28.0, gy + 21.0, 14.0, skin.dim);
+    label(out, "可多选，不选=全部", 68.0, gy + 21.0, 13.0, skin.dim);
+    for (i, name) in OjnHeader::GENRES.iter().enumerate() {
+        let col = i % per_row;
+        let row = i / per_row;
+        toggle_button(
+            out, hits, name,
+            [genre_x + col as f32 * (genre_bw + genre_gap), gy + 4.0 + row as f32 * 28.0, genre_bw, 26.0],
+            15.0, f.genres.get(i).copied().unwrap_or(false),
+            Action::ToggleGenre(i as u8), skin, mouse,
+        );
+    }
+    let clear_x = (genre_x + per_row as f32 * (genre_bw + genre_gap)).min(w - 84.0);
+    button(
+        out, hits, "清空",
+        [clear_x, gy + 4.0 + (rows.saturating_sub(1)) as f32 * 28.0, 64.0, 26.0],
+        Action::ClearGenres, skin, mouse,
+    );
+    line(out, 24.0, gy + genre_h + 2.0, w - 24.0, gy + genre_h + 2.0, 1.0, skin.divider);
+
     // ---------- 表头行：排序 + 封面尺寸 ----------
-    let hy = 122.0;
+    let hy = gy + genre_h + 8.0;
     let hh = 30.0;
     rect(out, 20.0, hy, w - 40.0, hh, skin.field);
     let heads = ["歌曲名", "文件名", "等级", "收藏"];
     let mut hx = 28.0;
     for (i, name) in heads.iter().enumerate() {
         let bw = 112.0;
-        label(
+        let hr = [hx, hy, bw, hh];
+        center_in(
             out,
             &format!("{}{}", name, sort_arrow(app, SortKey::from_index(i as u8))),
-            hx + 8.0, hy + 21.0, 15.0,
+            hr, 15.0,
             if app.sort == SortKey::from_index(i as u8) { skin.accent } else { skin.text },
         );
-        hits.push(Hit { rect: [hx, hy, bw, hh], action: Action::SortBy(i as u8) });
+        hits.push(Hit { rect: hr, action: Action::SortBy(i as u8) });
         hx += bw;
     }
     button(
@@ -450,7 +483,7 @@ fn draw_select(
                 rect: r,
                 action: Action::ToggleRow(row.song, d.index() as u8),
             });
-            let dbw = 36.0;
+            let dbw = 52.0;
             let dbx = w - 28.0 - 3.0 * (dbw + 4.0);
             let dby = y + (row_h - 24.0) * 0.5;
             for (i, &di) in Difficulty::ALL.iter().enumerate() {
@@ -461,15 +494,10 @@ fn draw_select(
                     .copied()
                     .unwrap_or(di)
                     == di;
-                rect(
-                    out, br[0], br[1], br[2], br[3],
-                    if selected { skin.accent } else { skin.field },
+                toggle_button(
+                    out, hits, di.short(), br, 13.0, selected,
+                    Action::SetSongDifficulty(row.song, i as u8), skin, mouse,
                 );
-                label(
-                    out, di.short(), br[0] + 10.0, br[1] + 17.0, 13.0,
-                    if selected { skin.bg } else { skin.dim },
-                );
-                hits.push(Hit { rect: br, action: Action::SetSongDifficulty(row.song, i as u8) });
             }
         }
     }
@@ -767,7 +795,7 @@ fn draw_settings(
     );
     label(
         out,
-        "判定难度与歌曲的简 / 普 / 困谱面难度是两回事；改动在下一首歌生效。",
+        "判定难度与歌曲的简单 / 普通 / 困难谱面难度是两回事；改动在下一首歌生效。",
         x, 526.0, 15.0, skin.dim,
     );
 
@@ -803,9 +831,12 @@ fn draw_play(
     }
     let l = layout(skin, vp);
     let now = play.now_ms;
-    // 视觉下落窗口固定；速度倍率只压缩时间轴（now_ms），音符因此自然加速，
-    // 与原版 `global` 一致。若这里再除一次速度，会变成平方加速。
-    let approach_ms = 950.0;
+    // O2Mania 的可见窗口（真实秒）= SpeedLevel/global + 3.0（0x455530，
+    // Unicorn 实测 L/global+3）。now_ms 与 note.time_ms 都是谱面毫秒，
+    // 已按 speed 加速，故谱面窗口 = (SpeedLevel + 3*speed) * 1000。
+    // 常数项 3 秒让窗口不随倍率线性塌缩：1x=4s、2x=3.5s、4x=3.25s。
+    const SPEED_LEVEL: f32 = 1.0;
+    let approach_ms = (SPEED_LEVEL + 3.0 * play.speed) * 1000.0;
     let px_per_ms = (l.judge_y - l.top) / approach_ms;
     let note_h = skin.note_height;
 
@@ -825,7 +856,9 @@ fn draw_play(
     // 节拍线，跟随 BPM 变化。
     let mut t = crate::chart::LEAD_IN_MS;
     let mut guard = 0;
-    while t < now + (approach_ms as f64) && guard < 500 {
+    // 窗口放大到 3 秒以上后，长曲高 BPM 从曲首累加的拍数会超过 500；
+    // 放宽上限，否则后半首的节拍线会被静默截掉。
+    while t < now + (approach_ms as f64) && guard < 2000 {
         if t > now - 60.0 {
             let y = l.judge_y - ((t - now) as f32) * px_per_ms;
             if y >= l.top && y <= l.judge_y {
@@ -893,13 +926,16 @@ fn draw_play(
 
     // 按键反馈：按下瞬间从判定线升起一道光柱，键帽同时亮起，180ms 内淡出。
     // 用时间戳而不是 `down[]`，所以短于一帧的快按也能看见。
+    // `holding[lane]` 只在长音符结束或玩家松开按键时清空，因此按住期间
+    // 让这套反馈保持常亮，不按时间戳淡出。
     for lane in 0..LANE_COUNT {
         let age = now - play.press_ms[lane];
-        if age < 0.0 || age >= 180.0 {
+        let holding = play.holding[lane].is_some();
+        if !holding && (age < 0.0 || age >= 180.0) {
             continue;
         }
-        let fade = 1.0 - (age as f32) / 180.0;
-        let rise = (age as f32) / 180.0;
+        let fade = if holding { 1.0 } else { 1.0 - (age as f32) / 180.0 };
+        let rise = if holding { 1.0 } else { (age as f32) / 180.0 };
         let x = l.x0 + lane as f32 * l.lane_w;
         let h = 6.0 + 72.0 * rise;
         rect(out, x + 2.0, l.judge_y - h, l.lane_w - 4.0, h,
@@ -912,14 +948,17 @@ fn draw_play(
 
     // 命中反馈：按判定档位着色，从判定线向上下扩散，320ms 内淡出。
     // 漏击也走同一条路径，显示为失误色；多键同时命中时各自独立显示。
+    // 长音符按住期间保持常亮；尾判定 / 松开后会写入新的 hit_fx，
+    // 由新时间戳正常淡出。
     for lane in 0..LANE_COUNT {
         let (t, grade) = play.hit_fx[lane];
         let age = now - t;
-        if age < 0.0 || age >= 320.0 {
+        let holding = play.holding[lane].is_some();
+        if !holding && (age < 0.0 || age >= 320.0) {
             continue;
         }
-        let fade = 1.0 - (age as f32) / 320.0;
-        let grow = 1.0 - fade;
+        let fade = if holding { 1.0 } else { 1.0 - (age as f32) / 320.0 };
+        let grow = if holding { 1.0 } else { 1.0 - fade };
         let c = skin.judge_color(play.rule.display_judgement(grade));
         let x = l.x0 + lane as f32 * l.lane_w;
         let h = 4.0 + 46.0 * grow;
