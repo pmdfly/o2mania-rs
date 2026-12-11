@@ -1936,7 +1936,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         Screen::Libraries => {
             let (close, dirty) = {
                 let mut c = LibCtx { libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false };
-                let close = update_libraries(&mut c, input);
+                let close = update_libraries(&mut c, &input);
                 (close, c.dirty)
             };
             if close {
@@ -1953,7 +1953,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             // An EXIT click already set `abort` this frame: skip the update
             // so no keysound or judgement fires on the way out.
             if !p.abort {
-                p.update(&app.audio, &app.config, input);
+                p.update(&app.audio, &app.config, &input);
             }
             if p.done {
                 if has_queue {

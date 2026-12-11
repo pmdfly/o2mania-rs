@@ -355,7 +355,7 @@ impl Gfx {
             mapped_at_creation: false,
         });
 
-        let mut gfx = Gfx {
+        let gfx = Gfx {
             surface,
             device,
             queue,

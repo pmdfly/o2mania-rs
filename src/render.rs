@@ -413,7 +413,7 @@ fn draw_select(
                 1 => label(
                     out,
                     &format!(
-                        "{} {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}",
+                        "{} {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}",
                         mark, song.title, song.artist, dur, stem, song.genre, lv, bpm, d.label()
                     ),
                     tx, y + size * 0.5 + 5.0, 12.5, color,
