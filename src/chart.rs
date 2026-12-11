@@ -299,4 +299,13 @@ impl Chart {
         }
         60_000.0 / bpm
     }
+
+    /// 当前 BPM 下一个小节占用的毫秒数 = 4 × 60000 / BPM = 240000 / BPM。
+    ///
+    /// O2Mania 的 tempo 表里 `div[k] = 240 / BPM`（秒/小节），判定窗口常量
+    /// 也是小节单位；`0x455bf0` 把真实毫秒差按当前段的 div 换算成谱面坐标
+    /// 差之后才比较。窗口随 BPM 变化，不是固定的毫秒数。
+    pub fn measure_ms_at(&self, time_ms: f64) -> f64 {
+        4.0 * self.beat_ms_at(time_ms)
+    }
 }

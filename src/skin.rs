@@ -29,7 +29,6 @@ pub struct Skin {
     pub warn: Color,
     pub error: Color,
     pub combo: Color,
-    pub pause_overlay: Color,
     pub perfect: Color,
     pub great: Color,
     pub good: Color,
@@ -69,8 +68,7 @@ impl Default for Skin {
             warn: Color::new(1.0, 0.62, 0.35, 1.0),
             error: Color::new(1.0, 0.45, 0.45, 1.0),
             combo: Color::new(1.0, 0.9, 0.55, 1.0),
-            pause_overlay: Color::new(0.0, 0.0, 0.0, 0.72),
-            perfect: Color::new(0.35, 0.95, 0.85, 1.0),
+                    perfect: Color::new(0.35, 0.95, 0.85, 1.0),
             great: Color::new(0.45, 0.8, 1.0, 1.0),
             good: Color::new(0.95, 0.82, 0.35, 1.0),
             bad: Color::new(1.0, 0.55, 0.3, 1.0),
@@ -154,7 +152,6 @@ impl Skin {
             "warn" => { if let Some(v) = c { self.warn = v; } }
             "error" => { if let Some(v) = c { self.error = v; } }
             "combo" => { if let Some(v) = c { self.combo = v; } }
-            "pause_overlay" => { if let Some(v) = c { self.pause_overlay = v; } }
             "perfect" => { if let Some(v) = c { self.perfect = v; } }
             "great" => { if let Some(v) = c { self.great = v; } }
             "good" => { if let Some(v) = c { self.good = v; } }

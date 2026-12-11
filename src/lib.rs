@@ -38,7 +38,7 @@ pub mod skin;
 
 pub use chart::{Chart, Note, NoteKind};
 pub use error::{Error, Result};
-pub use judge::{JudgeWindows, Judgement, ScoreBoard};
+pub use judge::{JudgeDifficulty, JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
 pub use ojn::{Difficulty, OjnFile};
 pub use ojm::{M30Mode, SampleBank};
 pub use songdb::SongEntry;

@@ -45,18 +45,13 @@ jobs:
           Copy-Item 'target\release\ojninfo.exe' $dist
           Copy-Item -Recurse -Force 'assets' "$dist\assets"
           $lines = @(
-            'o2mania-rs  --  Windows portable build',
+            'o2mania-rs  --  Windows 便携版',
             '',
-            'Double-click o2mania-rs.exe to play the bundled demo song.',
-            'Keep the assets folder next to the exe.',
-            'Add more song folders in Libraries (Tab) inside the game.',
-            'The game has no command-line options; use the mouse for everything.',
+            '双击 o2mania-rs.exe 即可游玩内置示例曲。',
+            '请把 assets 文件夹和 exe 放在同一目录。',
+            '主程序没有命令行参数，在游戏界面内操作。',
             '',
-            'ojninfo.exe is a separate diagnostic tool:',
-            '  ojninfo.exe assets\songs\rustymania\rustymania.ojn',
-            '  ojninfo.exe your.ojm --extract .\samples',
-            '',
-            'Keys: S D F SPACE J K L   |   P/Esc pause   |   Enter start/back'
+            'ojninfo.exe 是独立的命令行诊断工具，参数见 --help。'
           )
           Set-Content -Path "$dist\README.txt" -Value $lines -Encoding UTF8
           Compress-Archive -Path $dist -DestinationPath 'o2mania-rs-windows-x86_64.zip' -Force

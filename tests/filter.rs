@@ -14,7 +14,7 @@ fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongE
         title: title.into(),
         artist: "Someone".into(),
         noter: "N".into(),
-        genre: "Ballad".into(),
+        genre: "抒情".into(),
         bpm: 130.0,
         levels,
         durations_s: [100, 100, 100],
@@ -136,17 +136,31 @@ fn clear_resets_and_mode_cycles() {
     f.level_max = 40;
     f.library = Some(2);
     f.search = "abc".into();
-    f.focused = true;
+    f.genre = Some(1);
     assert!(!f.is_default());
     f.clear();
     assert!(f.is_default());
     assert!(f.difficulties.iter().all(|&b| b));
     assert_eq!(f.mode, SearchMode::Both);
-    assert!(!f.focused);
+    assert!(f.genre.is_none());
 
     let m = SearchMode::Both.next();
     assert_eq!(m, SearchMode::File);
     assert_eq!(m.next(), SearchMode::Title);
     assert_eq!(m.next().next(), SearchMode::Both);
-    assert_eq!(SearchMode::File.label(), "File");
+    assert_eq!(SearchMode::File.label(), "文件名");
+    assert_eq!(SearchMode::Title.label(), "歌曲名");
+    assert_eq!(SearchMode::Both.label(), "两者");
+}
+
+#[test]
+fn genre_filter_matches_the_chinese_genre_name() {
+    let s = song("D:/Music/a.ojn", "A", [5, 12, 25], [true; 3]);
+    let mut f = SelectFilter::default();
+    f.genre = Some(0); // 抒情
+    assert!(matches(&s, &f));
+    f.genre = Some(2); // 舞曲
+    assert!(!matches(&s, &f));
+    f.genre = None;
+    assert!(matches(&s, &f));
 }

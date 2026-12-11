@@ -1,6 +1,11 @@
 //! The mouse settings must survive a restart, and out-of-range values in the
 //! on-disk file must not crash the game or produce impossible speeds.
+//!
+//! Judgement mode / judgement difficulty live here too. They are deliberately
+//! separate from the chart difficulty (`ojn::Difficulty`) that selects the
+//! EX/NM/HD note section of an OJN.
 
+use o2mania_rs::judge::{JudgeDifficulty, JudgeMode};
 use o2mania_rs::settings::{parse, serialize, MAX_SPEED, MIN_SPEED, SPEED_STEP, Settings};
 
 #[test]
@@ -9,14 +14,69 @@ fn defaults_and_roundtrip() {
     assert_eq!(s.offset_ms, 0.0);
     assert_eq!(s.master_volume, 0.8);
     assert_eq!(s.scroll_speed, 1.0);
+    assert_eq!(s.judge_mode, JudgeMode::O2Jam);
+    assert_eq!(s.judge_difficulty, JudgeDifficulty::Normal);
+    assert_eq!(s.key_volume, 1.0);
+    assert_eq!(s.bg_volume, 1.0);
     assert_eq!(parse(&serialize(&s)), s);
 }
 
 #[test]
 fn custom_speed_and_offset_survive_a_restart() {
-    let s = Settings { offset_ms: -37.5, master_volume: 0.35, scroll_speed: 3.25 };
+    let s = Settings {
+        offset_ms: -37.5,
+        master_volume: 0.35,
+        scroll_speed: 3.25,
+        ..Settings::default()
+    };
     assert_eq!(parse(&serialize(&s)), s);
     assert_ne!(s.scroll_speed / SPEED_STEP, (s.scroll_speed / SPEED_STEP).floor());
+}
+
+#[test]
+fn judgement_settings_survive_a_restart() {
+    for (mode, diff) in [
+        (JudgeMode::O2Jam, JudgeDifficulty::Easy),
+        (JudgeMode::O2Jam, JudgeDifficulty::Hard),
+        (JudgeMode::Mania, JudgeDifficulty::Normal),
+        (JudgeMode::Mania, JudgeDifficulty::Hard),
+    ] {
+        let s = Settings {
+            judge_mode: mode,
+            judge_difficulty: diff,
+            key_volume: 0.45,
+            bg_volume: 0.7,
+            ..Settings::default()
+        };
+        let text = serialize(&s);
+        assert!(text.contains("J "));
+        assert!(text.contains("D "));
+        assert_eq!(parse(&text), s);
+    }
+}
+
+#[test]
+fn corrupt_judgement_values_fall_back_to_defaults() {
+    let s = parse("# o2mania-rs settings\nJ 99\nD 42\nK -3\nB 7\n");
+    // from_index() wraps, so any integer maps into a valid mode/difficulty.
+    assert_eq!(s.judge_mode, JudgeMode::from_index(99));
+    assert_eq!(s.judge_difficulty, JudgeDifficulty::from_index(42));
+    assert_eq!(s.key_volume, 0.0);
+    assert_eq!(s.bg_volume, 1.0);
+    assert_eq!(parse("J nope\nD nope\n").judge_mode, JudgeMode::O2Jam);
+}
+
+#[test]
+fn cover_size_is_persisted_and_clamped() {
+    for v in [0u8, 1, 2] {
+        let s = Settings { cover_size: v, ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains(&format!("C {}\n", v)));
+        assert_eq!(parse(&text).cover_size, v);
+    }
+    // 越界值回退到最大档位，不会让界面取到不存在的尺寸。
+    assert_eq!(parse("C 99\n").cover_size, 2);
+    assert_eq!(parse("C nope\n").cover_size, Settings::default().cover_size);
 }
 
 #[test]

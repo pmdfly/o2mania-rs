@@ -65,17 +65,42 @@ pub type Frame = Vec<Draw>;
 /// drift apart (no second layout table to keep in sync).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Click a song row: toggle its checkbox membership and move the focus.
-    ToggleSong(usize),
-    PlaySong(usize),
-    /// Start the song with the program playing the chart automatically.
-    /// `usize::MAX` means the currently selected song.
-    AutoPlay(usize),
-    PrevDifficulty,
-    NextDifficulty,
+    /// 列表行（song 索引 + 难度序号 0..2）：单击勾选 / 聚焦。
+    ToggleRow(usize, u8),
+    /// 双击某行直接播放该行对应的难度。
+    PlayRow(usize, u8),
+    /// 行内难度按钮：这首歌以后用这个难度。
+    SetSongDifficulty(usize, u8),
+    /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 收藏。
+    SortBy(u8),
+    /// 表头行切换封面尺寸（写入 settings.cfg）。
+    CycleCoverSize,
+    /// 筛选 / 搜索。
+    ToggleDifficulty(u8),
+    FocusLevelMin,
+    FocusLevelMax,
+    FilterGenre,
+    FilterLibrary,
+    SearchMode,
+    FocusSearch,
+    ClearFilters,
+    /// 通用文本输入框的确认 / 取消（搜索、等级上下限、自定义速度共用）。
+    EditConfirm,
+    EditCancel,
+    /// 列表下方。
     SpeedDown,
     SpeedUp,
     SpeedCustom,
+    ToggleMultiSelect,
+    ToggleSelectAll,
+    PlaySelected,
+    AutoSelected,
+    /// 歌曲右键菜单。
+    CloseContext,
+    ContextFavorite,
+    ContextDelete,
+    ContextDeleteConfirm,
+    /// 页面。
     OpenLibraries,
     OpenSettings,
     ClosePanel,
@@ -96,25 +121,13 @@ pub enum Action {
     /// Click on a slider track: value is the fraction across it, in 0..1000.
     OffsetTrack(u16),
     VolumeTrack(u16),
-    SpeedEditConfirm,
-    SpeedEditCancel,
-    /// Song-select filters. All of them are simple cyclic / stepped buttons.
-    ToggleDifficulty(u8),
-    LevelMinDown,
-    LevelMinUp,
-    LevelMaxDown,
-    LevelMaxUp,
-    FilterLibrary,
-    SearchMode,
-    FocusSearch,
-    ClearFilters,
-    /// Check every song that passes the current filter.
-    SelectAllVisible,
-    ClearSelection,
-    /// Cycle the list cover size: 40 / 80 / 150 px.
-    CycleCoverSize,
-    /// Paused play screen: a mouse-only player must be able to leave a song.
-    Resume,
+    JudgeModeToggle,
+    JudgeDifficultyToggle,
+    KeyVolumeDown,
+    KeyVolumeUp,
+    BGVolumeDown,
+    BGVolumeUp,
+    /// Leave the song immediately and return to the song list.
     BackToSelect,
     /// Swallows a click on a modal backdrop so it cannot reach the UI below.
     Noop,

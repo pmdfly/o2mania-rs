@@ -29,6 +29,19 @@ impl SongEntry {
     pub fn has(&self, d: Difficulty) -> bool {
         self.sections[d.index()]
     }
+
+    /// 列表里显示的「文件名」：.ojn 的主文件名，不含扩展名。
+    pub fn file_stem(&self) -> String {
+        self.path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// 该难度的曲长（秒），用于列表显示。
+    pub fn duration_s(&self, d: Difficulty) -> u32 {
+        self.durations_s[d.index()]
+    }
 }
 
 fn resolve_ojm(ojn_path: &Path, declared: &str) -> PathBuf {

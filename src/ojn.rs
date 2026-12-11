@@ -12,7 +12,7 @@ pub const HEADER_SIZE: usize = 300;
 pub const MAGIC: &[u8; 4] = b"ojn\0";
 pub const MAX_EVENTS_PER_PACKAGE: usize = 192;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Difficulty {
     Easy = 0,
     Normal = 1,
@@ -28,9 +28,18 @@ impl Difficulty {
 
     pub fn label(self) -> &'static str {
         match self {
-            Difficulty::Easy => "EASY",
-            Difficulty::Normal => "NORMAL",
-            Difficulty::Hard => "HARD",
+            Difficulty::Easy => "简单",
+            Difficulty::Normal => "普通",
+            Difficulty::Hard => "困难",
+        }
+    }
+
+    /// 选曲列表里每行难度按钮用的短标签。
+    pub fn short(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "简",
+            Difficulty::Normal => "普",
+            Difficulty::Hard => "困",
         }
     }
 
@@ -69,16 +78,18 @@ pub struct OjnHeader {
 }
 
 impl OjnHeader {
+    /// OJN 头的 genre 序号对应的中文流派名。筛选按钮与列表共用这一份表。
+    pub const GENRES: [&'static str; 11] = [
+        "抒情", "摇滚", "舞曲", "电子", "嘻哈", "灵魂/R&B", "爵士",
+        "放克", "古典", "民族", "其他",
+    ];
+
     pub fn genre_name(&self) -> &'static str {
-        const GENRES: [&str; 11] = [
-            "Ballad", "Rock", "Dance", "Techno", "Hip-hop", "Soul/R&B", "Jazz",
-            "Funk", "Classical", "Traditional", "Etc",
-        ];
         let g = self.genre;
-        if (0..GENRES.len() as i32).contains(&g) {
-            GENRES[g as usize]
+        if (0..Self::GENRES.len() as i32).contains(&g) {
+            Self::GENRES[g as usize]
         } else {
-            "Etc"
+            "其他"
         }
     }
 
@@ -132,7 +143,7 @@ fn read_strings(raw: &[u8]) -> (String, String, String, String) {
 fn parse_header(raw: &[u8]) -> Result<OjnHeader> {
     if raw.len() < HEADER_SIZE {
         return Err(parse_err(format!(
-            "OJN header too short: {} < {HEADER_SIZE}",
+            "OJN 头部过短：{} < {HEADER_SIZE}",
             raw.len()
         )));
     }
@@ -140,7 +151,7 @@ fn parse_header(raw: &[u8]) -> Result<OjnHeader> {
     let song_id = r.i32()?;
     let magic = r.bytes(4)?;
     if magic != MAGIC.as_slice() {
-        return Err(parse_err("bad OJN signature (expected `ojn\\0` at offset 4)"));
+        return Err(parse_err("OJN 签名错误（偏移 4 处应为 `ojn\\0`）"));
     }
     let encode_version = r.f32()?;
     let genre = r.i32()?;
@@ -218,14 +229,14 @@ fn parse_header(raw: &[u8]) -> Result<OjnHeader> {
 /// buffer whose magic is `ojn\0`.
 fn decrypt_new_wrapper(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.len() < 8 || &raw[0..3] != b"new" {
-        return Err(parse_err("not a `new`-wrapped OJN"));
+        return Err(parse_err("不是 `new` 加密包装的 OJN"));
     }
     let block = raw[3] as usize;
     let main_key = raw[4];
     let mid_key = raw[5];
     let initial_key = raw[6];
     if block == 0 || block > 64 {
-        return Err(parse_err(format!("implausible wrapper block size {block}")));
+        return Err(parse_err(format!("加密包装块大小不合理：{block}")));
     }
     let mut key = vec![main_key; block];
     key[0] = initial_key;
@@ -246,7 +257,7 @@ fn decrypt_new_wrapper(raw: &[u8]) -> Result<Vec<u8>> {
         }
     }
     if out.len() < HEADER_SIZE || &out[4..8] != MAGIC.as_slice() {
-        return Err(parse_err("wrapped OJN failed signature check after decrypt"));
+        return Err(parse_err("解密后 OJN 签名校验失败"));
     }
     Ok(out)
 }
@@ -259,7 +270,7 @@ pub fn decode_container(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.len() >= 8 && &raw[0..3] == b"new" {
         return decrypt_new_wrapper(raw);
     }
-    Err(parse_err("not an OJN file (bad signature)"))
+    Err(parse_err("不是 OJN 文件（签名错误）"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,7 +341,7 @@ impl OjnFile {
         let end = self.header.note_offsets[i + 1] as usize;
         if start > self.raw.len() || end < start || end > self.raw.len() {
             return Err(parse_err(format!(
-                "invalid note section range for {}: {}..{} (file {})",
+                "{} 谱面段范围无效：{}..{}（文件共 {} 字节）",
                 d.label(),
                 start,
                 end,
@@ -345,7 +356,7 @@ impl OjnFile {
             let count = r.u16()? as usize;
             if count > MAX_EVENTS_PER_PACKAGE {
                 return Err(parse_err(format!(
-                    "measure {measure} channel {channel}: {count} events > {MAX_EVENTS_PER_PACKAGE}"
+                    "小节 {measure} 通道 {channel}：{count} 个事件，超过上限 {MAX_EVENTS_PER_PACKAGE}"
                 )));
             }
             if r.remaining() < count * 4 {

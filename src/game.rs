@@ -10,18 +10,19 @@ use crate::config::Config;
 use crate::draw::{hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
-use crate::judge::{judge, JudgeWindows, Judgement, ScoreBoard};
+use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
 use crate::library::{browse, folder_name, load as load_libraries, save as save_libraries, BrowseItem, Library};
 use crate::ojm::{M30Mode, SampleBank};
-use crate::ojn::{Difficulty, OjnFile};
+use crate::ojn::{Difficulty, OjnFile, OjnHeader};
 use crate::draw::BgaImage;
 use crate::settings::{MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry};
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Windowing-neutral input snapshot. winit edge events are folded into this by
 /// `main.rs`; the game state machine never sees a `VirtualKeyCode`.
@@ -37,7 +38,6 @@ pub struct Input {
     pub left: bool,
     pub right: bool,
     pub enter: bool,
-    pub pause: bool,
     pub escape: bool,
     /// Library manager. Only read while `Screen::Libraries` is active, so these
     /// keys stay inert during play.
@@ -47,6 +47,9 @@ pub struct Input {
     pub toggle: bool,
     pub delete: bool,
     pub backspace: bool,
+    /// 游玩界面 `-` / `=` 的时间轴变速（每次按下一步）。
+    pub slower: bool,
+    pub faster: bool,
     /// Committed characters from winit's ReceivedCharacter (control chars are
     /// filtered in main.rs). Used by the rename / custom-speed text fields.
     pub typed: Vec<char>,
@@ -57,8 +60,9 @@ pub struct Input {
     pub double_click: Option<(f32, f32)>,
     /// Wheel / touchpad notches: positive = down the list.
     pub wheel: i32,
-    /// Right button: universal "back / resume" (same as Escape).
-    pub right_click: bool,
+    /// Right button with its position: on a song row it opens the context
+    /// menu, elsewhere it is the universal "back" (same as Escape).
+    pub right_click: Option<(f32, f32)>,
 }
 
 /// Load a FALLBACK CHAIN of fonts, not a single font.
@@ -79,18 +83,23 @@ pub fn load_cjk_font() -> Vec<fontdue::Font> {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let fonts = windir.join("Fonts");
         // TTF only: fontdue cannot reliably parse TTC collections or CFF OTFs.
-        // Hangul first so Korean titles resolve from a font that actually has
-        // them; Han titles fall through to simhei/msyh.
+        // 中文 / 日文 / 韩文 / 符号各自可能落在不同字体里，全部列进链，
+        // 由 gfx.rs 逐字符挑第一个真正有该字形的字体。
         for name in [
+            "msyh.ttf",
+            "simhei.ttf",
+            "msyhbd.ttf",
             "malgun.ttf",
             "malgunbd.ttf",
-            "simhei.ttf",
-            "msyh.ttf",
-            "simkai.ttf",
-            "simfang.ttf",
-            "arialuni.ttf",
-            "NotoSansCJK-Regular.ttf",
             "meiryo.ttf",
+            "msgothic.ttf",
+            "YuGothM.ttf",
+            "NotoSansCJK-Regular.ttf",
+            "NotoSansJP-Regular.ttf",
+            "NotoSansKR-Regular.ttf",
+            "arialuni.ttf",
+            "seguisym.ttf",
+            "segoeui.ttf",
         ] {
             paths.push(fonts.join(name));
         }
@@ -98,40 +107,64 @@ pub fn load_cjk_font() -> Vec<fontdue::Font> {
     #[cfg(not(target_os = "windows"))]
     for p in [
         "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
-        "/usr/share/fonts/opentype/source-han-sans/SourceHanSansSC-Regular.otf",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/misans/MiSans-Normal.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/Library/Fonts/NotoSansCJK-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
     ] {
         paths.push(PathBuf::from(p));
     }
 
-    // Bundled subset last: it is the guaranteed offline fallback.
-    paths.push(PathBuf::from("assets/fonts/o2mania-cjk.ttf"));
+    // Bundled offline fallbacks. The first covers 简体中文 + 日文假名,
+    // the second covers 11172 个韩文音节以及 ♥ / · 等界面符号；两者合起来
+    // 保证任何没装 CJK 系统字体的机器上仍能显示中英日韩。
+    let mut bundled: Vec<PathBuf> = Vec::new();
+    for name in ["assets/fonts/o2mania-cjk.ttf", "assets/fonts/o2mania-cjk-ko.ttf"] {
+        bundled.push(PathBuf::from(name));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            paths.push(dir.join("assets/fonts/o2mania-cjk.ttf"));
+            for name in ["assets/fonts/o2mania-cjk.ttf", "assets/fonts/o2mania-cjk-ko.ttf"] {
+                bundled.push(dir.join(name));
+            }
+        }
+    }
+
+    fn parse(path: &Path, fonts: &mut Vec<fontdue::Font>) {
+        let Ok(bytes) = fs::read(path) else { return };
+        match fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+            Ok(font) => {
+                eprintln!("[font] #{} {} ({} glyphs)", fonts.len() + 1, path.display(), font.glyph_count());
+                fonts.push(font);
+            }
+            Err(e) => eprintln!("[font] {} rejected: {e:?}", path.display()),
         }
     }
 
     let mut fonts = Vec::new();
-    for path in paths {
-        if fonts.len() >= 4 {
-            break; // parsing a full CJK font is not free; four is plenty
+    for path in &paths {
+        if fonts.len() >= 6 {
+            break; // parsing a full CJK font is not free; six system fonts is plenty
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        match fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
-            Ok(font) => {
-                eprintln!(
-                    "[font] #{} {} ({} glyphs)",
-                    fonts.len() + 1,
-                    path.display(),
-                    font.glyph_count()
-                );
-                fonts.push(font);
-            }
-            Err(e) => eprintln!("[font] {} rejected: {e:?}", path.display()),
+        parse(path, &mut fonts);
+    }
+    // 兜底字体无条件尝试，不受系统字体数量上限影响。
+    let mut got_cjk = false;
+    let mut got_ko = false;
+    for path in &bundled {
+        let is_ko = path.to_string_lossy().contains("cjk-ko");
+        if (is_ko && got_ko) || (!is_ko && got_cjk) {
+            continue;
+        }
+        let before = fonts.len();
+        parse(path, &mut fonts);
+        if fonts.len() > before {
+            if is_ko { got_ko = true; } else { got_cjk = true; }
         }
     }
     if fonts.is_empty() {
@@ -158,40 +191,33 @@ pub fn decode_bga(bytes: &[u8]) -> Option<Arc<BgaImage>> {
 
 #[derive(Debug, Clone)]
 pub struct Clock {
-    start: Instant,
-    paused_at: Option<Instant>,
-    paused_total: Duration,
+    last: Instant,
+    /// Accumulated chart time in milliseconds, already scaled by `speed`.
+    elapsed_ms: f64,
     offset_ms: f64,
+    speed: f64,
 }
 
 impl Clock {
-    pub fn new(offset_ms: f64) -> Self {
-        Self {
-            start: Instant::now(),
-            paused_at: None,
-            paused_total: Duration::ZERO,
-            offset_ms,
-        }
+    pub fn new(offset_ms: f64, speed: f64) -> Self {
+        Self { last: Instant::now(), elapsed_ms: 0.0, offset_ms, speed }
     }
 
-    pub fn now_ms(&self) -> f64 {
-        let end = self.paused_at.unwrap_or_else(Instant::now);
-        let elapsed = end
-            .duration_since(self.start)
-            .saturating_sub(self.paused_total);
-        elapsed.as_secs_f64() * 1000.0 + self.offset_ms
+    /// Advance by this frame's real elapsed time times the current speed.
+    /// Accumulating (rather than multiplying the whole elapsed time) means a
+    /// mid-song speed change is continuous: past time keeps its old rate and
+    /// only future frames use the new one. This is O2Mania's `global` factor
+    /// at `core+0xa0368`, which divides each tempo segment's tick length
+    /// without rebuilding the tempo table.
+    pub fn tick(&mut self) -> f64 {
+        let t = Instant::now();
+        self.elapsed_ms += t.duration_since(self.last).as_secs_f64() * 1000.0 * self.speed;
+        self.last = t;
+        self.elapsed_ms + self.offset_ms
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused_at.is_some()
-    }
-
-    pub fn toggle(&mut self) {
-        if let Some(t) = self.paused_at.take() {
-            self.paused_total += t.elapsed();
-        } else {
-            self.paused_at = Some(Instant::now());
-        }
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed;
     }
 }
 
@@ -208,11 +234,66 @@ pub struct PlayNote {
     pub state: NoteState,
 }
 
-/// Indices into `App::songs` that pass the active filters, in display order.
-/// Both the renderer and the input handler call this, so the visible rows and
-/// the cursor navigation can never disagree. No cache: a few thousand headers
-/// scanned per frame is cheaper than keeping one in sync.
-pub fn visible(app: &App) -> Vec<usize> {
+/// 列表里的一行 = 一首歌的一个可播放难度段。
+/// 普通排序下每首歌一行（难度取这首歌自己的选择）；按等级排序时
+/// 同一首歌的每个难度段各自成行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Row {
+    pub song: usize,
+    pub difficulty: Difficulty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Title,
+    File,
+    Level,
+    Favorite,
+}
+
+impl SortKey {
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            0 => SortKey::Title,
+            1 => SortKey::File,
+            2 => SortKey::Level,
+            _ => SortKey::Favorite,
+        }
+    }
+    pub fn index(self) -> u8 {
+        match self {
+            SortKey::Title => 0,
+            SortKey::File => 1,
+            SortKey::Level => 2,
+            SortKey::Favorite => 3,
+        }
+    }
+    /// 等级默认从高到低，其余列默认升序。
+    pub fn default_desc(self) -> bool {
+        self == SortKey::Level
+    }
+}
+
+/// 当前获得键盘输入的文本框。搜索框支持输入法提交的 CJK 字符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditField {
+    Search,
+    LevelMin,
+    LevelMax,
+    Speed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMenu {
+    pub x: f32,
+    pub y: f32,
+    pub song: usize,
+    /// 删除是不可恢复的，菜单里再点一次「确认删除」才真正动手。
+    pub confirm_delete: bool,
+}
+
+/// 通过筛选的行，按当前表头排序。渲染与键盘导航共用这份顺序。
+pub fn visible(app: &App) -> Vec<Row> {
     let f = &app.filter;
     let lib_path = f
         .library
@@ -220,17 +301,85 @@ pub fn visible(app: &App) -> Vec<usize> {
         .filter(|l| l.enabled)
         .map(|l| l.path.clone());
     let q = f.search.trim().to_lowercase();
-    app.songs
+    let songs: Vec<usize> = app
+        .songs
         .iter()
         .enumerate()
         .filter(|(_, s)| song_matches(s, f, lib_path.as_deref(), &q))
         .map(|(i, _)| i)
-        .collect()
+        .collect();
+
+    let mut rows: Vec<Row> = if app.sort == SortKey::Level {
+        let any_checked = f.difficulties.iter().any(|&b| b);
+        let mut v = Vec::new();
+        for i in songs {
+            let s = &app.songs[i];
+            for d in Difficulty::ALL {
+                let considered = !any_checked || f.difficulties[d.index()];
+                if considered && s.has(d) && crate::filter::level_matches(s.level(d), f) {
+                    v.push(Row { song: i, difficulty: d });
+                }
+            }
+        }
+        v
+    } else {
+        songs
+            .into_iter()
+            .map(|i| {
+                let wanted = app
+                    .song_difficulty
+                    .get(i)
+                    .copied()
+                    .unwrap_or(app.select.difficulty);
+                let d = pick_difficulty(&app.songs[i], wanted).unwrap_or(Difficulty::Hard);
+                Row { song: i, difficulty: d }
+            })
+            .collect()
+    };
+
+    let tie = |a: Row, b: Row| {
+        a.song
+            .cmp(&b.song)
+            .then_with(|| a.difficulty.index().cmp(&b.difficulty.index()))
+    };
+    match app.sort {
+        SortKey::Title => rows.sort_by(|&a, &b| {
+            app.songs[a.song]
+                .title
+                .to_lowercase()
+                .cmp(&app.songs[b.song].title.to_lowercase())
+                .then_with(|| tie(a, b))
+        }),
+        SortKey::File => rows.sort_by(|&a, &b| {
+            app.songs[a.song]
+                .file_stem()
+                .to_lowercase()
+                .cmp(&app.songs[b.song].file_stem().to_lowercase())
+                .then_with(|| tie(a, b))
+        }),
+        SortKey::Level => rows.sort_by(|&a, &b| {
+            app.songs[a.song]
+                .level(a.difficulty)
+                .cmp(&app.songs[b.song].level(b.difficulty))
+                .then_with(|| tie(a, b))
+        }),
+        SortKey::Favorite => rows.sort_by(|&a, &b| {
+            let fa = app.favorites.contains(&app.songs[a.song].path);
+            let fb = app.favorites.contains(&app.songs[b.song].path);
+            (!fa).cmp(&!fb).then_with(|| tie(a, b))
+        }),
+    }
+    if app.sort_desc {
+        rows.reverse();
+    }
+    rows
 }
 
 #[derive(Debug, Clone)]
 pub struct SelectState {
+    /// Index into `visible()`, NOT into `App::songs`.
     pub cursor: usize,
+    /// 新扫描到的歌曲默认使用的谱面难度。
     pub difficulty: Difficulty,
     pub error: Option<String>,
 }
@@ -238,13 +387,20 @@ pub struct SelectState {
 #[derive(Debug, Clone)]
 pub struct ResultState {
     pub title: String,
+    /// The chart's own EX / NM / HD difficulty (song difficulty).
     pub difficulty: Difficulty,
     pub level: u16,
     pub score: u64,
     pub max_combo: u32,
-    pub counts: [u32; 5],
+    /// Exact raw-grade counts (index 1..10); MISS is separate.
+    pub counts: [u32; 11],
+    pub misses: u32,
     pub accuracy: f64,
     pub total_points: u32,
+    /// Which judgement engine produced this result.
+    pub judge_mode: JudgeMode,
+    /// Timing-window difficulty used (NOT the chart difficulty above).
+    pub judge_difficulty: JudgeDifficulty,
 }
 
 pub enum Screen {
@@ -288,6 +444,22 @@ pub enum CoverSize {
 }
 
 impl CoverSize {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CoverSize::Medium,
+            2 => CoverSize::Large,
+            _ => CoverSize::Small,
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            CoverSize::Small => 0,
+            CoverSize::Medium => 1,
+            CoverSize::Large => 2,
+        }
+    }
+
     pub fn px(self) -> f32 {
         match self {
             CoverSize::Small => 40.0,
@@ -320,29 +492,72 @@ impl CoverSize {
 pub struct App {
     pub config: Config,
     pub songs: Vec<SongEntry>,
-    /// Indices of checked songs. Membership is scoped to the current filter:
-    /// when a song is filtered out, it drops out of the selection.
-    pub selected: HashSet<usize>,
+    /// 每首歌单独选择的谱面难度，按 `songs` 索引。
+    pub song_difficulty: Vec<Difficulty>,
+    /// 勾选的行。筛选后自动剔除不可见行。
+    pub selected: HashSet<Row>,
+    /// 收藏歌曲的 .ojn 路径（持久化到 favorites.cfg）。
+    pub favorites: HashSet<PathBuf>,
     pub cover_size: CoverSize,
     /// Cover cache, one slot per song index. Filled lazily for visible rows.
     pub covers: Vec<CoverState>,
-    /// Remaining songs when PLAY / AUTO is pressed with several songs checked.
-    pub queue: VecDeque<(usize, bool)>,
+    /// Remaining rows when PLAY / AUTO is pressed with several songs checked.
+    pub queue: VecDeque<(Row, bool)>,
     pub set_index: usize,
     pub set_total: usize,
     pub libraries: Vec<Library>,
     pub lib_ui: LibUi,
-    /// Non-`None` while the custom-speed text field is open.
-    pub speed_edit: Option<String>,
+    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度）。
+    pub edit: Option<(EditField, String)>,
     /// Short status / error line shared by the select and settings screens.
     pub notice: Option<String>,
     pub filter: SelectFilter,
     pub select: SelectState,
+    pub sort: SortKey,
+    pub sort_desc: bool,
+    pub multi_select: bool,
+    pub context: Option<ContextMenu>,
+    /// 平滑后的帧率，由 main.rs 每帧写入，游玩界面 HUD 显示。
+    pub fps: f64,
     pub screen: Screen,
     pub audio: AudioEngine,
     /// Ordered fallback chain; `gfx.rs` picks the first font with the glyph.
     pub font: Vec<fontdue::Font>,
     pub skin: Skin,
+}
+
+/// 收藏列表：一行一个 .ojn 路径，UTF-8，写坏的行忽略。
+fn favorites_path() -> PathBuf {
+    let name = "favorites.cfg";
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join(name);
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn load_favorites() -> HashSet<PathBuf> {
+    fs::read_to_string(favorites_path())
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_favorites(set: &HashSet<PathBuf>) -> std::io::Result<()> {
+    let mut lines: Vec<String> = set.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    lines.sort();
+    let mut text = String::from("# o2mania-rs 收藏歌曲（每行一个 .ojn 路径）\n");
+    for l in lines {
+        text.push_str(&l);
+        text.push('\n');
+    }
+    fs::write(favorites_path(), text)
 }
 
 impl App {
@@ -352,23 +567,37 @@ impl App {
         let libraries = load_libraries(&config.songs_dir);
         let songs = collect_songs(&libraries);
         let difficulty = config.difficulty;
-        let audio = AudioEngine::new(config.master_volume);
+        let mut audio = AudioEngine::new(config.master_volume);
+        audio.set_key_volume(config.key_volume);
+        audio.set_bg_volume(config.bg_volume);
         let covers = (0..songs.len()).map(|_| CoverState::Pending).collect();
+        let song_difficulty = songs
+            .iter()
+            .map(|s| pick_difficulty(s, difficulty).unwrap_or(Difficulty::Hard))
+            .collect();
+        let cover_size = CoverSize::from_u8(config.cover_size);
         App {
             config,
             songs,
+            song_difficulty,
             selected: HashSet::new(),
-            cover_size: CoverSize::Small,
+            favorites: load_favorites(),
+            cover_size,
             covers,
             queue: VecDeque::new(),
             set_index: 0,
             set_total: 0,
             libraries,
             lib_ui: LibUi::new(),
-            speed_edit: None,
+            edit: None,
             notice: None,
             filter: SelectFilter::default(),
             select: SelectState { cursor: 0, difficulty, error: None },
+            sort: SortKey::Title,
+            sort_desc: false,
+            multi_select: false,
+            context: None,
+            fps: 60.0,
             screen: Screen::Select,
             audio,
             font,
@@ -388,7 +617,10 @@ impl App {
             self.covers = (0..self.songs.len()).map(|_| CoverState::Pending).collect();
         }
         let vis = visible(self);
-        let todo: Vec<usize> = vis
+        let mut todo: Vec<usize> = vis.into_iter().map(|r| r.song).collect();
+        todo.sort_unstable();
+        todo.dedup(); // 按等级排序时同一首歌有多行，封面只需解码一次
+        let todo: Vec<usize> = todo
             .into_iter()
             .filter(|&i| matches!(&self.covers[i], CoverState::Pending))
             .collect();
@@ -416,14 +648,21 @@ pub struct Play {
     pub holding: [Option<usize>; LANE_COUNT],
     pub down: [bool; LANE_COUNT],
     pub score: ScoreBoard,
-    pub windows: JudgeWindows,
-    pub last_judge: Option<Judgement>,
+    /// Judgement mode + difficulty, fixed when the song starts.
+    pub rule: JudgeRule,
+    /// Raw grade (1..3 / 1..10 / MISS), i.e. what O2Mania's OnJudge receives.
+    pub last_judge: Option<u32>,
     pub last_judge_ms: f64,
-    pub paused: bool,
+    /// Per-lane feedback: when the key was last pressed, and when / with what
+    /// grade the lane was last judged. `-10_000` means "never this run".
+    pub press_ms: [f64; LANE_COUNT],
+    pub hit_fx: [(f64, u32); LANE_COUNT],
     pub done: bool,
     pub abort: bool,
     pub warning: Option<String>,
-    pub scroll_speed: f32,
+    /// 时间轴速度倍率（O2Mania 的 `global`）。游玩中按 `-` / `=` 修改，
+    /// 同时作用于音符触发、自动音、判定和绘制，不只是下落速度。
+    pub speed: f32,
     pub offset_ms: f64,
     pub now_ms: f64,
     /// Position in a multi-song PLAY / AUTO set (1-based); 0 means single song.
@@ -462,7 +701,7 @@ impl Play {
                 audio.load_bank(&bank, mode);
             }
             Err(e) => {
-                warning = Some(format!("OJM unavailable ({}): {e}", song.ojm_path.display()));
+                warning = Some(format!("OJM 不可用（{}）：{e}", song.ojm_path.display()));
                 audio.clear_bank();
             }
         }
@@ -472,15 +711,6 @@ impl Play {
         // here (inside the running window) and keep the GPU texture for the
         // whole song; a missing/broken image simply means no backdrop.
         let bga = decode_bga(&ojn.cover).or_else(|| decode_bga(&ojn.thumbnail));
-
-        // A short whole-song Ogg must be looped to cover the full chart.
-        if bgm_ref.is_some() {
-            let one = audio.bgm_seconds();
-            if one > 0.5 {
-                let need_s = ((chart.duration_ms - LEAD_IN_MS) / 1000.0).max(1.0);
-                audio.set_bgm_repeats((need_s / one).ceil().max(1.0) as u32);
-            }
-        }
 
         // O2Jam charts often reference keysound ids that are absent from the
         // paired OJM (sparse M30 directories). Report them instead of silently
@@ -496,7 +726,7 @@ impl Play {
             uniq.sort_unstable();
             uniq.dedup();
             let note = format!(
-                "{} playable refs missing from OJM ({} unique): {:?}",
+                "OJM 缺少 {} 个按键音引用（{} 种）：{:?}",
                 missing.len(),
                 uniq.len(),
                 &uniq[..uniq.len().min(6)]
@@ -521,14 +751,14 @@ impl Play {
                 });
                 chart.auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
             }
-            let note = "BGM-only OJM: no keysound samples in this file; hit sounds unavailable";
+            let note = "仅有整曲 BGM 的 OJM：本文件没有按键音样本，击打音不可用";
             warning = Some(match warning {
                 Some(w) => format!("{w} | {note}"),
                 None => note.to_string(),
             });
         }
         if chart.notes.is_empty() {
-            return Err(Error::Parse("this difficulty contains no playable notes".into()));
+            return Err(Error::Parse("该难度没有可演奏的音符".into()));
         }
 
         let notes: Vec<PlayNote> = chart
@@ -543,14 +773,15 @@ impl Play {
                 lane_index[n.note.lane].push(i);
             }
         }
-        let mut score = ScoreBoard::default();
+        let rule = JudgeRule::new(config.judge_mode, config.judge_difficulty);
+        let mut score = ScoreBoard::with_rule(rule);
         score.total_points = chart.total_judgement_points;
         let notes_len = chart.notes.len();
 
         Ok(Play {
             song,
             chart,
-            clock: Clock::new(config.offset_ms),
+            clock: Clock::new(config.offset_ms, config.scroll_speed as f64),
             notes,
             lane_index,
             lane_cursor: [0; LANE_COUNT],
@@ -558,14 +789,15 @@ impl Play {
             holding: [None; LANE_COUNT],
             down: [false; LANE_COUNT],
             score,
-            windows: JudgeWindows::default(),
+            rule,
             last_judge: None,
             last_judge_ms: -10_000.0,
-            paused: false,
+            press_ms: [-10_000.0; LANE_COUNT],
+            hit_fx: [(-10_000.0, 0); LANE_COUNT],
             done: false,
             abort: false,
             warning,
-            scroll_speed: config.scroll_speed,
+            speed: config.scroll_speed,
             offset_ms: config.offset_ms,
             now_ms: 0.0,
             set_index,
@@ -578,21 +810,43 @@ impl Play {
         })
     }
 
-    fn flash(&mut self, j: Judgement) {
-        self.last_judge = Some(j);
-        self.last_judge_ms = self.now_ms;
+    /// 当前 BPM 下一个小节的真实毫秒数。O2Mania 的判定窗口常量是谱面
+    /// 小节单位，必须用它把毫秒差换算成坐标差后再比较。
+    fn measure_ms(&self) -> f64 {
+        self.chart.measure_ms_at(self.now_ms)
     }
 
-    fn finish_hold(&mut self, lane: usize, ok: bool) {
+    fn flash(&mut self, grade: u32, lane: usize) {
+        // Grade 0 is O2Mania's "outside the window": no judgement is shown.
+        if grade == 0 {
+            return;
+        }
+        self.last_judge = Some(grade);
+        self.last_judge_ms = self.now_ms;
+        if lane < LANE_COUNT {
+            self.hit_fx[lane] = (self.now_ms, grade);
+        }
+    }
+
+    /// Hold tails use the very same window comparison (`0x442469` /
+    /// `0x43d16d`); a release outside it becomes a forced 0xffff MISS.
+    fn finish_hold(&mut self, lane: usize, delta_ms: f64, held_to_end: bool) {
         if let Some(idx) = self.holding[lane].take() {
             self.notes[idx].state = NoteState::Done;
-            let j = if ok { Judgement::Perfect } else { Judgement::Miss };
-            self.score.apply(j);
-            self.flash(j);
+            let m = self.measure_ms();
+            let grade = if held_to_end {
+                self.rule.judge_at(0.0, m).unwrap_or(0)
+            } else {
+                self.rule.judge_at(delta_ms, m).unwrap_or(MISS)
+            };
+            self.score.apply(grade);
+            self.flash(grade, lane);
         }
     }
 
     fn on_press(&mut self, lane: usize, now: f64, audio: &AudioEngine) {
+        let measure_ms = self.measure_ms();
+        let w = self.rule.window_ms_at(measure_ms);
         // Scoped so the immutable borrow of `lane_index` ends before the
         // `else` branch takes `&mut self` for the extra-keysound fallback.
         let found = {
@@ -605,10 +859,11 @@ impl Play {
                     continue;
                 }
                 let delta = now - self.notes[idx].note.time_ms;
-                if delta < -self.windows.bad_ms {
+                if delta < -w {
                     break;
                 }
-                if delta <= self.windows.bad_ms {
+                // Upper bound is exclusive, exactly like the original fcomp.
+                if delta < w {
                     found = Some((idx, delta));
                     break;
                 }
@@ -623,16 +878,21 @@ impl Play {
             self.fire_extra_keysound(lane, now, audio);
             return;
         };
-        let j = judge(delta, &self.windows).unwrap_or(Judgement::Bad);
-        let n = self.notes[idx].note.clone();
-        // An AUTO run already fired this note's keysound on the timeline; an
-        // early key press still gets its sound, a late one must not double it.
+        // Keysounds are driven by the key message, not by the judgement
+        // callback: even a press that lands outside the window makes a sound.
         if !self.key_fired[idx] {
-            audio.play(n.sample_ref, n.volume, n.pan);
+            let n = &self.notes[idx].note;
+            audio.play_key(lane, n.sample_ref, n.volume, n.pan);
             self.key_fired[idx] = true;
         }
-        self.score.apply(j);
-        self.flash(j);
+        let grade = self.rule.judge_at(delta, measure_ms).unwrap_or(0);
+        if grade == 0 {
+            // Original grade 0: no score, no display, note NOT consumed.
+            return;
+        }
+        self.score.apply(grade);
+        self.flash(grade, lane);
+        let n = self.notes[idx].note.clone();
         match n.kind {
             NoteKind::Tap => self.notes[idx].state = NoteState::Done,
             NoteKind::Hold { .. } => {
@@ -667,32 +927,28 @@ impl Play {
         };
         let Some((idx, _)) = best else { return };
         let n = self.notes[idx].note.clone();
-        audio.play(n.sample_ref, n.volume, n.pan);
+        audio.play_key(lane, n.sample_ref, n.volume, n.pan);
         self.key_fired[idx] = true;
     }
 
     fn on_release(&mut self, lane: usize, now: f64) {
         if let Some(idx) = self.holding[lane] {
             let end = self.notes[idx].note.end_ms();
-            self.finish_hold(lane, now >= end - self.windows.good_ms);
+            let delta = now - end;
+            self.finish_hold(lane, delta, delta >= 0.0);
         }
     }
 
     pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
-        let now = self.clock.now_ms();
+        // `-` / `=` 每按一次走一步，范围与选曲页的速度设置一致。
+        // 倍数只改时间轴，不重建谱面；音符、自动音、判定、绘制共用这一个 now。
+        if input.slower || input.faster {
+            let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
+            self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
+            self.clock.set_speed(self.speed as f64);
+        }
+        let now = self.clock.tick();
         self.now_ms = now;
-
-        // Pause toggling is the only input handled while paused.
-        if input.pause {
-            self.paused = !self.paused;
-            self.clock.toggle();
-        }
-        if self.paused {
-            if input.enter {
-                self.abort = true;
-            }
-            return;
-        }
 
         // Autoplay keysounds (BGM / accompaniment).
         while self.auto_cursor < self.chart.auto.len()
@@ -701,7 +957,7 @@ impl Play {
             let a = &self.chart.auto[self.auto_cursor];
             // The whole-song BGM must never be dropped for a slow frame.
             if now - a.time_ms <= 250.0 || Some(a.sample_ref) == self.bgm_ref {
-                audio.play(a.sample_ref, a.volume, a.pan);
+                audio.play_auto(a.sample_ref, a.volume, a.pan);
             }
             self.auto_cursor += 1;
         }
@@ -722,11 +978,15 @@ impl Play {
                 }
                 let n = self.notes[i].note.clone();
                 if !self.key_fired[i] {
-                    audio.play(n.sample_ref, n.volume, n.pan);
+                    audio.play_key(n.lane, n.sample_ref, n.volume, n.pan);
                     self.key_fired[i] = true;
                 }
-                self.score.apply(Judgement::Perfect);
-                self.flash(Judgement::Perfect);
+                let g = self.rule.max_grade();
+                self.score.apply(g);
+                self.flash(g, n.lane);
+                if n.lane < LANE_COUNT {
+                    self.press_ms[n.lane] = now;
+                }
                 match n.kind {
                     NoteKind::Tap => self.notes[i].state = NoteState::Done,
                     NoteKind::Hold { .. } if n.lane < LANE_COUNT => {
@@ -740,7 +1000,7 @@ impl Play {
                 if let Some(idx) = self.holding[lane] {
                     let end = self.notes[idx].note.end_ms();
                     if now >= end {
-                        self.finish_hold(lane, true);
+                        self.finish_hold(lane, 0.0, true);
                     }
                 }
             }
@@ -753,6 +1013,7 @@ impl Play {
                 let held = input.lane_down[lane];
                 let edge = input.lane_pressed[lane] || (held && !self.down[lane]);
                 if edge {
+                    self.press_ms[lane] = now;
                     self.on_press(lane, now, audio);
                 } else if !held && self.down[lane] {
                     self.on_release(lane, now);
@@ -765,13 +1026,14 @@ impl Play {
                 if let Some(idx) = self.holding[lane] {
                     let end = self.notes[idx].note.end_ms();
                     if self.down[lane] && now >= end {
-                        self.finish_hold(lane, true);
+                        self.finish_hold(lane, 0.0, true);
                     }
                 }
             }
         }
 
         // Expired notes.
+        let expire_window = self.rule.window_ms_at(self.measure_ms());
         for lane in 0..LANE_COUNT {
             let mut c = self.lane_cursor[lane];
             while c < self.lane_index[lane].len() {
@@ -781,16 +1043,16 @@ impl Play {
                     c += 1;
                     continue;
                 }
-                if self.notes[idx].note.time_ms < now - self.windows.miss_ms {
+                if self.notes[idx].note.time_ms < now - expire_window {
                     self.notes[idx].state = NoteState::Done;
-                    self.score.apply(Judgement::Miss);
+                    self.score.apply(MISS);
                     if matches!(self.notes[idx].note.kind, NoteKind::Hold { .. }) {
-                        self.score.apply(Judgement::Miss); // head + tail
+                        self.score.apply(MISS); // head + tail
                     }
                     if self.holding[lane] == Some(idx) {
                         self.holding[lane] = None;
                     }
-                    self.flash(Judgement::Miss);
+                    self.flash(MISS, lane);
                     c += 1;
                 } else {
                     break;
@@ -812,18 +1074,12 @@ impl Play {
             score: self.score.score,
             max_combo: self.score.max_combo,
             counts: self.score.counts,
+            misses: self.score.misses,
             accuracy: self.score.final_accuracy(),
             total_points: self.score.total_points,
+            judge_mode: self.rule.mode,
+            judge_difficulty: self.rule.difficulty,
         }
-    }
-}
-
-fn cycle_difficulty(d: Difficulty, dir: i32) -> Difficulty {
-    let i = d.index() as i32;
-    match (i + dir).rem_euclid(3) {
-        0 => Difficulty::Easy,
-        1 => Difficulty::Normal,
-        _ => Difficulty::Hard,
     }
 }
 
@@ -843,39 +1099,43 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
     songs
 }
 
-/// Re-scan after a library is added / removed / renamed / toggled. Deleting a
-/// library can make the old select cursor out of range, so clamp it here.
-fn refresh(songs: &mut Vec<SongEntry>, select_cursor: &mut usize, libraries: &[Library]) {
-    *songs = collect_songs(libraries);
-    if songs.is_empty() {
-        *select_cursor = 0;
-    } else {
-        *select_cursor = (*select_cursor).min(songs.len() - 1);
-    }
+/// 曲库增删 / 歌曲文件删除后重建整张表。行索引、勾选集合、封面缓存
+/// 全部按新的 songs 顺序重置，避免旧索引指向别的歌。
+fn rescan(app: &mut App) {
+    app.songs = collect_songs(&app.libraries);
+    app.song_difficulty = app
+        .songs
+        .iter()
+        .map(|s| pick_difficulty(s, app.select.difficulty).unwrap_or(Difficulty::Hard))
+        .collect();
+    app.covers = (0..app.songs.len()).map(|_| CoverState::Pending).collect();
+    app.selected.clear();
+    app.select.cursor = 0;
+    app.context = None;
+    sync_selection(app);
 }
 
 fn persist(libraries: &[Library], ui: &mut LibUi) {
     ui.error = match save_libraries(libraries) {
         Ok(()) => None,
         Err(e) => Some(format!(
-            "Cannot save {}: {e}",
+            "无法保存曲库配置 {}: {e}",
             crate::library::config_path().display()
         )),
     };
 }
 
-/// The four mutable pieces the library manager touches. Both keyboard input
-/// and mouse clicks drive the same helpers, so the two paths cannot disagree.
+/// 曲库管理只碰库列表和 UI 状态；歌曲表是否要重建用 `dirty` 通知外层，
+/// 这样键盘与鼠标两条路径都走同一个 `rescan`。
 struct LibCtx<'a> {
     libs: &'a mut Vec<Library>,
     ui: &'a mut LibUi,
-    songs: &'a mut Vec<SongEntry>,
-    cursor: &'a mut usize,
+    dirty: bool,
 }
 
 fn persist_ctx(c: &mut LibCtx) {
     persist(c.libs.as_slice(), c.ui);
-    refresh(&mut *c.songs, &mut *c.cursor, c.libs.as_slice());
+    c.dirty = true;
 }
 
 fn open_browse(c: &mut LibCtx) {
@@ -1056,7 +1316,7 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
 fn save_cfg(app: &mut App) {
     app.notice = match app.config.save() {
         Ok(()) => None,
-        Err(e) => Some(format!("Cannot save {}: {e}", crate::settings::path().display())),
+        Err(e) => Some(format!("无法保存设置 {}: {e}", crate::settings::path().display())),
     };
 }
 
@@ -1067,22 +1327,54 @@ fn set_speed(app: &mut App, v: f32) {
     save_cfg(app);
 }
 
-fn confirm_speed_edit(app: &mut App) {
-    let Some(text) = app.speed_edit.take() else { return };
-    match text.trim().parse::<f32>() {
-        Ok(v) if (MIN_SPEED..=MAX_SPEED).contains(&v) => {
-            app.config.scroll_speed = v;
+/// 打开一个文本输入框。先把上一个框提交，避免切换时丢输入。
+fn open_edit(app: &mut App, field: EditField) {
+    commit_edit(app);
+    let text = match field {
+        EditField::Search => app.filter.search.clone(),
+        EditField::LevelMin => app.filter.level_min.to_string(),
+        EditField::LevelMax => app.filter.level_max.to_string(),
+        EditField::Speed => format!("{:.2}", app.config.scroll_speed),
+    };
+    app.edit = Some((field, text));
+    app.context = None;
+}
+
+/// 提交当前编辑框。搜索框在输入时已实时同步到 filter，这里只收尾；
+/// 等级上下限与自定义速度在回车 / 失焦时解析生效。
+fn commit_edit(app: &mut App) {
+    let Some((field, text)) = app.edit.take() else { return };
+    match field {
+        EditField::Search => {
+            app.filter.search = text;
+        }
+        EditField::LevelMin | EditField::LevelMax => {
+            let v = text.trim().parse::<u16>().unwrap_or(0).min(99);
+            if field == EditField::LevelMin {
+                app.filter.level_min = v;
+                if app.filter.level_max < v {
+                    app.filter.level_max = v;
+                }
+            } else {
+                app.filter.level_max = v;
+                if app.filter.level_min > v {
+                    app.filter.level_min = v;
+                }
+            }
             app.notice = None;
-            save_cfg(app);
         }
-        _ => {
-            app.speed_edit = Some(text);
-            app.notice = Some(format!(
-                "Enter a number between {:.1} and {:.1}",
-                MIN_SPEED, MAX_SPEED
-            ));
-        }
+        EditField::Speed => match text.trim().parse::<f32>() {
+            Ok(v) if (MIN_SPEED..=MAX_SPEED).contains(&v) => {
+                app.config.scroll_speed = v;
+                app.notice = None;
+                save_cfg(app);
+            }
+            _ => {
+                app.notice = Some(format!("请输入 {:.1} ~ {:.1} 之间的数字", MIN_SPEED, MAX_SPEED));
+            }
+        },
     }
+    sync_selection(app);
 }
 
 fn set_offset(app: &mut App, v: f64) {
@@ -1097,90 +1389,85 @@ fn set_volume(app: &mut App, v: f32) {
     save_cfg(app);
 }
 
-/// After a filter changes, keep the focus and the checked set inside the
-/// visible list. Scoping selection to the filter is what makes "Select all
-/// (filtered)" mean something unambiguous.
+fn set_key_volume(app: &mut App, v: f32) {
+    let value = v.clamp(0.0, 1.0);
+    app.config.key_volume = value;
+    app.audio.set_key_volume(value);
+    save_cfg(app);
+}
+
+fn set_bg_volume(app: &mut App, v: f32) {
+    let value = v.clamp(0.0, 1.0);
+    app.config.bg_volume = value;
+    app.audio.set_bg_volume(value);
+    save_cfg(app);
+}
+
+/// 筛选 / 排序变化后，把勾选集合与光标限制在可见行内。
 fn sync_selection(app: &mut App) {
     let v = visible(app);
-    app.selected.retain(|i| v.contains(i));
-    if !v.is_empty() && !v.contains(&app.select.cursor) {
-        app.select.cursor = v[0];
-    }
+    app.selected.retain(|r| v.contains(r));
+    app.select.cursor = app.select.cursor.min(v.len().saturating_sub(1));
 }
 
-/// Songs the standalone PLAY / AUTO buttons will start, in list order:
-/// every checked song that is currently visible, or the focused row when
-/// nothing is checked.
-fn playback_targets(app: &App) -> Vec<usize> {
+/// 播放按钮要启动的行：多选模式下取所有勾选项（按显示顺序），
+/// 没有勾选时回退到光标所在行；单选模式直接播放光标行。
+fn playback_targets(app: &App) -> Vec<Row> {
     let v = visible(app);
-    let checked: Vec<usize> = v
-        .iter()
-        .copied()
-        .filter(|i| app.selected.contains(i))
-        .collect();
-    if !checked.is_empty() {
-        return checked;
+    if app.multi_select {
+        let checked: Vec<Row> = v
+            .iter()
+            .copied()
+            .filter(|r| app.selected.contains(r))
+            .collect();
+        if !checked.is_empty() {
+            return checked;
+        }
     }
-    if v.contains(&app.select.cursor) {
-        vec![app.select.cursor]
-    } else {
-        Vec::new()
-    }
+    v.get(app.select.cursor).copied().into_iter().collect()
 }
 
-fn start_song(app: &mut App, idx: usize, autoplay: bool) -> Option<Screen> {
-    if idx >= app.songs.len() {
+fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
+    if row.song >= app.songs.len() {
         return None;
     }
-    // The top-bar buttons use the cursor; with an empty result set there is
-    // nothing to play, and a cursor left on a filtered-out row must not start
-    // a song the player cannot see.
-    if !visible(app).contains(&idx) {
+    let vis = visible(app);
+    let Some(pos) = vis.iter().position(|&r| r == row) else {
         return None;
-    }
-    app.select.cursor = idx;
-    app.filter.focused = false;
-    let song = app.songs[idx].clone();
+    };
+    app.select.cursor = pos;
+    app.edit = None;
+    let song = app.songs[row.song].clone();
     let (set_index, set_total) = (app.set_index, app.set_total);
-    match pick_difficulty(&song, app.select.difficulty) {
-        Some(d) => match Play::new(
-            song,
-            d,
-            &app.config,
-            &mut app.audio,
-            autoplay,
-            set_index,
-            set_total,
-        ) {
-            Ok(p) => {
-                app.select.error = None;
-                Some(Screen::Playing(p))
-            }
-            Err(e) => {
-                app.select.error = Some(format!("Cannot load: {e}"));
-                None
-            }
-        },
-        None => {
-            app.select.error = Some("No note section in any difficulty".into());
+    match Play::new(
+        song,
+        row.difficulty,
+        &app.config,
+        &mut app.audio,
+        autoplay,
+        set_index,
+        set_total,
+    ) {
+        Ok(p) => {
+            app.select.error = None;
+            Some(Screen::Playing(p))
+        }
+        Err(e) => {
+            app.select.error = Some(format!("无法读取谱面：{e}"));
             None
         }
     }
 }
 
 /// Start a PLAY / AUTO set: first song now, the rest queued in list order.
-fn start_playback(app: &mut App, list: Vec<usize>, autoplay: bool) -> Option<Screen> {
+fn start_playback(app: &mut App, list: Vec<Row>, autoplay: bool) -> Option<Screen> {
     if list.is_empty() {
-        app.notice = Some("No songs selected".into());
+        app.notice = Some("没有选中的歌曲".into());
         return None;
     }
     app.set_total = list.len();
     app.set_index = 1;
-    app.queue = list
-        .iter()
-        .skip(1)
-        .map(|&i| (i, autoplay))
-        .collect();
+    app.queue = list.iter().skip(1).map(|&r| (r, autoplay)).collect();
     let first = list[0];
     let screen = start_song(app, first, autoplay);
     if screen.is_none() {
@@ -1194,71 +1481,127 @@ fn start_playback(app: &mut App, list: Vec<usize>, autoplay: bool) -> Option<Scr
 /// Called after a queued song finishes. A song that fails to load is skipped
 /// rather than ending the whole set.
 fn start_next_from_queue(app: &mut App) -> Option<Screen> {
-    while let Some((idx, autoplay)) = app.queue.pop_front() {
+    while let Some((row, autoplay)) = app.queue.pop_front() {
         app.set_index += 1;
-        if let Some(s) = start_song(app, idx, autoplay) {
+        if let Some(s) = start_song(app, row, autoplay) {
             return Some(s);
         }
     }
-    app.notice = Some("Queued songs could not be loaded".into());
+    app.notice = Some("队列中的歌曲无法加载".into());
     Some(Screen::Select)
+}
+
+fn row_from(song: usize, d: u8) -> Row {
+    Row { song, difficulty: Difficulty::ALL[(d as usize).min(2)] }
+}
+
+/// 删除歌曲对应的 .ojn / .ojm 文件。只删这两个文件，不动其它同名字样样本。
+fn delete_song_files(app: &mut App, song: usize) {
+    let (ojn, ojm) = {
+        let Some(s) = app.songs.get(song) else { return };
+        (s.path.clone(), s.ojm_path.clone())
+    };
+    let mut failed = Vec::new();
+    if let Err(e) = fs::remove_file(&ojn) {
+        failed.push(format!("{}: {e}", ojn.display()));
+    }
+    if ojm != ojn && ojm.is_file() {
+        if let Err(e) = fs::remove_file(&ojm) {
+            failed.push(format!("{}: {e}", ojm.display()));
+        }
+    }
+    app.favorites.remove(&ojn);
+    app.notice = match save_favorites(&app.favorites) {
+        Err(e) => Some(format!("收藏列表保存失败：{e}")),
+        Ok(()) if failed.is_empty() => Some(format!("已删除 {}", ojn.display())),
+        Ok(()) => Some(format!("部分文件未能删除：{}", failed.join("; "))),
+    };
+    app.context = None;
+    app.edit = None;
+    rescan(app);
 }
 
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     match a {
         Action::Noop => None,
-        Action::ToggleSong(k) => {
-            if k < app.songs.len() {
-                app.select.cursor = k;
-                if !app.selected.remove(&k) {
-                    app.selected.insert(k);
+        Action::ToggleRow(s, d) => {
+            let row = row_from(s, d);
+            if let Some(pos) = visible(app).iter().position(|&r| r == row) {
+                app.select.cursor = pos;
+            }
+            if app.multi_select {
+                if !app.selected.remove(&row) {
+                    app.selected.insert(row);
                 }
+            } else {
+                app.selected.clear();
+                app.selected.insert(row);
             }
             None
         }
-        // usize::MAX is the standalone PLAY / AUTO button: start every checked
-        // song in list order. A concrete index (double-click) plays just that
-        // song.
-        Action::PlaySong(k) => {
-            let list = if k == usize::MAX {
-                playback_targets(app)
-            } else {
-                vec![k]
-            };
-            start_playback(app, list, false)
+        Action::PlayRow(s, d) => start_playback(app, vec![row_from(s, d)], false),
+        Action::SetSongDifficulty(s, d) => {
+            if s < app.song_difficulty.len() {
+                app.song_difficulty[s] = Difficulty::ALL[(d as usize).min(2)];
+                sync_selection(app);
+            }
+            None
         }
-        Action::AutoPlay(k) => {
-            let list = if k == usize::MAX {
-                playback_targets(app)
+        Action::SortBy(i) => {
+            let key = SortKey::from_index(i);
+            if app.sort == key {
+                app.sort_desc = !app.sort_desc;
             } else {
-                vec![k]
-            };
-            start_playback(app, list, true)
+                app.sort = key;
+                app.sort_desc = key.default_desc();
+            }
+            app.select.cursor = 0;
+            sync_selection(app);
+            None
         }
+        Action::CycleCoverSize => {
+            app.cover_size = app.cover_size.next();
+            app.config.cover_size = app.cover_size.index();
+            save_cfg(app);
+            None
+        }
+        Action::ToggleMultiSelect => {
+            app.multi_select = !app.multi_select;
+            if !app.multi_select {
+                app.selected.clear();
+            }
+            None
+        }
+        Action::ToggleSelectAll => {
+            let v = visible(app);
+            let all = !v.is_empty() && v.iter().all(|r| app.selected.contains(r));
+            app.selected = if all { HashSet::new() } else { v.into_iter().collect() };
+            None
+        }
+        Action::PlaySelected => start_playback(app, playback_targets(app), false),
+        Action::AutoSelected => start_playback(app, playback_targets(app), true),
         Action::ToggleDifficulty(i) => {
             let i = (i as usize).min(2);
             app.filter.difficulties[i] = !app.filter.difficulties[i];
             sync_selection(app);
             None
         }
-        Action::LevelMinDown => {
-            app.filter.level_min = app.filter.level_min.saturating_sub(5);
-            sync_selection(app);
+        Action::FocusLevelMin => {
+            open_edit(app, EditField::LevelMin);
             None
         }
-        Action::LevelMinUp => {
-            app.filter.level_min = (app.filter.level_min + 5).min(app.filter.level_max);
-            sync_selection(app);
+        Action::FocusLevelMax => {
+            open_edit(app, EditField::LevelMax);
             None
         }
-        Action::LevelMaxDown => {
-            app.filter.level_max = app.filter.level_max.saturating_sub(5).max(app.filter.level_min);
-            sync_selection(app);
-            None
-        }
-        Action::LevelMaxUp => {
-            app.filter.level_max = (app.filter.level_max + 5).min(99);
+        Action::FilterGenre => {
+            let n = OjnHeader::GENRES.len();
+            app.filter.genre = match app.filter.genre {
+                None if n > 0 => Some(0),
+                Some(i) if i + 1 < n => Some(i + 1),
+                _ => None,
+            };
             sync_selection(app);
             None
         }
@@ -1278,32 +1621,55 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::FocusSearch => {
-            app.filter.focused = true;
+            open_edit(app, EditField::Search);
             None
         }
         Action::ClearFilters => {
             app.filter.clear();
+            app.edit = None;
+            app.select.cursor = 0;
             sync_selection(app);
             None
         }
-        Action::SelectAllVisible => {
-            app.selected = visible(app).into_iter().collect();
+        Action::EditConfirm => {
+            commit_edit(app);
             None
         }
-        Action::ClearSelection => {
-            app.selected.clear();
+        Action::EditCancel => {
+            // 搜索框是边打边筛的，取消只收起光标；数字框输入直接丢弃。
+            app.edit = None;
             None
         }
-        Action::CycleCoverSize => {
-            app.cover_size = app.cover_size.next();
+        Action::CloseContext => {
+            app.context = None;
             None
         }
-        Action::PrevDifficulty => {
-            app.select.difficulty = cycle_difficulty(app.select.difficulty, -1);
+        Action::ContextFavorite => {
+            if let Some(m) = app.context {
+                if m.song < app.songs.len() {
+                    let path = app.songs[m.song].path.clone();
+                    if !app.favorites.remove(&path) {
+                        app.favorites.insert(path);
+                    }
+                    if let Err(e) = save_favorites(&app.favorites) {
+                        app.notice = Some(format!("收藏列表保存失败：{e}"));
+                    }
+                }
+            }
+            app.context = None;
             None
         }
-        Action::NextDifficulty => {
-            app.select.difficulty = cycle_difficulty(app.select.difficulty, 1);
+        Action::ContextDelete => {
+            if let Some(m) = app.context.as_mut() {
+                m.confirm_delete = true;
+            }
+            None
+        }
+        Action::ContextDeleteConfirm => {
+            let song = app.context.map(|m| m.song);
+            if let Some(s) = song {
+                delete_song_files(app, s);
+            }
             None
         }
         Action::SpeedDown => {
@@ -1315,25 +1681,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::SpeedCustom => {
-            app.speed_edit = Some(format!("{:.2}", app.config.scroll_speed));
-            app.notice = None;
-            None
-        }
-        Action::SpeedEditConfirm => {
-            confirm_speed_edit(app);
-            None
-        }
-        Action::SpeedEditCancel => {
-            app.speed_edit = None;
-            None
-        }
-        Action::Resume => {
-            if let Screen::Playing(p) = &mut app.screen {
-                if p.paused {
-                    p.paused = false;
-                    p.clock.toggle();
-                }
-            }
+            open_edit(app, EditField::Speed);
             None
         }
         Action::BackToSelect => {
@@ -1379,6 +1727,35 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             set_volume(app, v as f32 / 1000.0);
             None
         }
+        // Judgement settings. They are captured when a song starts, so a
+        // change takes effect on the next play (the HUD always shows the
+        // rule that is actually in force).
+        Action::JudgeModeToggle => {
+            app.config.judge_mode = app.config.judge_mode.next();
+            save_cfg(app);
+            None
+        }
+        Action::JudgeDifficultyToggle => {
+            app.config.judge_difficulty = app.config.judge_difficulty.next();
+            save_cfg(app);
+            None
+        }
+        Action::KeyVolumeDown => {
+            set_key_volume(app, app.config.key_volume - 0.05);
+            None
+        }
+        Action::KeyVolumeUp => {
+            set_key_volume(app, app.config.key_volume + 0.05);
+            None
+        }
+        Action::BGVolumeDown => {
+            set_bg_volume(app, app.config.bg_volume - 0.05);
+            None
+        }
+        Action::BGVolumeUp => {
+            set_bg_volume(app, app.config.bg_volume + 0.05);
+            None
+        }
         // Everything below belongs to the library screen.
         Action::SelectLibrary(_)
         | Action::AddLibrary
@@ -1390,16 +1767,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         | Action::BrowseAdd
         | Action::RenameConfirm
         | Action::RenameCancel => {
-            {
-                let mut c = LibCtx {
-                    libs: &mut app.libraries,
-                    ui: &mut app.lib_ui,
-                    songs: &mut app.songs,
-                    cursor: &mut app.select.cursor,
-                };
+            let dirty = {
+                let mut c = LibCtx { libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false };
                 lib_action(&mut c, a);
+                c.dirty
+            };
+            if dirty {
+                rescan(app);
+            } else {
+                sync_selection(app);
             }
-            sync_selection(app);
             None
         }
     }
@@ -1407,11 +1784,10 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
 
 fn apply_wheel(app: &mut App, wheel: i32) {
     if matches!(&app.screen, Screen::Select) {
-        let v = visible(app);
-        if !v.is_empty() {
-            let pos = v.iter().position(|&i| i == app.select.cursor).unwrap_or(0);
-            let p = (pos as i32 + wheel).clamp(0, v.len() as i32 - 1) as usize;
-            app.select.cursor = v[p];
+        let n = visible(app).len();
+        if n > 0 {
+            let p = (app.select.cursor as i32 + wheel).clamp(0, n as i32 - 1) as usize;
+            app.select.cursor = p;
         }
         return;
     }
@@ -1427,21 +1803,71 @@ fn apply_wheel(app: &mut App, wheel: i32) {
     }
 }
 
+/// 右键落在歌曲行上时，找出这首歌。行内小按钮也算，避免只有行主体能弹菜单。
+fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
+    for h in hits.iter().rev() {
+        if !h.contains(x, y) {
+            continue;
+        }
+        match h.action {
+            Action::ToggleRow(s, _)
+            | Action::PlayRow(s, _)
+            | Action::SetSongDifficulty(s, _) => return Some(s),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut next: Option<Screen> = None;
+    // 非选曲界面的右键仍等同 Esc（返回）；选曲界面交给下面的菜单逻辑。
+    let mut input = input.clone();
+    let right = input.right_click.take();
+    if right.is_some() && !matches!(&app.screen, Screen::Select) {
+        input.escape = true;
+    }
+
+    // 右键：选曲界面且落在歌曲行上 → 打开菜单；再点一次关掉。
+    if let Some((x, y)) = right {
+        if matches!(&app.screen, Screen::Select) {
+            if app.context.is_some() {
+                app.context = None;
+            } else if let Some(song) = context_song_at(hits, x, y) {
+                commit_edit(app);
+                app.context = Some(ContextMenu { x, y, song, confirm_delete: false });
+            } else {
+                app.edit = None;
+            }
+        }
+    }
 
     // Mouse actions run before the keyboard/state pass: a click may switch
     // screen, and the hit regions were built from the pre-click scene.
-    if let Some((x, y)) = input.click {
-        if let Some(a) = hit_at(hits, x, y) {
-            next = apply_action(app, a);
+    let clicked = input.click.and_then(|(x, y)| hit_at(hits, x, y));
+    if let Some(a) = clicked {
+        next = apply_action(app, a);
+    }
+    // 点击其它控件时自动提交正在编辑的输入框（切换输入框由 open_edit 接管）。
+    if let Some(a) = clicked {
+        let keeps_edit = matches!(
+            a,
+            Action::FocusSearch
+                | Action::FocusLevelMin
+                | Action::FocusLevelMax
+                | Action::SpeedCustom
+                | Action::EditConfirm
+                | Action::EditCancel
+        );
+        if !keeps_edit && app.edit.is_some() {
+            commit_edit(app);
         }
     }
     if let Some((x, y)) = input.double_click {
-        if let Some(Action::ToggleSong(k)) = hit_at(hits, x, y) {
-            // Double-click a row to play just that song, regardless of how
-            // many songs are checked.
-            next = apply_action(app, Action::PlaySong(k));
+        if let Some(Action::ToggleRow(s, d)) = hit_at(hits, x, y) {
+            // Double-click a row to play just that difficulty, regardless of
+            // how many rows are checked.
+            next = apply_action(app, Action::PlayRow(s, d));
         }
     }
     if input.wheel != 0 {
@@ -1452,26 +1878,23 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         return;
     }
 
-    // `visible`, `start_playback`, `confirm_speed_edit` and `sync_selection`
-    // all borrow the whole App, which would overlap `&mut app.screen`. Compute
-    // the row list up front (after mouse actions, so filters are final) and
-    // defer the rest until the match borrow has ended.
-    let vis = if matches!(&app.screen, Screen::Select) {
-        visible(app)
-    } else {
-        Vec::new()
-    };
     let has_queue = !app.queue.is_empty();
+    let vis_len = if matches!(&app.screen, Screen::Select) {
+        visible(app).len()
+    } else {
+        0
+    };
     let mut start_play = false;
-    let mut confirm_speed = false;
+    let mut need_commit = false;
     let mut need_clamp = false;
+    let mut need_rescan = false;
     let mut advance = false;
 
     match &mut app.screen {
         Screen::Select => {
-            // The custom-speed field is modal; it consumes typed characters.
-            if let Some(text) = app.speed_edit.take() {
-                let mut text = text;
+            if let Some((field, mut text)) = app.edit.take() {
+                // ReceivedCharacter 把输入法提交的中文 / 日文 / 韩文字符
+                // 原样送进来；编辑框激活时 Tab / 字母快捷键都不生效。
                 for &ch in &input.typed {
                     text.push(ch);
                 }
@@ -1479,62 +1902,47 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     text.pop();
                 }
                 if input.escape {
-                    app.speed_edit = None;
+                    // 取消只收起光标：搜索是边打边筛的，保留最后一次文本。
+                    if field == EditField::Search {
+                        app.filter.search = text;
+                    }
+                    need_clamp = true;
                 } else if input.enter {
-                    app.speed_edit = Some(text);
-                    confirm_speed = true;
+                    app.edit = Some((field, text));
+                    need_commit = true;
                 } else {
-                    app.speed_edit = Some(text);
+                    if field == EditField::Search {
+                        app.filter.search = text.clone();
+                    }
+                    app.edit = Some((field, text));
+                    need_clamp = true;
                 }
-            } else if app.filter.focused {
-                // The search box is not modal (the list filters as you type),
-                // but it must not let Left/Right change the difficulty or
-                // Enter start a song while the player is editing the query.
-                let mut s = std::mem::take(&mut app.filter.search);
-                for &ch in &input.typed {
-                    s.push(ch);
-                }
-                if input.backspace {
-                    s.pop();
-                }
-                app.filter.search = s;
-                if input.escape || input.enter {
-                    app.filter.focused = false;
-                }
-                need_clamp = true;
             } else if input.tab {
                 next = Some(Screen::Libraries);
             } else {
-                if !vis.is_empty() {
-                    let pos = vis.iter().position(|&i| i == app.select.cursor).unwrap_or(0);
+                if vis_len > 0 {
                     if input.up {
-                        app.select.cursor = vis[pos.saturating_sub(1)];
+                        app.select.cursor = app.select.cursor.saturating_sub(1);
                     }
                     if input.down_key {
-                        app.select.cursor = vis[(pos + 1).min(vis.len() - 1)];
+                        app.select.cursor = (app.select.cursor + 1).min(vis_len - 1);
                     }
                 }
-                if input.left {
-                    app.select.difficulty = cycle_difficulty(app.select.difficulty, -1);
-                }
-                if input.right {
-                    app.select.difficulty = cycle_difficulty(app.select.difficulty, 1);
-                }
-                if input.enter && !vis.is_empty() {
+                if input.enter && vis_len > 0 {
                     start_play = true;
                 }
             }
         }
         Screen::Libraries => {
-            let mut c = LibCtx {
-                libs: &mut app.libraries,
-                ui: &mut app.lib_ui,
-                songs: &mut app.songs,
-                cursor: &mut app.select.cursor,
+            let (close, dirty) = {
+                let mut c = LibCtx { libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false };
+                let close = update_libraries(&mut c, input);
+                (close, c.dirty)
             };
-            if update_libraries(&mut c, input) {
+            if close {
                 next = Some(Screen::Select);
             }
+            need_rescan = dirty;
         }
         Screen::Settings => {
             if input.escape {
@@ -1542,7 +1950,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             }
         }
         Screen::Playing(p) => {
-            p.update(&app.audio, &app.config, input);
+            // An EXIT click already set `abort` this frame: skip the update
+            // so no keysound or judgement fires on the way out.
+            if !p.abort {
+                p.update(&app.audio, &app.config, input);
+            }
             if p.done {
                 if has_queue {
                     advance = true;
@@ -1567,11 +1979,14 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
     }
     // The match borrow has ended here.
+    if need_commit {
+        commit_edit(app);
+    }
     if need_clamp {
         sync_selection(app);
     }
-    if confirm_speed {
-        confirm_speed_edit(app);
+    if need_rescan {
+        rescan(app);
     }
     if start_play {
         let list = playback_targets(app);

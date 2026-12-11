@@ -2,6 +2,7 @@
 //! no console, so everything is now changed with the mouse and saved beside
 //! the exe. Plain one-field-per-line text, like `library.rs`.
 
+use crate::judge::{JudgeDifficulty, JudgeMode};
 use std::fs;
 use std::path::PathBuf;
 
@@ -16,11 +17,31 @@ pub struct Settings {
     pub master_volume: f32,
     /// Note scroll speed multiplier.
     pub scroll_speed: f32,
+    /// `ScoreSystem`: which judgement/scoring engine is used.
+    pub judge_mode: JudgeMode,
+    /// Judgement difficulty (timing windows). Independent of the chart's
+    /// EX / NM / HD difficulty, which lives in `SelectState`.
+    pub judge_difficulty: JudgeDifficulty,
+    /// `KeySnd` channel group volume (playable keysounds).
+    pub key_volume: f32,
+    /// `BGSnd` channel group volume (auto-play / BGM samples).
+    pub bg_volume: f32,
+    /// 选曲列表封面尺寸档位：0 = 40px / 1 = 80px / 2 = 150px。
+    pub cover_size: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { offset_ms: 0.0, master_volume: 0.8, scroll_speed: 1.0 }
+        Self {
+            offset_ms: 0.0,
+            master_volume: 0.8,
+            scroll_speed: 1.0,
+            judge_mode: JudgeMode::O2Jam,
+            judge_difficulty: JudgeDifficulty::Normal,
+            key_volume: 1.0,
+            bg_volume: 1.0,
+            cover_size: 0,
+        }
     }
 }
 
@@ -36,8 +57,15 @@ fn config_path() -> PathBuf {
 
 pub fn serialize(s: &Settings) -> String {
     format!(
-        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\n",
-        s.offset_ms, s.master_volume, s.scroll_speed
+        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\nJ {}\nD {}\nK {:.3}\nB {:.3}\nC {}\n",
+        s.offset_ms,
+        s.master_volume,
+        s.scroll_speed,
+        s.judge_mode.index(),
+        s.judge_difficulty.index(),
+        s.key_volume,
+        s.bg_volume,
+        s.cover_size.min(2)
     )
 }
 
@@ -55,6 +83,26 @@ pub fn parse(text: &str) -> Settings {
         } else if let Some(v) = line.strip_prefix("S ") {
             if let Ok(x) = v.trim().parse::<f32>() {
                 s.scroll_speed = x.clamp(MIN_SPEED, MAX_SPEED);
+            }
+        } else if let Some(v) = line.strip_prefix("J ") {
+            if let Ok(x) = v.trim().parse::<usize>() {
+                s.judge_mode = JudgeMode::from_index(x);
+            }
+        } else if let Some(v) = line.strip_prefix("D ") {
+            if let Ok(x) = v.trim().parse::<usize>() {
+                s.judge_difficulty = JudgeDifficulty::from_index(x);
+            }
+        } else if let Some(v) = line.strip_prefix("K ") {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                s.key_volume = x.clamp(0.0, 1.0);
+            }
+        } else if let Some(v) = line.strip_prefix("B ") {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                s.bg_volume = x.clamp(0.0, 1.0);
+            }
+        } else if let Some(v) = line.strip_prefix("C ") {
+            if let Ok(x) = v.trim().parse::<u8>() {
+                s.cover_size = x.min(2);
             }
         }
     }

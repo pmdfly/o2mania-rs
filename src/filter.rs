@@ -2,7 +2,7 @@
 //! headless `cargo test --no-default-features` run covers the search and
 //! filtering behaviour without a window or an audio device.
 
-use crate::ojn::Difficulty;
+use crate::ojn::{Difficulty, OjnHeader};
 use crate::songdb::SongEntry;
 use std::path::Path;
 
@@ -18,9 +18,9 @@ pub enum SearchMode {
 impl SearchMode {
     pub fn label(self) -> &'static str {
         match self {
-            SearchMode::File => "File",
-            SearchMode::Title => "Title",
-            SearchMode::Both => "Both",
+            SearchMode::File => "文件名",
+            SearchMode::Title => "歌曲名",
+            SearchMode::Both => "两者",
         }
     }
 
@@ -44,12 +44,12 @@ pub struct SelectFilter {
     /// Inclusive level range; 0..99 with 99 meaning "no upper bound".
     pub level_min: u16,
     pub level_max: u16,
+    /// `None` = all genres; `Some(i)` = `OjnHeader::GENRES[i]`.
+    pub genre: Option<usize>,
     /// Index into `App::libraries`; `None` = all libraries.
     pub library: Option<usize>,
     pub search: String,
     pub mode: SearchMode,
-    /// Whether the search box consumes typed characters.
-    pub focused: bool,
 }
 
 impl Default for SelectFilter {
@@ -58,10 +58,10 @@ impl Default for SelectFilter {
             difficulties: [true, true, true],
             level_min: 0,
             level_max: 99,
+            genre: None,
             library: None,
             search: String::new(),
             mode: SearchMode::Both,
-            focused: false,
         }
     }
 }
@@ -75,12 +75,13 @@ impl SelectFilter {
         self.difficulties.iter().all(|&b| b)
             && self.level_min == 0
             && self.level_max == 99
+            && self.genre.is_none()
             && self.library.is_none()
             && self.search.is_empty()
     }
 }
 
-fn in_level_range(v: u16, f: &SelectFilter) -> bool {
+pub fn level_matches(v: u16, f: &SelectFilter) -> bool {
     v >= f.level_min && (f.level_max >= 99 || v <= f.level_max)
 }
 
@@ -92,10 +93,15 @@ pub fn song_matches(s: &SongEntry, f: &SelectFilter, lib_path: Option<&Path>, q:
             return false;
         }
     }
+    if let Some(g) = f.genre {
+        if OjnHeader::GENRES.get(g).copied() != Some(s.genre.as_str()) {
+            return false;
+        }
+    }
     let any_checked = f.difficulties.iter().any(|&b| b);
     let lv_ok = Difficulty::ALL.iter().any(|&d| {
         let considered = !any_checked || f.difficulties[d.index()];
-        considered && s.has(d) && in_level_range(s.level(d), f)
+        considered && s.has(d) && level_matches(s.level(d), f)
     });
     if !lv_ok {
         return false;
@@ -103,11 +109,7 @@ pub fn song_matches(s: &SongEntry, f: &SelectFilter, lib_path: Option<&Path>, q:
     if q.is_empty() {
         return true;
     }
-    let file = s
-        .path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let file = s.file_stem().to_lowercase();
     let title = s.title.to_lowercase();
     match f.mode {
         SearchMode::File => file.contains(q),

@@ -2,6 +2,7 @@
 //! Windows build hides the console, and every value is changed with the mouse
 //! in the GUI and persisted by `settings.rs` / `library.rs`.
 
+use crate::judge::{JudgeDifficulty, JudgeMode};
 use crate::ojn::Difficulty;
 use crate::settings::{self, Settings};
 use std::path::PathBuf;
@@ -27,10 +28,22 @@ pub fn default_songs_dir() -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub songs_dir: PathBuf,
+    /// Chart/note-section difficulty (EX / NM / HD). NOT the judgement
+    /// difficulty -- see `judge_difficulty` below.
     pub difficulty: Difficulty,
     pub offset_ms: f64,
     pub scroll_speed: f32,
     pub master_volume: f32,
+    /// `ScoreSystem` in O2Mania.ini: O2Jam or Mania judgement/scoring.
+    pub judge_mode: JudgeMode,
+    /// Timing-window difficulty, independent of `difficulty`.
+    pub judge_difficulty: JudgeDifficulty,
+    /// `KeySnd` group volume (playable keysounds).
+    pub key_volume: f32,
+    /// `BGSnd` group volume (auto-play / BGM samples).
+    pub bg_volume: f32,
+    /// 选曲列表封面尺寸档位（0..2），在表头行切换并写回 settings.cfg。
+    pub cover_size: u8,
 }
 
 impl Default for Config {
@@ -48,6 +61,11 @@ impl Config {
             offset_ms: s.offset_ms,
             scroll_speed: s.scroll_speed,
             master_volume: s.master_volume,
+            judge_mode: s.judge_mode,
+            judge_difficulty: s.judge_difficulty,
+            key_volume: s.key_volume,
+            bg_volume: s.bg_volume,
+            cover_size: s.cover_size,
         }
     }
 
@@ -56,6 +74,11 @@ impl Config {
             offset_ms: self.offset_ms,
             master_volume: self.master_volume,
             scroll_speed: self.scroll_speed,
+            judge_mode: self.judge_mode,
+            judge_difficulty: self.judge_difficulty,
+            key_volume: self.key_volume,
+            bg_volume: self.bg_volume,
+            cover_size: self.cover_size,
         })
     }
 }

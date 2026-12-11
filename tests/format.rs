@@ -5,7 +5,7 @@
 //! below come from that reference run, so a Rust regression shows up here.
 
 use o2mania_rs::chart::{Chart, NoteKind};
-use o2mania_rs::judge::{judge, JudgeWindows, Judgement, ScoreBoard};
+use o2mania_rs::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
 use o2mania_rs::ojm::{M30Mode, OjmFormat, SampleBank};
 use o2mania_rs::ojn::{Difficulty, OjnFile};
 
@@ -54,7 +54,7 @@ fn ojn_header_layout() {
     assert_eq!(h.ojm_file, "rustymania.ojm");
     assert!((h.bpm - 130.0).abs() < 1e-4);
     assert_eq!(h.levels, [3, 7, 12]);
-    assert_eq!(h.genre_name(), "Dance");
+    assert_eq!(h.genre_name(), "舞曲");
     assert_eq!(h.note_offsets, [300, 300, 300, 1908]);
     assert_eq!(OJN.len(), 1908);
     assert!(!ojn.encrypted);
@@ -243,22 +243,26 @@ fn bgm_only_omc_is_marked() {
 
 #[test]
 fn judge_windows_and_score() {
-    let w = JudgeWindows::default();
-    assert_eq!(judge(0.0, &w), Some(Judgement::Perfect));
-    assert_eq!(judge(-44.0, &w), Some(Judgement::Perfect));
-    assert_eq!(judge(60.0, &w), Some(Judgement::Great));
-    assert_eq!(judge(120.0, &w), Some(Judgement::Good));
-    assert_eq!(judge(170.0, &w), Some(Judgement::Bad));
-    assert_eq!(judge(300.0, &w), None);
+    // O2Jam / NORMAL: cool 22.5, good 57, bad 91 ms, upper bounds excluded.
+    let rule = JudgeRule::new(JudgeMode::O2Jam, JudgeDifficulty::Normal);
+    assert_eq!(rule.judge(0.0), Some(3));
+    assert_eq!(rule.judge(-20.0), Some(3));
+    assert_eq!(rule.judge(22.5), Some(2)); // equality -> worse grade
+    assert_eq!(rule.judge(40.0), Some(2));
+    assert_eq!(rule.judge(57.0), Some(1));
+    assert_eq!(rule.judge(90.9), Some(1));
+    assert_eq!(rule.judge(91.0), None); // equality -> outside the window
 
-    let mut s = ScoreBoard::default();
-    s.apply(Judgement::Perfect);
-    s.apply(Judgement::Perfect);
+    let mut s = ScoreBoard::with_rule(rule);
+    s.apply(3);
+    s.apply(3);
     assert_eq!(s.combo, 2);
     assert_eq!(s.max_combo, 2);
+    assert_eq!(s.score, 400); // 2 * (100 + 5*0) per COOL
     assert!((s.accuracy() - 1.0).abs() < 1e-9);
-    s.apply(Judgement::Miss);
+    s.apply(MISS);
     assert_eq!(s.combo, 0);
     assert_eq!(s.max_combo, 2);
+    assert_eq!(s.score, 390); // MISS subtracts 10
     assert!((s.accuracy() - 2.0 / 3.0).abs() < 1e-9);
 }

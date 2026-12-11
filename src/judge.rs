@@ -1,6 +1,307 @@
-//! Timing windows and scoring. Kept separate from rendering so it can be
-//! unit-tested without a window.
+//! Judgement modes, timing windows and scoring -- matched to O2Mania 1.4.2.
+//!
+//! Two independent settings drive this module:
+//!
+//! * [`JudgeMode`] (`ScoreSystem` in O2Mania.ini): `O2Jam` (3 grades + MISS)
+//!   or `Mania` (grades 1..10 + MISS).
+//! * [`JudgeDifficulty`] (`SetJudgementDifficulty`, arg 0..2): scales the
+//!   timing windows. **This is NOT the song/chart difficulty**
+//!   (`crate::ojn::Difficulty`, which selects the EX/NM/HD note section of an
+//!   OJN). The two are stored, displayed and switched separately.
+//!
+//! Evidence (O2Mania.exe, ImageBase 0x400000):
+//! * O2Jam windows: `0x442700` loads the three f32 triples at
+//!   `0x5020f4/0x5020f8/0x502104` (diff 0), `0x5020fc/0x502100/0x502104`
+//!   (diff 1), `0x502108/0x50210c/0x502110` (diff 2) into `this+0x50/0x4c/0x48`.
+//!   The comparison at `0x44240f` is `W > |delta|` -- equality falls OUT.
+//! * Mania window: `0x43d380` loads `0x501680/0x501688/0x501684`
+//!   (0.125 / 0.100 / 0.080 measures) into `this+0x6c`, and initialises the 11-entry
+//!   base-score table at `this+0x2c` (`0x43d3b1` / `0x43d406` / `0x43d438`).
+//!   `0x43d0d3` quantises `grade = 10 - trunc(10*|delta|/W)` with f32 maths
+//!   and RC=truncate; `|delta| == W` leaves grade 0 (no score, no display).
+//! * Mania scoring `0x43cec0`: `score += round(base[grade] * (1+0.05*c*c))`,
+//!   `c = min(combo_points/75, 20)`, `0x501678 = 0.05`; hit rate is
+//!   `sum(grades) / (10 * total_points)`.
+//! * O2Jam scoring `0x4429c0` -> `0x442810` (GOOD), `0x4428c0` (COOL),
+//!   `0x442950` (BAD), `0x442860` (MISS): `100 + 5*level` per GOOD, twice
+//!   that per COOL, +4 per BAD, -10 per MISS; a 50-combo roll-over raises
+//!   `level`, and 14 consecutive COOLs grant one shield that absorbs a BAD.
+//!
+//! Kept dependency-light and window-free so it is unit-testable headlessly.
 
+/// The raw grade value O2Mania uses for a forced / expired MISS.
+pub const MISS: u32 = 0xFFFF;
+
+/// `ScoreSystem` in O2Mania.ini. `0x43eeb0` returns 1 for Mania,
+/// `0x413de0` returns 0 for O2Jam (queried through vtable +0x2c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeMode {
+    O2Jam,
+    Mania,
+}
+
+impl JudgeMode {
+    pub const ALL: [JudgeMode; 2] = [JudgeMode::O2Jam, JudgeMode::Mania];
+
+    pub fn index(self) -> usize {
+        match self {
+            JudgeMode::O2Jam => 0,
+            JudgeMode::Mania => 1,
+        }
+    }
+
+    pub fn from_index(i: usize) -> JudgeMode {
+        JudgeMode::ALL[i % JudgeMode::ALL.len()]
+    }
+
+    pub fn next(self) -> JudgeMode {
+        JudgeMode::from_index(self.index() + 1)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JudgeMode::O2Jam => "O2Jam",
+            JudgeMode::Mania => "Mania",
+        }
+    }
+
+    pub fn max_grade(self) -> u32 {
+        match self {
+            JudgeMode::O2Jam => 3,
+            JudgeMode::Mania => 10,
+        }
+    }
+}
+
+/// The judgement difficulty (0..2) passed to `SetJudgementDifficulty`.
+/// Deliberately named apart from `ojn::Difficulty`: changing this never
+/// changes which note section of the OJN is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeDifficulty {
+    Easy,
+    Normal,
+    Hard,
+}
+
+impl JudgeDifficulty {
+    pub const ALL: [JudgeDifficulty; 3] = [
+        JudgeDifficulty::Easy,
+        JudgeDifficulty::Normal,
+        JudgeDifficulty::Hard,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            JudgeDifficulty::Easy => 0,
+            JudgeDifficulty::Normal => 1,
+            JudgeDifficulty::Hard => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> JudgeDifficulty {
+        JudgeDifficulty::ALL[i % JudgeDifficulty::ALL.len()]
+    }
+
+    pub fn next(self) -> JudgeDifficulty {
+        JudgeDifficulty::from_index(self.index() + 1)
+    }
+
+    pub fn prev(self) -> JudgeDifficulty {
+        JudgeDifficulty::from_index(self.index() + JudgeDifficulty::ALL.len() - 1)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JudgeDifficulty::Easy => "宽松",
+            JudgeDifficulty::Normal => "标准",
+            JudgeDifficulty::Hard => "严格",
+        }
+    }
+}
+
+/// O2Jam's three windows, in **chart measures** as stored in the exe (f32).
+///
+/// `0x4423c5` converts the real millisecond delta into a chart-coordinate
+/// delta through the tempo table before comparing it with these constants,
+/// so the wall-clock window scales with BPM: 0.091 measure is 91 ms at 240
+/// BPM but 168 ms at 130 BPM. Earlier builds wrongly read them as seconds.
+/// `cool` is the tightest, `bad` the outermost. Equality at any bound falls
+/// into the worse grade / out of the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct O2JamWindows {
+    pub cool: f32,
+    pub good: f32,
+    pub bad: f32,
+}
+
+/// A complete, immutable judgement configuration for one play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgeRule {
+    pub mode: JudgeMode,
+    pub difficulty: JudgeDifficulty,
+}
+
+impl Default for JudgeRule {
+    fn default() -> Self {
+        JudgeRule { mode: JudgeMode::O2Jam, difficulty: JudgeDifficulty::Normal }
+    }
+}
+
+impl JudgeRule {
+    pub fn new(mode: JudgeMode, difficulty: JudgeDifficulty) -> Self {
+        JudgeRule { mode, difficulty }
+    }
+
+    pub fn o2jam_windows(self) -> O2JamWindows {
+        match self.difficulty {
+            // 0x5020f4 / 0x5020f8 / 0x502104
+            JudgeDifficulty::Easy => O2JamWindows { cool: 0.045, good: 0.0798, bad: 0.091 },
+            // 0x5020fc / 0x502100 / 0x502104
+            JudgeDifficulty::Normal => O2JamWindows { cool: 0.0225, good: 0.057, bad: 0.091 },
+            // 0x502108 / 0x50210c / 0x502110
+            JudgeDifficulty::Hard => O2JamWindows {
+                cool: 0.015,
+                good: 0.038,
+                bad: 0.060666665,
+            },
+        }
+    }
+
+    pub fn mania_window(self) -> f32 {
+        match self.difficulty {
+            JudgeDifficulty::Easy => 0.125,   // 0x501680
+            JudgeDifficulty::Normal => 0.100, // 0x501688
+            JudgeDifficulty::Hard => 0.080,   // 0x501684
+        }
+    }
+
+    /// Outermost window in chart measures.
+    fn outer_window(self) -> f32 {
+        match self.mode {
+            JudgeMode::O2Jam => self.o2jam_windows().bad,
+            JudgeMode::Mania => self.mania_window(),
+        }
+    }
+
+    /// Outermost window converted to real milliseconds at the current BPM.
+    /// `measure_ms` is `Chart::measure_ms_at` (240000 / BPM). Multiplying in
+    /// f32 first keeps `0.1f32 * 1000.0f32 == 100.0` exact, as the exe does.
+    pub fn window_ms_at(self, measure_ms: f64) -> f64 {
+        (self.outer_window() * (measure_ms as f32)) as f64
+    }
+
+    /// Same window at the 240 BPM reference (1 measure = 1000 ms). Kept for
+    /// the headless equivalence tests and the settings-screen readout.
+    pub fn window_ms(self) -> f64 {
+        self.window_ms_at(1000.0)
+    }
+
+    /// Mania base-score table, `this+0x2c + 4*grade`, grade 0..10.
+    /// Grade 0 is never scored.
+    pub fn base_scores(self) -> [u32; 11] {
+        match self.difficulty {
+            JudgeDifficulty::Easy => [0, 11, 22, 33, 44, 55, 66, 77, 88, 99, 121],
+            JudgeDifficulty::Normal => [0, 14, 26, 38, 50, 73, 96, 119, 158, 209, 279],
+            JudgeDifficulty::Hard => [0, 11, 22, 33, 44, 65, 86, 107, 138, 179, 239],
+        }
+    }
+
+    /// Return the raw grade from a real millisecond delta at the current BPM.
+    ///
+    /// `0x455bf0` converts ms into a chart-coordinate (measure) delta via
+    /// `div[k] = 240/BPM` before the comparison, so the window is BPM-relative;
+    /// `measure_ms` = 240000/BPM. `None` / `Some(0)` is O2Mania's grade 0:
+    /// no score, no display, note not consumed. The comparison is f32, exactly
+    /// like the original x87 code, so equality at a bound falls out.
+    pub fn judge_at(self, delta_ms: f64, measure_ms: f64) -> Option<u32> {
+        // Cast the numerator first so the division is an f32 division, matching
+        // `fdivs` on the x87 stack. At 240 BPM measure_ms is 1000.0 and this is
+        // byte-for-byte the old milliseconds-based path.
+        let a = ((delta_ms as f32) / (measure_ms as f32)).abs();
+        if !a.is_finite() {
+            return None;
+        }
+        match self.mode {
+            JudgeMode::O2Jam => {
+                let w = self.o2jam_windows();
+                if a < w.cool {
+                    Some(3)
+                } else if a < w.good {
+                    Some(2)
+                } else if a < w.bad {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            JudgeMode::Mania => {
+                let w = self.mania_window();
+                if a >= w {
+                    return Some(0);
+                }
+                // `fdivs W` then `fmull 10.0` then `fistpll` (RC=truncate).
+                // Division happens FIRST in x87 extended precision; doing the
+                // multiply first changes the decile boundaries (verified
+                // against the original machine code under Unicorn).
+                let q = ((a as f64) / (w as f64) * 10.0).trunc() as i64;
+                Some((10_i64 - q).clamp(1, 10) as u32)
+            }
+        }
+    }
+
+    /// Same judgement at the 240 BPM reference (1 measure = 1000 ms).
+    pub fn judge(self, delta_ms: f64) -> Option<u32> {
+        self.judge_at(delta_ms, 1000.0)
+    }
+
+    pub fn max_grade(self) -> u32 {
+        self.mode.max_grade()
+    }
+
+    /// 游玩 HUD 上的中文判定文字。O2Jam 的原始三档是
+    /// `1=BAD / 2=GOOD / 3=COOL`，分别落在「不良 / 良好 / 精准」。
+    pub fn grade_label(self, grade: u32) -> String {
+        if grade == MISS {
+            return "失误".to_string();
+        }
+        if grade == 0 {
+            return String::new();
+        }
+        match self.mode {
+            JudgeMode::O2Jam => match grade {
+                1 => "不良",
+                2 => "良好",
+                3 => "精准",
+                _ => "?",
+            }
+            .to_string(),
+            JudgeMode::Mania => format!("{} 档", grade),
+        }
+    }
+
+    /// Coarse bucket used only for judgement colours / result rows.
+    pub fn display_judgement(self, grade: u32) -> Judgement {
+        if grade == MISS || grade == 0 {
+            return Judgement::Miss;
+        }
+        match self.mode {
+            JudgeMode::O2Jam => match grade {
+                3 => Judgement::Perfect,
+                2 => Judgement::Great,
+                _ => Judgement::Good,
+            },
+            JudgeMode::Mania => match grade {
+                9 | 10 => Judgement::Perfect,
+                7 | 8 => Judgement::Great,
+                4..=6 => Judgement::Good,
+                _ => Judgement::Bad,
+            },
+        }
+    }
+}
+
+/// UI-only coarse judgement (colours / labels). It is NOT the scoring grade;
+/// use `JudgeRule::judge` + `ScoreBoard::apply` for the real thing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Judgement {
     Perfect,
@@ -13,31 +314,12 @@ pub enum Judgement {
 impl Judgement {
     pub fn label(self) -> &'static str {
         match self {
-            Judgement::Perfect => "PERFECT",
-            Judgement::Great => "GREAT",
-            Judgement::Good => "GOOD",
-            Judgement::Bad => "BAD",
-            Judgement::Miss => "MISS",
-        }
-    }
-
-    pub fn base_score(self) -> u64 {
-        match self {
-            Judgement::Perfect => 1000,
-            Judgement::Great => 700,
-            Judgement::Good => 400,
-            Judgement::Bad => 100,
-            Judgement::Miss => 0,
-        }
-    }
-
-    pub fn accuracy_weight(self) -> f64 {
-        match self {
-            Judgement::Perfect => 1.0,
-            Judgement::Great => 0.8,
-            Judgement::Good => 0.5,
-            Judgement::Bad => 0.2,
-            Judgement::Miss => 0.0,
+            // 与原版五档一一对应：perfect / great / good / bad / miss
+            Judgement::Perfect => "精准",
+            Judgement::Great => "优秀",
+            Judgement::Good => "良好",
+            Judgement::Bad => "不良",
+            Judgement::Miss => "失误",
         }
     }
 
@@ -52,92 +334,235 @@ impl Judgement {
     }
 }
 
+/// The score board, carrying the state the original keeps in its
+/// `CScoreSystem` object. `counts[g]` is the number of grade `g` (1..10);
+/// `misses` is the 0xffff MISS count.
 #[derive(Debug, Clone)]
-pub struct JudgeWindows {
-    pub perfect_ms: f64,
-    pub great_ms: f64,
-    pub good_ms: f64,
-    pub bad_ms: f64,
-    /// Beyond this the note is an automatic MISS.
-    pub miss_ms: f64,
-}
-
-impl Default for JudgeWindows {
-    fn default() -> Self {
-        Self {
-            perfect_ms: 45.0,
-            great_ms: 90.0,
-            good_ms: 135.0,
-            bad_ms: 180.0,
-            miss_ms: 220.0,
-        }
-    }
-}
-
-/// `delta_ms = now - note.time_ms`. Positive = late.
-pub fn judge(delta_ms: f64, w: &JudgeWindows) -> Option<Judgement> {
-    let a = delta_ms.abs();
-    if a <= w.perfect_ms {
-        Some(Judgement::Perfect)
-    } else if a <= w.great_ms {
-        Some(Judgement::Great)
-    } else if a <= w.good_ms {
-        Some(Judgement::Good)
-    } else if a <= w.bad_ms {
-        Some(Judgement::Bad)
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, Clone, Default)]
 pub struct ScoreBoard {
+    pub rule: JudgeRule,
     pub score: u64,
     pub combo: u32,
     pub max_combo: u32,
-    pub counts: [u32; 5],
+    pub counts: [u32; 11],
+    pub misses: u32,
     pub judged: u32,
     pub total_points: u32,
+
+    // O2Jam (`0x442810` / `0x4428c0` / `0x442950` / `0x442860`)
+    /// +0x58: combo roll-over level, `100 + 5*level` is the GOOD unit.
+    pub level: u32,
+    /// +0x3c: absorbed-BAD shields earned by 14 consecutive COOLs (max 5).
+    pub shield: i32,
+    /// +0x44: consecutive COOL counter (reset to -1).
+    pub cool_streak: i32,
+    /// +0x10: true combo; -1 marks a broken chain.
+    pub o2_streak: i32,
+    /// +0x38: 0..50 combo gauge whose roll-over raises `level`.
+    pub o2_gauge: u32,
+
+    // Mania (`0x43cec0`)
+    /// +0x10: "combo points", incremented only for grades 6..10.
+    pub high_combo: u32,
+    /// +0x64: sum of grades, divided by `10 * total_points` for hit rate.
+    pub grade_sum: u64,
+}
+
+impl Default for ScoreBoard {
+    fn default() -> Self {
+        ScoreBoard {
+            rule: JudgeRule::default(),
+            score: 0,
+            combo: 0,
+            max_combo: 0,
+            counts: [0; 11],
+            misses: 0,
+            judged: 0,
+            total_points: 0,
+            level: 0,
+            shield: 0,
+            cool_streak: 0,
+            o2_streak: 0,
+            o2_gauge: 0,
+            high_combo: 0,
+            grade_sum: 0,
+        }
+    }
 }
 
 impl ScoreBoard {
-    pub fn apply(&mut self, j: Judgement) {
-        self.counts[j.index()] += 1;
-        self.judged += 1;
-        if j == Judgement::Miss {
-            self.combo = 0;
-        } else {
-            self.combo += 1;
-            self.max_combo = self.max_combo.max(self.combo);
-            self.score += j.base_score() + (self.combo.min(100) as u64) * 2;
+    pub fn with_rule(rule: JudgeRule) -> Self {
+        ScoreBoard { rule, ..ScoreBoard::default() }
+    }
+
+    /// Apply a raw grade (use [`MISS`] for an expired / forced miss).
+    pub fn apply(&mut self, grade: u32) {
+        if grade == MISS {
+            self.apply_miss();
+            return;
+        }
+        if grade == 0 {
+            // Original grade 0: no score, no display, note not consumed.
+            return;
+        }
+        let g = (grade as usize).min(10);
+        self.counts[g] = self.counts[g].saturating_add(1);
+        self.judged = self.judged.saturating_add(1);
+        match self.rule.mode {
+            JudgeMode::O2Jam => self.apply_o2jam(grade),
+            JudgeMode::Mania => self.apply_mania(grade),
         }
     }
 
-    /// Weighted accuracy over judged points.
+    fn apply_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+        self.judged = self.judged.saturating_add(1);
+        if self.rule.mode == JudgeMode::O2Jam {
+            // 0x442860: score -= 10, clamped at 0.
+            self.score = self.score.saturating_sub(10);
+        }
+        self.combo = 0;
+        self.o2_streak = -1;
+        self.o2_gauge = 0;
+        self.level = 0;
+        self.cool_streak = -1;
+        self.shield = self.shield.min(5);
+        self.high_combo = 0;
+    }
+
+    fn apply_o2jam(&mut self, grade: u32) {
+        if grade == 1 && self.shield > 0 {
+            // 0x442950: a shield consumes the BAD and promotes it to COOL
+            // (returns grade 3), so the recorded grade must move too.
+            self.shield -= 1;
+            self.counts[1] = self.counts[1].saturating_sub(1);
+            self.counts[3] = self.counts[3].saturating_add(1);
+            self.apply_o2jam_cool();
+            return;
+        }
+        match grade {
+            3 => self.apply_o2jam_cool(),
+            2 => {
+                self.score = self.score.saturating_add((100 + 5 * self.level) as u64);
+                self.o2_streak += 1;
+                self.o2_gauge += 1;
+                self.cool_streak = -1;
+                self.roll_gauge();
+                self.after_o2jam();
+            }
+            1 => {
+                self.score = self.score.saturating_add(4);
+                self.o2_streak = -1;
+                self.cool_streak = -1;
+                self.normalize_o2jam();
+                self.combo = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_o2jam_cool(&mut self) {
+        self.score = self.score.saturating_add((2 * (100 + 5 * self.level)) as u64);
+        self.o2_streak += 1;
+        self.o2_gauge += 2;
+        self.cool_streak += 1;
+        if self.cool_streak >= 14 {
+            self.shield = (self.shield + 1).min(5);
+            self.cool_streak = -1;
+        }
+        self.roll_gauge();
+        self.after_o2jam();
+    }
+
+    fn roll_gauge(&mut self) {
+        if self.o2_gauge > 50 {
+            self.o2_gauge %= 50;
+            self.level = self.level.saturating_add(1);
+        }
+    }
+
+    /// `0x4426a0` (vtable +0x38): a negative combo resets gauge/level, then
+    /// `0x461140` updates the maximum.
+    fn after_o2jam(&mut self) {
+        if self.o2_streak < 0 {
+            self.normalize_o2jam();
+            return;
+        }
+        self.combo = self.o2_streak as u32;
+        self.max_combo = self.max_combo.max(self.combo);
+    }
+
+    fn normalize_o2jam(&mut self) {
+        self.o2_gauge = 0;
+        self.level = 0;
+        self.o2_streak = -1;
+        self.cool_streak = -1;
+    }
+
+    fn apply_mania(&mut self, grade: u32) {
+        let base = self.rule.base_scores();
+        let g = (grade as usize).min(10);
+        // 0x43cec0: grades 6..10 call AddCombo(1).
+        if grade >= 6 {
+            self.high_combo = self.high_combo.saturating_add(1);
+        }
+        let c = (self.high_combo / 75).min(20) as f64;
+        let mult = 1.0 + 0.05 * c * c;
+        let add = (base[g] as f64 * mult).round() as u64;
+        self.score = self.score.saturating_add(add);
+        self.grade_sum = self.grade_sum.saturating_add(grade as u64);
+        self.combo = self.high_combo;
+        self.max_combo = self.max_combo.max(self.high_combo);
+    }
+
+    /// Accuracy against the full chart (unjudged points count as zero).
+    /// Mania: `sum(grades) / (10 * total_points)` (`0x43cf6d`).
+    /// O2Jam: same shape with max grade 3.
     pub fn accuracy(&self) -> f64 {
-        if self.judged == 0 {
+        let points = self.total_points.max(self.judged) as f64;
+        let denom = points * self.rule.max_grade() as f64;
+        if denom <= 0.0 {
             return 0.0;
         }
-        let mut sum = 0.0;
-        for (i, &c) in self.counts.iter().enumerate() {
-            let j = match i {
-                0 => Judgement::Perfect,
-                1 => Judgement::Great,
-                2 => Judgement::Good,
-                3 => Judgement::Bad,
-                _ => Judgement::Miss,
-            };
-            sum += c as f64 * j.accuracy_weight();
-        }
-        sum / self.judged as f64
+        let sum = match self.rule.mode {
+            JudgeMode::Mania => self.grade_sum as f64,
+            JudgeMode::O2Jam => {
+                let mut s = 0u64;
+                for g in 1usize..=3 {
+                    s = s.saturating_add(self.counts[g] as u64 * g as u64);
+                }
+                s as f64
+            }
+        };
+        (sum / denom).clamp(0.0, 1.0)
     }
 
-    /// Accuracy against the full chart (unjudged notes count as 0).
     pub fn final_accuracy(&self) -> f64 {
-        let denom = self.total_points.max(self.judged);
-        if denom == 0 {
-            return 0.0;
+        self.accuracy()
+    }
+
+    /// Compatibility helper for the results screen: five coarse buckets.
+    pub fn buckets(&self) -> [u32; 5] {
+        let mut b = [0u32; 5];
+        if self.rule.mode == JudgeMode::O2Jam {
+            b[0] = self.counts[3];
+            b[1] = self.counts[2];
+            b[2] = self.counts[1];
+            b[4] = self.misses;
+        } else {
+            for g in 9usize..=10 {
+                b[0] += self.counts[g];
+            }
+            for g in 7usize..=8 {
+                b[1] += self.counts[g];
+            }
+            for g in 4usize..=6 {
+                b[2] += self.counts[g];
+            }
+            for g in 1usize..=3 {
+                b[3] += self.counts[g];
+            }
+            b[4] = self.misses;
         }
-        self.accuracy() * self.judged as f64 / denom as f64
+        b
     }
 }

@@ -53,7 +53,7 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
-        .with_title("O2Mania-rs | O2Jam 7-key (wgpu)")
+        .with_title("O2Mania-rs · 七键节奏游戏")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 800.0f64))
         .build(&event_loop)
     {
@@ -81,8 +81,9 @@ fn main() {
     let mut clicks: Vec<(f32, f32)> = Vec::new();
     let mut double_clicks: Vec<(f32, f32)> = Vec::new();
     let mut wheel = 0i32;
-    let mut right_click = false;
+    let mut right_click: Option<(f32, f32)> = None;
     let mut last_click: Option<(Instant, f32, f32)> = None;
+    let mut last_frame = Instant::now();
     let mut frame_input = Input::default();
     let mut gpu_error_logged = false;
 
@@ -143,7 +144,7 @@ fn main() {
                         last_click = Some((now, mouse.0, mouse.1));
                     }
                 }
-                MouseButton::Right => right_click = true,
+                MouseButton::Right => right_click = Some(mouse),
                 _ => {}
             },
             Event::WindowEvent {
@@ -176,13 +177,9 @@ fn main() {
                 input.click = clicks.drain(..).next();
                 input.double_click = double_clicks.drain(..).next();
                 input.wheel = std::mem::take(&mut wheel);
-                input.right_click = std::mem::take(&mut right_click);
-                if input.right_click {
-                    // Right click is the mouse equivalent of Esc: resume when
-                    // paused, leave a panel, or go back to the song list.
-                    input.pause = true;
-                    input.escape = true;
-                }
+                // 坐标原样交给 game.rs：选曲界面落在歌曲行上弹右键菜单，
+                // 其余界面由 game.rs 转成「返回」。
+                input.right_click = right_click.take();
                 for (lane, key) in LANE_VK.iter().enumerate() {
                     input.lane_down[lane] = held.contains(key);
                 }
@@ -205,11 +202,10 @@ fn main() {
                         Vk::E => input.toggle = true,
                         Vk::Delete => input.delete = true,
                         Vk::Back => input.backspace = true,
-                        Vk::P => input.pause = true,
-                        Vk::Escape => {
-                            input.pause = true;
-                            input.escape = true;
-                        }
+                        Vk::Escape => input.escape = true,
+                        // 游玩界面时间轴变速，每次按下走一步。
+                        Vk::Minus => input.slower = true,
+                        Vk::Equals => input.faster = true,
                         _ => {}
                     }
                 }
@@ -218,6 +214,13 @@ fn main() {
                 window.request_redraw();
             }
             Event::RedrawRequested(_) => {
+                let now = Instant::now();
+                let dt = now.duration_since(last_frame).as_secs_f64();
+                last_frame = now;
+                if dt > 0.0 && dt < 1.0 {
+                    // 指数平滑，避免窗口拖动 / 掉帧时数字跳得没法看。
+                    app.fps = app.fps * 0.9 + (1.0 / dt) * 0.1;
+                }
                 let size = window.inner_size();
                 let vp = Viewport {
                     w: size.width.max(1) as f32,

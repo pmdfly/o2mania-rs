@@ -1,16 +1,28 @@
 //! Audio engine.
 //!
 //! Every keysound is decoded once into PCM and cached. On trigger we share that
-//! buffer through an `Arc`-backed `Source` and create a short-lived `Sink` that
-//! is `detach()`ed; rodio's output stream uses a dynamic mixer, so overlapping
-//! sinks sum naturally -- exactly what a keysounded rhythm game needs. If no
-//! audio device is available the engine degrades to silent mode instead of
-//! killing the game.
+//! buffer through an `Arc`-backed `Source` and create a short-lived `Sink`;
+//! rodio's output stream uses a dynamic mixer, so overlapping sinks sum
+//! naturally. If no audio device is available the engine degrades to silent
+//! mode instead of killing the game.
+//!
+//! O2Mania 1.4.2 (`0x45d970`) splits playback in two:
+//! * channels 2..8 (the 7 playable lanes) use three rotating voice slots per
+//!   lane (`0xa0fc` slot index, `0xa0f0`/`0xa0f6` ref tags, channel id
+//!   `3*lane + slot`). A new keysound on a slot stops the old one -- that is
+//!   why rapid repeated hits on one lane cut each other off.
+//! * every other channel (auto-play / BGM) searches the free 48..255 channel
+//!   pool and stacks without cutting.
+//! The two pools are separate FMOD ChannelGroups `KeySnd` / `BGSnd` with
+//! independent `KeyVol` / `BGVol` (`0x45d78a`, `0x45d79e`), so this engine
+//! keeps two volume multipliers. Samples are configured while paused and only
+//! then started, matching `playSound(..., paused=TRUE)` -> setPan/setVolume ->
+//! `setPaused(FALSE)`.
 
 use crate::error::{Error, Result};
 use crate::ojm::{M30Mode, SampleBank};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -28,11 +40,18 @@ pub struct AudioEngine {
     handle: Option<OutputStreamHandle>,
     bank: HashMap<u32, DecodedSample>,
     master_volume: f32,
+    /// `KeySnd` group volume (playable keysounds, FMOD channels 0..47).
+    key_volume: f32,
+    /// `BGSnd` group volume (auto-play / BGM, FMOD channels 48..255).
+    bg_volume: f32,
+    /// Three rotating voice slots per playable lane (0..6).
+    lane_slots: RefCell<[Vec<Option<Sink>>; 7]>,
+    lane_next: RefCell<[usize; 7]>,
+    /// Volume of the currently running BGM sink, kept for live volume edits.
+    bgm_volume: Cell<f32>,
     misses: Vec<u32>,
     /// Ref id of a whole-song Ogg in a BGM-only OJM (see `SampleBank::bgm_ref`).
     bgm_ref: Option<u32>,
-    /// Some BGM-only Oggs are a loop shorter than the chart; repeat them.
-    bgm_repeats: u32,
     /// Decoded length of the BGM sample, in seconds (0 when there is none).
     bgm_seconds: f64,
     /// Kept (not detached) so returning to the song list can stop the music.
@@ -153,9 +172,13 @@ impl AudioEngine {
             handle,
             bank: HashMap::new(),
             master_volume: master_volume.clamp(0.0, 1.0),
+            key_volume: 1.0,
+            bg_volume: 1.0,
+            lane_slots: RefCell::new(std::array::from_fn(|_| Vec::with_capacity(3))),
+            lane_next: RefCell::new([0usize; 7]),
+            bgm_volume: Cell::new(1.0),
             misses: Vec::new(),
             bgm_ref: None,
-            bgm_repeats: 1,
             bgm_seconds: 0.0,
             bgm: RefCell::new(None),
         }
@@ -169,14 +192,50 @@ impl AudioEngine {
     /// the value on their own; the long-running BGM sink has to be updated too.
     pub fn set_master_volume(&mut self, v: f32) {
         self.master_volume = v.clamp(0.0, 1.0);
+        self.update_bgm_volume();
+    }
+
+    /// `KeyVol` / `BGVol` are independent in the original -- the playable
+    /// keysounds and the auto-play accompaniment have their own sliders.
+    pub fn set_key_volume(&mut self, v: f32) {
+        self.key_volume = v.clamp(0.0, 1.0);
+    }
+
+    pub fn set_bg_volume(&mut self, v: f32) {
+        self.bg_volume = v.clamp(0.0, 1.0);
+        self.update_bgm_volume();
+    }
+
+    pub fn key_volume(&self) -> f32 {
+        self.key_volume
+    }
+
+    pub fn bg_volume(&self) -> f32 {
+        self.bg_volume
+    }
+
+    fn update_bgm_volume(&self) {
         if let Some(sink) = self.bgm.borrow().as_ref() {
-            sink.set_volume(self.master_volume);
+            sink.set_volume(
+                (self.bgm_volume.get() * self.master_volume * self.bg_volume).clamp(0.0, 1.0),
+            );
         }
+    }
+
+    /// Stop anything still held in the per-lane voice slots.
+    fn clear_lane_slots(&self) {
+        for slot in self.lane_slots.borrow_mut().iter_mut() {
+            for old in slot.drain(..).flatten() {
+                old.stop();
+            }
+        }
+        self.lane_next.borrow_mut().fill(0);
     }
 
     /// Replace the current sample bank (called when a song starts).
     pub fn load_bank(&mut self, bank: &SampleBank, _mode: M30Mode) {
         self.stop_bgm();
+        self.clear_lane_slots();
         self.bank.clear();
         self.misses.clear();
         self.bgm_ref = bank.bgm_ref;
@@ -215,8 +274,8 @@ impl AudioEngine {
 
     pub fn clear_bank(&mut self) {
         self.stop_bgm();
+        self.clear_lane_slots();
         self.bgm_ref = None;
-        self.bgm_repeats = 1;
         self.bgm_seconds = 0.0;
         self.bank.clear();
         self.misses.clear();
@@ -228,12 +287,6 @@ impl AudioEngine {
 
     pub fn bgm_seconds(&self) -> f64 {
         self.bgm_seconds
-    }
-
-    /// Repeat the whole-song Ogg so it covers the whole chart. Called by the
-    /// game once the chart's duration is known.
-    pub fn set_bgm_repeats(&mut self, repeats: u32) {
-        self.bgm_repeats = repeats.clamp(1, 16);
     }
 
     fn stop_bgm(&self) {
@@ -250,26 +303,60 @@ impl AudioEngine {
         self.stop_bgm();
         match Sink::try_new(handle) {
             Ok(sink) => {
-                sink.set_volume((volume * self.master_volume).clamp(0.0, 1.0));
-                // Sink::append queues sources; repeating the same PCM N times
-                // covers charts longer than the Ogg (e.g. a 104s loop in a
-                // 205s chart). Every repeat shares the same Arc, so a 2x loop
-                // no longer copies ~18 MB twice. Stays stoppable via clear_bank().
-                for _ in 0..self.bgm_repeats.max(1) {
-                    sink.append(SharedSamples::new(
-                        Arc::clone(&sample.pcm),
-                        sample.channels,
-                        sample.rate,
-                    ));
-                }
+                self.bgm_volume.set(volume);
+                sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
+                // 整曲 BGM 只播一遍：音频先于谱面结束时后面保持静音，
+                // 不再把同一段 Ogg 循环排进 Sink。
+                sink.append(SharedSamples::new(
+                    Arc::clone(&sample.pcm),
+                    sample.channels,
+                    sample.rate,
+                ));
                 *self.bgm.borrow_mut() = Some(sink);
             }
             Err(e) => eprintln!("[audio] cannot start BGM ref {ref_id}: {e:?}"),
         }
     }
 
-    /// Fire-and-forget a keysound. `volume` comes from the OJN vol_pan nibble.
-    pub fn play(&self, ref_id: u32, volume: f32, pan: f32) {
+    /// A playable keysound: OJN channels 2..8, i.e. `lane = channel - 2`.
+    /// O2Mania keeps three rotating voice slots per lane (`0xa0fc`); firing
+    /// a slot stops the sample already sounding there. Missing refs are silent
+    /// (`0x45d9b0`), and the sample is configured before it is started.
+    pub fn play_key(&self, lane: usize, ref_id: u32, volume: f32, pan: f32) {
+        let Some(handle) = self.handle.as_ref() else { return };
+        let Some(sample) = self.bank.get(&ref_id) else { return };
+        let (pcm, channels) = apply_pan(&sample.pcm, sample.channels, pan);
+        let sink = match Sink::try_new(handle) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[audio] cannot play key ref {ref_id}: {e:?}");
+                return;
+            }
+        };
+        sink.set_volume((volume * self.master_volume * self.key_volume).clamp(0.0, 1.0));
+        sink.append(SharedSamples::new(pcm, channels, sample.rate));
+
+        let lane = lane.min(6);
+        let idx = {
+            let mut next = self.lane_next.borrow_mut();
+            let i = next[lane] % 3;
+            next[lane] = (next[lane] + 1) % 3;
+            i
+        };
+        let mut slots = self.lane_slots.borrow_mut();
+        let slot = &mut slots[lane];
+        while slot.len() <= idx {
+            slot.push(None);
+        }
+        if let Some(old) = slot[idx].take() {
+            old.stop();
+        }
+        slot[idx] = Some(sink);
+    }
+
+    /// An auto-play / accompaniment sample (all other channels). These go to
+    /// the `BGSnd` pool (48..255 in FMOD) and stack without cutting each other.
+    pub fn play_auto(&self, ref_id: u32, volume: f32, pan: f32) {
         let Some(handle) = self.handle.as_ref() else { return };
         if self.bgm_ref == Some(ref_id) {
             self.play_bgm(handle, ref_id, volume);
@@ -279,11 +366,11 @@ impl AudioEngine {
         let (pcm, channels) = apply_pan(&sample.pcm, sample.channels, pan);
         match Sink::try_new(handle) {
             Ok(sink) => {
-                sink.set_volume((volume * self.master_volume).clamp(0.0, 1.0));
+                sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
                 sink.append(SharedSamples::new(pcm, channels, sample.rate));
                 sink.detach();
             }
-            Err(e) => eprintln!("[audio] cannot play ref {ref_id}: {e:?}"),
+            Err(e) => eprintln!("[audio] cannot play auto ref {ref_id}: {e:?}"),
         }
     }
 }
