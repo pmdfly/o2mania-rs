@@ -831,12 +831,14 @@ fn draw_play(
     }
     let l = layout(skin, vp);
     let now = play.now_ms;
-    // O2Mania 的可见窗口（真实秒）= SpeedLevel/global + 3.0（0x455530，
-    // Unicorn 实测 L/global+3）。now_ms 与 note.time_ms 都是谱面毫秒，
-    // 已按 speed 加速，故谱面窗口 = (SpeedLevel + 3*speed) * 1000。
-    // 常数项 3 秒让窗口不随倍率线性塌缩：1x=4s、2x=3.5s、4x=3.25s。
+    // 原版可见窗口（0x455530，Unicorn 执行原机器码实测）：
+    //     approach = SpeedLevel / global + 3.0   秒
+    // speed 就是这里的 global，只改「提前多久看见音符」，不改 now_ms。
+    // now_ms 已是真实毫秒，所以直接乘 1000 即可，无需再乘 speed。
+    // 3 秒常数底让窗口不随倍率线性塌缩：1x=4s、2x=3.5s、4x=3.25s。
     const SPEED_LEVEL: f32 = 1.0;
-    let approach_ms = (SPEED_LEVEL + 3.0 * play.speed) * 1000.0;
+    const CONSTANT_BASE_S: f32 = 3.0;
+    let approach_ms = (SPEED_LEVEL / play.speed.max(0.01) + CONSTANT_BASE_S) * 1000.0;
     let px_per_ms = (l.judge_y - l.top) / approach_ms;
     let note_h = skin.note_height;
 
@@ -856,7 +858,7 @@ fn draw_play(
     // 节拍线，跟随 BPM 变化。
     let mut t = crate::chart::LEAD_IN_MS;
     let mut guard = 0;
-    // 窗口放大到 3 秒以上后，长曲高 BPM 从曲首累加的拍数会超过 500；
+    // 窗口恒定在 3~5 秒，长曲高 BPM 从曲首累加的拍数会超过 500；
     // 放宽上限，否则后半首的节拍线会被静默截掉。
     while t < now + (approach_ms as f64) && guard < 2000 {
         if t > now - 60.0 {

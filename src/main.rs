@@ -266,7 +266,7 @@ fn main() {
                         Vk::Delete => input.delete = true,
                         Vk::Back => input.backspace = true,
                         Vk::Escape => input.escape = true,
-                        // 游玩界面时间轴变速，每次按下走一步。
+                        // 游玩界面调整音符下落倍率，每次按下走一步。
                         Vk::Minus => input.slower = true,
                         Vk::Equals => input.faster = true,
                         _ => {}

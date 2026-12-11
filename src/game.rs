@@ -47,7 +47,7 @@ pub struct Input {
     pub toggle: bool,
     pub delete: bool,
     pub backspace: bool,
-    /// 游玩界面 `-` / `=` 的时间轴变速（每次按下一步）。
+    /// 游玩界面 `-` / `=` 调整音符下落倍率（每次按下一步，不动时间轴）。
     pub slower: bool,
     pub faster: bool,
     /// Committed characters from winit's ReceivedCharacter (control chars are
@@ -192,32 +192,24 @@ pub fn decode_bga(bytes: &[u8]) -> Option<Arc<BgaImage>> {
 #[derive(Debug, Clone)]
 pub struct Clock {
     last: Instant,
-    /// Accumulated chart time in milliseconds, already scaled by `speed`.
+    /// Accumulated chart time in milliseconds, in real time (never scaled).
     elapsed_ms: f64,
     offset_ms: f64,
-    speed: f64,
 }
 
 impl Clock {
-    pub fn new(offset_ms: f64, speed: f64) -> Self {
-        Self { last: Instant::now(), elapsed_ms: 0.0, offset_ms, speed }
+    pub fn new(offset_ms: f64) -> Self {
+        Self { last: Instant::now(), elapsed_ms: 0.0, offset_ms }
     }
 
-    /// Advance by this frame's real elapsed time times the current speed.
-    /// Accumulating (rather than multiplying the whole elapsed time) means a
-    /// mid-song speed change is continuous: past time keeps its old rate and
-    /// only future frames use the new one. This is O2Mania's `global` factor
-    /// at `core+0xa0368`, which divides each tempo segment's tick length
-    /// without rebuilding the tempo table.
+    /// Advance by this frame's real elapsed time. `now_ms` stays on the
+    /// chart's own time axis, so notes, auto samples, judgement and song
+    /// duration all advance at 1x regardless of the scroll-speed setting.
     pub fn tick(&mut self) -> f64 {
         let t = Instant::now();
-        self.elapsed_ms += t.duration_since(self.last).as_secs_f64() * 1000.0 * self.speed;
+        self.elapsed_ms += t.duration_since(self.last).as_secs_f64() * 1000.0;
         self.last = t;
         self.elapsed_ms + self.offset_ms
-    }
-
-    pub fn set_speed(&mut self, speed: f64) {
-        self.speed = speed;
     }
 }
 
@@ -655,9 +647,10 @@ pub struct Play {
     pub done: bool,
     pub abort: bool,
     pub warning: Option<String>,
-    /// 时间轴速度倍率（O2Mania 的 `global`）。游玩中按 `-` / `=` 修改，
-    /// 作用于谱面时间推进、自动音轨、判定和绘制。可击打 keysound 由玩家
-    /// 按键触发，不挂在这条时间轴上，因此不受倍率压缩。
+    /// 音符下落倍率，按原版曲线缩放提前可见时间
+    /// （approach = SpeedLevel / speed + 3.0 秒）。
+    /// 游玩中按 `-` / `=` 修改；不影响 now_ms，因此音乐、自动音轨、判定、
+    /// 进度和歌曲时长都不随它变化。
     pub speed: f32,
     pub offset_ms: f64,
     pub now_ms: f64,
@@ -774,7 +767,7 @@ impl Play {
         Ok(Play {
             song,
             chart,
-            clock: Clock::new(config.offset_ms, config.scroll_speed as f64),
+            clock: Clock::new(config.offset_ms),
             notes,
             lane_index,
             lane_cursor: [0; LANE_COUNT],
@@ -854,8 +847,8 @@ impl Play {
 
     fn on_press(&mut self, lane: usize, now: f64, audio: &AudioEngine) {
         // 发声与判定彻底解耦：按下即响，且每次按下都响（多按多音）；
-        // 不按就没有任何自动触发（漏键少音）。keysound 不挂在时间轴上，
-        // 所以倍速只压缩谱面时间，不会压缩按键音之间的间隔。
+        // 不按就没有任何自动触发（漏键少音）。keysound 由玩家手速决定，
+        // 倍率只改音符下落，不改变按键音之间的间隔。
         if let Some((r, v, p)) = self.current_keysound(lane) {
             audio.play_key(lane, r, v, p);
         }
@@ -912,12 +905,11 @@ impl Play {
 
     pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
         // `-` / `=` 每按一次走一步，范围与选曲页的速度设置一致。
-        // 倍数只改时间轴，不重建谱面；自动音轨、判定、绘制共用这一个 now。
-        // 可击打 keysound 由下面的按键边沿触发，与 now 无关。
+        // speed 只是音符下落倍率：改的是渲染层的提前可见时间，不改 now_ms。
+        // 音乐、自动音轨、判定、进度和歌曲时长始终按谱面真实时间推进。
         if input.slower || input.faster {
             let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
             self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
-            self.clock.set_speed(self.speed as f64);
         }
         let now = self.clock.tick();
         self.now_ms = now;
