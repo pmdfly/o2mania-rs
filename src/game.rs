@@ -647,8 +647,8 @@ pub struct Play {
     pub done: bool,
     pub abort: bool,
     pub warning: Option<String>,
-    /// 音符下落倍率，按原版曲线缩放提前可见时间
-    /// （approach = SpeedLevel / speed + 3.0 秒）。
+    /// 音符下落倍率，缩放提前可见时间（BPM × speed × T ≈ 275，
+    /// approach = 275000 / (BPM × speed) 毫秒，v(s)/v(1) = s）。
     /// 游玩中按 `-` / `=` 修改；不影响 now_ms，因此音乐、自动音轨、判定、
     /// 进度和歌曲时长都不随它变化。
     pub speed: f32,

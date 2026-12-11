@@ -831,14 +831,16 @@ fn draw_play(
     }
     let l = layout(skin, vp);
     let now = play.now_ms;
-    // 原版可见窗口（0x455530，Unicorn 执行原机器码实测）：
-    //     approach = SpeedLevel / global + 3.0   秒
-    // speed 就是这里的 global，只改「提前多久看见音符」，不改 now_ms。
-    // now_ms 已是真实毫秒，所以直接乘 1000 即可，无需再乘 speed。
-    // 3 秒常数底让窗口不随倍率线性塌缩：1x=4s、2x=3.5s、4x=3.25s。
-    const SPEED_LEVEL: f32 = 1.0;
-    const CONSTANT_BASE_S: f32 = 3.0;
-    let approach_ms = (SPEED_LEVEL / play.speed.max(0.01) + CONSTANT_BASE_S) * 1000.0;
+    // 社区实测：BPM × speed × T(秒) ≈ 275，T 是音符从出现到判定线的耗时。
+    // 反解 1x 窗口 = 275000 / BPM 毫秒 = (275/240) 小节 × measure_ms_at(now)，
+    // 即原版按「固定谱面小节数」绘制，而非固定毫秒；所以 B 不是常数，随 BPM 变。
+    // 再除以 speed 得到各档位窗口，v(s)/v(1) = s，与原版档位值一致。
+    // speed 只改「提前多久看见音符」，不改 now_ms；音乐、判定、进度恒按真实时间。
+    // 变速段用当前 BPM，窗口随之变化，与原版按谱面坐标绘制的行为一致。
+    const SCROLL_CONSTANT: f64 = 275.0;
+    let speed_f64 = play.speed.max(0.01) as f64;
+    let approach_ms =
+        ((SCROLL_CONSTANT / 240.0) * play.chart.measure_ms_at(now) / speed_f64) as f32;
     let px_per_ms = (l.judge_y - l.top) / approach_ms;
     let note_h = skin.note_height;
 
@@ -858,7 +860,7 @@ fn draw_play(
     // 节拍线，跟随 BPM 变化。
     let mut t = crate::chart::LEAD_IN_MS;
     let mut guard = 0;
-    // 窗口恒定在 3~5 秒，长曲高 BPM 从曲首累加的拍数会超过 500；
+    // 低 BPM + 低倍率时窗口可达数秒，长曲从曲首累加的拍数会超过 500；
     // 放宽上限，否则后半首的节拍线会被静默截掉。
     while t < now + (approach_ms as f64) && guard < 2000 {
         if t > now - 60.0 {
