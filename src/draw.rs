@@ -53,6 +53,17 @@ pub enum Draw {
         size: f32,
         color: Color,
     },
+    /// Song-list line: clipped to `w`, horizontally scrolling when `scroll`
+    /// is set (mouse over the row) and the text does not fit.
+    TextClip {
+        text: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        size: f32,
+        color: Color,
+        scroll: bool,
+    },
     /// Draw the current song's OJN cover full-screen, with the given opacity.
     Bga {
         alpha: f32,
@@ -78,7 +89,7 @@ pub enum Action {
     ToggleRow(usize, u8),
     /// 双击某行直接播放该行对应的难度。
     PlayRow(usize, u8),
-    /// 行内难度按钮：这首歌以后用这个难度。
+    /// 行内难度按钮：非等级排序下选择这首歌用哪个谱面难度。
     SetSongDifficulty(usize, u8),
     /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 收藏。
     SortBy(u8),

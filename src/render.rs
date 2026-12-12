@@ -197,7 +197,29 @@ fn level_text(s: &SongEntry) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" | ")
+}
+
+/// 歌曲行的一行文字：超出可用宽度时裁掉，鼠标移入该行则横向滚动。
+fn row_line(
+    out: &mut Frame,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    size: f32,
+    color: Color,
+    scroll: bool,
+) {
+    out.push(Draw::TextClip {
+        text: text.to_string(),
+        x,
+        y,
+        w,
+        size,
+        color,
+        scroll,
+    });
 }
 
 fn sort_arrow(app: &App, key: SortKey) -> &'static str {
@@ -253,40 +275,31 @@ fn draw_select(
     let fy = 84.0;
     let fh = 32.0;
     let f = &app.filter;
-    label(out, "难度", 24.0, fy + 22.0, 14.0, skin.dim);
-    let diff_w = 72.0;
-    for (i, d) in Difficulty::ALL.iter().enumerate() {
-        toggle_button(
-            out, hits, d.short(),
-            [64.0 + i as f32 * (diff_w + 4.0), fy, diff_w, fh],
-            15.0, f.difficulties[i],
-            Action::ToggleDifficulty(i as u8), skin, mouse,
-        );
-    }
-    label(out, "等级", 300.0, fy + 22.0, 14.0, skin.dim);
+    // 难度筛选已移到表头「等级」排序按钮右侧，只在按等级排序时出现。
+    label(out, "等级", 24.0, fy + 22.0, 14.0, skin.dim);
     let min_ph = f.level_min.to_string();
     edit_box(
-        out, hits, [336.0, fy, 40.0, fh],
+        out, hits, [60.0, fy, 40.0, fh],
         edit_text(app, EditField::LevelMin).unwrap_or(""),
         &min_ph,
         edit_text(app, EditField::LevelMin).is_some(),
         Action::FocusLevelMin, skin,
     );
-    label(out, "~", 380.0, fy + 22.0, 14.0, skin.dim);
+    label(out, "~", 104.0, fy + 22.0, 14.0, skin.dim);
     let max_ph = if f.level_max >= 99 {
         "不限".to_string()
     } else {
         f.level_max.to_string()
     };
     edit_box(
-        out, hits, [396.0, fy, 40.0, fh],
+        out, hits, [120.0, fy, 40.0, fh],
         edit_text(app, EditField::LevelMax).unwrap_or(""),
         &max_ph,
         edit_text(app, EditField::LevelMax).is_some(),
         Action::FocusLevelMax, skin,
     );
     // 曲库的启用 / 停用统一在曲库管理里处理，选曲筛选不再重复提供曲库下拉。
-    let search_x = 444.0;
+    let search_x = 180.0;
     // 搜索框按窗口剩余宽度自适应，但最多 180px；右侧留出匹配、重置和数量。
     let trailing = 8.0 + 96.0 + 8.0 + 60.0 + 16.0;
     let search_w = (w - 150.0 - search_x - trailing).max(100.0).min(180.0);
@@ -319,7 +332,7 @@ fn draw_select(
     let gy = 118.0;
     let genre_bw = 96.0;
     let genre_gap = 4.0;
-    let genre_x = 200.0;
+    let genre_x = 68.0;
     let per_row = ((w - 90.0 - genre_x) / (genre_bw + genre_gap))
         .floor()
         .max(1.0) as usize;
@@ -327,7 +340,6 @@ fn draw_select(
     let genre_h = 8.0 + rows as f32 * 26.0 + rows.saturating_sub(1) as f32 * 2.0;
     rect(out, 20.0, gy, w - 40.0, genre_h, skin.field);
     label(out, "流派", 28.0, gy + 21.0, 14.0, skin.dim);
-    label(out, "可多选，不选=全部", 68.0, gy + 21.0, 13.0, skin.dim);
     for (i, name) in OjnHeader::GENRES.iter().enumerate() {
         let col = i % per_row;
         let row = i / per_row;
@@ -351,9 +363,23 @@ fn draw_select(
     let hh = 30.0;
     rect(out, 20.0, hy, w - 40.0, hh, skin.field);
     let heads = ["歌曲名", "文件名", "等级", "收藏"];
+    let cover_x = w - 28.0 - 128.0;
     let mut hx = 28.0;
     for (i, name) in heads.iter().enumerate() {
-        let bw = 112.0;
+        // 难度复选紧跟在「等级」排序按钮右侧，只在按等级排序时出现。
+        if i == 3 && app.sort == SortKey::Level {
+            label(out, "难度", hx, hy + 20.0, 14.0, skin.dim);
+            for (j, d) in Difficulty::ALL.iter().enumerate() {
+                toggle_button(
+                    out, hits, d.short(),
+                    [hx + 36.0 + j as f32 * 48.0, hy + 3.0, 44.0, 24.0],
+                    13.0, f.difficulties[j],
+                    Action::ToggleDifficulty(j as u8), skin, mouse,
+                );
+            }
+            hx += 36.0 + 3.0 * 48.0 + 8.0;
+        }
+        let bw = 112.0f32.min((cover_x - hx).max(48.0));
         let hr = [hx, hy, bw, hh];
         center_in(
             out,
@@ -367,7 +393,7 @@ fn draw_select(
     button(
         out, hits,
         &format!("封面 {:.0}px", app.cover_size.px()),
-        [w - 28.0 - 128.0, hy, 128.0, hh],
+        [cover_x, hy, 128.0, hh],
         Action::CycleCoverSize, skin, mouse,
     );
     line(out, 24.0, hy + hh + 4.0, w - 24.0, hy + hh + 4.0, 1.0, skin.divider);
@@ -395,7 +421,7 @@ fn draw_select(
         );
     } else if vis.is_empty() {
         label(out, "没有曲目符合当前筛选条件。", 28.0, list_top + 30.0, 22.0, skin.text);
-        label(out, "点「重置」清空筛选，或调整难度 / 等级 / 流派 / 曲库 / 搜索词。", 28.0, list_top + 60.0, 16.0, skin.dim);
+        label(out, "点「重置」清空筛选，或调整等级 / 流派 / 搜索词。", 28.0, list_top + 60.0, 16.0, skin.dim);
     } else {
         for (pos, &row) in vis.iter().enumerate().skip(start).take(max_rows) {
             let song = &app.songs[row.song];
@@ -431,50 +457,51 @@ fn draw_select(
                 label(out, "♥", cx + 3.0, cy + 17.0, 16.0, Color::new(1.0, 0.28, 0.38, 1.0));
             }
 
+            // 按等级排序时每行已是一个难度段，去掉行内难度按钮；其余排序
+            // 仍靠按钮切换这首歌的谱面难度，文字区给它们让出位置。
+            let show_diff_buttons = app.sort != SortKey::Level;
+            let dbw = 52.0;
+            let dbx = w - 28.0 - 3.0 * (dbw + 4.0);
             let tx = cx + size + 12.0;
+            let text_right = if show_diff_buttons { dbx - 8.0 } else { w - 28.0 };
+            let tw = (text_right - tx).max(40.0);
             let color = if checked || focused { skin.text } else { skin.dim };
             let mark = if app.multi_select {
                 if checked { "[√]" } else { "[ ]" }
             } else {
                 if focused { ">" } else { " " }
             };
+            // 按等级排序时一行就是一个难度段，歌名右侧标出是哪一段。
+            let title = if app.sort == SortKey::Level {
+                format!("{} [{}]", song.title, d.label())
+            } else {
+                song.title.clone()
+            };
             let stem = song.file_stem();
             let dur = fmt_duration(song.duration_s(d));
             let lv = level_text(song);
             let bpm = format!("BPM {:.1}", song.bpm);
+            let fields = [
+                format!("{} {}", mark, title),
+                song.artist.clone(),
+                song.genre.clone(),
+                dur,
+                lv,
+                bpm,
+                stem,
+            ];
+            let sub = if checked { skin.text } else { skin.dim };
+            let scroll = hovered(r, mouse);
             match lines {
-                1 => label(
-                    out,
-                    &format!(
-                        "{} {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}  ·  {}",
-                        mark, song.title, song.artist, dur, stem, song.genre, lv, bpm, d.label()
-                    ),
-                    tx, y + size * 0.5 + 5.0, 12.5, color,
-                ),
+                1 => row_line(out, &fields.join(" | "), tx, y + size * 0.5 + 5.0, tw, 18.0, color, scroll),
                 2 => {
-                    label(
-                        out,
-                        &format!("{} {}   {}   {}   {}", mark, song.title, song.genre, dur, d.label()),
-                        tx, y + 32.0, 18.0, color,
-                    );
-                    label(
-                        out,
-                        &format!("作者 {}  ·  文件 {}  ·  {}  ·  {}", song.artist, stem, lv, bpm),
-                        tx, y + 62.0, 14.0, if checked { skin.text } else { skin.dim },
-                    );
+                    row_line(out, &fields[..4].join(" | "), tx, y + 32.0, tw, 20.0, color, scroll);
+                    row_line(out, &fields[4..].join(" | "), tx, y + 62.0, tw, 14.0, sub, scroll);
                 }
                 _ => {
-                    label(out, &format!("{} {}", mark, song.title), tx, y + 38.0, 22.0, color);
-                    label(
-                        out,
-                        &format!("作者 {}  ·  流派 {}  ·  时长 {}  ·  {}  ·  谱面 {}", song.artist, song.genre, dur, bpm, d.label()),
-                        tx, y + 80.0, 16.0, if checked { skin.text } else { skin.dim },
-                    );
-                    label(
-                        out,
-                        &format!("文件 {}  ·  等级 {}", stem, lv),
-                        tx, y + 122.0, 14.0, skin.dim,
-                    );
+                    row_line(out, &fields[0], tx, y + 38.0, tw, 24.0, color, scroll);
+                    row_line(out, &fields[1..4].join(" | "), tx, y + 80.0, tw, 16.0, sub, scroll);
+                    row_line(out, &fields[4..].join(" | "), tx, y + 122.0, tw, 14.0, skin.dim, scroll);
                 }
             }
 
@@ -483,21 +510,21 @@ fn draw_select(
                 rect: r,
                 action: Action::ToggleRow(row.song, d.index() as u8),
             });
-            let dbw = 52.0;
-            let dbx = w - 28.0 - 3.0 * (dbw + 4.0);
-            let dby = y + (row_h - 24.0) * 0.5;
-            for (i, &di) in Difficulty::ALL.iter().enumerate() {
-                let br = [dbx + i as f32 * (dbw + 4.0), dby, dbw, 24.0];
-                let selected = app
-                    .song_difficulty
-                    .get(row.song)
-                    .copied()
-                    .unwrap_or(di)
-                    == di;
-                toggle_button(
-                    out, hits, di.short(), br, 13.0, selected,
-                    Action::SetSongDifficulty(row.song, i as u8), skin, mouse,
-                );
+            if show_diff_buttons {
+                let dby = y + (row_h - 24.0) * 0.5;
+                for (i, &di) in Difficulty::ALL.iter().enumerate() {
+                    let br = [dbx + i as f32 * (dbw + 4.0), dby, dbw, 24.0];
+                    let selected = app
+                        .song_difficulty
+                        .get(row.song)
+                        .copied()
+                        .unwrap_or(di)
+                        == di;
+                    toggle_button(
+                        out, hits, di.short(), br, 13.0, selected,
+                        Action::SetSongDifficulty(row.song, i as u8), skin, mouse,
+                    );
+                }
             }
         }
     }

@@ -227,7 +227,7 @@ pub struct PlayNote {
 }
 
 /// 列表里的一行 = 一首歌的一个可播放难度段。
-/// 普通排序下每首歌一行（难度取这首歌自己的选择）；按等级排序时
+/// 普通排序下每首歌一行（难度取设置里的谱面难度）；按等级排序时
 /// 同一首歌的每个难度段各自成行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Row {
@@ -284,9 +284,44 @@ pub struct ContextMenu {
     pub confirm_delete: bool,
 }
 
+/// 数字段按数值比较（去前导零后先比长度再比字典序），其余字符按小写
+/// 逐字比较。于是 o2ma100 后面是 o2ma101，而不是 o2ma1000。
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ca: Vec<char> = a.chars().collect();
+    let cb: Vec<char> = b.chars().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ca.len() && j < cb.len() {
+        if ca[i].is_ascii_digit() && cb[j].is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < ca.len() && ca[i].is_ascii_digit() { i += 1; }
+            while j < cb.len() && cb[j].is_ascii_digit() { j += 1; }
+            let na: String = ca[si..i].iter().collect();
+            let nb: String = cb[sj..j].iter().collect();
+            let ta = na.trim_start_matches('0');
+            let tb = nb.trim_start_matches('0');
+            let o = ta.len().cmp(&tb.len())
+                .then_with(|| ta.cmp(tb))
+                .then_with(|| na.len().cmp(&nb.len()));
+            if o != Ordering::Equal { return o; }
+        } else {
+            let o = ca[i].to_ascii_lowercase().cmp(&cb[j].to_ascii_lowercase());
+            if o != Ordering::Equal { return o; }
+            i += 1;
+            j += 1;
+        }
+    }
+    (ca.len() - i).cmp(&(cb.len() - j))
+}
+
 /// 通过筛选的行，按当前表头排序。渲染与键盘导航共用这份顺序。
 pub fn visible(app: &App) -> Vec<Row> {
-    let f = &app.filter;
+    // 难度复选只在按等级排序时出现，其它排序下不应留下隐藏的筛选状态。
+    let mut filter = app.filter.clone();
+    if app.sort != SortKey::Level {
+        filter.difficulties = [true; 3];
+    }
+    let f = &filter;
     let q = f.search.trim().to_lowercase();
     let songs: Vec<usize> = app
         .songs
@@ -338,10 +373,7 @@ pub fn visible(app: &App) -> Vec<Row> {
                 .then_with(|| tie(a, b))
         }),
         SortKey::File => rows.sort_by(|&a, &b| {
-            app.songs[a.song]
-                .file_stem()
-                .to_lowercase()
-                .cmp(&app.songs[b.song].file_stem().to_lowercase())
+            natural_cmp(&app.songs[a.song].file_stem(), &app.songs[b.song].file_stem())
                 .then_with(|| tie(a, b))
         }),
         SortKey::Level => rows.sort_by(|&a, &b| {
@@ -479,7 +511,8 @@ impl CoverSize {
 pub struct App {
     pub config: Config,
     pub songs: Vec<SongEntry>,
-    /// 每首歌单独选择的谱面难度，按 `songs` 索引。
+    /// 非等级排序下每首歌代表行的谱面难度，按 `songs` 索引；
+    /// 由设置里的谱面难度推出，遇到缺该段的歌自动挑一个存在的段。
     pub song_difficulty: Vec<Difficulty>,
     /// 勾选的行。筛选后自动剔除不可见行。
     pub selected: HashSet<Row>,

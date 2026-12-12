@@ -116,6 +116,8 @@ pub struct Gfx {
     /// Song-list covers: pointer -> (uv rect, scaled w, scaled h).
     thumbs: HashMap<usize, (Arc<BgaImage>, [f32; 4], u32, u32)>,
     thumb_next: u32,
+    /// Frame counter driving the hover-scroll of clipped song-list lines.
+    phase: u32,
 }
 
 impl Gfx {
@@ -374,6 +376,7 @@ impl Gfx {
             bga: None,
             thumbs: HashMap::new(),
             thumb_next: 0,
+            phase: 0,
         };
         gfx.write_uniforms(size.width.max(1) as f32, size.height.max(1) as f32);
         Ok(gfx)
@@ -575,6 +578,80 @@ impl Gfx {
         });
     }
 
+    /// Same quad, but clipped horizontally to `[x0, x1]`, with UVs adjusted so
+    /// the visible part still samples the right part of the glyph bitmap.
+    fn push_quad_clipped(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: Color,
+        x0: f32,
+        x1: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let a = x.max(x0);
+        let b = (x + w).min(x1);
+        if b <= a {
+            return;
+        }
+        let u0 = uv[0] + (uv[2] - uv[0]) * (a - x) / w;
+        let u2 = uv[0] + (uv[2] - uv[0]) * (b - x) / w;
+        self.push_quad(a, y, b - a, h, [u0, uv[1], u2, uv[3]], color);
+    }
+
+    /// Song-list line. Only lines that exceed `w` actually scroll, and only
+    /// while `scroll` is true (the mouse is over that row). A second copy of
+    /// the text follows at `span` so the loop is seamless.
+    fn push_text_clipped(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        size: f32,
+        color: Color,
+        scroll: bool,
+        fonts: &[fontdue::Font],
+    ) {
+        let px = (size.round().max(6.0).min(96.0)) as u16;
+        let mut glyphs = Vec::with_capacity(text.chars().count());
+        let mut total = 0.0f32;
+        for ch in text.chars() {
+            if let Some(g) = self.ensure_glyph(fonts, ch, px) {
+                total += g.advance;
+                glyphs.push(Some(g));
+            } else {
+                total += px as f32 * 0.5;
+                glyphs.push(None);
+            }
+        }
+        let moving = scroll && total > w;
+        let span = total + 32.0;
+        let offset = if moving { (self.phase as f32) % span } else { 0.0 };
+        let copies = if moving { 2 } else { 1 };
+        let (x0, x1) = (x, x + w);
+        for k in 0..copies {
+            let mut cx = x - offset + k as f32 * span;
+            for item in &glyphs {
+                match item {
+                    Some(g) => {
+                        if g.w > 0.0 && g.h > 0.0 {
+                            let top = y - (g.ymin + g.h);
+                            self.push_quad_clipped(cx + g.xmin, top, g.w, g.h, g.uv, color, x0, x1);
+                        }
+                        cx += g.advance;
+                    }
+                    None => cx += px as f32 * 0.5,
+                }
+            }
+        }
+    }
+
     fn push_text(
         &mut self,
         text: &str,
@@ -643,6 +720,7 @@ impl Gfx {
         vp: Viewport,
     ) -> Result<(), String> {
         self.quads.clear();
+        self.phase = self.phase.wrapping_add(1);
         let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
         for cmd in frame {
@@ -699,6 +777,9 @@ impl Gfx {
                 }
                 Draw::CenterIn { text, x, y, w, size, color } => {
                     self.push_text(text, *x, *y, *size, *color, true, *w, fonts);
+                }
+                Draw::TextClip { text, x, y, w, size, color, scroll } => {
+                    self.push_text_clipped(text, *x, *y, *w, *size, *color, *scroll, fonts);
                 }
                 Draw::Bga { alpha } => {
                     if let Some(img) = bga {

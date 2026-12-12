@@ -53,7 +53,7 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
-        .with_title("O2Mania-rs · 七键节奏游戏")
+        .with_title("o2mania-rs")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 800.0f64))
         .build(&event_loop)
     {
