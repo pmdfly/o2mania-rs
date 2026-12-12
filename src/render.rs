@@ -66,9 +66,23 @@ fn button(
     skin: &Skin,
     mouse: Mouse,
 ) {
+    button_sized(out, hits, text, r, 15.0, action, skin, mouse);
+}
+
+/// Same as `button` with an explicit caption size (large play buttons).
+fn button_sized(
+    out: &mut Frame,
+    hits: &mut Hits,
+    text: &str,
+    r: [f32; 4],
+    size: f32,
+    action: Action,
+    skin: &Skin,
+    mouse: Mouse,
+) {
     let over = hovered(r, mouse);
     rect(out, r[0], r[1], r[2], r[3], if over { skin.hover } else { skin.field });
-    center_in(out, text, r, 15.0, if over { skin.text } else { skin.dim });
+    center_in(out, text, r, size, if over { skin.text } else { skin.dim });
     hits.push(Hit { rect: r, action });
 }
 
@@ -546,6 +560,22 @@ fn draw_select(
         [292.0, by, 72.0, bh],
         Action::ToggleMultiSelect, skin, mouse,
     );
+    // 放大后的播放 / 自动播放按钮靠右，随机顺序按钮紧贴播放按钮左侧。
+    let ph = 46.0;
+    let py = by + (bh - ph) * 0.5;
+    let play_w = 120.0;
+    let auto_w = 140.0;
+    let order_w = 88.0;
+    let surv_w = 100.0;
+    let auto_x = w - 28.0 - auto_w;
+    let play_x = auto_x - 8.0 - play_w;
+    let order_x = play_x - 8.0 - order_w;
+    let surv_x = if app.multi_select { order_x - 8.0 - surv_w } else { play_x - 8.0 - surv_w };
+    // 生存模式：互斥开关，启用时整块按钮变色，与筛选复选一致。
+    toggle_button(
+        out, hits, "生存模式", [surv_x, by, surv_w, bh], 14.0, app.survival,
+        Action::ToggleSurvival, skin, mouse,
+    );
     if app.multi_select {
         let all = !vis.is_empty() && vis.iter().all(|r| app.selected.contains(r));
         button(
@@ -554,16 +584,17 @@ fn draw_select(
             [372.0, by, 96.0, bh],
             Action::ToggleSelectAll, skin, mouse,
         );
+        button(
+            out, hits,
+            if app.random_order { "随机" } else { "顺序" },
+            [order_x, by, order_w, bh],
+            Action::ToggleOrder, skin, mouse,
+        );
     }
-
-    // 放大后的播放 / 自动播放按钮靠右，左侧留出一整块显示当前将播放的内容。
-    let ph = 46.0;
-    let py = by + (bh - ph) * 0.5;
-    let play_w = 120.0;
-    let auto_w = 140.0;
-    let play_x = w - 28.0 - (play_w + 8.0 + auto_w);
+    // 左侧留出一整块显示当前将播放的内容，右边界避让顺序/播放按钮。
     let info_x = 480.0;
-    let info_w = (play_x - 8.0 - info_x).max(60.0);
+    let info_right = surv_x - 8.0;
+    let info_w = (info_right - info_x).max(20.0);
     let info = if app.multi_select {
         let rows: Vec<_> = vis.iter().copied().filter(|r| app.selected.contains(r)).collect();
         let secs: u32 = rows
@@ -586,11 +617,11 @@ fn draw_select(
         color: skin.accent,
         scroll: false,
     });
-    button(out, hits, "播放", [play_x, py, play_w, ph], Action::PlaySelected, skin, mouse);
-    button(
+    button_sized(out, hits, "播放", [play_x, py, play_w, ph], 20.0, Action::PlaySelected, skin, mouse);
+    button_sized(
         out, hits, "自动播放",
-        [play_x + play_w + 8.0, py, auto_w, ph],
-        Action::AutoSelected, skin, mouse,
+        [auto_x, py, auto_w, ph],
+        20.0, Action::AutoSelected, skin, mouse,
     );
 
     // 状态提示。
@@ -799,12 +830,14 @@ fn draw_settings(
     button(out, hits, "< 返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
 
     let x = 40.0;
-    let bar_w = (w - 100.0).max(400.0);
+    // 音量行的整体右端与下方判定方式/难度、帧率/垂直同步各行对齐：
+    // 最宽的一行止于 x+520+2*84+76 = x+764。
+    let row_w = 764.0;
 
-    // 三条音量：拖动轨道按 1% 粒度设置。
-    volume_row(out, hits, "主音量", app.config.master_volume, 0, 140.0, x, bar_w, skin);
-    volume_row(out, hits, "按键音音量", app.config.key_volume, 1, 212.0, x, bar_w, skin);
-    volume_row(out, hits, "背景音音量", app.config.bg_volume, 2, 284.0, x, bar_w, skin);
+    // 三条音量：缩短轨道，数值放在轨道右侧，拖动按 1% 粒度设置。
+    volume_row(out, hits, "主音量", app.config.master_volume, 0, 140.0, x, row_w, skin);
+    volume_row(out, hits, "按键音音量", app.config.key_volume, 1, 212.0, x, row_w, skin);
+    volume_row(out, hits, "背景音音量", app.config.bg_volume, 2, 284.0, x, row_w, skin);
 
     // 判定偏移：整数毫秒，接受 -500 .. 500。
     let offset_text = format!("{:+.0}", app.config.offset_ms);
@@ -888,12 +921,20 @@ fn volume_row(
     kind: u8,
     y: f32,
     x: f32,
-    bar_w: f32,
+    /// 整行宽度（从 x 起算），右端与下方各行对齐。
+    row_w: f32,
     skin: &Skin,
 ) {
     label(out, title, x, y, 20.0, skin.text);
-    label(out, &format!("{:.0}%", value * 100.0), x + 220.0, y, 22.0, skin.accent);
-    volume_slider(out, hits, [x, y + 14.0, bar_w, 18.0], value, kind, skin);
+    let bar_x = x + 160.0;
+    let value_w = 68.0;
+    let value_x = x + row_w - value_w;
+    let bar_w = value_x - 16.0 - bar_x;
+    volume_slider(out, hits, [bar_x, y + 14.0, bar_w, 18.0], value, kind, skin);
+    center_in(
+        out, &format!("{:.0}%", value * 100.0),
+        [value_x, y + 14.0, value_w, 18.0], 20.0, skin.accent,
+    );
 }
 
 /// 不可用按钮：画出来但不注册命中区，点击会落到它下面的空白。
@@ -1083,6 +1124,33 @@ fn draw_play(
         &format!("帧率 {:.0}", fps),
         vp.w - 250.0, 86.0, 14.0, skin.accent,
     );
+
+    // 血条（原版评分对象 +0x8 / +0xc）与 combo 加成进度条。
+    // 后者用各自判定方式的原版计数：O2Jam 的 +0x38 每 50 点升级，
+    // Mania 的 high_combo/75 喂给 1+0.05c²。
+    let life_ratio = play.score.life_ratio();
+    let life_color = if life_ratio > 0.5 {
+        skin.perfect
+    } else if life_ratio > 0.2 {
+        skin.good
+    } else {
+        skin.error
+    };
+    label(
+        out,
+        &format!(
+            "{}生命 {}/{}",
+            if play.survival { "生存 · " } else { "" },
+            play.score.life, play.score.life_max
+        ),
+        24.0, 96.0, 13.0, skin.dim,
+    );
+    rect(out, 24.0, 104.0, 176.0, 10.0, skin.progress_track);
+    rect(out, 24.0, 104.0, 176.0 * life_ratio, 10.0, life_color);
+    let (bonus_ratio, bonus_text) = play.score.combo_bonus();
+    label(out, &format!("连击加成 {}", bonus_text), 24.0, 132.0, 13.0, skin.dim);
+    rect(out, 24.0, 140.0, 176.0, 8.0, skin.progress_track);
+    rect(out, 24.0, 140.0, 176.0 * bonus_ratio, 8.0, skin.combo);
 
     if let Some(g) = play.last_judge {
         if now - play.last_judge_ms < 420.0 {

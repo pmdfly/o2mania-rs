@@ -202,3 +202,102 @@ fn five_judgement_labels_match_the_original_grades() {
     assert_eq!(r.grade_label(2), "良好");
     assert_eq!(r.grade_label(3), "精准");
 }
+
+/// 原版评分对象 +0x8/+0xc：O2Jam 按判定难度给 500/750/1000 血，
+/// Mania 恒为 1000（0x4422a0 / 0x43ce80）。
+#[test]
+fn life_capacity_matches_the_exe() {
+    assert_eq!(o2jam(JudgeDifficulty::Easy).life_max(), 500);
+    assert_eq!(o2jam(JudgeDifficulty::Normal).life_max(), 750);
+    assert_eq!(o2jam(JudgeDifficulty::Hard).life_max(), 1000);
+    assert_eq!(mania(JudgeDifficulty::Easy).life_max(), 1000);
+    assert_eq!(mania(JudgeDifficulty::Normal).life_max(), 1000);
+    assert_eq!(mania(JudgeDifficulty::Hard).life_max(), 1000);
+    let s = ScoreBoard::with_rule(o2jam(JudgeDifficulty::Normal));
+    assert_eq!(s.life, 750);
+    assert_eq!(s.life_max, 750);
+    assert_eq!(s.life_ratio(), 1.0);
+}
+
+/// 0x442860 / 0x442950 / 0x4428c0 / 0x4428fe：O2Jam
+/// MISS -30、BAD -5、COOL +2（严格难度只 +1）、GOOD 0。
+#[test]
+fn o2jam_life_deltas_match_the_exe() {
+    let r = o2jam(JudgeDifficulty::Normal);
+    assert_eq!(r.life_delta(MISS), -30);
+    assert_eq!(r.life_delta(1), -5);
+    assert_eq!(r.life_delta(2), 0);
+    assert_eq!(r.life_delta(3), 2);
+    assert_eq!(o2jam(JudgeDifficulty::Hard).life_delta(3), 1);
+
+    let mut s = ScoreBoard::with_rule(r);
+    s.apply(MISS);
+    assert_eq!(s.life, 720);
+    s.apply(1);
+    assert_eq!(s.life, 715);
+    s.apply(2);
+    assert_eq!(s.life, 715);
+    s.apply(3);
+    assert_eq!(s.life, 717);
+    for _ in 0..400 {
+        s.apply(MISS);
+    }
+    assert_eq!(s.life, 0); // 0x4611a0 的下限钳制
+    for _ in 0..400 {
+        s.apply(3);
+    }
+    assert_eq!(s.life, 750); // 上限钳制
+}
+
+/// 0x43cf3a / 0x43cf58 / 0x43cf91 / 0x43cf9e：Mania
+/// 10 档 +3、7..9 档 +1、MISS 在宽松/标准扣 70、严格扣 120。
+#[test]
+fn mania_life_deltas_match_the_exe() {
+    let r = mania(JudgeDifficulty::Normal);
+    assert_eq!(r.life_delta(MISS), -70);
+    assert_eq!(mania(JudgeDifficulty::Hard).life_delta(MISS), -120);
+    assert_eq!(r.life_delta(10), 3);
+    assert_eq!(r.life_delta(7), 1);
+    assert_eq!(r.life_delta(6), 0);
+
+    let mut s = ScoreBoard::with_rule(r);
+    s.apply(MISS);
+    assert_eq!(s.life, 930);
+    s.apply(10);
+    assert_eq!(s.life, 933);
+    s.apply(7);
+    assert_eq!(s.life, 934);
+
+    // 护盾把 BAD 提升成 COOL 后再走回血回调。
+    let o = o2jam(JudgeDifficulty::Normal);
+    let mut t = ScoreBoard::with_rule(o);
+    t.life = 700;
+    for _ in 0..14 {
+        t.apply(3);
+    }
+    assert_eq!(t.shield, 1);
+    t.apply(1);
+    assert_eq!(t.life, 730); // 14*2=28 回血到 728，再 +2 = 730，不是 -5
+    assert_eq!(t.shield, 0);
+}
+
+/// Combo 加成进度：O2Jam +0x38 每 50 点升级，Mania c=min(combo/75,20)。
+#[test]
+fn combo_bonus_progress_uses_each_engine_gauge() {
+    let mut o = ScoreBoard::with_rule(o2jam(JudgeDifficulty::Normal));
+    assert_eq!(o.combo_bonus().0, 0.0);
+    for _ in 0..26 {
+        o.apply(3); // 每次 +2 个 gauge 点，52 > 50 才升级
+    }
+    assert_eq!(o.o2_gauge, 2);
+    assert_eq!(o.level, 1);
+    assert_eq!(o.combo_bonus().0, 0.04);
+    assert_eq!(o.combo_bonus().1, "加成 Lv1");
+
+    let mut m = ScoreBoard::with_rule(mania(JudgeDifficulty::Normal));
+    for _ in 0..75 {
+        m.apply(10);
+    }
+    assert_eq!(m.combo_bonus().0, 0.05); // c=1 -> 1/20
+    assert_eq!(m.combo_bonus().1, "x1.05");
+}

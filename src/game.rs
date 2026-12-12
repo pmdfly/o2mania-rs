@@ -547,6 +547,12 @@ pub struct App {
     /// Kept on App so a 重新开始 from the results screen can overwrite the
     /// slot and still show every other song's score afterwards.
     pub set_results: Vec<Option<ResultState>>,
+    /// 选曲页的生存模式开关；血量归零时终止播放进结算页。
+    pub survival: bool,
+    /// 连播当前血量，跨曲目继承。
+    pub set_life: i32,
+    /// 进入当前曲时的血量；播放页「重新开始」回到这个值。
+    pub set_entry_life: i32,
     /// First row shown in the multi-song results table.
     pub results_scroll: usize,
     pub libraries: Vec<Library>,
@@ -560,6 +566,8 @@ pub struct App {
     pub sort: SortKey,
     pub sort_desc: bool,
     pub multi_select: bool,
+    /// 多选连播的顺序模式；false=顺序，true=随机（开播时洗牌一次）。
+    pub random_order: bool,
     pub context: Option<ContextMenu>,
     /// 平滑后的帧率，由 main.rs 每帧写入，游玩界面 HUD 显示。
     pub fps: f64,
@@ -620,6 +628,7 @@ impl App {
             .map(|s| pick_difficulty(s, difficulty).unwrap_or(Difficulty::Hard))
             .collect();
         let cover_size = CoverSize::from_u8(config.cover_size);
+        let life_max = JudgeRule::new(config.judge_mode, config.judge_difficulty).life_max();
         App {
             config,
             songs,
@@ -633,6 +642,9 @@ impl App {
             set_index: 0,
             set_total: 0,
             set_results: Vec::new(),
+            survival: false,
+            set_life: life_max,
+            set_entry_life: life_max,
             results_scroll: 0,
             libraries,
             lib_ui: LibUi::new(),
@@ -643,6 +655,7 @@ impl App {
             sort: SortKey::Title,
             sort_desc: false,
             multi_select: false,
+            random_order: false,
             context: None,
             fps: 60.0,
             screen: Screen::Select,
@@ -733,6 +746,9 @@ pub struct Play {
     pub hit_fx: [(f64, u32); LANE_COUNT],
     pub done: bool,
     pub abort: bool,
+    /// 生存模式下血量归零：终止整组播放并直接进结算页。
+    pub failed: bool,
+    pub survival: bool,
     pub warning: Option<String>,
     /// 音符下落倍率，缩放提前可见时间（BPM × speed × T ≈ 275，
     /// approach = 275000 / (BPM × speed) 毫秒，v(s)/v(1) = s）。
@@ -762,6 +778,8 @@ impl Play {
         autoplay: bool,
         set_index: usize,
         set_total: usize,
+        life: i32,
+        survival: bool,
     ) -> Result<Self> {
         let ojn = OjnFile::load(&song.path)?;
         let mode = M30Mode::Auto;
@@ -850,6 +868,8 @@ impl Play {
         let rule = JudgeRule::new(config.judge_mode, config.judge_difficulty);
         let mut score = ScoreBoard::with_rule(rule);
         score.total_points = chart.total_judgement_points;
+        // 多选连播在不同曲目间继承血量；开局由 start_playback 设为满血。
+        score.life = life.clamp(0, score.life_max);
 
         Ok(Play {
             song,
@@ -869,6 +889,8 @@ impl Play {
             hit_fx: [(-10_000.0, 0); LANE_COUNT],
             done: false,
             abort: false,
+            failed: false,
+            survival,
             warning,
             speed: config.scroll_speed,
             offset_ms: config.offset_ms,
@@ -1110,7 +1132,12 @@ impl Play {
             self.lane_cursor[lane] = c;
         }
 
-        if now >= self.chart.duration_ms {
+        if self.survival && self.score.life <= 0 {
+            // 原版 0x4611a0 在血量归零且非 AUTO 时调用 0x456d90 终止播放。
+            // 这里直接结束整组，不再推进到下一首。
+            self.failed = true;
+            self.done = true;
+        } else if now >= self.chart.duration_ms {
             self.done = true;
         }
     }
@@ -1507,6 +1534,8 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         autoplay,
         set_index,
         set_total,
+        app.set_life,
+        app.survival,
     ) {
         Ok(p) => {
             app.select.error = None;
@@ -1538,17 +1567,43 @@ fn record_result(app: &mut App, r: ResultState) {
     }
 }
 
+/// Fisher-Yates with a time-seeded xorshift, so no extra dependency.
+/// Used only when a new set starts.
+fn shuffle_rows(rows: &mut [Row]) {
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        | 1;
+    for i in (1..rows.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state % (i as u64 + 1)) as usize;
+        rows.swap(i, j);
+    }
+}
+
 /// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
-fn start_playback(app: &mut App, list: Vec<Row>, autoplay: bool) -> Option<Screen> {
+fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<Screen> {
     if list.is_empty() {
         app.notice = Some("没有选中的歌曲".into());
         return None;
+    }
+    // 随机顺序只在这里、即按下播放 / 自动播放的那一刻决定。上一首、下一首、
+    // 连播自动推进与结算页重新开始都直接复用已洗好的 set_list，不再重洗。
+    if app.random_order && list.len() > 1 {
+        shuffle_rows(&mut list);
     }
     app.set_list = list.into_iter().map(|r| (r, autoplay)).collect();
     app.set_total = app.set_list.len();
     app.set_index = 1;
     app.set_results.clear();
     app.results_scroll = 0;
+    // 新的一组从满血开始；血量上限按当前判定方式 / 判定难度决定。
+    let max = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty).life_max();
+    app.set_life = max;
+    app.set_entry_life = max;
     let screen = start_at(app, 1);
     if screen.is_none() {
         reset_set(app);
@@ -1559,6 +1614,8 @@ fn start_playback(app: &mut App, list: Vec<Row>, autoplay: bool) -> Option<Scree
 /// Start the 1-based song `idx`, skipping forward over ones that fail to load.
 /// `start_song` replaces the audio bank, which also stops the outgoing song.
 fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
+    // 进入这一首时的血量：播放页「重新开始」回到它，而不是回满。
+    app.set_entry_life = app.set_life;
     while idx >= 1 && idx <= app.set_total {
         app.set_index = idx;
         let (row, autoplay) = app.set_list[idx - 1];
@@ -1573,6 +1630,7 @@ fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
 }
 
 fn start_prev(app: &mut App) -> Option<Screen> {
+    app.set_entry_life = app.set_life;
     let mut idx = app.set_index.saturating_sub(1);
     while idx >= 1 {
         app.set_index = idx;
@@ -1585,10 +1643,12 @@ fn start_prev(app: &mut App) -> Option<Screen> {
     None
 }
 
-/// Replay the current song (also used from the results screen).
+/// Replay the current song (play screen's button and single-song results).
+/// 单曲时 set_entry_life 是满血，所以血量回满；多选时回到进入该曲时的血量。
 fn restart_current(app: &mut App) -> Option<Screen> {
     let idx = app.set_index.max(1);
     let (row, autoplay) = *app.set_list.get(idx - 1)?;
+    app.set_life = app.set_entry_life;
     start_song(app, row, autoplay)
 }
 
@@ -1678,6 +1738,14 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             let v = visible(app);
             let all = !v.is_empty() && v.iter().all(|r| app.selected.contains(r));
             app.selected = if all { HashSet::new() } else { v.into_iter().collect() };
+            None
+        }
+        Action::ToggleOrder => {
+            app.random_order = !app.random_order;
+            None
+        }
+        Action::ToggleSurvival => {
+            app.survival = !app.survival;
             None
         }
         Action::PlaySelected => start_playback(app, playback_targets(app), false),
@@ -1795,7 +1863,17 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             }
             _ => None,
         },
-        Action::RestartSong => restart_current(app),
+        Action::RestartSong => {
+            // 多选结算页的「重新开始」= 从第一首重播整个连播；播放页按钮
+            // 和单曲结算页仍是重开当前曲。旧成绩保留在槽位里，逐首覆盖。
+            if matches!(&app.screen, Screen::Results) && app.set_total > 1 {
+                app.results_scroll = 0;
+                app.set_life = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty).life_max();
+                start_at(app, 1)
+            } else {
+                restart_current(app)
+            }
+        }
         Action::PrevSong => start_prev(app),
         Action::NextSong => {
             let idx = app.set_index + 1;
@@ -1916,6 +1994,11 @@ fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 }
 
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
+    // 切上一首 / 下一首在下面的点击分支就 early-return，走不到 Playing
+    // 分支，所以先把本曲血量同步给 App，保证跨曲目继承。
+    if let Screen::Playing(p) = &app.screen {
+        app.set_life = p.score.life;
+    }
     let mut next: Option<Screen> = None;
     // 非选曲界面的右键仍等同 Esc（返回）；选曲界面交给下面的菜单逻辑。
     let mut input = input.clone();
@@ -2088,7 +2171,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             }
             if p.done {
                 recorded = Some(p.to_result());
-                if has_queue {
+                app.set_life = p.score.life;
+                if p.failed {
+                    // 生存模式血量归零：终止整组，不再推进下一首。
+                    app.audio.clear_bank();
+                    next = Some(Screen::Results);
+                } else if has_queue {
                     advance = true;
                 } else {
                     // The song is over: release the decoded PCM before showing

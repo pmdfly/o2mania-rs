@@ -116,6 +116,10 @@ pub enum Action {
     SpeedCustom,
     ToggleMultiSelect,
     ToggleSelectAll,
+    /// 多选时切换连播顺序：顺序 / 随机。随机只在开播那一刻洗牌。
+    ToggleOrder,
+    /// 生存模式：血量归零即终止播放进结算页。
+    ToggleSurvival,
     PlaySelected,
     AutoSelected,
     /// 歌曲右键菜单。
@@ -151,7 +155,8 @@ pub enum Action {
     /// Leave the song immediately and return to the song list. Also used by
     /// the results screen's 返回 button.
     BackToSelect,
-    /// Replay the current song of the set from the beginning.
+    /// Replay the current song; from a multi-song results screen, replay the
+    /// whole set starting at the first song.
     RestartSong,
     /// Step to the previous / next song of a multi-song set.
     PrevSong,

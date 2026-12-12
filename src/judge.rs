@@ -283,6 +283,44 @@ impl JudgeRule {
         }
     }
 
+    /// Life capacity, `+0xc` of the scoring system (`0x4422a0` / `0x43ce80`).
+    /// O2Jam scales it by judgement difficulty (0x105548: 500 / 750 / 1000);
+    /// Mania always starts at 1000.
+    pub fn life_max(self) -> i32 {
+        match self.mode {
+            JudgeMode::O2Jam => match self.difficulty {
+                JudgeDifficulty::Easy => 500,
+                JudgeDifficulty::Normal => 750,
+                JudgeDifficulty::Hard => 1000,
+            },
+            JudgeMode::Mania => 1000,
+        }
+    }
+
+    /// Life delta for a raw grade, applied through `vtable+0x3c` (0x461160:
+    /// `+0x8 += arg`, then clamped to 0..max by 0x4611a0).
+    ///
+    /// O2Jam: COOL +2 (only +1 on Hard, `0x4428fe`), GOOD 0, BAD -5
+    /// (`0x442950`), MISS -30 (`0x442860`). Mania: grade 10 +3 (`0x43cf3a`
+    /// and `0x43cf58`), 7..9 +1, MISS -70 on Easy/Normal / -120 on Hard
+    /// (`0x43cf9e` / `0x43cf91`).
+    pub fn life_delta(self, grade: u32) -> i32 {
+        match self.mode {
+            JudgeMode::O2Jam => match grade {
+                MISS => -30,
+                3 => if self.difficulty == JudgeDifficulty::Hard { 1 } else { 2 },
+                1 => -5,
+                _ => 0,
+            },
+            JudgeMode::Mania => match grade {
+                MISS => if self.difficulty == JudgeDifficulty::Hard { -120 } else { -70 },
+                10 => 3,
+                7..=9 => 1,
+                _ => 0,
+            },
+        }
+    }
+
     /// Coarse bucket used only for judgement colours / result rows.
     pub fn display_judgement(self, grade: u32) -> Judgement {
         if grade == MISS || grade == 0 {
@@ -344,6 +382,10 @@ impl Judgement {
 #[derive(Debug, Clone)]
 pub struct ScoreBoard {
     pub rule: JudgeRule,
+    /// `+0x8` / `+0xc`: current life and its capacity. Only the survival
+    /// toggle acts on it; scoring itself is unchanged.
+    pub life: i32,
+    pub life_max: i32,
     pub score: u64,
     pub combo: u32,
     pub max_combo: u32,
@@ -375,6 +417,8 @@ impl Default for ScoreBoard {
     fn default() -> Self {
         ScoreBoard {
             rule: JudgeRule::default(),
+            life: JudgeRule::default().life_max(),
+            life_max: JudgeRule::default().life_max(),
             score: 0,
             combo: 0,
             max_combo: 0,
@@ -395,11 +439,45 @@ impl Default for ScoreBoard {
 
 impl ScoreBoard {
     pub fn with_rule(rule: JudgeRule) -> Self {
-        ScoreBoard { rule, ..ScoreBoard::default() }
+        ScoreBoard { rule, life: rule.life_max(), life_max: rule.life_max(), ..ScoreBoard::default() }
+    }
+
+    /// Fraction of the life bar (0..1).
+    pub fn life_ratio(&self) -> f32 {
+        if self.life_max <= 0 { return 0.0; }
+        (self.life as f32 / self.life_max as f32).clamp(0.0, 1.0)
+    }
+
+    /// Combo-bonus progress and its caption, using each engine's own gauge:
+    /// O2Jam's `+0x38` rolls over every 50 points into `+0x58` level
+    /// (`0x44282e` / `0x4428e2`), Mania's `c = min(high_combo/75, 20)` feeds
+    /// `1 + 0.05c²` (`0x43cef2`).
+    pub fn combo_bonus(&self) -> (f32, String) {
+        match self.rule.mode {
+            JudgeMode::O2Jam => (
+                (self.o2_gauge as f32 / 50.0).clamp(0.0, 1.0),
+                format!("加成 Lv{}", self.level),
+            ),
+            JudgeMode::Mania => {
+                let c = (self.high_combo / 75).min(20) as f64;
+                (c as f32 / 20.0, format!("x{:.2}", 1.0 + 0.05 * c * c))
+            }
+        }
     }
 
     /// Apply a raw grade (use [`MISS`] for an expired / forced miss).
     pub fn apply(&mut self, grade: u32) {
+        // A shield promotes a BAD into COOL before the original reaches the
+        // life callback (0x442950 -> 0x4428c0), so use the effective grade.
+        let effective = if grade == 1
+            && self.rule.mode == JudgeMode::O2Jam
+            && self.shield > 0
+        {
+            3
+        } else {
+            grade
+        };
+        self.life = (self.life + self.rule.life_delta(effective)).clamp(0, self.life_max);
         if grade == MISS {
             self.apply_miss();
             return;
