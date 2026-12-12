@@ -308,4 +308,39 @@ impl Chart {
     pub fn measure_ms_at(&self, time_ms: f64) -> f64 {
         4.0 * self.beat_ms_at(time_ms)
     }
+
+    /// `t0..t1` 的谱面坐标增量（小节）。原版 tempo 表是分段线性的
+    /// 时间↔坐标映射，`div[k] = 240/BPM` 秒每小节，即 `BPM/240000`
+    /// 小节每毫秒；这里按 `timings` 逐段积分，而不是用判定线所在那一段
+    /// 的 BPM 一次性换算。跨变速点的绘制与判定都必须走这一条路径。
+    /// 结果为正表示 `t1` 在 `t0` 之后。
+    pub fn chart_delta(&self, t0: f64, t1: f64) -> f64 {
+        let (a, z, sign) = if t1 >= t0 {
+            (t0, t1, 1.0)
+        } else {
+            (t1, t0, -1.0)
+        };
+        let anchor = self.timings.first().map_or(LEAD_IN_MS, |t| t.time_ms);
+        let mut pos = 0.0;
+        // LEAD_IN 之前没有谱面事件，沿用基准 BPM 外推负坐标。
+        if a < anchor {
+            pos += (anchor.min(z) - a) * (self.base_bpm.max(1.0) as f64) / 240000.0;
+        }
+        for (i, t) in self.timings.iter().enumerate() {
+            let start = t.time_ms;
+            let end = self.timings.get(i + 1).map_or(f64::INFINITY, |n| n.time_ms);
+            let lo = a.max(start);
+            let hi = z.min(end);
+            if hi > lo {
+                pos += (hi - lo) * (t.bpm as f64).max(1.0) / 240000.0;
+            }
+        }
+        pos * sign
+    }
+
+    /// 以第一个 tempo 点（LEAD_IN_MS）为坐标 0 的绝对谱面坐标。
+    pub fn chart_pos(&self, time_ms: f64) -> f64 {
+        let anchor = self.timings.first().map_or(LEAD_IN_MS, |t| t.time_ms);
+        self.chart_delta(anchor, time_ms)
+    }
 }

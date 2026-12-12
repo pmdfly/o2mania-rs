@@ -25,7 +25,9 @@ const THUMB_X0: u32 = 1024;
 const THUMB_Y0: u32 = BGA_Y;
 const THUMB_TILE: u32 = 160;
 const THUMB_COLS: u32 = 6;
-const THUMB_SLOTS: u32 = 36;
+// Matches `App::COVER_CACHE_MAX`: `thumbs` holds an Arc to each decoded image,
+// so it too must be bounded or evicted covers would stay resident anyway.
+const THUMB_SLOTS: u32 = 24;
 const WHITE_UV: [f32; 4] = {
     let u = 0.5 / ATLAS_W as f32;
     let v = 0.5 / ATLAS_H as f32;
@@ -118,6 +120,9 @@ pub struct Gfx {
     thumb_next: u32,
     /// Frame counter driving the hover-scroll of clipped song-list lines.
     phase: u32,
+    /// True when this frame actually contains a moving line. `draw` returns it
+    /// so the event loop can keep requesting frames only while animating.
+    animating: bool,
 }
 
 impl Gfx {
@@ -377,6 +382,7 @@ impl Gfx {
             thumbs: HashMap::new(),
             thumb_next: 0,
             phase: 0,
+            animating: false,
         };
         gfx.write_uniforms(size.width.max(1) as f32, size.height.max(1) as f32);
         Ok(gfx)
@@ -631,6 +637,9 @@ impl Gfx {
             }
         }
         let moving = scroll && total > w;
+        if moving {
+            self.animating = true;
+        }
         let span = total + 32.0;
         let offset = if moving { (self.phase as f32) % span } else { 0.0 };
         let copies = if moving { 2 } else { 1 };
@@ -718,8 +727,9 @@ impl Gfx {
         bga: Option<&Arc<BgaImage>>,
         covers: &[CoverState],
         vp: Viewport,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.quads.clear();
+        self.animating = false;
         self.phase = self.phase.wrapping_add(1);
         let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
@@ -850,6 +860,6 @@ impl Gfx {
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-        Ok(())
+        Ok(self.animating)
     }
 }

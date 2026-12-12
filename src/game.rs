@@ -137,7 +137,15 @@ pub fn load_cjk_font() -> Vec<fontdue::Font> {
 
     fn parse(path: &Path, fonts: &mut Vec<fontdue::Font>) {
         let Ok(bytes) = fs::read(path) else { return };
-        match fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+        // `gfx.rs` rasterises by `char`, never by index, so GSUB substitution
+        // glyphs are never used. Leaving them out keeps one full outline set
+        // per font instead of two.
+        let settings = fontdue::FontSettings {
+            collection_index: 0,
+            scale: 40.0,
+            load_substitutions: false,
+        };
+        match fontdue::Font::from_bytes(bytes, settings) {
             Ok(font) => {
                 eprintln!("[font] #{} {} ({} glyphs)", fonts.len() + 1, path.display(), font.glyph_count());
                 fonts.push(font);
@@ -148,8 +156,8 @@ pub fn load_cjk_font() -> Vec<fontdue::Font> {
 
     let mut fonts = Vec::new();
     for path in &paths {
-        if fonts.len() >= 6 {
-            break; // parsing a full CJK font is not free; six system fonts is plenty
+        if fonts.len() >= 2 {
+            break; // 每个完整 CJK 字体都会常驻一套轮廓，随包子集已覆盖中英日韩
         }
         parse(path, &mut fonts);
     }
@@ -519,8 +527,12 @@ pub struct App {
     /// 收藏歌曲的 .ojn 路径（持久化到 favorites.cfg）。
     pub favorites: HashSet<PathBuf>,
     pub cover_size: CoverSize,
-    /// Cover cache, one slot per song index. Filled lazily for visible rows.
+    /// Cover cache, one slot per song index. Only the rows actually drawn are
+    /// decoded; `cover_lru` bounds how many decoded RGBA images stay alive.
     pub covers: Vec<CoverState>,
+    /// Most-recently drawn song indices, newest first, capped at
+    /// `COVER_CACHE_MAX`. Entries past the cap go back to `Pending`.
+    pub cover_lru: Vec<usize>,
     /// Remaining rows when PLAY / AUTO is pressed with several songs checked.
     pub queue: VecDeque<(Row, bool)>,
     pub set_index: usize,
@@ -604,6 +616,7 @@ impl App {
             favorites: load_favorites(),
             cover_size,
             covers,
+            cover_lru: Vec::new(),
             queue: VecDeque::new(),
             set_index: 0,
             set_total: 0,
@@ -625,26 +638,51 @@ impl App {
         }
     }
 
-    /// Decode covers for the rows currently on screen. Called once per frame
-    /// before the scene is built; `Missing` is cached so a cover-less OJN is
-    /// not re-read every frame. Bounded to the visible rows, not the whole
-    /// library.
-    pub fn ensure_covers(&mut self) {
+    /// Bounds the decoded-cover cache; kept in sync with `THUMB_SLOTS` in
+    /// `gfx.rs`, which also holds one Arc per cached cover.
+    const COVER_CACHE_MAX: usize = 24;
+
+    /// Decode covers for the rows actually drawn, and evict decoded RGBA past
+    /// the LRU cap. `Missing` costs no memory, so it stays cached and a
+    /// cover-less OJN is never re-read. Returns true when a state changed and
+    /// the frame must be drawn again for the cover to appear.
+    pub fn ensure_covers(&mut self, drawn_songs: &[usize]) -> bool {
         if !matches!(self.screen, Screen::Select) {
-            return;
+            // Playing / results need only `Play::bga`; drop the select-screen
+            // covers so a large library does not stay resident during a song.
+            for c in &mut self.covers {
+                if matches!(c, CoverState::Ready(_)) {
+                    *c = CoverState::Pending;
+                }
+            }
+            self.cover_lru.clear();
+            return false;
         }
         if self.covers.len() != self.songs.len() {
             self.covers = (0..self.songs.len()).map(|_| CoverState::Pending).collect();
+            self.cover_lru.clear();
         }
-        let vis = visible(self);
-        let mut todo: Vec<usize> = vis.into_iter().map(|r| r.song).collect();
-        todo.sort_unstable();
-        todo.dedup(); // 按等级排序时同一首歌有多行，封面只需解码一次
-        let todo: Vec<usize> = todo
-            .into_iter()
-            .filter(|&i| matches!(&self.covers[i], CoverState::Pending))
-            .collect();
-        for i in todo {
+        let mut want: Vec<usize> = drawn_songs.to_vec();
+        want.sort_unstable();
+        want.dedup(); // 按等级排序时同一首歌有多行，封面只需解码一次
+
+        for &i in &want {
+            self.cover_lru.retain(|&x| x != i);
+            self.cover_lru.insert(0, i);
+        }
+        if self.cover_lru.len() > Self::COVER_CACHE_MAX {
+            for &i in &self.cover_lru[Self::COVER_CACHE_MAX..] {
+                if matches!(self.covers[i], CoverState::Ready(_)) {
+                    self.covers[i] = CoverState::Pending;
+                }
+            }
+            self.cover_lru.truncate(Self::COVER_CACHE_MAX);
+        }
+        let mut changed = false;
+        for i in want {
+            if !matches!(self.covers[i], CoverState::Pending) {
+                continue;
+            }
             let bytes = OjnFile::load(&self.songs[i].path).ok();
             let decoded = bytes
                 .as_ref()
@@ -653,7 +691,9 @@ impl App {
                 Some(img) => CoverState::Ready(img),
                 None => CoverState::Missing,
             };
+            changed = true;
         }
+        changed
     }
 }
 
@@ -828,12 +868,6 @@ impl Play {
         })
     }
 
-    /// 当前 BPM 下一个小节的真实毫秒数。O2Mania 的判定窗口常量是谱面
-    /// 小节单位，必须用它把毫秒差换算成坐标差后再比较。
-    fn measure_ms(&self) -> f64 {
-        self.chart.measure_ms_at(self.now_ms)
-    }
-
     fn flash(&mut self, grade: u32, lane: usize) {
         // Grade 0 is O2Mania's "outside the window": no judgement is shown.
         if grade == 0 {
@@ -848,14 +882,17 @@ impl Play {
 
     /// Hold tails use the very same window comparison (`0x442469` /
     /// `0x43d16d`); a release outside it becomes a forced 0xffff MISS.
-    fn finish_hold(&mut self, lane: usize, delta_ms: f64, held_to_end: bool) {
+    fn finish_hold(&mut self, lane: usize, now: f64, held_to_end: bool) {
         if let Some(idx) = self.holding[lane].take() {
             self.notes[idx].state = NoteState::Done;
-            let m = self.measure_ms();
+            let end = self.notes[idx].note.end_ms();
+            // 判定窗口是谱面小节单位：把长键尾与当前时刻之间的真实毫秒
+            // 按 tempo 段逐段积分，而不是按当前段的单一 BPM 换算。
+            let dc = self.chart.chart_delta(end, now) as f32;
             let grade = if held_to_end {
-                self.rule.judge_at(0.0, m).unwrap_or(0)
+                self.rule.judge_chart(0.0).unwrap_or(0)
             } else {
-                self.rule.judge_at(delta_ms, m).unwrap_or(MISS)
+                self.rule.judge_chart(dc).unwrap_or(MISS)
             };
             self.score.apply(grade);
             self.flash(grade, lane);
@@ -887,8 +924,9 @@ impl Play {
         }
 
         // 判定独立进行，只更新分数 / 连击 / 音符状态，与发声无关。
-        let measure_ms = self.measure_ms();
-        let w = self.rule.window_ms_at(measure_ms);
+        // `0x455bf0` 把真实毫秒差按 tempo 段逐段折算成谱面坐标差，再与
+        // 小节单位的窗口比较；跨变速点时不能用单一 BPM 换算。
+        let w = self.rule.outer_window() as f64;
         let found = {
             let start = self.lane_cursor[lane];
             let list = &self.lane_index[lane];
@@ -898,20 +936,20 @@ impl Play {
                 if self.notes[idx].state != NoteState::Pending {
                     continue;
                 }
-                let delta = now - self.notes[idx].note.time_ms;
-                if delta < -w {
+                let dc = self.chart.chart_delta(self.notes[idx].note.time_ms, now);
+                if dc < -w {
                     break;
                 }
                 // Upper bound is exclusive, exactly like the original fcomp.
-                if delta < w {
-                    found = Some((idx, delta));
+                if dc < w {
+                    found = Some((idx, dc));
                     break;
                 }
             }
             found
         };
-        let Some((idx, delta)) = found else { return };
-        let grade = self.rule.judge_at(delta, measure_ms).unwrap_or(0);
+        let Some((idx, dc)) = found else { return };
+        let grade = self.rule.judge_chart(dc as f32).unwrap_or(0);
         if grade == 0 {
             // Original grade 0: no score, no display, note NOT consumed.
             return;
@@ -931,8 +969,7 @@ impl Play {
     fn on_release(&mut self, lane: usize, now: f64) {
         if let Some(idx) = self.holding[lane] {
             let end = self.notes[idx].note.end_ms();
-            let delta = now - end;
-            self.finish_hold(lane, delta, delta >= 0.0);
+            self.finish_hold(lane, now, now >= end);
         }
     }
 
@@ -997,7 +1034,7 @@ impl Play {
                 if let Some(idx) = self.holding[lane] {
                     let end = self.notes[idx].note.end_ms();
                     if now >= end {
-                        self.finish_hold(lane, 0.0, true);
+                        self.finish_hold(lane, now, true);
                     }
                 }
             }
@@ -1023,14 +1060,15 @@ impl Play {
                 if let Some(idx) = self.holding[lane] {
                     let end = self.notes[idx].note.end_ms();
                     if self.down[lane] && now >= end {
-                        self.finish_hold(lane, 0.0, true);
+                        self.finish_hold(lane, now, true);
                     }
                 }
             }
         }
 
-        // Expired notes.
-        let expire_window = self.rule.window_ms_at(self.measure_ms());
+        // Expired notes. The outer window is in chart measures, so compare
+        // against the integrated coordinate delta instead of milliseconds.
+        let expire_w = self.rule.outer_window() as f64;
         for lane in 0..LANE_COUNT {
             let mut c = self.lane_cursor[lane];
             while c < self.lane_index[lane].len() {
@@ -1040,7 +1078,7 @@ impl Play {
                     c += 1;
                     continue;
                 }
-                if self.notes[idx].note.time_ms < now - expire_window {
+                if self.chart.chart_delta(self.notes[idx].note.time_ms, now) > expire_w {
                     self.notes[idx].state = NoteState::Done;
                     self.score.apply(MISS);
                     if matches!(self.notes[idx].note.kind, NoteKind::Hold { .. }) {
@@ -1106,6 +1144,7 @@ fn rescan(app: &mut App) {
         .map(|s| pick_difficulty(s, app.select.difficulty).unwrap_or(Difficulty::Hard))
         .collect();
     app.covers = (0..app.songs.len()).map(|_| CoverState::Pending).collect();
+    app.cover_lru.clear();
     app.selected.clear();
     app.select.cursor = 0;
     app.context = None;
@@ -1949,6 +1988,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 if has_queue {
                     advance = true;
                 } else {
+                    // The song is over: release the decoded PCM before showing
+                    // the results screen, which can sit open indefinitely.
+                    app.audio.clear_bank();
                     next = Some(Screen::Results(p.to_result()));
                 }
             } else if p.abort {

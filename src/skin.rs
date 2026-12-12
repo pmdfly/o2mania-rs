@@ -25,6 +25,9 @@ pub struct Skin {
     pub grid_strong: Color,
     pub grid_weak: Color,
     pub select_hi: Color,
+    /// Hover tint: deliberately close to `field`, not to `select_hi`, so a
+    /// pointed-at item is visually distinct from a selected one.
+    pub hover: Color,
     pub progress_track: Color,
     pub warn: Color,
     pub error: Color,
@@ -64,6 +67,7 @@ impl Default for Skin {
             grid_strong: Color::new(0.32, 0.37, 0.50, 0.85),
             grid_weak: Color::new(0.18, 0.21, 0.30, 0.7),
             select_hi: Color::new(0.13, 0.24, 0.36, 1.0),
+            hover: Color::new(0.09, 0.12, 0.19, 0.88),
             progress_track: Color::new(0.16, 0.19, 0.28, 1.0),
             warn: Color::new(1.0, 0.62, 0.35, 1.0),
             error: Color::new(1.0, 0.45, 0.45, 1.0),
@@ -148,6 +152,7 @@ impl Skin {
             "grid_strong" => { if let Some(v) = c { self.grid_strong = v; } }
             "grid_weak" => { if let Some(v) = c { self.grid_weak = v; } }
             "select_hi" => { if let Some(v) = c { self.select_hi = v; } }
+            "hover" => { if let Some(v) = c { self.hover = v; } }
             "progress_track" => { if let Some(v) = c { self.progress_track = v; } }
             "warn" => { if let Some(v) = c { self.warn = v; } }
             "error" => { if let Some(v) = c { self.error = v; } }

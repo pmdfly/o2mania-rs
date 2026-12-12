@@ -61,7 +61,7 @@ fn button(
     mouse: Mouse,
 ) {
     let over = hovered(r, mouse);
-    rect(out, r[0], r[1], r[2], r[3], if over { skin.select_hi } else { skin.field });
+    rect(out, r[0], r[1], r[2], r[3], if over { skin.hover } else { skin.field });
     center_in(out, text, r, 15.0, if over { skin.text } else { skin.dim });
     hits.push(Hit { rect: r, action });
 }
@@ -79,7 +79,7 @@ fn toggle_button(
     mouse: Mouse,
 ) {
     let over = hovered(r, mouse);
-    let bg = if on { skin.accent } else if over { skin.select_hi } else { skin.field };
+    let bg = if on { skin.accent } else if over { skin.hover } else { skin.field };
     let fg = if on { skin.bg } else if over { skin.text } else { skin.dim };
     rect(out, r[0], r[1], r[2], r[3], bg);
     center_in(out, text, r, size, fg);
@@ -246,6 +246,7 @@ fn edit_text(app: &App, field: EditField) -> Option<&str> {
 fn draw_select(
     out: &mut Frame,
     hits: &mut Hits,
+    cover_songs: &mut Vec<usize>,
     app: &App,
     skin: &Skin,
     vp: Viewport,
@@ -425,13 +426,16 @@ fn draw_select(
     } else {
         for (pos, &row) in vis.iter().enumerate().skip(start).take(max_rows) {
             let song = &app.songs[row.song];
+            cover_songs.push(row.song);
             let d = row.difficulty;
             let checked = app.selected.contains(&row);
             let focused = pos == app.select.cursor;
             let y = list_top + (pos - start) as f32 * row_h;
             let r = [20.0, y, w - 40.0, row_h];
-            if checked || focused || hovered(r, mouse) {
+            if checked || focused {
                 rect(out, r[0], r[1], r[2], r[3], skin.select_hi);
+            } else if hovered(r, mouse) {
+                rect(out, r[0], r[1], r[2], r[3], skin.hover);
             }
             if focused {
                 rect(out, r[0], r[1], 3.0, r[3], skin.accent);
@@ -682,8 +686,10 @@ fn draw_libraries(
         let mut y = 202.0;
         for (k, item) in b.items.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 20.0, w - 40.0, 26.0];
-            if k == b.cursor || hovered(row, mouse) {
+            if k == b.cursor {
                 rect(out, row[0], row[1], row[2], row[3], skin.select_hi);
+            } else if hovered(row, mouse) {
+                rect(out, row[0], row[1], row[2], row[3], skin.hover);
             }
             let text = match item {
                 BrowseItem::Parent => "..   （返回上级）".to_string(),
@@ -712,8 +718,10 @@ fn draw_libraries(
         }
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
-            if k == ui.cursor || hovered(row, mouse) {
+            if k == ui.cursor {
                 rect(out, row[0], row[1], row[2], row[3], skin.select_hi);
+            } else if hovered(row, mouse) {
+                rect(out, row[0], row[1], row[2], row[3], skin.hover);
             }
             let count = app.songs.iter().filter(|s| s.path.starts_with(&l.path)).count();
             label(
@@ -859,16 +867,18 @@ fn draw_play(
     let l = layout(skin, vp);
     let now = play.now_ms;
     // 社区实测：BPM × speed × T(秒) ≈ 275，T 是音符从出现到判定线的耗时。
-    // 反解 1x 窗口 = 275000 / BPM 毫秒 = (275/240) 小节 × measure_ms_at(now)，
-    // 即原版按「固定谱面小节数」绘制，而非固定毫秒；所以 B 不是常数，随 BPM 变。
-    // 再除以 speed 得到各档位窗口，v(s)/v(1) = s，与原版档位值一致。
-    // speed 只改「提前多久看见音符」，不改 now_ms；音乐、判定、进度恒按真实时间。
-    // 变速段用当前 BPM，窗口随之变化，与原版按谱面坐标绘制的行为一致。
+    // 原版按谱面坐标绘制：可见窗口恒为 (275/240)/speed 小节，即固定像素/
+    // 小节；speed 只改这个比例，不改 now_ms，音乐与判定恒按真实时间。
+    // 跨变速点时用 Chart::chart_delta 逐段积分，而不是拿判定线所在那一
+    // 段的 BPM 算出单一 px_per_ms 套给整屏（那样全屏音符会一起跳）。
     const SCROLL_CONSTANT: f64 = 275.0;
     let speed_f64 = play.speed.max(0.01) as f64;
-    let approach_ms =
-        ((SCROLL_CONSTANT / 240.0) * play.chart.measure_ms_at(now) / speed_f64) as f32;
-    let px_per_ms = (l.judge_y - l.top) / approach_ms;
+    let window_measures = SCROLL_CONSTANT / 240.0 / speed_f64;
+    let px_per_measure = (l.judge_y as f64 - l.top as f64) / window_measures;
+    let pos_now = play.chart.chart_pos(now);
+    let y_at = |t: f64| -> f32 {
+        (l.judge_y as f64 - play.chart.chart_delta(now, t) * px_per_measure) as f32
+    };
     let note_h = skin.note_height;
 
     rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
@@ -884,22 +894,18 @@ fn draw_play(
         }
     }
 
-    // 节拍线，跟随 BPM 变化。
-    let mut t = crate::chart::LEAD_IN_MS;
-    let mut guard = 0;
-    // 低 BPM + 低倍率时窗口可达数秒，长曲从曲首累加的拍数会超过 500；
-    // 放宽上限，否则后半首的节拍线会被静默截掉。
-    while t < now + (approach_ms as f64) && guard < 2000 {
-        if t > now - 60.0 {
-            let y = l.judge_y - ((t - now) as f32) * px_per_ms;
-            if y >= l.top && y <= l.judge_y {
-                let strong = ((t - crate::chart::LEAD_IN_MS) / play.chart.beat_ms_at(t)).round() % 4.0;
-                let c = if strong.abs() < 0.5 { skin.grid_strong } else { skin.grid_weak };
-                line(out, l.x0, y, l.x0 + l.field_w, y, 1.0, c);
-            }
+    // 节拍线按谱面坐标推进（每 0.25 小节一拍，整小节为强拍）。这样既与
+    // 音符同源，也不会在极高 BPM 下因毫秒步长过小被 guard 截断。
+    let pos_end = pos_now + window_measures;
+    let mut p = (pos_now * 4.0).ceil() / 4.0;
+    while p <= pos_end {
+        let y = (l.judge_y as f64 - (p - pos_now) * px_per_measure) as f32;
+        if y >= l.top && y <= l.judge_y {
+            let strong = (p - p.round()).abs() < 1e-6;
+            let c = if strong { skin.grid_strong } else { skin.grid_weak };
+            line(out, l.x0, y, l.x0 + l.field_w, y, 1.0, c);
         }
-        t += play.chart.beat_ms_at(t);
-        guard += 1;
+        p += 0.25;
     }
 
     // 音符。
@@ -907,8 +913,8 @@ fn draw_play(
         if pn.state == NoteState::Done {
             continue;
         }
-        let head_y = l.judge_y - ((pn.note.time_ms - now) as f32) * px_per_ms;
-        let tail_y = l.judge_y - ((pn.note.end_ms() - now) as f32) * px_per_ms;
+        let head_y = y_at(pn.note.time_ms);
+        let tail_y = y_at(pn.note.end_ms());
         if head_y < l.top - 60.0 || tail_y > l.judge_y + 40.0 {
             continue;
         }
@@ -1123,13 +1129,14 @@ fn draw_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin, vp: 
 pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
     let mut draws = Frame::new();
     let mut hits = Vec::new();
+    let mut cover_songs = Vec::new();
     let skin = &app.skin;
     match &app.screen {
-        Screen::Select => draw_select(&mut draws, &mut hits, app, skin, vp, mouse),
+        Screen::Select => draw_select(&mut draws, &mut hits, &mut cover_songs, app, skin, vp, mouse),
         Screen::Libraries => draw_libraries(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Settings => draw_settings(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Playing(p) => draw_play(&mut draws, &mut hits, p, app.fps, skin, vp, mouse),
         Screen::Results(r) => draw_results(&mut draws, r, skin, vp),
     }
-    Scene { draws, hits }
+    Scene { draws, hits, cover_songs }
 }

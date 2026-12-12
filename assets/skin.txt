@@ -18,6 +18,7 @@ divider         = 0.20,  0.24,  0.34,  1.0
 grid_strong     = 0.32,  0.37,  0.50,  0.85
 grid_weak       = 0.18,  0.21,  0.30,  0.7
 select_hi       = 0.13,  0.24,  0.36,  1.0
+hover           = 0.09,  0.12,  0.19,  0.88   # close to field; not a selection
 progress_track  = 0.16,  0.19,  0.28,  1.0
 warn            = 1.0,   0.62,  0.35,  1.0
 error           = 1.0,   0.45,  0.45,  1.0

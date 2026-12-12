@@ -176,7 +176,7 @@ impl JudgeRule {
     }
 
     /// Outermost window in chart measures.
-    fn outer_window(self) -> f32 {
+    pub fn outer_window(self) -> f32 {
         match self.mode {
             JudgeMode::O2Jam => self.o2jam_windows().bad,
             JudgeMode::Mania => self.mania_window(),
@@ -206,18 +206,14 @@ impl JudgeRule {
         }
     }
 
-    /// Return the raw grade from a real millisecond delta at the current BPM.
-    ///
-    /// `0x455bf0` converts ms into a chart-coordinate (measure) delta via
-    /// `div[k] = 240/BPM` before the comparison, so the window is BPM-relative;
-    /// `measure_ms` = 240000/BPM. `None` / `Some(0)` is O2Mania's grade 0:
-    /// no score, no display, note not consumed. The comparison is f32, exactly
-    /// like the original x87 code, so equality at a bound falls out.
-    pub fn judge_at(self, delta_ms: f64, measure_ms: f64) -> Option<u32> {
-        // Cast the numerator first so the division is an f32 division, matching
-        // `fdivs` on the x87 stack. At 240 BPM measure_ms is 1000.0 and this is
-        // byte-for-byte the old milliseconds-based path.
-        let a = ((delta_ms as f32) / (measure_ms as f32)).abs();
+    /// Grade from a chart-coordinate (measure) delta. `0x455bf0` integrates
+    /// the tempo segments into this value before comparing against the
+    /// measure-unit windows, so this is the path used in play. `None` /
+    /// `Some(0)` is grade 0: no score, no display, note not consumed. The
+    /// comparison is f32, exactly like the original x87 code, so equality at
+    /// a bound falls out.
+    pub fn judge_chart(self, delta_chart: f32) -> Option<u32> {
+        let a = delta_chart.abs();
         if !a.is_finite() {
             return None;
         }
@@ -247,6 +243,14 @@ impl JudgeRule {
                 Some((10_i64 - q).clamp(1, 10) as u32)
             }
         }
+    }
+
+    /// Single-BPM reference: convert a real millisecond delta with
+    /// `measure_ms` = 240000/BPM. Kept for the headless equivalence tests and
+    /// the settings-screen readout; play uses `judge_chart` after integrating
+    /// the tempo segments.
+    pub fn judge_at(self, delta_ms: f64, measure_ms: f64) -> Option<u32> {
+        self.judge_chart((delta_ms as f32) / (measure_ms as f32))
     }
 
     /// Same judgement at the 240 BPM reference (1 measure = 1000 ms).

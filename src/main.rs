@@ -94,8 +94,21 @@ fn main() {
     let mut last_frame = Instant::now();
     let mut frame_input = Input::default();
     let mut gpu_error_logged = false;
+    // Redraw only when something changed or something is actually moving.
+    // A static song-select screen parked in the background must not keep
+    // rebuilding the scene and submitting identical frames 60 times a second.
+    let mut dirty = true;
+    let mut animating = false;
+    let mut focused = true;
 
     event_loop.run(move |event, _, control_flow| {
+        if let Event::WindowEvent { event: we, .. } = &event {
+            if let WindowEvent::Focused(f) = we {
+                focused = *f;
+            } else {
+                dirty = true;
+            }
+        }
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -273,8 +286,19 @@ fn main() {
                     }
                 }
                 frame_input = input;
-                *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
-                window.request_redraw();
+                // Play needs a steady clock (notes, judgement, keysounds, FPS).
+                // Select only needs frames while a clipped line is scrolling.
+                let playing = matches!(app.screen, Screen::Playing(_));
+                let animate = playing || (animating && focused);
+                if dirty {
+                    dirty = false;
+                    window.request_redraw();
+                }
+                *control_flow = if animate {
+                    ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
+                } else {
+                    ControlFlow::Wait
+                };
             }
             Event::RedrawRequested(_) => {
                 let now = Instant::now();
@@ -289,24 +313,40 @@ fn main() {
                     w: size.width.max(1) as f32,
                     h: size.height.max(1) as f32,
                 };
-                // Decode covers for rows that are about to be drawn. The cache
-                // lives in App so render::build stays a pure scene builder.
-                app.ensure_covers();
                 // Hits come from the SAME layout pass that draws the scene.
                 // A click can switch screen, so rebuild afterwards to keep the
                 // displayed frame and the next frame's hit regions in sync.
                 let scene = o2mania_rs::render::build(&app, vp, mouse);
                 game::update(&mut app, &frame_input, &scene.hits);
                 let scene = o2mania_rs::render::build(&app, vp, mouse);
+                // `cover_songs` is exactly the on-screen window of rows, so the
+                // cache decodes those songs only -- not every matching song.
+                let covers_changed = app.ensure_covers(&scene.cover_songs);
                 let bga = match &app.screen {
                     Screen::Playing(p) => p.bga.as_ref(),
                     _ => None,
                 };
-                if let Err(e) = gfx.draw(&scene.draws, &app.font, bga, &app.covers, vp) {
-                    if !gpu_error_logged {
-                        log_line(&format!("[wgpu] {e}"));
-                        gpu_error_logged = true;
+                match gfx.draw(&scene.draws, &app.font, bga, &app.covers, vp) {
+                    Ok(a) => animating = a,
+                    Err(e) => {
+                        animating = false;
+                        if !gpu_error_logged {
+                            log_line(&format!("[wgpu] {e}"));
+                            gpu_error_logged = true;
+                        }
                     }
+                }
+                // `update` may just have switched to Play, and `animating` is
+                // only known after the draw: decide the next frame from the
+                // fresh state so neither case stalls on ControlFlow::Wait.
+                if covers_changed
+                    || matches!(app.screen, Screen::Playing(_))
+                    || (animating && focused)
+                {
+                    *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
+                    window.request_redraw();
+                } else {
+                    *control_flow = ControlFlow::Wait;
                 }
             }
             _ => {}

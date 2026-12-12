@@ -170,6 +170,10 @@ impl Hit {
 pub struct Scene {
     pub draws: Frame,
     pub hits: Vec<Hit>,
+    /// Songs whose cover the select list is actually drawing this frame.
+    /// Lets the caller decode only the on-screen rows instead of the whole
+    /// filtered library.
+    pub cover_songs: Vec<usize>,
 }
 
 /// Later hits are drawn on top, so search backwards.

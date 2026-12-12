@@ -1,10 +1,12 @@
 //! Audio engine.
 //!
 //! Every keysound is decoded once into PCM and cached. On trigger we share that
-//! buffer through an `Arc`-backed `Source` and create a short-lived `Sink`;
-//! rodio's output stream uses a dynamic mixer, so overlapping sinks sum
-//! naturally. If no audio device is available the engine degrades to silent
-//! mode instead of killing the game.
+//! buffer through an `Arc`-backed `Source` and create a `Sink`; rodio's output
+//! stream uses a dynamic mixer, so overlapping sinks sum naturally. Every sink
+//! stays owned by this engine so leaving a song can stop all of them -- a
+//! detached sink cannot be reached by `stop()` and would play to its end.
+//! If no audio device is available the engine degrades to silent mode instead
+//! of killing the game.
 //!
 //! O2Mania 1.4.2 (`0x45d970`) splits playback in two:
 //! * channels 2..8 (the 7 playable lanes) use three rotating voice slots per
@@ -56,6 +58,10 @@ pub struct AudioEngine {
     bgm_seconds: f64,
     /// Kept (not detached) so returning to the song list can stop the music.
     bgm: RefCell<Option<Sink>>,
+    /// Auto-play / accompaniment sinks. They stack without cutting each other,
+    /// but must stay owned: `clear_bank()` stops them all on EXIT / song end.
+    /// Pruned by `empty()` on each trigger so the pool does not grow forever.
+    auto_sinks: RefCell<Vec<Sink>>,
 }
 
 fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
@@ -181,6 +187,7 @@ impl AudioEngine {
             bgm_ref: None,
             bgm_seconds: 0.0,
             bgm: RefCell::new(None),
+            auto_sinks: RefCell::new(Vec::new()),
         }
     }
 
@@ -232,10 +239,19 @@ impl AudioEngine {
         self.lane_next.borrow_mut().fill(0);
     }
 
+    /// Stop every still-owned auto-play sink. Called on EXIT, song end and
+    /// before loading the next bank, so no accompaniment outlives the song.
+    fn clear_auto(&self) {
+        for sink in self.auto_sinks.borrow_mut().drain(..) {
+            sink.stop();
+        }
+    }
+
     /// Replace the current sample bank (called when a song starts).
     pub fn load_bank(&mut self, bank: &SampleBank, _mode: M30Mode) {
         self.stop_bgm();
         self.clear_lane_slots();
+        self.clear_auto();
         self.bank.clear();
         self.misses.clear();
         self.bgm_ref = bank.bgm_ref;
@@ -275,6 +291,7 @@ impl AudioEngine {
     pub fn clear_bank(&mut self) {
         self.stop_bgm();
         self.clear_lane_slots();
+        self.clear_auto();
         self.bgm_ref = None;
         self.bgm_seconds = 0.0;
         self.bank.clear();
@@ -356,6 +373,8 @@ impl AudioEngine {
 
     /// An auto-play / accompaniment sample (all other channels). These go to
     /// the `BGSnd` pool (48..255 in FMOD) and stack without cutting each other.
+    /// The sinks stay in `auto_sinks` instead of being detached, otherwise a
+    /// whole-song Ogg would keep playing after EXIT / the results screen.
     pub fn play_auto(&self, ref_id: u32, volume: f32, pan: f32) {
         let Some(handle) = self.handle.as_ref() else { return };
         if self.bgm_ref == Some(ref_id) {
@@ -368,7 +387,9 @@ impl AudioEngine {
             Ok(sink) => {
                 sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
                 sink.append(SharedSamples::new(pcm, channels, sample.rate));
-                sink.detach();
+                let mut pool = self.auto_sinks.borrow_mut();
+                pool.retain(|s| !s.empty()); // drop sinks whose sound finished
+                pool.push(sink);
             }
             Err(e) => eprintln!("[audio] cannot play auto ref {ref_id}: {e:?}"),
         }
