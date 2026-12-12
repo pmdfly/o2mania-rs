@@ -33,15 +33,21 @@ fn center(out: &mut Frame, text: &str, y: f32, size: f32, color: Color) {
     out.push(Draw::Center { text: text.to_string(), y, size, color });
 }
 
-/// 在矩形内水平居中文字，y 沿用原按钮基线，避免所有按钮重新调垂直位置。
+/// 把文字放进矩形：水平居中，并在 gfx 侧按字形墨迹垂直居中。
 fn center_in(out: &mut Frame, text: &str, r: [f32; 4], size: f32, color: Color) {
-    out.push(Draw::CenterIn {
+    box_text(out, text, r, size, color, true);
+}
+
+fn box_text(out: &mut Frame, text: &str, r: [f32; 4], size: f32, color: Color, centered: bool) {
+    out.push(Draw::BoxText {
         text: text.to_string(),
         x: r[0],
-        y: r[1] + r[3] - 10.0,
+        y: r[1],
         w: r[2],
+        h: r[3],
         size,
         color,
+        centered,
     });
 }
 
@@ -112,13 +118,13 @@ fn edit_box(
     } else {
         text.to_string()
     };
-    label(
+    box_text(
         out,
         &format!("{}{}", shown, if focused { "_" } else { "" }),
-        r[0] + 8.0,
-        r[1] + r[3] - 10.0,
+        r,
         15.0,
         if text.is_empty() { skin.dim } else { skin.text },
+        false,
     );
     hits.push(Hit { rect: r, action });
 }
@@ -126,33 +132,22 @@ fn edit_box(
 /// A click-to-set slider. The bar is drawn once, but the hit region is split
 /// into 20 segments so a click can carry how far across the track it landed --
 /// no drag state machine needed.
-fn track(
+/// 鼠标拖动滑块：命中矩形就是整条轨道，game.rs 按指针 x 取 1% 粒度的音量。
+/// 0=主音量 / 1=按键音 / 2=背景音。
+fn volume_slider(
     out: &mut Frame,
     hits: &mut Hits,
     r: [f32; 4],
     frac: f32,
-    mk: fn(u16) -> Action,
+    kind: u8,
     skin: &Skin,
 ) {
+    let f = frac.clamp(0.0, 1.0);
     rect(out, r[0], r[1], r[2], r[3], skin.progress_track);
-    rect(out, r[0], r[1], r[2] * frac.clamp(0.0, 1.0), r[3], skin.accent);
-    const SEG: usize = 20;
-    let sw = r[2] / SEG as f32;
-    for i in 0..SEG {
-        hits.push(Hit {
-            rect: [r[0] + i as f32 * sw, r[1], sw, r[3]],
-            // Divide by SEG-1 so the last segment reaches the full 1000
-            // (i.e. +500 ms / 100% volume), not 950.
-            action: mk((i * 1000 / (SEG - 1)) as u16),
-        });
-    }
-}
-
-fn off_track(v: u16) -> Action {
-    Action::OffsetTrack(v)
-}
-fn vol_track(v: u16) -> Action {
-    Action::VolumeTrack(v)
+    rect(out, r[0], r[1], r[2] * f, r[3], skin.accent);
+    let knob = r[0] + r[2] * f;
+    rect(out, knob - 5.0, r[1] - 4.0, 10.0, r[3] + 8.0, skin.text);
+    hits.push(Hit { rect: r, action: Action::VolumeSlider(kind) });
 }
 
 /// A modal panel must swallow clicks that land on its background; otherwise
@@ -702,9 +697,9 @@ fn draw_libraries(
         button(out, hits, "取消", [px + 132.0, 268.0, 120.0, 38.0], Action::RenameCancel, skin, mouse);
     } else if let Some(b) = &ui.browse {
         label(out, &format!("添加文件夹  -  {}", b.dir.display()), 30.0, 122.0, 19.0, skin.accent);
-        button(out, hits, ".. 上级", [30.0, 134.0, 92.0, 34.0], Action::BrowseUp, skin, mouse);
-        button(out, hits, "添加此文件夹", [130.0, 134.0, 150.0, 34.0], Action::BrowseAdd, skin, mouse);
-        button(out, hits, "取消", [288.0, 134.0, 100.0, 34.0], Action::ClosePanel, skin, mouse);
+        // 文件夹列表第一行已经是「（返回上级）」，不再重复放一个上级按钮。
+        button(out, hits, "添加此文件夹", [30.0, 134.0, 150.0, 34.0], Action::BrowseAdd, skin, mouse);
+        button(out, hits, "取消", [188.0, 134.0, 100.0, 34.0], Action::ClosePanel, skin, mouse);
         let max_rows = ((h - 260.0) / 28.0).max(3.0) as usize;
         let start = b
             .cursor
@@ -799,83 +794,112 @@ fn draw_settings(
     let w = vp.w;
     let h = vp.h;
     label(out, "设置", 28.0, 52.0, 38.0, skin.accent);
-    label(out, "点击按钮或滑动条任意位置，改动立即保存。", 30.0, 78.0, 17.0, skin.dim);
+    label(out, "拖动滑块或点击选项，改动立即保存。", 30.0, 78.0, 17.0, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     button(out, hits, "< 返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
 
-    let bar_w = (w - 320.0).max(300.0);
     let x = 40.0;
+    let bar_w = (w - 100.0).max(400.0);
 
-    // 音画偏移：-500 .. +500 ms。
-    label(out, "音画偏移", x, 140.0, 20.0, skin.text);
-    label(out, &format!("{:+.0} 毫秒", app.config.offset_ms), x, 166.0, 28.0, skin.accent);
-    button(out, hits, "-10", [x + 180.0, 142.0, 70.0, 34.0], Action::OffsetDown, skin, mouse);
-    button(out, hits, "+10", [x + 258.0, 142.0, 70.0, 34.0], Action::OffsetUp, skin, mouse);
-    track(
-        out, hits, [x, 194.0, bar_w, 18.0],
-        ((app.config.offset_ms + 500.0) / 1000.0) as f32,
-        off_track, skin,
+    // 三条音量：拖动轨道按 1% 粒度设置。
+    volume_row(out, hits, "主音量", app.config.master_volume, 0, 140.0, x, bar_w, skin);
+    volume_row(out, hits, "按键音音量", app.config.key_volume, 1, 212.0, x, bar_w, skin);
+    volume_row(out, hits, "背景音音量", app.config.bg_volume, 2, 284.0, x, bar_w, skin);
+
+    // 判定偏移：整数毫秒，接受 -500 .. 500。
+    let offset_text = format!("{:+.0}", app.config.offset_ms);
+    let off_shown = edit_text(app, EditField::Offset).unwrap_or(offset_text.as_str());
+    let off_focused = matches!(&app.edit, Some((EditField::Offset, _)));
+    label(out, "判定偏移", x, 389.0, 20.0, skin.text);
+    edit_box(
+        out, hits, [x + 160.0, 366.0, 160.0, 34.0], off_shown, "-500 ~ 500",
+        off_focused, Action::FocusOffset, skin,
     );
-    label(out, "-500 毫秒", x, 228.0, 14.0, skin.dim);
-    label(out, "+500 毫秒", x + bar_w - 80.0, 228.0, 14.0, skin.dim);
-    label(out, "必须提前按键才能判准时，就把它调大。", x, 250.0, 15.0, skin.dim);
+    label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, 389.0, 15.0, skin.dim);
 
-    // 主音量。
-    label(out, "主音量", x, 288.0, 20.0, skin.text);
-    label(out, &format!("{:.0}%", app.config.master_volume * 100.0), x, 314.0, 28.0, skin.accent);
-    button(out, hits, "-", [x + 180.0, 290.0, 70.0, 34.0], Action::VolumeDown, skin, mouse);
-    button(out, hits, "+", [x + 258.0, 290.0, 70.0, 34.0], Action::VolumeUp, skin, mouse);
-    track(out, hits, [x, 342.0, bar_w, 18.0], app.config.master_volume, vol_track, skin);
-    label(out, "0%", x, 376.0, 14.0, skin.dim);
-    label(out, "100%", x + bar_w - 40.0, 376.0, 14.0, skin.dim);
-
-    // 判定方式与判定难度。开始下一首歌时生效。
+    // 判定方式 / 判定难度：同一行，各自互斥单选。
     let rule = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty);
-    label(out, "判定方式", x, 412.0, 20.0, skin.text);
-    button(
-        out, hits,
-        &format!("{} 判定", app.config.judge_mode.label()),
-        [x + 360.0, 408.0, 180.0, 34.0],
-        Action::JudgeModeToggle, skin, mouse,
-    );
-    label(out, "O2Jam：3 档 + 失误    /    Mania：10 档 + 失误", x + 560.0, 430.0, 15.0, skin.dim);
+    label(out, "判定方式", x, 470.0, 20.0, skin.text);
+    for (i, m) in JudgeMode::ALL.iter().enumerate() {
+        toggle_button(
+            out, hits, &format!("{} 判定", m.label()),
+            [x + 120.0 + i as f32 * 116.0, 448.0, 108.0, 34.0],
+            15.0, app.config.judge_mode == *m, Action::JudgeModeSet(i as u8), skin, mouse,
+        );
+    }
+    label(out, "判定难度", x + 420.0, 470.0, 20.0, skin.text);
+    let jd_names = ["简单", "普通", "困难"];
+    for (i, name) in jd_names.iter().enumerate() {
+        toggle_button(
+            out, hits, name,
+            [x + 520.0 + i as f32 * 84.0, 448.0, 76.0, 34.0],
+            15.0, app.config.judge_difficulty.index() == i,
+            Action::JudgeDifficultySet(i as u8), skin, mouse,
+        );
+    }
 
-    label(out, "判定难度（时间窗口）", x, 470.0, 20.0, skin.text);
-    button(
-        out, hits, app.config.judge_difficulty.label(),
-        [x + 360.0, 466.0, 180.0, 34.0],
-        Action::JudgeDifficultyToggle, skin, mouse,
-    );
-    let ow = rule.o2jam_windows();
-    label(
-        out,
-        &format!(
-            "窗口按谱面小节计，随 BPM 变化：O2Jam {:.4}/{:.4}/{:.4}   |   Mania {:.3}",
-            ow.cool, ow.good, ow.bad, rule.mania_window()
+    // 按上一行的选择介绍当前判定规则（窗口为谱面小节，随 BPM 变化）。
+    let jd = jd_names[app.config.judge_difficulty.index()];
+    let desc = match app.config.judge_mode {
+        JudgeMode::O2Jam => {
+            let ow = rule.o2jam_windows();
+            format!(
+                "当前：O2Jam 判定 · {}　精准 {:.4} / 良好 {:.4} / 不良 {:.4} 小节，另计失误；得分随连击段位递加。",
+                jd, ow.cool, ow.good, ow.bad
+            )
+        }
+        JudgeMode::Mania => format!(
+            "当前：Mania 判定 · {}　总窗口 {:.3} 小节内分十档量化，档位越高得分越高，另计失误。",
+            jd, rule.mania_window()
         ),
-        x + 560.0, 488.0, 15.0, skin.dim,
-    );
-    label(
-        out,
-        "判定难度与歌曲的简单 / 普通 / 困难谱面难度是两回事；改动在下一首歌生效。",
-        x, 526.0, 15.0, skin.dim,
-    );
+    };
+    label(out, &desc, x, 512.0, 15.0, skin.dim);
 
-    // KeySnd / BGSnd 独立音量。
-    label(out, "按键音音量（玩家击打）", x, 558.0, 18.0, skin.text);
-    button(out, hits, "-", [x + 360.0, 554.0, 70.0, 30.0], Action::KeyVolumeDown, skin, mouse);
-    button(out, hits, "+", [x + 440.0, 554.0, 70.0, 30.0], Action::KeyVolumeUp, skin, mouse);
-    label(out, &format!("{:.0}%", app.config.key_volume * 100.0), x + 530.0, 578.0, 20.0, skin.accent);
-
-    label(out, "伴奏音量（自动音 / 整曲 BGM）", x, 616.0, 18.0, skin.text);
-    button(out, hits, "-", [x + 360.0, 612.0, 70.0, 30.0], Action::BGVolumeDown, skin, mouse);
-    button(out, hits, "+", [x + 440.0, 612.0, 70.0, 30.0], Action::BGVolumeUp, skin, mouse);
-    label(out, &format!("{:.0}%", app.config.bg_volume * 100.0), x + 530.0, 636.0, 20.0, skin.accent);
+    // 帧率 / 垂直同步：同一行；开启垂直同步时帧率不可调。
+    label(out, "帧率", x, 580.0, 20.0, skin.text);
+    let fps_rects = [[x + 100.0, 558.0, 64.0, 34.0], [x + 172.0, 558.0, 64.0, 34.0]];
+    if app.config.vsync {
+        disabled_button(out, "-30", fps_rects[0], skin);
+        disabled_button(out, "+30", fps_rects[1], skin);
+        label(out, "跟随显示器", x + 252.0, 580.0, 18.0, skin.dim);
+    } else {
+        button(out, hits, "-30", fps_rects[0], Action::FpsDown, skin, mouse);
+        button(out, hits, "+30", fps_rects[1], Action::FpsUp, skin, mouse);
+        label(out, &format!("{} fps", app.config.fps_limit), x + 252.0, 580.0, 20.0, skin.accent);
+    }
+    label(out, "垂直同步", x + 560.0, 580.0, 20.0, skin.text);
+    toggle_button(
+        out, hits, if app.config.vsync { "开" } else { "关" },
+        [x + 660.0, 558.0, 96.0, 34.0], 15.0, app.config.vsync,
+        Action::VsyncToggle, skin, mouse,
+    );
 
     label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, 14.0, skin.dim);
     if let Some(err) = &app.notice {
         center(out, err, h - 78.0, 16.0, skin.error);
     }
+}
+
+fn volume_row(
+    out: &mut Frame,
+    hits: &mut Hits,
+    title: &str,
+    value: f32,
+    kind: u8,
+    y: f32,
+    x: f32,
+    bar_w: f32,
+    skin: &Skin,
+) {
+    label(out, title, x, y, 20.0, skin.text);
+    label(out, &format!("{:.0}%", value * 100.0), x + 220.0, y, 22.0, skin.accent);
+    volume_slider(out, hits, [x, y + 14.0, bar_w, 18.0], value, kind, skin);
+}
+
+/// 不可用按钮：画出来但不注册命中区，点击会落到它下面的空白。
+fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], skin: &Skin) {
+    rect(out, r[0], r[1], r[2], r[3], skin.progress_track);
+    center_in(out, text, r, 15.0, skin.divider);
 }
 
 fn draw_play(
@@ -1138,12 +1162,86 @@ fn draw_play(
 fn draw_results(
     out: &mut Frame,
     hits: &mut Hits,
-    r: &crate::game::ResultState,
+    app: &App,
     skin: &Skin,
     vp: Viewport,
     mouse: Mouse,
 ) {
     out.push(Draw::Clear(skin.bg));
+    if app.set_total > 1 {
+        draw_set_results(out, app, skin, vp);
+    } else if let Some(r) = app.set_results.iter().flatten().last() {
+        draw_single_results(out, r, skin);
+    }
+    let bx = vp.w * 0.5 - 130.0;
+    button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
+    button(out, hits, "返回", [bx + 140.0, vp.h - 88.0, 120.0, 40.0], Action::BackToSelect, skin, mouse);
+}
+
+/// 多选连播：一张表列出本组每首歌的成绩，读 `set_results` 槽位，
+/// 重试覆盖槽位后表里自然就是新成绩。滚轮翻页。
+fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
+    let total = app.set_total;
+    center(out, "结算", 80.0, 46.0, skin.accent);
+    center(out, &format!("共 {} 首 · 滚轮翻页", total), 124.0, 20.0, skin.dim);
+
+    let name_w = (vp.w * 0.32).max(160.0);
+    let c0 = 40.0;
+    let c1 = 88.0;
+    let c2 = c1 + name_w;
+    let c3 = c2 + 80.0;
+    let c4 = c3 + 140.0;
+    let c5 = c4 + 120.0;
+    let c6 = c5 + 110.0;
+    let hy = 168.0;
+    rect(out, 28.0, hy - 26.0, vp.w - 56.0, 26.0, skin.field);
+    label(out, "#", c0, hy - 8.0, 15.0, skin.dim);
+    label(out, "歌曲", c1, hy - 8.0, 15.0, skin.dim);
+    label(out, "等级", c2, hy - 8.0, 15.0, skin.dim);
+    label(out, "得分", c3, hy - 8.0, 15.0, skin.dim);
+    label(out, "准确率", c4, hy - 8.0, 15.0, skin.dim);
+    label(out, "最大连击", c5, hy - 8.0, 15.0, skin.dim);
+    label(out, "失误", c6, hy - 8.0, 15.0, skin.dim);
+
+    let step = 26.0;
+    let first_y = hy + 10.0;
+    let max_rows = ((vp.h - 130.0 - first_y) / step).max(1.0) as usize;
+    let start = app.results_scroll.min(total.saturating_sub(1));
+    for i in start..(start + max_rows).min(total) {
+        let y = first_y + (i - start) as f32 * step + 14.0;
+        let (row, _) = app.set_list[i];
+        let song = app.songs.get(row.song);
+        let title = song.map(|s| s.title.as_str()).unwrap_or("");
+        let res = app.set_results.get(i).and_then(|o| o.as_ref());
+        let c = if res.is_some() { skin.text } else { skin.dim };
+        label(out, &format!("{}", i + 1), c0, y, 14.0, c);
+        row_line(
+            out,
+            &format!("{} [{}]", title, row.difficulty.label()),
+            c1, y, name_w - 8.0, 14.0, c, false,
+        );
+        label(
+            out,
+            &format!("{}", song.map(|s| s.level(row.difficulty)).unwrap_or(0)),
+            c2, y, 14.0, c,
+        );
+        label(out, &res.map(|r| format!("{}", r.score)).unwrap_or_else(|| "—".into()), c3, y, 14.0, c);
+        label(
+            out,
+            &res.map(|r| format!("{:.2}%", r.accuracy * 100.0)).unwrap_or_else(|| "—".into()),
+            c4, y, 14.0, c,
+        );
+        label(out, &res.map(|r| format!("{}", r.max_combo)).unwrap_or_else(|| "—".into()), c5, y, 14.0, c);
+        label(out, &res.map(|r| format!("{}", r.misses)).unwrap_or_else(|| "—".into()), c6, y, 14.0, c);
+    }
+    center(
+        out,
+        &format!("{} - {} / {}", start + 1, (start + max_rows).min(total), total),
+        vp.h - 118.0, 14.0, skin.dim,
+    );
+}
+
+fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin) {
     center(out, "结算", 80.0, 46.0, skin.accent);
     center(out, &r.title, 124.0, 26.0, skin.text);
     center(
@@ -1188,9 +1286,6 @@ fn draw_results(
         center(out, &format!("{:<12} {:>5}", text_label, n), y, 18.0, skin.judge_color(*j));
         y += step;
     }
-    let bx = vp.w * 0.5 - 130.0;
-    button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
-    button(out, hits, "返回", [bx + 140.0, vp.h - 88.0, 120.0, 40.0], Action::BackToSelect, skin, mouse);
 }
 
 pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
@@ -1217,7 +1312,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
                 .sum();
             draw_play(&mut draws, &mut hits, p, app.fps, remaining_s, skin, vp, mouse)
         }
-        Screen::Results(r) => draw_results(&mut draws, &mut hits, r, skin, vp, mouse),
+        Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
     }
     Scene { draws, hits, cover_songs }
 }

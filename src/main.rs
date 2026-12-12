@@ -64,6 +64,7 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.faster |= batch.faster;
     pending.typed.extend(batch.typed);
     pending.mouse = batch.mouse;
+    pending.mouse_held = batch.mouse_held;
     pending.click = pending.click.or(batch.click);
     pending.double_click = pending.double_click.or(batch.double_click);
     pending.wheel += batch.wheel;
@@ -106,6 +107,11 @@ fn main() {
     };
     log_line("[wgpu] renderer ready");
 
+    // Gfx::new 固定用 AutoVsync；启动时先按 settings.cfg 纠正一次，否则
+    // 存了「垂直同步关」的机器会一直跑在 AutoVsync 上。
+    let startup_vsync = config.vsync;
+    gfx.set_vsync(startup_vsync);
+
     let mut app = App::new(config);
     let mut held: HashSet<Vk> = HashSet::new();
     let mut just: Vec<Vk> = Vec::new();
@@ -126,6 +132,8 @@ fn main() {
     let mut wheel = 0i32;
     let mut right_click: Option<(f32, f32)> = None;
     let mut last_click: Option<(Instant, f32, f32)> = None;
+    let mut left_held = false;
+    let mut applied_vsync = app.config.vsync;
     let mut last_frame = Instant::now();
     // Events are collected every MainEventsCleared, but game::update only runs
     // in RedrawRequested. On a continuous (WaitUntil) loop those are not 1:1,
@@ -149,6 +157,8 @@ fn main() {
                 if !focused {
                     held.clear();
                     held_sc.clear();
+                    left_held = false;
+                    pending_input.mouse_held = false;
                     for lane in 0..LANE_COUNT {
                         pending_input.lane_down[lane] = false;
                     }
@@ -204,25 +214,34 @@ fn main() {
                 mouse = (position.x as f32, position.y as f32);
             }
             Event::WindowEvent {
-                event: WindowEvent::MouseInput { state: ElementState::Pressed, button, .. },
+                event: WindowEvent::MouseInput { state, button, .. },
                 ..
             } => match button {
                 MouseButton::Left => {
-                    let now = Instant::now();
-                    let is_double = last_click.map_or(false, |(t, x, y)| {
-                        now.duration_since(t) < Duration::from_millis(350)
-                            && (mouse.0 - x).abs() < 8.0
-                            && (mouse.1 - y).abs() < 8.0
-                    });
-                    if is_double {
-                        double_clicks.push(mouse);
-                        last_click = None;
+                    if state == ElementState::Pressed {
+                        left_held = true;
+                        let now = Instant::now();
+                        let is_double = last_click.map_or(false, |(t, x, y)| {
+                            now.duration_since(t) < Duration::from_millis(350)
+                                && (mouse.0 - x).abs() < 8.0
+                                && (mouse.1 - y).abs() < 8.0
+                        });
+                        if is_double {
+                            double_clicks.push(mouse);
+                            last_click = None;
+                        } else {
+                            clicks.push(mouse);
+                            last_click = Some((now, mouse.0, mouse.1));
+                        }
                     } else {
-                        clicks.push(mouse);
-                        last_click = Some((now, mouse.0, mouse.1));
+                        left_held = false;
                     }
                 }
-                MouseButton::Right => right_click = Some(mouse),
+                MouseButton::Right => {
+                    if state == ElementState::Pressed {
+                        right_click = Some(mouse);
+                    }
+                }
                 _ => {}
             },
             Event::WindowEvent {
@@ -307,6 +326,7 @@ fn main() {
                 let mut input = Input::default();
                 input.typed = std::mem::take(&mut typed);
                 input.mouse = mouse;
+                input.mouse_held = left_held;
                 input.click = clicks.drain(..).next();
                 input.double_click = double_clicks.drain(..).next();
                 input.wheel = std::mem::take(&mut wheel);
@@ -362,14 +382,24 @@ fn main() {
                 // leaves the play screen frozen while the loop keeps waking.
                 let playing = matches!(app.screen, Screen::Playing(_));
                 let animate = playing || (animating && focused);
+                // 垂直同步开启时帧率由显示器决定：Fifo 的 get_current_texture
+                // 阻塞本身就是节拍源，事件循环不再用 fps_limit 限流。关闭时
+                // 才按目标帧率唤醒。
+                let frame = if app.config.vsync {
+                    None
+                } else {
+                    Some(Duration::from_micros(
+                        (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
+                    ))
+                };
                 if dirty || animate {
                     dirty = false;
                     window.request_redraw();
                 }
-                *control_flow = if animate {
-                    ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
-                } else {
-                    ControlFlow::Wait
+                *control_flow = match (animate, frame) {
+                    (true, Some(f)) => ControlFlow::WaitUntil(Instant::now() + f),
+                    (true, None) => ControlFlow::Poll,
+                    (false, _) => ControlFlow::Wait,
                 };
             }
             Event::RedrawRequested(_) => {
@@ -379,6 +409,10 @@ fn main() {
                 if dt > 0.0 && dt < 1.0 {
                     // 指数平滑，避免窗口拖动 / 掉帧时数字跳得没法看。
                     app.fps = app.fps * 0.9 + (1.0 / dt) * 0.1;
+                }
+                if app.config.vsync != applied_vsync {
+                    applied_vsync = app.config.vsync;
+                    gfx.set_vsync(applied_vsync);
                 }
                 let size = window.inner_size();
                 let vp = Viewport {
@@ -416,11 +450,21 @@ fn main() {
                 if covers_changed {
                     dirty = true;
                 }
+                let frame = if app.config.vsync {
+                    None
+                } else {
+                    Some(Duration::from_micros(
+                        (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
+                    ))
+                };
                 if covers_changed
                     || matches!(app.screen, Screen::Playing(_))
                     || (animating && focused)
                 {
-                    *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
+                    *control_flow = match frame {
+                        Some(f) => ControlFlow::WaitUntil(Instant::now() + f),
+                        None => ControlFlow::Poll,
+                    };
                 } else {
                     *control_flow = ControlFlow::Wait;
                 }

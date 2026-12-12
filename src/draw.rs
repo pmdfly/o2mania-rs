@@ -44,14 +44,18 @@ pub enum Draw {
         size: f32,
         color: Color,
     },
-    /// Text centered inside a horizontal box, used for button captions.
-    CenterIn {
+    /// Text laid out inside a box: `y`/`h` are the box top and height, so the
+    /// renderer can center the glyph ink vertically. Button captions set
+    /// `centered` and input fields leave it false (left aligned).
+    BoxText {
         text: String,
         x: f32,
         y: f32,
         w: f32,
+        h: f32,
         size: f32,
         color: Color,
+        centered: bool,
     },
     /// Song-list line: clipped to `w`, horizontally scrolling when `scroll`
     /// is set (mouse over the row) and the text does not fit.
@@ -133,19 +137,17 @@ pub enum Action {
     BrowseAdd,
     RenameConfirm,
     RenameCancel,
-    OffsetDown,
-    OffsetUp,
-    VolumeDown,
-    VolumeUp,
-    /// Click on a slider track: value is the fraction across it, in 0..1000.
-    OffsetTrack(u16),
-    VolumeTrack(u16),
-    JudgeModeToggle,
-    JudgeDifficultyToggle,
-    KeyVolumeDown,
-    KeyVolumeUp,
-    BGVolumeDown,
-    BGVolumeUp,
+    /// 判定偏移输入框（单位毫秒，整数 -500..500）。
+    FocusOffset,
+    /// 音量滑块拖动：u8 是 0=主音量 / 1=按键音 / 2=背景音。
+    /// 命中矩形本身给出轨道范围，game.rs 按鼠标 x 精确算 0..100%。
+    VolumeSlider(u8),
+    /// 互斥单选：索引直接对应 JudgeMode / JudgeDifficulty。
+    JudgeModeSet(u8),
+    JudgeDifficultySet(u8),
+    FpsDown,
+    FpsUp,
+    VsyncToggle,
     /// Leave the song immediately and return to the song list. Also used by
     /// the results screen's 返回 button.
     BackToSelect,

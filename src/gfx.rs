@@ -172,7 +172,7 @@ impl Gfx {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Opaque),
             view_formats: vec![],
         };
@@ -394,6 +394,20 @@ impl Gfx {
             0,
             bytemuck::cast_slice(&[w, h, 0.0f32, 0.0f32]),
         );
+    }
+
+    /// AutoVsync / AutoNoVsync fall back on every backend, so no capability
+    /// probing is needed when the player flips the switch at runtime.
+    pub fn set_vsync(&mut self, on: bool) {
+        let mode = if on {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -701,6 +715,67 @@ impl Gfx {
         }
     }
 
+    /// Text inside a box, vertically centered on the actual glyph ink so tall
+    /// CJK captions and short ASCII ones sit on the same optical centre line.
+    fn push_box_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size: f32,
+        color: Color,
+        centered: bool,
+        fonts: &[fontdue::Font],
+    ) {
+        let px = (size.round().max(6.0).min(96.0)) as u16;
+        let mut glyphs = Vec::with_capacity(text.chars().count());
+        let mut total = 0.0f32;
+        let mut above = 0.0f32; // highest ink above the baseline
+        let mut below = 0.0f32; // lowest ink below the baseline (negative)
+        for ch in text.chars() {
+            match self.ensure_glyph(fonts, ch, px) {
+                Some(g) => {
+                    total += g.advance;
+                    if g.w > 0.0 && g.h > 0.0 {
+                        above = above.max(g.ymin + g.h);
+                        below = below.min(g.ymin);
+                    }
+                    glyphs.push(Some(g));
+                }
+                None => {
+                    total += px as f32 * 0.5;
+                    glyphs.push(None);
+                }
+            }
+        }
+        // No ink (spaces / empty caption): fall back to the font's line metrics.
+        if above == 0.0 && below == 0.0 {
+            for f in fonts {
+                if let Some(m) = f.horizontal_line_metrics(px as f32) {
+                    above = m.ascent;
+                    below = m.descent;
+                    break;
+                }
+            }
+        }
+        let ink_h = above - below;
+        let baseline = y + (h - ink_h) * 0.5 + above;
+        let mut cx = if centered { x + (w - total) * 0.5 } else { x + 8.0 };
+        for item in glyphs {
+            match item {
+                Some(g) => {
+                    if g.w > 0.0 && g.h > 0.0 {
+                        self.push_quad(cx + g.xmin, baseline - (g.ymin + g.h), g.w, g.h, g.uv, color);
+                    }
+                    cx += g.advance;
+                }
+                None => cx += px as f32 * 0.5,
+            }
+        }
+    }
+
     fn ensure_instance_buffer(&mut self) {
         if self.quads.len() <= self.instance_cap {
             return;
@@ -785,8 +860,8 @@ impl Gfx {
                 Draw::Center { text, y, size, color } => {
                     self.push_text(text, 0.0, *y, *size, *color, true, vp.w, fonts);
                 }
-                Draw::CenterIn { text, x, y, w, size, color } => {
-                    self.push_text(text, *x, *y, *size, *color, true, *w, fonts);
+                Draw::BoxText { text, x, y, w, h, size, color, centered } => {
+                    self.push_box_text(text, *x, *y, *w, *h, *size, *color, *centered, fonts);
                 }
                 Draw::TextClip { text, x, y, w, size, color, scroll } => {
                     self.push_text_clipped(text, *x, *y, *w, *size, *color, *scroll, fonts);

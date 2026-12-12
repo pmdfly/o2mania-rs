@@ -44,6 +44,9 @@ pub struct Config {
     pub bg_volume: f32,
     /// 选曲列表封面尺寸档位（0..2），在表头行切换并写回 settings.cfg。
     pub cover_size: u8,
+    /// 播放界面目标帧率（60..300，步幅 30）；垂直同步开启时由显示器决定。
+    pub fps_limit: u32,
+    pub vsync: bool,
 }
 
 impl Default for Config {
@@ -66,6 +69,8 @@ impl Config {
             key_volume: s.key_volume,
             bg_volume: s.bg_volume,
             cover_size: s.cover_size,
+            fps_limit: s.fps_limit,
+            vsync: s.vsync,
         }
     }
 
@@ -79,6 +84,8 @@ impl Config {
             key_volume: self.key_volume,
             bg_volume: self.bg_volume,
             cover_size: self.cover_size,
+            fps_limit: self.fps_limit,
+            vsync: self.vsync,
         })
     }
 }

@@ -10,6 +10,9 @@ pub const MIN_SPEED: f32 = 0.5;
 /// 自定义速度允许到 99.0x（原版速度档位表的最高档）。
 pub const MAX_SPEED: f32 = 99.0;
 pub const SPEED_STEP: f32 = 0.5;
+pub const FPS_MIN: u32 = 60;
+pub const FPS_MAX: u32 = 300;
+pub const FPS_STEP: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
@@ -29,6 +32,10 @@ pub struct Settings {
     pub bg_volume: f32,
     /// 选曲列表封面尺寸档位：0 = 40px / 1 = 80px / 2 = 150px。
     pub cover_size: u8,
+    /// 播放界面目标帧率，60..300，步幅 30。垂直同步开启时不生效。
+    pub fps_limit: u32,
+    /// 交换链垂直同步；开启后帧率由显示器决定。
+    pub vsync: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +49,8 @@ impl Default for Settings {
             key_volume: 1.0,
             bg_volume: 1.0,
             cover_size: 0,
+            fps_limit: FPS_MIN,
+            vsync: true,
         }
     }
 }
@@ -58,7 +67,7 @@ fn config_path() -> PathBuf {
 
 pub fn serialize(s: &Settings) -> String {
     format!(
-        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\nJ {}\nD {}\nK {:.3}\nB {:.3}\nC {}\n",
+        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\nJ {}\nD {}\nK {:.3}\nB {:.3}\nC {}\nF {}\nY {}\n",
         s.offset_ms,
         s.master_volume,
         s.scroll_speed,
@@ -66,7 +75,9 @@ pub fn serialize(s: &Settings) -> String {
         s.judge_difficulty.index(),
         s.key_volume,
         s.bg_volume,
-        s.cover_size.min(2)
+        s.cover_size.min(2),
+        s.fps_limit,
+        if s.vsync { 1 } else { 0 }
     )
 }
 
@@ -105,6 +116,13 @@ pub fn parse(text: &str) -> Settings {
             if let Ok(x) = v.trim().parse::<u8>() {
                 s.cover_size = x.min(2);
             }
+        } else if let Some(v) = line.strip_prefix("F ") {
+            if let Ok(x) = v.trim().parse::<u32>() {
+                let c = x.clamp(FPS_MIN, FPS_MAX);
+                s.fps_limit = FPS_MIN + (c - FPS_MIN) / FPS_STEP * FPS_STEP;
+            }
+        } else if let Some(v) = line.strip_prefix("Y ") {
+            s.vsync = v.trim() != "0";
         }
     }
     s

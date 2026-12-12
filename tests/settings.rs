@@ -80,6 +80,22 @@ fn cover_size_is_persisted_and_clamped() {
 }
 
 #[test]
+fn frame_limit_and_vsync_survive_a_restart() {
+    for (fps, vsync) in [(60, true), (150, false), (300, false)] {
+        let s = Settings { fps_limit: fps, vsync, ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains(&format!("F {}\n", fps)));
+        assert_eq!(parse(&text), s);
+    }
+    // 越界值钳到上限，非 30 倍数的落回网格；交换链开关只有 0 / 1。
+    assert_eq!(parse("F 99999\nY 0\n").fps_limit, 300);
+    assert_eq!(parse("F 1\nY 1\n").fps_limit, 60);
+    assert_eq!(parse("F 100\n").fps_limit, 90);
+    assert!(!parse("Y 0\n").vsync);
+    assert!(parse("Y nope\n").vsync);
+}
+
+#[test]
 fn out_of_range_values_are_clamped_on_load() {
     // 150 > 99.0：自定义速度上限放宽后，越界值仍被钳到 MAX_SPEED。
     let s = parse("# o2mania-rs settings\nO 99999\nV 4\nS 150\n");

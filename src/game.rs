@@ -15,7 +15,7 @@ use crate::library::{browse, folder_name, load as load_libraries, save as save_l
 use crate::ojm::{M30Mode, SampleBank};
 use crate::ojn::{Difficulty, OjnFile};
 use crate::draw::BgaImage;
-use crate::settings::{MAX_SPEED, MIN_SPEED, SPEED_STEP};
+use crate::settings::{FPS_MAX, FPS_MIN, FPS_STEP, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry};
 use std::collections::HashSet;
@@ -55,6 +55,8 @@ pub struct Input {
     pub typed: Vec<char>,
     /// Pointer position in viewport pixels (same space as `Draw::Rect`).
     pub mouse: (f32, f32),
+    /// Left button currently held: volume sliders follow the pointer while set.
+    pub mouse_held: bool,
     pub click: Option<(f32, f32)>,
     /// A second left press within 350 ms and 8 px of the first one.
     pub double_click: Option<(f32, f32)>,
@@ -281,6 +283,7 @@ pub enum EditField {
     LevelMin,
     LevelMax,
     Speed,
+    Offset,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -435,7 +438,9 @@ pub enum Screen {
     Libraries,
     Settings,
     Playing(Play),
-    Results(ResultState),
+    /// All results live in `App::set_results`; the screen itself carries no
+    /// data so 重新开始 can return here without losing the other songs.
+    Results,
 }
 
 /// State of the in-game library manager. `rename` and `browse` are mutually
@@ -538,6 +543,12 @@ pub struct App {
     pub set_list: Vec<(Row, bool)>,
     pub set_index: usize,
     pub set_total: usize,
+    /// Best (latest) result for each set_list slot; None = not played yet.
+    /// Kept on App so a 重新开始 from the results screen can overwrite the
+    /// slot and still show every other song's score afterwards.
+    pub set_results: Vec<Option<ResultState>>,
+    /// First row shown in the multi-song results table.
+    pub results_scroll: usize,
     pub libraries: Vec<Library>,
     pub lib_ui: LibUi,
     /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度）。
@@ -621,6 +632,8 @@ impl App {
             set_list: Vec::new(),
             set_index: 0,
             set_total: 0,
+            set_results: Vec::new(),
+            results_scroll: 0,
             libraries,
             lib_ui: LibUi::new(),
             edit: None,
@@ -1372,6 +1385,7 @@ fn open_edit(app: &mut App, field: EditField) {
         EditField::LevelMin => app.filter.level_min.to_string(),
         EditField::LevelMax => app.filter.level_max.to_string(),
         EditField::Speed => format!("{:.2}", app.config.scroll_speed),
+        EditField::Offset => format!("{:+.0}", app.config.offset_ms),
     };
     app.edit = Some((field, text));
     app.context = None;
@@ -1408,6 +1422,15 @@ fn commit_edit(app: &mut App) {
             }
             _ => {
                 app.notice = Some(format!("请输入 {:.1} ~ {:.1} 之间的数字", MIN_SPEED, MAX_SPEED));
+            }
+        },
+        EditField::Offset => match text.trim().parse::<i32>() {
+            Ok(v) if (-500..=500).contains(&v) => {
+                set_offset(app, v as f64);
+                app.notice = None;
+            }
+            _ => {
+                app.notice = Some("请输入 -500 ~ 500 之间的整数".to_string());
             }
         },
     }
@@ -1500,6 +1523,19 @@ fn reset_set(app: &mut App) {
     app.set_list.clear();
     app.set_index = 0;
     app.set_total = 0;
+    app.set_results.clear();
+    app.results_scroll = 0;
+}
+
+/// Overwrite this slot's result. Called on every natural finish, so a retry
+/// (重新开始 from the results screen) replaces the old score instead of
+/// appending a second row.
+fn record_result(app: &mut App, r: ResultState) {
+    let idx = app.set_index.max(1);
+    app.set_results.resize_with(app.set_total, || None);
+    if idx >= 1 && idx <= app.set_results.len() {
+        app.set_results[idx - 1] = Some(r);
+    }
 }
 
 /// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
@@ -1511,6 +1547,8 @@ fn start_playback(app: &mut App, list: Vec<Row>, autoplay: bool) -> Option<Scree
     app.set_list = list.into_iter().map(|r| (r, autoplay)).collect();
     app.set_total = app.set_list.len();
     app.set_index = 1;
+    app.set_results.clear();
+    app.results_scroll = 0;
     let screen = start_at(app, 1);
     if screen.is_none() {
         reset_set(app);
@@ -1744,13 +1782,15 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 p.abort = true;
                 None
             }
-            Screen::Results(_) => {
+            Screen::Results => {
                 // Field-only writes: `&mut app.screen` is still live here, so
                 // take(&mut App) helpers cannot be called from this arm.
                 app.audio.clear_bank();
                 app.set_list.clear();
                 app.set_index = 0;
                 app.set_total = 0;
+                app.set_results.clear();
+                app.results_scroll = 0;
                 Some(Screen::Select)
             }
             _ => None,
@@ -1773,58 +1813,37 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 Some(Screen::Select)
             }
         }
-        Action::OffsetDown => {
-            set_offset(app, app.config.offset_ms - 10.0);
+        Action::FocusOffset => {
+            open_edit(app, EditField::Offset);
             None
         }
-        Action::OffsetUp => {
-            set_offset(app, app.config.offset_ms + 10.0);
-            None
-        }
-        Action::OffsetTrack(v) => {
-            // v is 0..1000 across the -500..+500 ms bar (20 click segments).
-            set_offset(app, -500.0 + v as f64);
-            None
-        }
-        Action::VolumeDown => {
-            set_volume(app, app.config.master_volume - 0.05);
-            None
-        }
-        Action::VolumeUp => {
-            set_volume(app, app.config.master_volume + 0.05);
-            None
-        }
-        Action::VolumeTrack(v) => {
-            set_volume(app, v as f32 / 1000.0);
-            None
-        }
+        // 实际取值在 update() 里按命中矩形和鼠标 x 计算，这里不重复处理。
+        Action::VolumeSlider(_) => None,
         // Judgement settings. They are captured when a song starts, so a
         // change takes effect on the next play (the HUD always shows the
         // rule that is actually in force).
-        Action::JudgeModeToggle => {
-            app.config.judge_mode = app.config.judge_mode.next();
+        Action::JudgeModeSet(i) => {
+            app.config.judge_mode = JudgeMode::from_index(i as usize);
             save_cfg(app);
             None
         }
-        Action::JudgeDifficultyToggle => {
-            app.config.judge_difficulty = app.config.judge_difficulty.next();
+        Action::JudgeDifficultySet(i) => {
+            app.config.judge_difficulty = JudgeDifficulty::from_index(i as usize);
             save_cfg(app);
             None
         }
-        Action::KeyVolumeDown => {
-            set_key_volume(app, app.config.key_volume - 0.05);
+        Action::FpsDown | Action::FpsUp => {
+            if !app.config.vsync {
+                let step = if a == Action::FpsDown { -(FPS_STEP as i32) } else { FPS_STEP as i32 };
+                app.config.fps_limit = ((app.config.fps_limit as i32 + step)
+                    .clamp(FPS_MIN as i32, FPS_MAX as i32)) as u32;
+                save_cfg(app);
+            }
             None
         }
-        Action::KeyVolumeUp => {
-            set_key_volume(app, app.config.key_volume + 0.05);
-            None
-        }
-        Action::BGVolumeDown => {
-            set_bg_volume(app, app.config.bg_volume - 0.05);
-            None
-        }
-        Action::BGVolumeUp => {
-            set_bg_volume(app, app.config.bg_volume + 0.05);
+        Action::VsyncToggle => {
+            app.config.vsync = !app.config.vsync;
+            save_cfg(app);
             None
         }
         // Everything below belongs to the library screen.
@@ -1860,6 +1879,12 @@ fn apply_wheel(app: &mut App, wheel: i32) {
             let p = (app.select.cursor as i32 + wheel).clamp(0, n as i32 - 1) as usize;
             app.select.cursor = p;
         }
+        return;
+    }
+    if matches!(&app.screen, Screen::Results) && app.set_total > 1 {
+        let max_scroll = app.set_total.saturating_sub(1);
+        let p = (app.results_scroll as i32 + wheel).clamp(0, max_scroll as i32) as usize;
+        app.results_scroll = p;
         return;
     }
     if matches!(&app.screen, Screen::Libraries) {
@@ -1919,6 +1944,30 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     if let Some(a) = clicked {
         next = apply_action(app, a);
     }
+    // 音量滑块：按下或按住拖动时按指针 x 在整条轨道上取 1% 粒度的值。
+    // 命中矩形来自本帧绘制，所以拖动过程中坐标永远和画面一致。
+    if matches!(&app.screen, Screen::Settings) && (input.click.is_some() || input.mouse_held) {
+        if let Some(h) = hits.iter().rev().find(|h| {
+            matches!(h.action, Action::VolumeSlider(_)) && h.contains(input.mouse.0, input.mouse.1)
+        }) {
+            if let Action::VolumeSlider(kind) = h.action {
+                let frac = ((input.mouse.0 - h.rect[0]) / h.rect[2]).clamp(0.0, 1.0);
+                let v = (frac * 100.0).round() / 100.0;
+                let old = match kind {
+                    0 => app.config.master_volume,
+                    1 => app.config.key_volume,
+                    _ => app.config.bg_volume,
+                };
+                if (v - old).abs() > 1e-6 {
+                    match kind {
+                        0 => set_volume(app, v),
+                        1 => set_key_volume(app, v),
+                        _ => set_bg_volume(app, v),
+                    }
+                }
+            }
+        }
+    }
     // 点击其它控件时自动提交正在编辑的输入框（切换输入框由 open_edit 接管）。
     if let Some(a) = clicked {
         let keeps_edit = matches!(
@@ -1926,6 +1975,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             Action::FocusSearch
                 | Action::FocusLevelMin
                 | Action::FocusLevelMax
+                | Action::FocusOffset
                 | Action::SpeedCustom
                 | Action::EditConfirm
                 | Action::EditCancel
@@ -1960,6 +2010,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut need_clamp = false;
     let mut need_rescan = false;
     let mut need_reset = false;
+    let mut need_save_speed = false;
+    let mut recorded: Option<ResultState> = None;
     let mut advance = false;
 
     match &mut app.screen {
@@ -2026,15 +2078,23 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             // so no keysound or judgement fires on the way out.
             if !p.abort {
                 p.update(&app.audio, &app.config, &input);
+                // 局内调速写回 config 并持久化：Play::new 每次都从
+                // config.scroll_speed 取初值，因此既对本组后续曲目生效，
+                // 也带回选曲界面。单曲与多选连播一致。
+                if input.slower || input.faster {
+                    app.config.scroll_speed = p.speed;
+                    need_save_speed = true;
+                }
             }
             if p.done {
+                recorded = Some(p.to_result());
                 if has_queue {
                     advance = true;
                 } else {
                     // The song is over: release the decoded PCM before showing
                     // the results screen, which can sit open indefinitely.
                     app.audio.clear_bank();
-                    next = Some(Screen::Results(p.to_result()));
+                    next = Some(Screen::Results);
                 }
             } else if p.abort {
                 app.audio.clear_bank();
@@ -2042,7 +2102,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 next = Some(Screen::Select);
             }
         }
-        Screen::Results(_) => {
+        Screen::Results => {
             // Esc / 右键返回；回车不再返回选曲。
             if input.escape {
                 app.audio.clear_bank();
@@ -2054,6 +2114,13 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     // The match borrow has ended here.
     if need_reset {
         reset_set(app);
+    }
+    // 先落成绩：重试时覆盖同一槽位，结算表读到的就是最新一次。
+    if let Some(r) = recorded {
+        record_result(app, r);
+    }
+    if need_save_speed {
+        save_cfg(app);
     }
     if need_commit {
         commit_edit(app);
