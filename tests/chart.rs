@@ -44,6 +44,28 @@ fn chart_delta_integrates_each_tempo_segment() {
 }
 
 #[test]
+fn chart_delta_finds_a_late_start_segment() {
+    // A dense tempo chart (o2ma4095 has 536 points) must not be scanned from
+    // the first point on every note. Query an interval that starts deep in the
+    // table and spans several segments.
+    let t0 = LEAD_IN_MS;
+    let bpms = [90.0, 180.0, 360.0, 120.0, 240.0, 175.3];
+    let timings: Vec<TimingPoint> = bpms
+        .iter()
+        .enumerate()
+        .map(|(i, &bpm)| TimingPoint { time_ms: t0 + i as f64 * 1000.0, bpm })
+        .collect();
+    let c = with_tempos(timings);
+    let from = t0 + 3500.0; // in the 120 BPM segment
+    let to = t0 + 6500.0;
+    let expected = 500.0 * 120.0 / 240000.0
+        + 1000.0 * 240.0 / 240000.0
+        + 1500.0 * 175.3 / 240000.0;
+    assert!((c.chart_delta(from, to) - expected).abs() < 1e-9);
+    assert!((c.chart_delta(to, from) + expected).abs() < 1e-9);
+}
+
+#[test]
 fn chart_delta_matches_single_bpm_on_a_constant_chart() {
     let t0 = LEAD_IN_MS;
     let c = with_tempos(vec![TimingPoint { time_ms: t0, bpm: 180.0 }]);

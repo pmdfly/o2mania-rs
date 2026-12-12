@@ -326,14 +326,23 @@ impl Chart {
         if a < anchor {
             pos += (anchor.min(z) - a) * (self.base_bpm.max(1.0) as f64) / 240000.0;
         }
-        for (i, t) in self.timings.iter().enumerate() {
-            let start = t.time_ms;
+        // Start at the segment containing `a` instead of scanning all tempo
+        // points: this runs twice per note per frame, and a dense tempo chart
+        // (o2ma4095 has 536 points) otherwise costs millions of iterations
+        // per frame and stalls play. Only the segments inside [a, z] matter.
+        let mut i = self.timings.partition_point(|t| t.time_ms <= a).saturating_sub(1);
+        while i < self.timings.len() {
+            let t = &self.timings[i];
+            if t.time_ms >= z {
+                break;
+            }
             let end = self.timings.get(i + 1).map_or(f64::INFINITY, |n| n.time_ms);
-            let lo = a.max(start);
+            let lo = a.max(t.time_ms);
             let hi = z.min(end);
             if hi > lo {
                 pos += (hi - lo) * (t.bpm as f64).max(1.0) / 240000.0;
             }
+            i += 1;
         }
         pos * sign
     }

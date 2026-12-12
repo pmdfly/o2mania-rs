@@ -40,6 +40,36 @@ fn log_line(line: &str) {
     eprintln!("{line}");
 }
 
+/// Merge one MainEventsCleared batch into the not-yet-consumed input.
+/// Key edges and clicks are kept until a RedrawRequested consumes them; held
+/// state and the pointer are snapshots, so the newest batch wins there.
+fn accumulate(pending: &mut Input, batch: Input) {
+    pending.lane_down = batch.lane_down;
+    for i in 0..LANE_COUNT {
+        pending.lane_pressed[i] |= batch.lane_pressed[i];
+    }
+    pending.up |= batch.up;
+    pending.down_key |= batch.down_key;
+    pending.left |= batch.left;
+    pending.right |= batch.right;
+    pending.enter |= batch.enter;
+    pending.escape |= batch.escape;
+    pending.tab |= batch.tab;
+    pending.add |= batch.add;
+    pending.rename |= batch.rename;
+    pending.toggle |= batch.toggle;
+    pending.delete |= batch.delete;
+    pending.backspace |= batch.backspace;
+    pending.slower |= batch.slower;
+    pending.faster |= batch.faster;
+    pending.typed.extend(batch.typed);
+    pending.mouse = batch.mouse;
+    pending.click = pending.click.or(batch.click);
+    pending.double_click = pending.double_click.or(batch.double_click);
+    pending.wheel += batch.wheel;
+    pending.right_click = pending.right_click.or(batch.right_click);
+}
+
 fn main() {
     // No command-line flags at all. Offset / volume / speed live in the GUI
     // settings, song folders in the library manager, auto-play on a button.
@@ -92,7 +122,11 @@ fn main() {
     let mut right_click: Option<(f32, f32)> = None;
     let mut last_click: Option<(Instant, f32, f32)> = None;
     let mut last_frame = Instant::now();
-    let mut frame_input = Input::default();
+    // Events are collected every MainEventsCleared, but game::update only runs
+    // in RedrawRequested. On a continuous (WaitUntil) loop those are not 1:1,
+    // so edges must accumulate until a redraw actually consumes them --
+    // otherwise a `-` / `=` press is overwritten by the next empty iteration.
+    let mut pending_input = Input::default();
     let mut gpu_error_logged = false;
     // Redraw only when something changed or something is actually moving.
     // A static song-select screen parked in the background must not keep
@@ -105,6 +139,14 @@ fn main() {
         if let Event::WindowEvent { event: we, .. } = &event {
             if let WindowEvent::Focused(f) = we {
                 focused = *f;
+                // Key releases are not delivered while unfocused; without this
+                // the stale entries in `held` suppress the next real edge.
+                if !focused {
+                    held.clear();
+                    for lane in 0..LANE_COUNT {
+                        pending_input.lane_down[lane] = false;
+                    }
+                }
             } else {
                 dirty = true;
             }
@@ -285,12 +327,17 @@ fn main() {
                         _ => {}
                     }
                 }
-                frame_input = input;
+                accumulate(&mut pending_input, input);
                 // Play needs a steady clock (notes, judgement, keysounds, FPS).
                 // Select only needs frames while a clipped line is scrolling.
+                // request_redraw() belongs here: winit emits RedrawRequested
+                // right after MainEventsCleared for a requested redraw, and
+                // aggregates duplicate requests. Asking from inside the redraw
+                // handler can be swallowed by that same aggregation, which
+                // leaves the play screen frozen while the loop keeps waking.
                 let playing = matches!(app.screen, Screen::Playing(_));
                 let animate = playing || (animating && focused);
-                if dirty {
+                if dirty || animate {
                     dirty = false;
                     window.request_redraw();
                 }
@@ -317,7 +364,8 @@ fn main() {
                 // A click can switch screen, so rebuild afterwards to keep the
                 // displayed frame and the next frame's hit regions in sync.
                 let scene = o2mania_rs::render::build(&app, vp, mouse);
-                game::update(&mut app, &frame_input, &scene.hits);
+                let input = std::mem::take(&mut pending_input);
+                game::update(&mut app, &input, &scene.hits);
                 let scene = o2mania_rs::render::build(&app, vp, mouse);
                 // `cover_songs` is exactly the on-screen window of rows, so the
                 // cache decodes those songs only -- not every matching song.
@@ -337,14 +385,17 @@ fn main() {
                     }
                 }
                 // `update` may just have switched to Play, and `animating` is
-                // only known after the draw: decide the next frame from the
-                // fresh state so neither case stalls on ControlFlow::Wait.
+                // only known after the draw. The next actual redraw is queued by
+                // MainEventsCleared, so here we only decide how long to wait
+                // and whether one extra frame is owed (cover decode).
+                if covers_changed {
+                    dirty = true;
+                }
                 if covers_changed
                     || matches!(app.screen, Screen::Playing(_))
                     || (animating && focused)
                 {
                     *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
-                    window.request_redraw();
                 } else {
                     *control_flow = ControlFlow::Wait;
                 }
