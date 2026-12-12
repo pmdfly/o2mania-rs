@@ -81,7 +81,8 @@ fn cover_size_is_persisted_and_clamped() {
 
 #[test]
 fn out_of_range_values_are_clamped_on_load() {
-    let s = parse("# o2mania-rs settings\nO 99999\nV 4\nS 42\n");
+    // 150 > 99.0：自定义速度上限放宽后，越界值仍被钳到 MAX_SPEED。
+    let s = parse("# o2mania-rs settings\nO 99999\nV 4\nS 150\n");
     assert_eq!(s.offset_ms, 500.0);
     assert_eq!(s.master_volume, 1.0);
     assert_eq!(s.scroll_speed, MAX_SPEED);

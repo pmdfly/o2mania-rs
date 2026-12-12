@@ -100,7 +100,6 @@ pub enum Action {
     FocusLevelMin,
     FocusLevelMax,
     ToggleGenre(u8),
-    ClearGenres,
     SearchMode,
     FocusSearch,
     ClearFilters,
@@ -147,8 +146,14 @@ pub enum Action {
     KeyVolumeUp,
     BGVolumeDown,
     BGVolumeUp,
-    /// Leave the song immediately and return to the song list.
+    /// Leave the song immediately and return to the song list. Also used by
+    /// the results screen's 返回 button.
     BackToSelect,
+    /// Replay the current song of the set from the beginning.
+    RestartSong,
+    /// Step to the previous / next song of a multi-song set.
+    PrevSong,
+    NextSong,
     /// Swallows a click on a modal backdrop so it cannot reach the UI below.
     Noop,
 }

@@ -18,7 +18,7 @@ use crate::draw::BgaImage;
 use crate::settings::{MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -533,8 +533,9 @@ pub struct App {
     /// Most-recently drawn song indices, newest first, capped at
     /// `COVER_CACHE_MAX`. Entries past the cap go back to `Pending`.
     pub cover_lru: Vec<usize>,
-    /// Remaining rows when PLAY / AUTO is pressed with several songs checked.
-    pub queue: VecDeque<(Row, bool)>,
+    /// The whole PLAY / AUTO set in list order. `set_index` (1-based) points
+    /// at the current song, so 上一首 / 下一首 / 重新开始 are plain indexing.
+    pub set_list: Vec<(Row, bool)>,
     pub set_index: usize,
     pub set_total: usize,
     pub libraries: Vec<Library>,
@@ -617,7 +618,7 @@ impl App {
             cover_size,
             covers,
             cover_lru: Vec::new(),
-            queue: VecDeque::new(),
+            set_list: Vec::new(),
             set_index: 0,
             set_total: 0,
             libraries,
@@ -1495,36 +1496,62 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
     }
 }
 
-/// Start a PLAY / AUTO set: first song now, the rest queued in list order.
+fn reset_set(app: &mut App) {
+    app.set_list.clear();
+    app.set_index = 0;
+    app.set_total = 0;
+}
+
+/// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
 fn start_playback(app: &mut App, list: Vec<Row>, autoplay: bool) -> Option<Screen> {
     if list.is_empty() {
         app.notice = Some("没有选中的歌曲".into());
         return None;
     }
-    app.set_total = list.len();
+    app.set_list = list.into_iter().map(|r| (r, autoplay)).collect();
+    app.set_total = app.set_list.len();
     app.set_index = 1;
-    app.queue = list.iter().skip(1).map(|&r| (r, autoplay)).collect();
-    let first = list[0];
-    let screen = start_song(app, first, autoplay);
+    let screen = start_at(app, 1);
     if screen.is_none() {
-        app.queue.clear();
-        app.set_total = 0;
-        app.set_index = 0;
+        reset_set(app);
     }
     screen
 }
 
-/// Called after a queued song finishes. A song that fails to load is skipped
-/// rather than ending the whole set.
-fn start_next_from_queue(app: &mut App) -> Option<Screen> {
-    while let Some((row, autoplay)) = app.queue.pop_front() {
-        app.set_index += 1;
+/// Start the 1-based song `idx`, skipping forward over ones that fail to load.
+/// `start_song` replaces the audio bank, which also stops the outgoing song.
+fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
+    while idx >= 1 && idx <= app.set_total {
+        app.set_index = idx;
+        let (row, autoplay) = app.set_list[idx - 1];
         if let Some(s) = start_song(app, row, autoplay) {
             return Some(s);
         }
+        idx += 1;
     }
     app.notice = Some("队列中的歌曲无法加载".into());
+    reset_set(app);
     Some(Screen::Select)
+}
+
+fn start_prev(app: &mut App) -> Option<Screen> {
+    let mut idx = app.set_index.saturating_sub(1);
+    while idx >= 1 {
+        app.set_index = idx;
+        let (row, autoplay) = app.set_list[idx - 1];
+        if let Some(s) = start_song(app, row, autoplay) {
+            return Some(s);
+        }
+        idx -= 1;
+    }
+    None
+}
+
+/// Replay the current song (also used from the results screen).
+fn restart_current(app: &mut App) -> Option<Screen> {
+    let idx = app.set_index.max(1);
+    let (row, autoplay) = *app.set_list.get(idx - 1)?;
+    start_song(app, row, autoplay)
 }
 
 fn row_from(song: usize, d: u8) -> Row {
@@ -1637,20 +1664,19 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             sync_selection(app);
             None
         }
-        Action::ClearGenres => {
-            for b in &mut app.filter.genres {
-                *b = false;
-            }
-            sync_selection(app);
-            None
-        }
         Action::SearchMode => {
             app.filter.mode = app.filter.mode.next();
             sync_selection(app);
             None
         }
         Action::FocusSearch => {
-            open_edit(app, EditField::Search);
+            // 点搜索框即开始一次全新输入：先让其它编辑框收尾，再清空已有
+            // 搜索词和输入框文本，只留下占位符。
+            commit_edit(app);
+            app.filter.search.clear();
+            app.edit = Some((EditField::Search, String::new()));
+            app.context = None;
+            sync_selection(app);
             None
         }
         Action::ClearFilters => {
@@ -1713,11 +1739,27 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             open_edit(app, EditField::Speed);
             None
         }
-        Action::BackToSelect => {
-            if let Screen::Playing(p) = &mut app.screen {
+        Action::BackToSelect => match &mut app.screen {
+            Screen::Playing(p) => {
                 p.abort = true;
+                None
             }
-            None
+            Screen::Results(_) => {
+                // Field-only writes: `&mut app.screen` is still live here, so
+                // take(&mut App) helpers cannot be called from this arm.
+                app.audio.clear_bank();
+                app.set_list.clear();
+                app.set_index = 0;
+                app.set_total = 0;
+                Some(Screen::Select)
+            }
+            _ => None,
+        },
+        Action::RestartSong => restart_current(app),
+        Action::PrevSong => start_prev(app),
+        Action::NextSong => {
+            let idx = app.set_index + 1;
+            start_at(app, idx)
         }
         Action::OpenLibraries => Some(Screen::Libraries),
         Action::OpenSettings => Some(Screen::Settings),
@@ -1907,7 +1949,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         return;
     }
 
-    let has_queue = !app.queue.is_empty();
+    let has_queue = app.set_index < app.set_total;
     let vis_len = if matches!(&app.screen, Screen::Select) {
         visible(app).len()
     } else {
@@ -1917,6 +1959,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut need_commit = false;
     let mut need_clamp = false;
     let mut need_rescan = false;
+    let mut need_reset = false;
     let mut advance = false;
 
     match &mut app.screen {
@@ -1995,22 +2038,23 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 }
             } else if p.abort {
                 app.audio.clear_bank();
-                app.queue.clear();
-                app.set_index = 0;
-                app.set_total = 0;
+                need_reset = true;
                 next = Some(Screen::Select);
             }
         }
         Screen::Results(_) => {
-            if input.enter || input.escape {
+            // Esc / 右键返回；回车不再返回选曲。
+            if input.escape {
                 app.audio.clear_bank();
-                app.set_index = 0;
-                app.set_total = 0;
+                need_reset = true;
                 next = Some(Screen::Select);
             }
         }
     }
     // The match borrow has ended here.
+    if need_reset {
+        reset_set(app);
+    }
     if need_commit {
         commit_edit(app);
     }
@@ -2025,7 +2069,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         next = start_playback(app, list, false);
     }
     if advance {
-        next = start_next_from_queue(app);
+        let idx = app.set_index + 1;
+        next = start_at(app, idx);
     }
     if let Some(screen) = next {
         app.screen = screen;

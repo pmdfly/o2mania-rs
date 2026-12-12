@@ -272,38 +272,59 @@ fn draw_select(
     );
     line(out, 24.0, 76.0, w - 24.0, 76.0, 1.0, skin.divider);
 
-    // ---------- 第二行：筛选 / 搜索 / 结果数量 ----------
+    // ---------- 第二行：流派复选（等级筛选左侧）/ 等级 / 搜索 / 数量 ----------
     let fy = 84.0;
     let fh = 32.0;
     let f = &app.filter;
-    // 难度筛选已移到表头「等级」排序按钮右侧，只在按等级排序时出现。
-    label(out, "等级", 24.0, fy + 22.0, 14.0, skin.dim);
+    // 流派按钮按文字宽度定宽，只留很小的左右空白，让 11 个流派排在同一行。
+    label(out, "流派", 24.0, fy + 22.0, 14.0, skin.dim);
+    let mut fx = 58.0;
+    for (i, name) in OjnHeader::GENRES.iter().enumerate() {
+        let bw = name
+            .chars()
+            .map(|c| if c.is_ascii() { 7.5 } else { 14.0 })
+            .sum::<f32>()
+            + 10.0;
+        toggle_button(
+            out, hits, name,
+            [fx, fy + 3.0, bw, 26.0],
+            13.0, f.genres.get(i).copied().unwrap_or(false),
+            Action::ToggleGenre(i as u8), skin, mouse,
+        );
+        fx += bw + 3.0;
+    }
+    // 难度筛选仍在表头「等级」排序按钮右侧，只在按等级排序时出现。
+    label(out, "等级", fx + 4.0, fy + 22.0, 14.0, skin.dim);
+    fx += 34.0;
     let min_ph = f.level_min.to_string();
     edit_box(
-        out, hits, [60.0, fy, 40.0, fh],
+        out, hits, [fx, fy, 40.0, fh],
         edit_text(app, EditField::LevelMin).unwrap_or(""),
         &min_ph,
         edit_text(app, EditField::LevelMin).is_some(),
         Action::FocusLevelMin, skin,
     );
-    label(out, "~", 104.0, fy + 22.0, 14.0, skin.dim);
+    fx += 40.0;
+    label(out, "~", fx + 4.0, fy + 22.0, 14.0, skin.dim);
+    fx += 16.0;
     let max_ph = if f.level_max >= 99 {
         "不限".to_string()
     } else {
         f.level_max.to_string()
     };
     edit_box(
-        out, hits, [120.0, fy, 40.0, fh],
+        out, hits, [fx, fy, 40.0, fh],
         edit_text(app, EditField::LevelMax).unwrap_or(""),
         &max_ph,
         edit_text(app, EditField::LevelMax).is_some(),
         Action::FocusLevelMax, skin,
     );
+    fx += 50.0;
     // 曲库的启用 / 停用统一在曲库管理里处理，选曲筛选不再重复提供曲库下拉。
-    let search_x = 180.0;
+    let search_x = fx;
     // 搜索框按窗口剩余宽度自适应，但最多 180px；右侧留出匹配、重置和数量。
     let trailing = 8.0 + 96.0 + 8.0 + 60.0 + 16.0;
-    let search_w = (w - 150.0 - search_x - trailing).max(100.0).min(180.0);
+    let search_w = (w - 150.0 - search_x - trailing).clamp(40.0, 180.0);
     let search_text = edit_text(app, EditField::Search).unwrap_or(&f.search);
     edit_box(
         out, hits, [search_x, fy, search_w, fh],
@@ -316,51 +337,32 @@ fn draw_select(
         [search_x + search_w + 8.0, fy, 96.0, fh],
         Action::SearchMode, skin, mouse,
     );
+    let reset_x = search_x + search_w + 8.0 + 96.0 + 8.0;
     button(
         out, hits, "重置",
-        [search_x + search_w + 8.0 + 96.0 + 8.0, fy, 60.0, fh],
+        [reset_x, fy, 60.0, fh],
         Action::ClearFilters, skin, mouse,
     );
 
     let vis = visible(app);
+    // 按等级排序时列表把每个难度段各算一首，总数也用同样的口径。
+    let total = if app.sort == SortKey::Level {
+        app.songs
+            .iter()
+            .map(|s| Difficulty::ALL.iter().filter(|&&d| s.has(d)).count())
+            .sum::<usize>()
+    } else {
+        app.songs.len()
+    };
     label(
         out,
-        &format!("共 {} / {} 首", vis.len(), app.songs.len()),
-        w - 142.0, fy + 22.0, 14.0, skin.accent,
+        &format!("共 {} / {} 首", vis.len(), total),
+        (w - 142.0).max(reset_x + 72.0), fy + 22.0, 14.0, skin.accent,
     );
-
-    // ---------- 第三行：流派复选 ----------
-    let gy = 118.0;
-    let genre_bw = 96.0;
-    let genre_gap = 4.0;
-    let genre_x = 68.0;
-    let per_row = ((w - 90.0 - genre_x) / (genre_bw + genre_gap))
-        .floor()
-        .max(1.0) as usize;
-    let rows = (OjnHeader::GENRES.len() + per_row - 1) / per_row;
-    let genre_h = 8.0 + rows as f32 * 26.0 + rows.saturating_sub(1) as f32 * 2.0;
-    rect(out, 20.0, gy, w - 40.0, genre_h, skin.field);
-    label(out, "流派", 28.0, gy + 21.0, 14.0, skin.dim);
-    for (i, name) in OjnHeader::GENRES.iter().enumerate() {
-        let col = i % per_row;
-        let row = i / per_row;
-        toggle_button(
-            out, hits, name,
-            [genre_x + col as f32 * (genre_bw + genre_gap), gy + 4.0 + row as f32 * 28.0, genre_bw, 26.0],
-            15.0, f.genres.get(i).copied().unwrap_or(false),
-            Action::ToggleGenre(i as u8), skin, mouse,
-        );
-    }
-    let clear_x = (genre_x + per_row as f32 * (genre_bw + genre_gap)).min(w - 84.0);
-    button(
-        out, hits, "清空",
-        [clear_x, gy + 4.0 + (rows.saturating_sub(1)) as f32 * 28.0, 64.0, 26.0],
-        Action::ClearGenres, skin, mouse,
-    );
-    line(out, 24.0, gy + genre_h + 2.0, w - 24.0, gy + genre_h + 2.0, 1.0, skin.divider);
+    line(out, 24.0, fy + fh + 6.0, w - 24.0, fy + fh + 6.0, 1.0, skin.divider);
 
     // ---------- 表头行：排序 + 封面尺寸 ----------
-    let hy = gy + genre_h + 8.0;
+    let hy = fy + fh + 14.0;
     let hh = 30.0;
     rect(out, 20.0, hy, w - 40.0, hh, skin.field);
     let heads = ["歌曲名", "文件名", "等级", "收藏"];
@@ -557,17 +559,42 @@ fn draw_select(
             [372.0, by, 96.0, bh],
             Action::ToggleSelectAll, skin, mouse,
         );
-        label(
-            out,
-            &format!("已选 {} 首", app.selected.len()),
-            476.0, by + 24.0, 15.0, skin.accent,
-        );
     }
-    let play_x = if app.multi_select { 600.0 } else { 470.0 };
-    button(out, hits, "播放", [play_x, by, 96.0, bh], Action::PlaySelected, skin, mouse);
+
+    // 放大后的播放 / 自动播放按钮靠右，左侧留出一整块显示当前将播放的内容。
+    let ph = 46.0;
+    let py = by + (bh - ph) * 0.5;
+    let play_w = 120.0;
+    let auto_w = 140.0;
+    let play_x = w - 28.0 - (play_w + 8.0 + auto_w);
+    let info_x = 480.0;
+    let info_w = (play_x - 8.0 - info_x).max(60.0);
+    let info = if app.multi_select {
+        let rows: Vec<_> = vis.iter().copied().filter(|r| app.selected.contains(r)).collect();
+        let secs: u32 = rows
+            .iter()
+            .map(|r| app.songs[r.song].duration_s(r.difficulty))
+            .sum();
+        format!("已选 {} 首 · 总时长 {}", rows.len(), fmt_duration(secs))
+    } else if let Some(&r) = vis.get(app.select.cursor) {
+        let s = &app.songs[r.song];
+        format!("{} | {} | 等级 {}", s.title, r.difficulty.label(), s.level(r.difficulty))
+    } else {
+        String::new()
+    };
+    out.push(Draw::TextClip {
+        text: info,
+        x: info_x,
+        y: by + 26.0,
+        w: info_w,
+        size: 16.0,
+        color: skin.accent,
+        scroll: false,
+    });
+    button(out, hits, "播放", [play_x, py, play_w, ph], Action::PlaySelected, skin, mouse);
     button(
         out, hits, "自动播放",
-        [play_x + 104.0, by, 116.0, bh],
+        [play_x + play_w + 8.0, py, auto_w, ph],
         Action::AutoSelected, skin, mouse,
     );
 
@@ -591,7 +618,7 @@ fn draw_select(
             let py = vp.h * 0.34;
             rect(out, px - 20.0, py, pw + 40.0, 176.0, skin.key_cap);
             label(out, "自定义下落速度", px, py + 36.0, 22.0, skin.accent);
-            label(out, "范围 0.5 ~ 10.0，可输入小数（如 3.25）。", px, py + 62.0, 15.0, skin.dim);
+            label(out, "范围 0.5 ~ 99.0，可输入小数（如 3.25）。", px, py + 62.0, 15.0, skin.dim);
             rect(out, px, py + 76.0, pw, 38.0, skin.select_hi);
             label(out, &format!("{}_", text), px + 12.0, py + 102.0, 22.0, skin.text);
             button(out, hits, "确定", [px, py + 126.0, 110.0, 36.0], Action::EditConfirm, skin, mouse);
@@ -856,6 +883,7 @@ fn draw_play(
     hits: &mut Hits,
     play: &Play,
     fps: f64,
+    remaining_s: u32,
     skin: &Skin,
     vp: Viewport,
     mouse: Mouse,
@@ -1049,6 +1077,16 @@ fn draw_play(
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
     rect(out, 24.0, vp.h - 20.0, (vp.w - 48.0) * (prog as f32), 5.0, skin.accent);
+    // 进度条上方右侧：已播放 / 当前曲总时长，多选时再接剩余未播曲总时长。
+    let played = fmt_duration((now.max(0.0) / 1000.0).floor() as u32);
+    let total = fmt_duration((play.chart.duration_ms / 1000.0).ceil() as u32);
+    let clock = if play.set_total > 1 {
+        format!("{} / {} / {}", played, total, fmt_duration(remaining_s))
+    } else {
+        format!("{} / {}", played, total)
+    };
+    let cw = clock.chars().count() as f32 * 8.0;
+    label(out, &clock, vp.w - 24.0 - cw, vp.h - 30.0, 15.0, skin.text);
     let set = if play.set_total > 1 {
         format!("   第 {}/{} 首", play.set_index, play.set_total)
     } else {
@@ -1075,9 +1113,36 @@ fn draw_play(
         [vp.w - 250.0, 110.0, 110.0, 34.0],
         Action::BackToSelect, skin, mouse,
     );
+    button(
+        out, hits, "重新开始",
+        [vp.w - 250.0, 152.0, 110.0, 34.0],
+        Action::RestartSong, skin, mouse,
+    );
+    // 只有多选连播才可能切曲，且首尾两端不显示对应方向的按钮。
+    if play.set_total > 1 && play.set_index > 1 {
+        button(
+            out, hits, "上一首",
+            [vp.w - 134.0, 110.0, 110.0, 34.0],
+            Action::PrevSong, skin, mouse,
+        );
+    }
+    if play.set_total > 1 && play.set_index < play.set_total {
+        button(
+            out, hits, "下一首",
+            [vp.w - 134.0, 152.0, 110.0, 34.0],
+            Action::NextSong, skin, mouse,
+        );
+    }
 }
 
-fn draw_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin, vp: Viewport) {
+fn draw_results(
+    out: &mut Frame,
+    hits: &mut Hits,
+    r: &crate::game::ResultState,
+    skin: &Skin,
+    vp: Viewport,
+    mouse: Mouse,
+) {
     out.push(Draw::Clear(skin.bg));
     center(out, "结算", 80.0, 46.0, skin.accent);
     center(out, &r.title, 124.0, 26.0, skin.text);
@@ -1123,7 +1188,9 @@ fn draw_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin, vp: 
         center(out, &format!("{:<12} {:>5}", text_label, n), y, 18.0, skin.judge_color(*j));
         y += step;
     }
-    center(out, "回车 / Esc / 右键  返回选曲", vp.h - 46.0, 17.0, skin.dim);
+    let bx = vp.w * 0.5 - 130.0;
+    button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
+    button(out, hits, "返回", [bx + 140.0, vp.h - 88.0, 120.0, 40.0], Action::BackToSelect, skin, mouse);
 }
 
 pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
@@ -1135,8 +1202,22 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
         Screen::Select => draw_select(&mut draws, &mut hits, &mut cover_songs, app, skin, vp, mouse),
         Screen::Libraries => draw_libraries(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Settings => draw_settings(&mut draws, &mut hits, app, skin, vp, mouse),
-        Screen::Playing(p) => draw_play(&mut draws, &mut hits, p, app.fps, skin, vp, mouse),
-        Screen::Results(r) => draw_results(&mut draws, r, skin, vp),
+        Screen::Playing(p) => {
+            // 剩余未播曲目 = 当前连播列表里当前这首之后的所有歌的曲长之和。
+            let remaining_s: u32 = app
+                .set_list
+                .iter()
+                .skip(p.set_index)
+                .map(|(r, _)| {
+                    app.songs
+                        .get(r.song)
+                        .map(|s| s.duration_s(r.difficulty))
+                        .unwrap_or(0)
+                })
+                .sum();
+            draw_play(&mut draws, &mut hits, p, app.fps, remaining_s, skin, vp, mouse)
+        }
+        Screen::Results(r) => draw_results(&mut draws, &mut hits, r, skin, vp, mouse),
     }
     Scene { draws, hits, cover_songs }
 }

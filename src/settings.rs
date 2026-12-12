@@ -7,7 +7,8 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const MIN_SPEED: f32 = 0.5;
-pub const MAX_SPEED: f32 = 10.0;
+/// 自定义速度允许到 99.0x（原版速度档位表的最高档）。
+pub const MAX_SPEED: f32 = 99.0;
 pub const SPEED_STEP: f32 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -109,6 +109,11 @@ fn main() {
     let mut app = App::new(config);
     let mut held: HashSet<Vk> = HashSet::new();
     let mut just: Vec<Vk> = Vec::new();
+    // `-` / `=` 这类 OEM 键在部分布局或 IME 开启时 winit 会给
+    // `virtual_keycode: None`，整个 KeyboardInput 模式就匹配不上。物理
+    // scancode 与布局无关，用它兜住调速键的边沿（press 一次只走一步）。
+    let mut held_sc: HashSet<u32> = HashSet::new();
+    let mut just_sc: Vec<u32> = Vec::new();
     let mut typed: Vec<char> = Vec::new();
     // IME 提交走 Ime::Commit；部分平台还会为同一批字符补发
     // ReceivedCharacter，用短时队列吞掉重复，避免中文被打两遍。
@@ -143,6 +148,7 @@ fn main() {
                 // the stale entries in `held` suppress the next real edge.
                 if !focused {
                     held.clear();
+                    held_sc.clear();
                     for lane in 0..LANE_COUNT {
                         pending_input.lane_down[lane] = false;
                     }
@@ -167,17 +173,26 @@ fn main() {
             Event::WindowEvent {
                 event:
                     WindowEvent::KeyboardInput {
-                        input: KeyboardInput { state, virtual_keycode: Some(vk), .. },
+                        input: KeyboardInput { state, scancode, virtual_keycode, .. },
                         ..
                     },
                 ..
             } => {
                 if state == ElementState::Pressed {
-                    if held.insert(vk) {
-                        just.push(vk);
+                    // `held_sc` 去重让按住自动重复不会连发调速。
+                    if held_sc.insert(scancode) {
+                        just_sc.push(scancode);
+                    }
+                    if let Some(vk) = virtual_keycode {
+                        if held.insert(vk) {
+                            just.push(vk);
+                        }
                     }
                 } else {
-                    held.remove(&vk);
+                    held_sc.remove(&scancode);
+                    if let Some(vk) = virtual_keycode {
+                        held.remove(&vk);
+                    }
                 }
             }
             Event::WindowEvent {
@@ -324,6 +339,16 @@ fn main() {
                         // 游玩界面调整音符下落倍率，每次按下走一步。
                         Vk::Minus => input.slower = true,
                         Vk::Equals => input.faster = true,
+                        _ => {}
+                    }
+                }
+                for sc in just_sc.drain(..) {
+                    // Windows Set 1 / Linux evdev 都把 `-` 记为 12、`=` 记为
+                    // 13。virtual_keycode 为 Some 时这里与上面的 vk 分支落在
+                    // 同一帧的同一个 Input 里，只走一步，不会重复调速。
+                    match sc {
+                        12 => input.slower = true,
+                        13 => input.faster = true,
                         _ => {}
                     }
                 }
