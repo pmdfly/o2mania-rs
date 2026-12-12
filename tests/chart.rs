@@ -49,7 +49,9 @@ fn chart_delta_finds_a_late_start_segment() {
     // the first point on every note. Query an interval that starts deep in the
     // table and spans several segments.
     let t0 = LEAD_IN_MS;
-    let bpms = [90.0, 180.0, 360.0, 120.0, 240.0, 175.3];
+    // TimingPoint.bpm is f32. 175.3 is not exactly representable there, so
+    // the expected value must use the same widened f32 value the code does.
+    let bpms: [f32; 6] = [90.0, 180.0, 360.0, 120.0, 240.0, 175.3];
     let timings: Vec<TimingPoint> = bpms
         .iter()
         .enumerate()
@@ -58,9 +60,9 @@ fn chart_delta_finds_a_late_start_segment() {
     let c = with_tempos(timings);
     let from = t0 + 3500.0; // in the 120 BPM segment
     let to = t0 + 6500.0;
-    let expected = 500.0 * 120.0 / 240000.0
-        + 1000.0 * 240.0 / 240000.0
-        + 1500.0 * 175.3 / 240000.0;
+    let expected = 500.0 * (bpms[3] as f64) / 240000.0
+        + 1000.0 * (bpms[4] as f64) / 240000.0
+        + 1500.0 * (bpms[5] as f64) / 240000.0;
     assert!((c.chart_delta(from, to) - expected).abs() < 1e-9);
     assert!((c.chart_delta(to, from) + expected).abs() < 1e-9);
 }

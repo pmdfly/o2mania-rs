@@ -82,7 +82,6 @@ pub struct Chart {
 #[derive(Debug, Clone, Copy)]
 struct PendingHold {
     time_ms: f64,
-    sample_ref: u32,
     volume: f32,
     pan: f32,
 }
@@ -233,7 +232,6 @@ impl Chart {
                         2 => {
                             holds[lane] = Some(PendingHold {
                                 time_ms: timer,
-                                sample_ref,
                                 volume,
                                 pan,
                             });
