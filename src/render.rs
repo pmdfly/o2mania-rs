@@ -187,7 +187,8 @@ fn layout(skin: &Skin, vp: Viewport) -> Layout {
         lane_w,
         field_w,
         judge_y: vp.h - skin.judge_y_offset,
-        top: 62.0,
+        // 警告信息画在左上 y=84（18px 字号），轨道从它下方开始，避免叠字。
+        top: 104.0,
     }
 }
 
@@ -423,6 +424,12 @@ fn draw_select(
         .scroll
         .min(vis.len().saturating_sub(max_rows));
     let groups = jump_groups(app, &vis);
+    // 快速跳转栏与滚动条都画在歌曲列表区内：列表矩形是 [20, w-20]。
+    let jx = 20.0;
+    let jw = 36.0;
+    let jh = 24.0;
+    let sb_w = 20.0;
+    let sb_x = w - 20.0 - sb_w;
 
     if app.songs.is_empty() {
         label(out, "没有找到 .ojn 谱面。", 28.0, list_top + 30.0, 22.0, skin.text);
@@ -445,7 +452,7 @@ fn draw_select(
             // 筛选不包含的已选歌曲追加在列表末尾，用警示色小条标出。
             let extra = pos >= extra_start;
             let y = list_top + (pos - start) as f32 * row_h;
-            let r = [20.0, y, w - 40.0, row_h];
+            let r = [jx + jw, y, sb_x - (jx + jw), row_h];
             if checked || focused {
                 rect(out, r[0], r[1], r[2], r[3], skin.select_hi);
             } else if hovered(r, mouse) {
@@ -458,7 +465,7 @@ fn draw_select(
             }
 
             // 封面 + 收藏红心（左上角）。
-            let cx = 28.0;
+            let cx = jx + jw + 8.0;
             let cy = y + 4.0;
             match app.covers.get(row.song) {
                 Some(CoverState::Ready(_)) => {
@@ -481,9 +488,9 @@ fn draw_select(
             // 仍靠按钮切换这首歌的谱面难度，文字区给它们让出位置。
             let show_diff_buttons = app.sort != SortKey::Level;
             let dbw = 52.0;
-            let dbx = w - 28.0 - 3.0 * (dbw + 4.0);
+            let dbx = sb_x - 8.0 - 3.0 * (dbw + 4.0);
             let tx = cx + size + 12.0;
-            let text_right = if show_diff_buttons { dbx - 8.0 } else { w - 28.0 };
+            let text_right = if show_diff_buttons { dbx - 8.0 } else { sb_x - 8.0 };
             let tw = (text_right - tx).max(40.0);
             let color = if checked || focused { skin.text } else { skin.dim };
             let mark = if app.multi_select {
@@ -554,9 +561,7 @@ fn draw_select(
         }
     }
 
-    // ---------- 右侧滚动条：只滚动列表，不改动选择 ----------
-    let sb_x = w - 28.0;
-    let sb_w = 20.0;
+    // ---------- 列表内右侧滚动条：只滚动列表，不改动选择 ----------
     let track_h = bottom_top - list_top;
     rect(out, sb_x, list_top, sb_w, track_h, skin.progress_track);
     if !vis.is_empty() {
@@ -576,11 +581,8 @@ fn draw_select(
         });
     }
 
-    // ---------- 左侧快速跳转：锚点应取尽取，固定行高 ----------
+    // ---------- 列表内左侧快速跳转：锚点应取尽取，固定行高 ----------
     // 一屏放不下时，鼠标移入锚点栏后滚轮滚动该栏（不滚动歌曲列表）。
-    let jx = 2.0;
-    let jw = 16.0;
-    let jh = 14.0;
     let n_show = (track_h / jh).floor() as usize;
     let max_j = groups.len().saturating_sub(n_show.min(groups.len()));
     let jstart = app.select.jump_scroll.min(max_j);
@@ -588,7 +590,7 @@ fn draw_select(
         let gi = jstart + k;
         let jr = [jx, list_top + k as f32 * jh, jw, jh];
         rect(out, jr[0], jr[1], jr[2], jr[3], skin.field);
-        center_in(out, &groups[gi].0, jr, 10.0, skin.dim);
+        center_in(out, &groups[gi].0, jr, 18.0, skin.dim);
         hits.push(Hit { rect: jr, action: Action::QuickJump(gi as u16) });
     }
 
@@ -666,7 +668,11 @@ fn draw_select(
         format!("已选 {} 首 · 总时长 {}", rows.len(), fmt_duration(secs))
     } else if let Some(&r) = vis.get(app.select.cursor) {
         let s = &app.songs[r.song];
-        format!("{} | {} | 等级 {}", s.title, r.difficulty.label(), s.level(r.difficulty))
+        format!(
+            "{} | {} | 等级 {} | {}",
+            s.title, r.difficulty.label(), s.level(r.difficulty),
+            fmt_duration(s.duration_s(r.difficulty)),
+        )
     } else {
         String::new()
     };
@@ -1073,9 +1079,9 @@ fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], skin: &Skin) {
     center_in(out, text, r, 15.0, skin.divider);
 }
 
-/// 竖向胶囊条的一条横带：半径 = 内宽/2，逐带算出圆角处的水平半宽。
+/// 竖向直角条的一条横带（无圆角）：按 inset 内缩后铺满整条宽度。
 /// `color_at` 收到的是「距整条底端的比例」，用来做从下往上的渐变。
-fn capsule_strips(
+fn bar_strips(
     out: &mut Frame,
     x: f32,
     y: f32,
@@ -1090,27 +1096,15 @@ fn capsule_strips(
     if iw <= 0.0 || h <= 0.0 {
         return;
     }
-    let r = iw * 0.5;
-    let ct = y + inset + r;
-    let cb = y + h - inset - r;
     let step = 2.0;
     let lo = y0.max(y + inset);
     let hi = y1.min(y + h - inset);
     let mut sy = lo;
     while sy < hi {
         let cy = sy + step * 0.5;
-        let half = if cy < ct {
-            (r * r - (ct - cy) * (ct - cy)).max(0.0).sqrt()
-        } else if cy > cb {
-            (r * r - (cy - cb) * (cy - cb)).max(0.0).sqrt()
-        } else {
-            r
-        };
         let sh = step.min(hi - sy);
-        if half > 0.0 && sh > 0.0 {
-            let f = (1.0 - (cy - y) / h).clamp(0.0, 1.0);
-            rect(out, x + w * 0.5 - half, sy, 2.0 * half, sh, color_at(f));
-        }
+        let f = (1.0 - (cy - y) / h).clamp(0.0, 1.0);
+        rect(out, x + inset, sy, iw, sh, color_at(f));
         sy += step;
     }
 }
@@ -1124,7 +1118,7 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-/// 生命条：从下往上高饱和红→黄→绿渐变，10px 圆角、1px 描边、每 5% 一道刻度。
+/// 生命条：从下往上高饱和红→黄→绿渐变，直角、1px 描边、每 5% 一道刻度。
 fn life_bar(
     out: &mut Frame,
     x: f32,
@@ -1135,13 +1129,13 @@ fn life_bar(
     stroke: Color,
     track: Color,
 ) {
-    capsule_strips(out, x, y, w, h, 0.0, y, y + h, |_| stroke);
-    capsule_strips(out, x, y, w, h, 1.0, y, y + h, |_| track);
+    bar_strips(out, x, y, w, h, 0.0, y, y + h, |_| stroke);
+    bar_strips(out, x, y, w, h, 1.0, y, y + h, |_| track);
     let red = Color::new(1.0, 0.12, 0.16, 1.0);
     let yellow = Color::new(1.0, 0.78, 0.04, 1.0);
     let green = Color::new(0.14, 0.95, 0.28, 1.0);
     let fy = y + h * (1.0 - ratio.clamp(0.0, 1.0));
-    capsule_strips(out, x, y, w, h, 1.0, fy, y + h, |f| {
+    bar_strips(out, x, y, w, h, 1.0, fy, y + h, |f| {
         if f < 0.5 {
             lerp_color(red, yellow, f * 2.0)
         } else {
@@ -1155,10 +1149,9 @@ fn life_bar(
     }
 }
 
-/// 护盾指示：血条上方竖排的圆形，直径与血条同宽（20px），互相间隔
+/// 护盾指示：血条上方竖排的 20px 正方形，与血条同宽同 x，互相间隔
 /// 10px，最下面一个与血条顶端间隔 20px。描边 / 背景沿用血条两色，
-/// 从下往上给当前护盾数量的圆形填 #81EDF9。
-/// `capsule_strips` 在 w == h == 直径时两个圆角中心重合，正好退化成圆。
+/// 从下往上给当前护盾数量的方块填 #81EDF9。
 fn shield_dots(
     out: &mut Frame,
     x: f32,
@@ -1175,15 +1168,15 @@ fn shield_dots(
     for i in 0..max {
         let bottom = bar_y - ABOVE - i as f32 * (d + GAP);
         let y = bottom - d;
-        capsule_strips(out, x, y, d, d, 0.0, y, y + d, |_| stroke);
-        capsule_strips(out, x, y, d, d, 1.0, y, y + d, |_| track);
+        bar_strips(out, x, y, d, d, 0.0, y, y + d, |_| stroke);
+        bar_strips(out, x, y, d, d, 1.0, y, y + d, |_| track);
         if i < count {
-            capsule_strips(out, x, y, d, d, 1.0, y, y + d, |_| fill);
+            bar_strips(out, x, y, d, d, 1.0, y, y + d, |_| fill);
         }
     }
 }
 
-/// 连击加成条：与生命条同形，填充用连击色，不叠刻度。
+/// 连击加成条：与生命条同为直角竖条，填充用连击色，不叠刻度。
 fn combo_bar(
     out: &mut Frame,
     x: f32,
@@ -1195,10 +1188,10 @@ fn combo_bar(
     track: Color,
     fill: Color,
 ) {
-    capsule_strips(out, x, y, w, h, 0.0, y, y + h, |_| stroke);
-    capsule_strips(out, x, y, w, h, 1.0, y, y + h, |_| track);
+    bar_strips(out, x, y, w, h, 0.0, y, y + h, |_| stroke);
+    bar_strips(out, x, y, w, h, 1.0, y, y + h, |_| track);
     let fy = y + h * (1.0 - ratio.clamp(0.0, 1.0));
-    capsule_strips(out, x, y, w, h, 1.0, fy, y + h, |_| fill);
+    bar_strips(out, x, y, w, h, 1.0, fy, y + h, |_| fill);
 }
 
 fn draw_play(
@@ -1233,6 +1226,9 @@ fn draw_play(
         (l.judge_y as f64 - play.chart.chart_delta(now, t) * px_per_measure) as f32
     };
     let note_h = skin.note_height;
+    let track_h = l.judge_y - l.top;
+    // 判定线与触发效果整体上移一个音符高度后的基准线。
+    let fx_line = l.judge_y - note_h;
 
     rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
 
@@ -1322,9 +1318,12 @@ fn draw_play(
         );
     }
 
-    // 按键反馈：按下瞬间从判定线升起一道光柱，键帽同时亮起，180ms 内淡出。
-    // 用时间戳而不是 `down[]`，所以短于一帧的快按也能看见。
+    // 按键反馈：按下瞬间亮起一道光柱，高度恒为轨道区的 25%，下端与判定
+    // 线（轨道下端）对齐，往上线性渐隐到全透明；键帽同时亮起，180ms 内
+    // 淡出。用时间戳而不是 `down[]`，所以短于一帧的快按也能看见。
     // 长音符按住期间循环播放这套短音符触发效果，而不是保持常亮。
+    let press_h = track_h * 0.25;
+    const PRESS_BANDS: usize = 24;
     for lane in 0..LANE_COUNT {
         let holding = play.holding[lane].is_some();
         let raw = now - play.press_ms[lane];
@@ -1333,14 +1332,20 @@ fn draw_play(
         }
         let age = if holding { raw.rem_euclid(180.0) } else { raw };
         let fade = 1.0 - (age as f32) / 180.0;
-        let rise = (age as f32) / 180.0;
         let x = l.x0 + lane as f32 * l.lane_w;
-        let h = 6.0 + 72.0 * rise;
-        rect(out, x + 2.0, l.judge_y - h, l.lane_w - 4.0, h,
-             skin.accent.with_alpha(0.30 * fade));
-        rect(out, x, l.judge_y - 3.0, l.lane_w, 6.0,
+        let bh = press_h / PRESS_BANDS as f32;
+        for b in 0..PRESS_BANDS {
+            // b=0 是光柱顶端（全透明），b=last 是判定线一侧（最亮）。
+            let up = (b as f32 + 0.5) / PRESS_BANDS as f32;
+            rect(
+                out, x + 2.0, fx_line - press_h + b as f32 * bh,
+                l.lane_w - 4.0, bh + 0.5,
+                skin.accent.with_alpha(0.30 * fade * up),
+            );
+        }
+        rect(out, x, fx_line - 3.0, l.lane_w, 6.0,
              skin.accent.with_alpha(0.90 * fade));
-        rect(out, x + 2.0, l.judge_y + 8.0, l.lane_w - 4.0, 3.0,
+        rect(out, x + 2.0, fx_line + 8.0, l.lane_w - 4.0, 3.0,
              skin.accent.with_alpha(0.95 * fade));
     }
 
@@ -1361,12 +1366,12 @@ fn draw_play(
         let c = skin.judge_color(play.rule.display_judgement(grade));
         let x = l.x0 + lane as f32 * l.lane_w;
         let h = 4.0 + 46.0 * grow;
-        rect(out, x + 2.0, l.judge_y - h * 0.5, l.lane_w - 4.0, h,
+        rect(out, x + 2.0, fx_line - h * 0.5, l.lane_w - 4.0, h,
              c.with_alpha(0.55 * fade));
-        rect(out, x + 2.0, l.judge_y - 2.0, l.lane_w - 4.0, 4.0,
+        rect(out, x + 2.0, fx_line - 2.0, l.lane_w - 4.0, 4.0,
              c.with_alpha(0.95 * fade));
-        line(out, x + 2.0, l.judge_y - h * 0.5,
-             x + l.lane_w - 2.0, l.judge_y - h * 0.5,
+        line(out, x + 2.0, fx_line - h * 0.5,
+             x + l.lane_w - 2.0, fx_line - h * 0.5,
              2.0, c.with_alpha(0.80 * fade));
     }
 
@@ -1400,14 +1405,13 @@ fn draw_play(
         }
     }
 
-    // 生命条（原版评分对象 +0x8 / +0xc）与 combo 加成条：竖向胶囊，
-    // 宽 20px、高轨道区一半，下端与判定线底端对齐，无标签。
-    // combo 加成用各自判定方式的原版计数：O2Jam 的 +0x38 每 50 点升级，
-    // Mania 的 high_combo/75 喂给 1+0.05c²。
-    let track_h = l.judge_y - l.top;
+    // 生命条（原版评分对象 +0x8 / +0xc）与 combo 加成条：直角竖条，
+    // 宽 20px、高轨道区 30%，下端与判定线底端对齐后整体上移一个音符高度，
+    // 无标签。combo 加成用各自判定方式的原版计数：O2Jam 的 +0x38 每 50
+    // 点升级，Mania 的 high_combo/75 喂给 1+0.05c²。
     let bar_h = track_h * 0.30;
     let bar_w = 20.0;
-    let bar_bottom = l.judge_y + note_h * 0.5;
+    let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
     let bar_y = bar_bottom - bar_h;
     // #4B5064 同时作为描边与刻度颜色，#353B4D 作为未填充区背景色。
     let bar_stroke = Color::new(75.0 / 255.0, 80.0 / 255.0, 100.0 / 255.0, 1.0);
@@ -1520,11 +1524,10 @@ fn draw_results(
     app: &App,
     skin: &Skin,
     vp: Viewport,
-    mouse: Mouse,
 ) {
     out.push(Draw::Clear(skin.bg));
     if app.set_total > 1 {
-        draw_set_results(out, app, skin, vp, mouse);
+        draw_set_results(out, app, skin, vp);
     } else if let Some(r) = app.set_results.iter().flatten().last() {
         draw_single_results(out, r, skin);
     }
@@ -1535,31 +1538,47 @@ fn draw_results(
 
 /// 多选连播：一张表列出本组每首歌的成绩，读 `set_results` 槽位，
 /// 重试覆盖槽位后表里自然就是新成绩。滚轮翻页。
-fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport, mouse: Mouse) {
+fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
     let total = app.set_total;
     center(out, "结算", 80.0, 46.0, skin.accent);
     center(out, &format!("共 {} 首 · 滚轮翻页", total), 124.0, 20.0, skin.dim);
 
-    let name_w = (vp.w * 0.32).max(160.0);
+    // 表头与每行共用同一组列坐标；数值列按可用宽度整体缩放，窄窗口也不越界。
+    let name_w = (vp.w * 0.22).max(140.0);
     let c0 = 40.0;
     let c1 = 88.0;
-    let c2 = c1 + name_w;
-    let c3 = c2 + 80.0;
-    let c4 = c3 + 140.0;
-    let c5 = c4 + 120.0;
-    let c6 = c5 + 110.0;
+    let widths = [68.0, 120.0, 90.0, 100.0, 96.0, 96.0, 96.0, 76.0];
+    let sum: f32 = widths.iter().sum();
+    let scale = ((vp.w - 40.0 - c1 - name_w) / sum).min(1.0);
+    let mut c = [0.0f32; 8];
+    let mut x = c1 + name_w;
+    for (i, &w) in widths.iter().enumerate() {
+        c[i] = x;
+        x += w * scale;
+    }
+    let mode = app
+        .set_results
+        .iter()
+        .flatten()
+        .next()
+        .map(|r| r.judge_mode)
+        .unwrap_or(app.config.judge_mode);
+    let heads: [&str; 10] = match mode {
+        JudgeMode::O2Jam => [
+            "#", "歌曲", "等级", "得分", "准确率", "最大连击", "精准", "良好", "不良", "失误",
+        ],
+        JudgeMode::Mania => [
+            "#", "歌曲", "等级", "得分", "准确率", "最大连击",
+            "max100%", "max90~50", "max40%~10%", "失误",
+        ],
+    };
+    let cols = [c0, c1, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
     let hy = 168.0;
     rect(out, 28.0, hy - 26.0, vp.w - 56.0, 26.0, skin.field);
-    label(out, "#", c0, hy - 8.0, 15.0, skin.dim);
-    label(out, "歌曲", c1, hy - 8.0, 15.0, skin.dim);
-    label(out, "等级", c2, hy - 8.0, 15.0, skin.dim);
-    label(out, "得分", c3, hy - 8.0, 15.0, skin.dim);
-    label(out, "准确率", c4, hy - 8.0, 15.0, skin.dim);
-    label(out, "最大连击", c5, hy - 8.0, 15.0, skin.dim);
-    label(out, "失误", c6, hy - 8.0, 15.0, skin.dim);
+    for (i, name) in heads.iter().enumerate() {
+        label(out, name, cols[i], hy - 8.0, 14.0, skin.dim);
+    }
 
-    // 每首歌一行：成绩列之后接该曲每个判定档位的音符数量。
-    let c7 = c6 + 64.0;
     let step = 26.0;
     let first_y = hy + 10.0;
     let max_rows = ((vp.h - 130.0 - first_y) / step).max(1.0) as usize;
@@ -1570,42 +1589,41 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport, mouse
         let song = app.songs.get(row.song);
         let title = song.map(|s| s.title.as_str()).unwrap_or("");
         let res = app.set_results.get(i).and_then(|o| o.as_ref());
-        let c = if res.is_some() { skin.text } else { skin.dim };
-        label(out, &format!("{}", i + 1), c0, y, 14.0, c);
+        let col = if res.is_some() { skin.text } else { skin.dim };
+        label(out, &format!("{}", i + 1), cols[0], y, 14.0, col);
         row_line(
             out,
             &format!("{} [{}]", title, row.difficulty.label()),
-            c1, y, name_w - 8.0, 14.0, c, false,
+            cols[1], y, name_w - 8.0, 14.0, col, false,
         );
-        label(
-            out,
-            &format!("{}", song.map(|s| s.level(row.difficulty)).unwrap_or(0)),
-            c2, y, 14.0, c,
-        );
-        label(out, &res.map(|r| format!("{}", r.score)).unwrap_or_else(|| "—".into()), c3, y, 14.0, c);
-        label(
-            out,
-            &res.map(|r| format!("{:.2}%", r.accuracy * 100.0)).unwrap_or_else(|| "—".into()),
-            c4, y, 14.0, c,
-        );
-        label(out, &res.map(|r| format!("{}", r.max_combo)).unwrap_or_else(|| "—".into()), c5, y, 14.0, c);
-        label(out, &res.map(|r| format!("{}", r.misses)).unwrap_or_else(|| "—".into()), c6, y, 14.0, c);
-        let counts = match res {
-            Some(r) => {
-                let rule = JudgeRule::new(r.judge_mode, r.judge_difficulty);
-                let mut parts = Vec::new();
-                for g in 1..=rule.max_grade() {
-                    parts.push(format!("{} {}", rule.grade_label(g), r.counts[g as usize]));
+        let mut vals: Vec<String> = vec![
+            song.map(|s| s.level(row.difficulty).to_string()).unwrap_or_default(),
+            res.map(|r| r.score.to_string()).unwrap_or_default(),
+            res.map(|r| format!("{:.2}%", r.accuracy * 100.0)).unwrap_or_default(),
+            res.map(|r| r.max_combo.to_string()).unwrap_or_default(),
+        ];
+        match mode {
+            JudgeMode::O2Jam => {
+                for g in [3u32, 2, 1] {
+                    vals.push(res.map(|r| r.counts[g as usize].to_string()).unwrap_or_default());
                 }
-                parts.join(" ")
             }
-            None => "—".to_string(),
-        };
-        // 一行放不下十档时，鼠标移入该行横向滚动显示完整内容。
-        row_line(
-            out, &counts, c7, y, vp.w - c7 - 40.0, 12.0, skin.dim,
-            hovered([c7, y - 14.0, vp.w - c7 - 40.0, step], mouse),
-        );
+            JudgeMode::Mania => {
+                vals.push(res.map(|r| r.counts[10].to_string()).unwrap_or_default());
+                vals.push(
+                    res.map(|r| r.counts[5..=9].iter().sum::<u32>().to_string())
+                        .unwrap_or_default(),
+                );
+                vals.push(
+                    res.map(|r| r.counts[1..=4].iter().sum::<u32>().to_string())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        vals.push(res.map(|r| r.misses.to_string()).unwrap_or_default());
+        for (j, v) in vals.iter().enumerate() {
+            label(out, if v.is_empty() { "—" } else { v.as_str() }, cols[j + 2], y, 14.0, col);
+        }
     }
     center(
         out,
@@ -1655,8 +1673,13 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
     rows.push(("失误".to_string(), r.misses, Judgement::Miss));
     let step = if rows.len() > 8 { 24.0 } else { 28.0 };
     let mut y = 320.0;
+    // 中文标签按字符数补齐会把「失误」补得比 Max 100% 少两格，数字列就不齐；
+    // 按显示宽度（CJK 记 2 格）补到同一宽度，整行居中后数字自然对齐。
+    let dispw = |s: &str| s.chars().map(|c| if (c as u32) > 0x2e80 { 2 } else { 1 }).sum::<usize>();
     for (text_label, n, j) in &rows {
-        center(out, &format!("{:<12} {:>5}", text_label, n), y, 18.0, skin.judge_color(*j));
+        let pad = 12usize.saturating_sub(dispw(text_label));
+        let line = format!("{}{} {:>5}", text_label, " ".repeat(pad), n);
+        center(out, &line, y, 18.0, skin.judge_color(*j));
         y += step;
     }
 }
@@ -1688,7 +1711,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
                 app.config.show_warning, app.config.show_fps, skin, vp, mouse,
             )
         }
-        Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
+        Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp),
     }
     Scene { draws, hits, cover_songs }
 }

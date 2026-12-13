@@ -608,9 +608,12 @@ impl ScoreBoard {
         let c = (self.high_combo / 75).min(20) as f64;
         let mult = 1.0 + 0.05 * c * c;
         // 0x43cec0: ST0 = (1+0.05c²)*base[grade]，0x43cf2a `fiadd [esi+0x14]`
-        // 把旧分加到同一条 x87 栈上，0x4a3e80 再整体转 int（cvttsd2si = 截断）。
+        // 把旧分加到同一条 x87 栈上，0x4a3e80 再整体转 int（截断）。
+        // 原版 x87 精度控制为单精度（24-bit 尾数），所以整条和先按 f32
+        // 量化：分数过百万后 f32 的 ULP 会把 .95 这类小数推过整数边界，
+        // 与 f64 截断在长连击的带小数档位段上每次差 1 分。
         // 不是「每次命中 round 后累加」——那样每步最多多吃 1 分。
-        let total = base[g] as f64 * mult + self.score as f64;
+        let total = (base[g] as f64 * mult + self.score as f64) as f32;
         self.score = total as u64;
         self.grade_sum = self.grade_sum.saturating_add(grade as u64);
         self.combo = self.high_combo;

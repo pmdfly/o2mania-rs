@@ -154,6 +154,23 @@ fn mania_score_truncates_the_whole_x87_sum() {
     assert_eq!(s.high_combo, 75);
 }
 
+/// 原版 x87 精度控制为单精度：分数过百万后 f32 量化会把 .95 推过整数边界。
+/// 两个真实谱面（o2ma548 HD 1440 点、o2ma4095 HD 2624 点）的自动播放分数
+/// 分别精确等于 2302584 / 8217586；f64 截断会各少 16 / 75 分。
+#[test]
+fn mania_score_uses_single_precision_x87_sum() {
+    let r = mania(JudgeDifficulty::Normal);
+    let mut s = ScoreBoard::with_rule(r);
+    for _ in 0..1440 {
+        s.apply(10);
+    }
+    assert_eq!(s.score, 2302584);
+    for _ in 1440..2624 {
+        s.apply(10);
+    }
+    assert_eq!(s.score, 8217586);
+}
+
 #[test]
 fn judge_difficulty_is_not_the_song_difficulty() {
     // A HARD chart can be played with EASY judgement windows and vice versa.

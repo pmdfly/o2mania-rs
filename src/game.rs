@@ -1521,9 +1521,62 @@ pub fn list_rows(app: &App) -> (Vec<Row>, usize) {
     (rows, base)
 }
 
-/// 左侧快速跳转的分组：返回 (标签, 该组首行在 list_rows 中的位置)。
-/// 歌曲名/文件名排序按首字分组，标点符号统一并入「#」；等级排序按等级值；
-/// 收藏排序按收藏/未收藏。相同键只取第一次出现的位置。
+/// GB2312 一级汉字按拼音排序：这张边界表以 GBK 区位码 `(高位-0xA0)*100 +
+/// (低位-0xA0)` 给出每个声母的起点，最后一项是 Z 段终点（5590 起为二级
+/// 汉字，不按拼音排）。与 pypinyin 逐个核对吻合率 99.5%（差的是多音字）。
+const PINYIN_BOUNDS: [i32; 24] = [
+    1601, 1637, 1833, 2078, 2274, 2302, 2433, 2594, 2787, 3106, 3212, 3472,
+    3635, 3722, 3730, 3858, 4027, 4086, 4390, 4558, 4684, 4925, 5249, 5590,
+];
+const PINYIN_INITIALS: &[u8; 23] = b"ABCDEFGHJKLMNOPQRSTWXYZ";
+
+fn pinyin_initial(c: char) -> Option<char> {
+    let mut src = [0u8; 4];
+    let s = c.encode_utf8(&mut src);
+    let mut dst = [0u8; 32];
+    let (_, _, written, unmappable) =
+        encoding_rs::GBK.new_encoder().encode_from_utf8(s, &mut dst, true);
+    if unmappable || written != 2 {
+        return None;
+    }
+    let code = (dst[0] as i32 - 0xA0) * 100 + (dst[1] as i32 - 0xA0);
+    if !(PINYIN_BOUNDS[0]..PINYIN_BOUNDS[23]).contains(&code) {
+        return None;
+    }
+    for i in 0..PINYIN_INITIALS.len() {
+        if (PINYIN_BOUNDS[i]..PINYIN_BOUNDS[i + 1]).contains(&code) {
+            return Some(PINYIN_INITIALS[i] as char);
+        }
+    }
+    None
+}
+
+/// 首字分组键：日文假名合并成「日」，韩文音节合并成「韩」，汉字按拼音
+/// 声母，其它标点 / 符号并入「#」。
+fn jump_key(c: char) -> String {
+    let u = c as u32;
+    if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D) {
+        return "日".to_string();
+    }
+    if matches!(
+        u,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF | 0xFFA0..=0xFFDC
+    ) {
+        return "韩".to_string();
+    }
+    if let Some(i) = pinyin_initial(c) {
+        return i.to_string();
+    }
+    if c.is_ascii_alphanumeric() {
+        return c.to_ascii_uppercase().to_string();
+    }
+    "#".to_string()
+}
+
+/// 列表内快速跳转的分组：返回 (标签, 该组首行在 list_rows 中的位置)。
+/// 歌曲名/文件名排序按首字分组；等级排序按等级值；收藏排序按收藏/未收藏。
+/// 相同键只取第一次出现的位置。
 pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
     let key = |r: &Row| -> String {
         match app.sort {
@@ -1548,10 +1601,7 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
                 };
                 match text.chars().next() {
                     None => "#".to_string(),
-                    Some(c) if c.is_alphanumeric() => c.to_uppercase().to_string(),
-                    // 标点 / 符号 / 空白统一合并。CJK 汉字也是 alphanumeric，
-                    // 所以中文歌名仍按首字分组。
-                    Some(_) => "#".to_string(),
+                    Some(c) => jump_key(c),
                 }
             }
         }
@@ -1794,7 +1844,24 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::PlayRow(s, d) => start_playback(app, vec![row_from(s, d)], false),
         Action::SetSongDifficulty(s, d) => {
             if s < app.song_difficulty.len() {
-                app.song_difficulty[s] = Difficulty::ALL[(d as usize).min(2)];
+                let want = Difficulty::ALL[(d as usize).min(2)];
+                app.song_difficulty[s] = want;
+                // visible() 在非等级排序下会按新的 song_difficulty 产生新行；
+                // 已选集合里旧难度的 Row 必须跟着改，否则会被 list_rows 当成
+                // 「已选但被筛选排除」追加到列表末尾，多选时尤其明显。
+                let got = pick_difficulty(&app.songs[s], want).unwrap_or(Difficulty::Hard);
+                let old: Vec<Row> = app
+                    .selected
+                    .iter()
+                    .copied()
+                    .filter(|r| r.song == s)
+                    .collect();
+                if !old.is_empty() {
+                    for r in old {
+                        app.selected.remove(&r);
+                    }
+                    app.selected.insert(Row { song: s, difficulty: got });
+                }
                 scroll_to_selection(app);
             }
             None
