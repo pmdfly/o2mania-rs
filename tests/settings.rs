@@ -13,11 +13,15 @@ fn defaults_and_roundtrip() {
     let s = Settings::default();
     assert_eq!(s.offset_ms, 0.0);
     assert_eq!(s.master_volume, 0.8);
+    assert_eq!(s.key_volume, 1.0);
+    assert_eq!(s.bg_volume, 1.0);
     assert_eq!(s.scroll_speed, 1.0);
     assert_eq!(s.judge_mode, JudgeMode::O2Jam);
     assert_eq!(s.judge_difficulty, JudgeDifficulty::Normal);
-    assert_eq!(s.key_volume, 1.0);
-    assert_eq!(s.bg_volume, 1.0);
+    assert_eq!(s.fps_limit, 60);
+    assert!(!s.vsync);
+    assert!(!s.show_warning);
+    assert!(!s.show_fps);
     assert_eq!(parse(&serialize(&s)), s);
 }
 
@@ -49,21 +53,21 @@ fn judgement_settings_survive_a_restart() {
             ..Settings::default()
         };
         let text = serialize(&s);
-        assert!(text.contains("J "));
-        assert!(text.contains("D "));
+        assert!(text.contains("judge_mode = "));
+        assert!(text.contains("judge_difficulty = "));
         assert_eq!(parse(&text), s);
     }
 }
 
 #[test]
 fn corrupt_judgement_values_fall_back_to_defaults() {
-    let s = parse("# o2mania-rs settings\nJ 99\nD 42\nK -3\nB 7\n");
+    let s = parse("[设置]\njudge_mode = 99\njudge_difficulty = 42\nkey_volume = -300%\nbg_volume = 700%\n");
     // from_index() wraps, so any integer maps into a valid mode/difficulty.
     assert_eq!(s.judge_mode, JudgeMode::from_index(99));
     assert_eq!(s.judge_difficulty, JudgeDifficulty::from_index(42));
     assert_eq!(s.key_volume, 0.0);
     assert_eq!(s.bg_volume, 1.0);
-    assert_eq!(parse("J nope\nD nope\n").judge_mode, JudgeMode::O2Jam);
+    assert_eq!(parse("judge_mode = nope\n").judge_mode, JudgeMode::O2Jam);
 }
 
 #[test]
@@ -71,12 +75,11 @@ fn cover_size_is_persisted_and_clamped() {
     for v in [0u8, 1, 2] {
         let s = Settings { cover_size: v, ..Settings::default() };
         let text = serialize(&s);
-        assert!(text.contains(&format!("C {}\n", v)));
+        assert!(text.contains(&format!("cover_size = {}\n", v)));
         assert_eq!(parse(&text).cover_size, v);
     }
-    // 越界值回退到最大档位，不会让界面取到不存在的尺寸。
-    assert_eq!(parse("C 99\n").cover_size, 2);
-    assert_eq!(parse("C nope\n").cover_size, Settings::default().cover_size);
+    assert_eq!(parse("cover_size = 99\n").cover_size, 2);
+    assert_eq!(parse("cover_size = nope\n").cover_size, Settings::default().cover_size);
 }
 
 #[test]
@@ -84,15 +87,15 @@ fn frame_limit_and_vsync_survive_a_restart() {
     for (fps, vsync) in [(60, true), (150, false), (300, false)] {
         let s = Settings { fps_limit: fps, vsync, ..Settings::default() };
         let text = serialize(&s);
-        assert!(text.contains(&format!("F {}\n", fps)));
+        assert!(text.contains(&format!("fps_limit = {}\n", fps)));
         assert_eq!(parse(&text), s);
     }
-    // 越界值钳到上限，非 30 倍数的落回网格；交换链开关只有 0 / 1。
-    assert_eq!(parse("F 99999\nY 0\n").fps_limit, 300);
-    assert_eq!(parse("F 1\nY 1\n").fps_limit, 60);
-    assert_eq!(parse("F 100\n").fps_limit, 90);
-    assert!(!parse("Y 0\n").vsync);
-    assert!(parse("Y nope\n").vsync);
+    assert_eq!(parse("fps_limit = 99999\nvsync = 0\n").fps_limit, 300);
+    assert_eq!(parse("fps_limit = 1\nvsync = 1\n").fps_limit, 60);
+    assert_eq!(parse("fps_limit = 100\n").fps_limit, 90);
+    assert!(!parse("vsync = 0\n").vsync);
+    assert!(!parse("vsync = nope\n").vsync);
+    assert!(parse("vsync = 1\n").vsync);
 }
 
 #[test]
@@ -100,25 +103,34 @@ fn hud_display_toggles_survive_a_restart() {
     for (warn, fps) in [(true, true), (false, true), (true, false), (false, false)] {
         let s = Settings { show_warning: warn, show_fps: fps, ..Settings::default() };
         let text = serialize(&s);
-        assert!(text.contains("W "));
-        assert!(text.contains("P "));
+        assert!(text.contains("show_warning = "));
+        assert!(text.contains("show_fps = "));
         assert_eq!(parse(&text), s);
     }
-    assert!(!parse("W 0\n").show_warning);
-    assert!(!parse("P 0\n").show_fps);
-    assert!(parse("W nope\nP nope\n").show_warning);
-    assert!(parse("W nope\nP nope\n").show_fps);
+    assert!(!parse("show_warning = 0\n").show_warning);
+    assert!(!parse("show_fps = 0\n").show_fps);
+    assert!(!parse("show_warning = nope\nshow_fps = nope\n").show_warning);
+    assert!(!parse("show_warning = nope\nshow_fps = nope\n").show_fps);
 }
 
 #[test]
 fn out_of_range_values_are_clamped_on_load() {
-    // 150 > 99.0：自定义速度上限放宽后，越界值仍被钳到 MAX_SPEED。
-    let s = parse("# o2mania-rs settings\nO 99999\nV 4\nS 150\n");
+    let s = parse("[设置]\noffset_ms = 99999\nmaster_volume = 400%\nscroll_speed = 150\n");
     assert_eq!(s.offset_ms, 500.0);
     assert_eq!(s.master_volume, 1.0);
     assert_eq!(s.scroll_speed, MAX_SPEED);
-    let s = parse("# o2mania-rs settings\nO -99999\nV -2\nS 0.1\n");
+    let s = parse("[设置]\noffset_ms = -99999\nmaster_volume = -200%\nscroll_speed = 0.1\n");
     assert_eq!(s.offset_ms, -500.0);
     assert_eq!(s.master_volume, 0.0);
     assert_eq!(s.scroll_speed, MIN_SPEED);
+}
+
+#[test]
+fn comments_sections_and_unknown_keys_are_ignored() {
+    let text = format!(
+        "; 中文注释\n[设置]\nmaster_volume = 55% ; 行内注释\nunknown = 1\n{}\n",
+        serialize(&Settings::default()).lines().find(|l| l.starts_with("offset_ms")).unwrap()
+    );
+    assert_eq!(parse(&text).master_volume, 0.55);
+    assert_eq!(parse(&text).offset_ms, 0.0);
 }

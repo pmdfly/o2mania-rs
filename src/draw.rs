@@ -97,7 +97,7 @@ pub enum Action {
     SetSongDifficulty(usize, u8),
     /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 收藏。
     SortBy(u8),
-    /// 表头行切换封面尺寸（写入 settings.cfg）。
+    /// 表头行切换封面尺寸（写入 settings.ini）。
     CycleCoverSize,
     /// 筛选 / 搜索。
     ToggleDifficulty(u8),
@@ -163,6 +163,10 @@ pub enum Action {
     /// 播放界面 HUD 显示开关。
     ToggleShowWarning,
     ToggleShowFps,
+    /// 设置页「重置为默认」：先弹二次确认，确认后把设置页选项复位。
+    ResetSettings,
+    ResetSettingsConfirm,
+    ResetSettingsCancel,
     /// Leave the song immediately and return to the song list. Also used by
     /// the results screen's 返回 button.
     BackToSelect,

@@ -1,9 +1,12 @@
 //! In-game settings. These used to be command-line flags; the portable exe has
 //! no console, so everything is now changed with the mouse and saved beside
-//! the exe. Plain one-field-per-line text, like `library.rs`.
+//! the exe. Settings and song libraries share one `settings.ini`, split into
+//! an `[设置]` section and `[曲库.N]` sections.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
+use crate::library;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 pub const MIN_SPEED: f32 = 0.5;
@@ -54,15 +57,15 @@ impl Default for Settings {
             bg_volume: 1.0,
             cover_size: 0,
             fps_limit: FPS_MIN,
-            vsync: true,
-            show_warning: true,
-            show_fps: true,
+            vsync: false,
+            show_warning: false,
+            show_fps: false,
         }
     }
 }
 
-fn config_path() -> PathBuf {
-    let name = "settings.cfg";
+pub fn config_path() -> PathBuf {
+    let name = "settings.ini";
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             return dir.join(name);
@@ -71,83 +74,159 @@ fn config_path() -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Strip an INI inline comment (`;`), as used by skin.ini too.
+fn value_of(text: &str) -> &str {
+    text.split_once(';').map_or(text, |(v, _)| v).trim()
+}
+
+/// Split a line into `(key, value)`; returns None for comments, sections and
+/// malformed lines.
+fn key_value(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(';') || line.starts_with('#')
+        || line.starts_with('[')
+    {
+        return None;
+    }
+    let (k, v) = value_of(line).split_once('=')?;
+    Some((k.trim(), v.trim()))
+}
+
+fn pct(s: &str) -> Option<f32> {
+    let n = s.strip_suffix('%')?.trim().parse::<f32>().ok()?;
+    Some((n / 100.0).clamp(0.0, 1.0))
+}
+
+fn flag(s: &str, default: bool) -> bool {
+    match s.trim() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => default,
+    }
+}
+
+/// The `[设置]` section, with Chinese comments. Volumes and BGA alpha are
+/// percentages; everything else is a plain number / index / flag.
 pub fn serialize(s: &Settings) -> String {
     format!(
-        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\nJ {}\nD {}\nK {:.3}\nB {:.3}\nC {}\nF {}\nY {}\nW {}\nP {}\n",
+        "; o2mania-rs 设置与曲库\n\
+         ; 修改后重启游戏生效；音量与不透明度用百分比，开关用 1/0。\n\
+         [设置]\n\
+         ; 音画 / 判定偏移，单位毫秒（-500 ~ 500）\n\
+         offset_ms = {:.2}\n\
+         ; 主音量\n\
+         master_volume = {:.0}%\n\
+         ; 按键音音量\n\
+         key_volume = {:.0}%\n\
+         ; 背景音音量（原伴奏音量）\n\
+         bg_volume = {:.0}%\n\
+         ; 音符下落速度倍率\n\
+         scroll_speed = {:.2}\n\
+         ; 判定方式：0 = O2Jam 判定，1 = Mania 判定\n\
+         judge_mode = {}\n\
+         ; 判定难度：0 简单 / 1 普通 / 2 困难\n\
+         judge_difficulty = {}\n\
+         ; 选曲列表封面尺寸档位 0..2\n\
+         cover_size = {}\n\
+         ; 播放界面目标帧率（60 ~ 300，步幅 30）\n\
+         fps_limit = {}\n\
+         ; 垂直同步开关\n\
+         vsync = {}\n\
+         ; 播放界面警告信息显示开关\n\
+         show_warning = {}\n\
+         ; 播放界面帧率显示开关\n\
+         show_fps = {}\n",
         s.offset_ms,
-        s.master_volume,
+        s.master_volume * 100.0,
+        s.key_volume * 100.0,
+        s.bg_volume * 100.0,
         s.scroll_speed,
         s.judge_mode.index(),
         s.judge_difficulty.index(),
-        s.key_volume,
-        s.bg_volume,
         s.cover_size.min(2),
         s.fps_limit,
         if s.vsync { 1 } else { 0 },
         if s.show_warning { 1 } else { 0 },
-        if s.show_fps { 1 } else { 0 }
+        if s.show_fps { 1 } else { 0 },
     )
 }
 
+/// Only the known `[设置]` keys are read, so `[曲库.N]` rows cannot collide.
 pub fn parse(text: &str) -> Settings {
     let mut s = Settings::default();
     for line in text.lines() {
-        if let Some(v) = line.strip_prefix("O ") {
-            if let Ok(x) = v.trim().parse::<f64>() {
-                s.offset_ms = x.clamp(-500.0, 500.0);
+        let Some((k, v)) = key_value(line) else { continue };
+        match k {
+            "offset_ms" => {
+                if let Ok(x) = v.trim_start_matches('+').parse::<f64>() {
+                    s.offset_ms = x.clamp(-500.0, 500.0);
+                }
             }
-        } else if let Some(v) = line.strip_prefix("V ") {
-            if let Ok(x) = v.trim().parse::<f32>() {
-                s.master_volume = x.clamp(0.0, 1.0);
+            "master_volume" => {
+                if let Some(x) = pct(v) { s.master_volume = x; }
             }
-        } else if let Some(v) = line.strip_prefix("S ") {
-            if let Ok(x) = v.trim().parse::<f32>() {
-                s.scroll_speed = x.clamp(MIN_SPEED, MAX_SPEED);
+            "key_volume" => {
+                if let Some(x) = pct(v) { s.key_volume = x; }
             }
-        } else if let Some(v) = line.strip_prefix("J ") {
-            if let Ok(x) = v.trim().parse::<usize>() {
-                s.judge_mode = JudgeMode::from_index(x);
+            "bg_volume" => {
+                if let Some(x) = pct(v) { s.bg_volume = x; }
             }
-        } else if let Some(v) = line.strip_prefix("D ") {
-            if let Ok(x) = v.trim().parse::<usize>() {
-                s.judge_difficulty = JudgeDifficulty::from_index(x);
+            "scroll_speed" => {
+                if let Ok(x) = v.parse::<f32>() {
+                    s.scroll_speed = x.clamp(MIN_SPEED, MAX_SPEED);
+                }
             }
-        } else if let Some(v) = line.strip_prefix("K ") {
-            if let Ok(x) = v.trim().parse::<f32>() {
-                s.key_volume = x.clamp(0.0, 1.0);
+            "judge_mode" => {
+                if let Ok(x) = v.parse::<usize>() {
+                    s.judge_mode = JudgeMode::from_index(x);
+                }
             }
-        } else if let Some(v) = line.strip_prefix("B ") {
-            if let Ok(x) = v.trim().parse::<f32>() {
-                s.bg_volume = x.clamp(0.0, 1.0);
+            "judge_difficulty" => {
+                if let Ok(x) = v.parse::<usize>() {
+                    s.judge_difficulty = JudgeDifficulty::from_index(x);
+                }
             }
-        } else if let Some(v) = line.strip_prefix("C ") {
-            if let Ok(x) = v.trim().parse::<u8>() {
-                s.cover_size = x.min(2);
+            "cover_size" => {
+                if let Ok(x) = v.parse::<u8>() { s.cover_size = x.min(2); }
             }
-        } else if let Some(v) = line.strip_prefix("F ") {
-            if let Ok(x) = v.trim().parse::<u32>() {
-                let c = x.clamp(FPS_MIN, FPS_MAX);
-                s.fps_limit = FPS_MIN + (c - FPS_MIN) / FPS_STEP * FPS_STEP;
+            "fps_limit" => {
+                if let Ok(x) = v.parse::<u32>() {
+                    let c = x.clamp(FPS_MIN, FPS_MAX);
+                    s.fps_limit = FPS_MIN + (c - FPS_MIN) / FPS_STEP * FPS_STEP;
+                }
             }
-        } else if let Some(v) = line.strip_prefix("Y ") {
-            s.vsync = v.trim() != "0";
-        } else if let Some(v) = line.strip_prefix("W ") {
-            s.show_warning = v.trim() != "0";
-        } else if let Some(v) = line.strip_prefix("P ") {
-            s.show_fps = v.trim() != "0";
+            "vsync" => s.vsync = flag(v, s.vsync),
+            "show_warning" => s.show_warning = flag(v, s.show_warning),
+            "show_fps" => s.show_fps = flag(v, s.show_fps),
+            _ => {}
         }
     }
     s
 }
 
-pub fn load() -> Settings {
-    fs::read_to_string(config_path())
-        .map(|text| parse(&text))
-        .unwrap_or_default()
+pub fn file_text() -> String {
+    fs::read_to_string(config_path()).unwrap_or_default()
 }
 
-pub fn save(s: &Settings) -> std::io::Result<()> {
-    fs::write(config_path(), serialize(s))
+/// Both halves from one file, so neither writer can clobber the other.
+pub fn load_bundle() -> (Settings, Vec<library::Library>) {
+    let text = file_text();
+    (parse(&text), library::parse(&text))
+}
+
+pub fn save_bundle(s: &Settings, libs: &[library::Library]) -> io::Result<()> {
+    let mut text = serialize(s);
+    text.push_str(&library::serialize(libs));
+    fs::write(config_path(), text)
+}
+
+pub fn load() -> Settings {
+    parse(&file_text())
+}
+
+pub fn save(s: &Settings) -> io::Result<()> {
+    let libs = library::parse(&file_text());
+    save_bundle(s, &libs)
 }
 
 pub fn path() -> PathBuf {

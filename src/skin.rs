@@ -1,6 +1,6 @@
 //! Skinnable palette and layout. Every colour and the few tunable sizes that
 //! `render.rs` used to hard-code live here, so a user can replace the look by
-//! editing `assets/skin.txt` -- no recompile, no theme engine, no new language.
+//! editing `assets/skin.ini` -- no recompile, no theme engine, no new language.
 //!
 //! Missing file or a malformed line simply keeps the built-in value. That is a
 //! real input shape (people hand-edit this file), not a hypothetical one.
@@ -89,20 +89,25 @@ impl Default for Skin {
     }
 }
 
-fn parse_color(s: &str) -> Option<Color> {
-    let parts: Vec<f32> = s
-        .split(',')
-        .map(|p| p.trim().parse::<f32>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    if parts.len() != 4 {
+/// `#RRGGBB` -> RGB in 0..1. Alpha lives in the paired `*_opacity` key.
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let v = u32::from_str_radix(hex, 16).ok()?;
     Some(Color::new(
-        parts[0].clamp(0.0, 1.0),
-        parts[1].clamp(0.0, 1.0),
-        parts[2].clamp(0.0, 1.0),
-        parts[3].clamp(0.0, 1.0),
+        ((v >> 16) & 0xff) as f32 / 255.0,
+        ((v >> 8) & 0xff) as f32 / 255.0,
+        (v & 0xff) as f32 / 255.0,
+        1.0,
     ))
+}
+
+/// `0%` .. `100%` -> alpha in 0..1.
+fn parse_percent(s: &str) -> Option<f32> {
+    let n = s.trim().strip_suffix('%')?.trim().parse::<f32>().ok()?;
+    Some((n / 100.0).clamp(0.0, 1.0))
 }
 
 fn parse_f32(s: &str) -> Option<f32> {
@@ -110,13 +115,14 @@ fn parse_f32(s: &str) -> Option<f32> {
 }
 
 impl Skin {
-    /// Load `assets/skin.txt` next to the exe (or from the working directory).
-    /// Absent or partially broken files yield the built-in skin.
+    /// Load `assets/skin.ini` next to the exe (or from the working directory).
+    /// Absent or partially broken files yield the built-in skin. INI sections
+    /// are purely cosmetic grouping; keys are unique across the file.
     pub fn load() -> Self {
-        let mut paths = vec![PathBuf::from("assets/skin.txt")];
+        let mut paths = vec![PathBuf::from("assets/skin.ini")];
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                paths.push(dir.join("assets/skin.txt"));
+                paths.push(dir.join("assets/skin.ini"));
             }
         }
         for path in paths {
@@ -124,9 +130,13 @@ impl Skin {
             let mut skin = Skin::default();
             for line in text.lines() {
                 let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
+                if line.is_empty() || line.starts_with(';') || line.starts_with('#')
+                    || line.starts_with('[')
+                {
                     continue;
                 }
+                // INI inline comments start with ';'.
+                let line = line.split_once(';').map_or(line, |(v, _)| v).trim();
                 if let Some((key, value)) = line.split_once('=') {
                     skin.apply(key.trim(), value.trim());
                 }
@@ -137,34 +147,54 @@ impl Skin {
         Skin::default()
     }
 
+    /// One palette entry by its base name (the part before `_color` /
+    /// `_opacity`), so both halves of a split setting write the same field.
+    fn color_mut(&mut self, key: &str) -> Option<&mut Color> {
+        Some(match key {
+            "bg" => &mut self.bg,
+            "field" => &mut self.field,
+            "dim" => &mut self.dim,
+            "accent" => &mut self.accent,
+            "text" => &mut self.text,
+            "note_glint" => &mut self.note_glint,
+            "lane_center" => &mut self.lane_center,
+            "lane_even" => &mut self.lane_even,
+            "lane_odd" => &mut self.lane_odd,
+            "lane_down" => &mut self.lane_down,
+            "key_cap" => &mut self.key_cap,
+            "divider" => &mut self.divider,
+            "grid_strong" => &mut self.grid_strong,
+            "grid_weak" => &mut self.grid_weak,
+            "select_hi" => &mut self.select_hi,
+            "hover" => &mut self.hover,
+            "progress_track" => &mut self.progress_track,
+            "warn" => &mut self.warn,
+            "error" => &mut self.error,
+            "combo" => &mut self.combo,
+            "perfect" => &mut self.perfect,
+            "great" => &mut self.great,
+            "good" => &mut self.good,
+            "bad" => &mut self.bad,
+            "miss" => &mut self.miss,
+            _ => return None,
+        })
+    }
+
     fn apply(&mut self, key: &str, value: &str) {
-        let c = parse_color(value);
+        if let Some(base) = key.strip_suffix("_color") {
+            if let (Some(v), Some(c)) = (parse_hex_color(value), self.color_mut(base)) {
+                let a = c.a;
+                *c = v.with_alpha(a);
+            }
+            return;
+        }
+        if let Some(base) = key.strip_suffix("_opacity") {
+            if let (Some(a), Some(c)) = (parse_percent(value), self.color_mut(base)) {
+                c.a = a;
+            }
+            return;
+        }
         match key {
-            "bg" => { if let Some(v) = c { self.bg = v; } }
-            "field" => { if let Some(v) = c { self.field = v; } }
-            "dim" => { if let Some(v) = c { self.dim = v; } }
-            "accent" => { if let Some(v) = c { self.accent = v; } }
-            "text" => { if let Some(v) = c { self.text = v; } }
-            "note_glint" => { if let Some(v) = c { self.note_glint = v; } }
-            "lane_center" => { if let Some(v) = c { self.lane_center = v; } }
-            "lane_even" => { if let Some(v) = c { self.lane_even = v; } }
-            "lane_odd" => { if let Some(v) = c { self.lane_odd = v; } }
-            "lane_down" => { if let Some(v) = c { self.lane_down = v; } }
-            "key_cap" => { if let Some(v) = c { self.key_cap = v; } }
-            "divider" => { if let Some(v) = c { self.divider = v; } }
-            "grid_strong" => { if let Some(v) = c { self.grid_strong = v; } }
-            "grid_weak" => { if let Some(v) = c { self.grid_weak = v; } }
-            "select_hi" => { if let Some(v) = c { self.select_hi = v; } }
-            "hover" => { if let Some(v) = c { self.hover = v; } }
-            "progress_track" => { if let Some(v) = c { self.progress_track = v; } }
-            "warn" => { if let Some(v) = c { self.warn = v; } }
-            "error" => { if let Some(v) = c { self.error = v; } }
-            "combo" => { if let Some(v) = c { self.combo = v; } }
-            "perfect" => { if let Some(v) = c { self.perfect = v; } }
-            "great" => { if let Some(v) = c { self.great = v; } }
-            "good" => { if let Some(v) = c { self.good = v; } }
-            "bad" => { if let Some(v) = c { self.bad = v; } }
-            "miss" => { if let Some(v) = c { self.miss = v; } }
             "judge_y_offset" => {
                 if let Some(v) = parse_f32(value) {
                     self.judge_y_offset = v.clamp(40.0, 400.0);
@@ -181,8 +211,8 @@ impl Skin {
                 }
             }
             "bga_alpha" => {
-                if let Some(v) = parse_f32(value) {
-                    self.bga_alpha = v.clamp(0.0, 1.0);
+                if let Some(v) = parse_percent(value) {
+                    self.bga_alpha = v;
                 }
             }
             "show_bga" => self.show_bga = value == "1" || value.eq_ignore_ascii_case("true"),

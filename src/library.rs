@@ -1,11 +1,12 @@
-//! Named song libraries, persisted beside the exe so the portable build
-//! remembers the folders the player added in the GUI.
+//! Named song libraries, stored as `[曲库.N]` sections in `settings.ini`
+//! alongside the `[设置]` section, so the portable build has one config file.
 //!
-//! One line per field (`N name` / `P path` / `E 1`) rather than a delimiter:
-//! song folders in the wild contain spaces, Chinese characters, colons and
-//! `=`, none of which need escaping here.
+//! One `key = value` line per field. Splitting on the first `=` (and keeping
+//! the rest of the line verbatim for `path`) means song folders with spaces,
+//! Chinese characters, colons, `=` and `;` all survive unchanged.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,49 +31,59 @@ pub fn folder_name(path: &Path) -> String {
 }
 
 pub fn config_path() -> PathBuf {
-    let name = "libraries.cfg";
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join(name);
-        }
-    }
-    PathBuf::from(name)
+    crate::settings::path()
 }
 
+/// `[曲库.1]`, `[曲库.2]`, ... one section per library, in list order.
 pub fn serialize(libs: &[Library]) -> String {
-    let mut out = String::from("# o2mania-rs song libraries\n");
-    for l in libs {
-        out.push_str("N ");
+    let mut out = String::new();
+    for (i, l) in libs.iter().enumerate() {
+        out.push_str(&format!("\n[曲库.{}]\n", i + 1));
+        out.push_str("name = ");
         out.push_str(&l.name);
         out.push('\n');
-        out.push_str("P ");
+        out.push_str("path = ");
         out.push_str(&l.path.to_string_lossy());
         out.push('\n');
-        out.push_str("E ");
-        out.push_str(if l.enabled { "1" } else { "0" });
-        out.push('\n');
+        out.push_str(&format!("enabled = {}\n", if l.enabled { 1 } else { 0 }));
     }
     out
 }
 
+/// Only `[曲库.*]` sections are read: the same file also holds `[设置]`.
 pub fn parse(text: &str) -> Vec<Library> {
     let mut libs = Vec::new();
     let mut cur: Option<Library> = None;
+    let mut in_lib = false;
     for line in text.lines() {
-        if let Some(v) = line.strip_prefix("N ") {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
             if let Some(l) = cur.take() {
                 if !l.path.as_os_str().is_empty() {
                     libs.push(l);
                 }
             }
-            cur = Some(Library { name: v.to_string(), path: PathBuf::new(), enabled: true });
-        } else if let Some(v) = line.strip_prefix("P ") {
-            if let Some(l) = cur.as_mut() {
-                l.path = PathBuf::from(v);
+            in_lib = t.starts_with("[曲库.");
+            if in_lib {
+                cur = Some(Library { name: String::new(), path: PathBuf::new(), enabled: true });
             }
-        } else if let Some(v) = line.strip_prefix("E ") {
+            continue;
+        }
+        if !in_lib || t.starts_with(';') || t.starts_with('#') {
+            continue;
+        }
+        // The whole rest of the line is the value, so '=' and ';' in a
+        // folder name or path are never mistaken for syntax.
+        if let Some((k, rest)) = t.split_once('=') {
+            let k = k.trim();
+            let v = rest.trim_start();
             if let Some(l) = cur.as_mut() {
-                l.enabled = v == "1";
+                match k {
+                    "name" => l.name = v.to_string(),
+                    "path" => l.path = PathBuf::from(v),
+                    "enabled" => l.enabled = v.trim() == "1",
+                    _ => {}
+                }
             }
         }
     }
@@ -87,9 +98,7 @@ pub fn parse(text: &str) -> Vec<Library> {
 /// The bundled default folder is always one of the libraries, so a fresh
 /// install has a playable demo song before the player adds anything.
 pub fn load(default_dir: &Path) -> Vec<Library> {
-    let mut libs = fs::read_to_string(config_path())
-        .map(|text| parse(&text))
-        .unwrap_or_default();
+    let mut libs = crate::settings::load_bundle().1;
     if libs.is_empty() {
         libs.push(Library::new(default_dir.to_path_buf()));
     }
@@ -104,8 +113,10 @@ pub fn load(default_dir: &Path) -> Vec<Library> {
     libs
 }
 
-pub fn save(libs: &[Library]) -> std::io::Result<()> {
-    fs::write(config_path(), serialize(libs))
+/// Write the whole file, preserving the settings half that lives beside it.
+pub fn save(libs: &[Library]) -> io::Result<()> {
+    let s = crate::settings::parse(&crate::settings::file_text());
+    crate::settings::save_bundle(&s, libs)
 }
 
 /// One entry in the in-game folder picker. `Parent` is always the first row.

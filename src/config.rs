@@ -42,7 +42,7 @@ pub struct Config {
     pub key_volume: f32,
     /// `BGSnd` group volume (auto-play / BGM samples).
     pub bg_volume: f32,
-    /// 选曲列表封面尺寸档位（0..2），在表头行切换并写回 settings.cfg。
+    /// 选曲列表封面尺寸档位（0..2），在表头行切换并写回 settings.ini。
     pub cover_size: u8,
     /// 播放界面目标帧率（60..300，步幅 30）；垂直同步开启时由显示器决定。
     pub fps_limit: u32,

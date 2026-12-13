@@ -219,23 +219,37 @@ fn judgement_windows_scale_with_bpm() {
 
 #[test]
 fn five_judgement_labels_match_the_original_grades() {
-    // miss / bad / good / great / perfect 的中文一一对应，不可互换。
+    // 颜色枚举的内部中文映射；显示文字统一走下面的 grade_label。
     assert_eq!(Judgement::Miss.label(), "失误");
     assert_eq!(Judgement::Bad.label(), "不良");
     assert_eq!(Judgement::Good.label(), "良好");
     assert_eq!(Judgement::Great.label(), "优秀");
     assert_eq!(Judgement::Perfect.label(), "精准");
 
-    // HUD 文字：O2Jam 的 1=BAD / 2=GOOD / 3=COOL + MISS。
+    // HUD / 结算：O2Jam 的 1=BAD / 2=GOOD / 3=COOL，失误 MISS。
     let r = JudgeRule::new(JudgeMode::O2Jam, JudgeDifficulty::Normal);
-    assert_eq!(r.grade_label(MISS), "失误");
-    assert_eq!(r.grade_label(1), "不良");
-    assert_eq!(r.grade_label(2), "良好");
-    assert_eq!(r.grade_label(3), "精准");
+    assert_eq!(r.grade_label(MISS), "MISS");
+    assert_eq!(r.grade_label(1), "BAD");
+    assert_eq!(r.grade_label(2), "GOOD");
+    assert_eq!(r.grade_label(3), "COOL");
 
+    // Mania 十档 MAX 10% ~ MAX 100%，失误 BREAK。
     let m = JudgeRule::new(JudgeMode::Mania, JudgeDifficulty::Normal);
-    assert_eq!(m.grade_label(1), "Max 10%");
-    assert_eq!(m.grade_label(10), "Max 100%");
+    assert_eq!(m.grade_label(MISS), "BREAK");
+    assert_eq!(m.grade_label(1), "MAX 10%");
+    assert_eq!(m.grade_label(10), "MAX 100%");
+}
+
+#[test]
+fn judgement_difficulty_label_matches_settings_options() {
+    // 播放 HUD 与结算页显示的判定难度，须与设置页三个单选项同名。
+    assert_eq!(JudgeDifficulty::Easy.label(), "简单");
+    assert_eq!(JudgeDifficulty::Normal.label(), "普通");
+    assert_eq!(JudgeDifficulty::Hard.label(), "困难");
+    let options = ["简单", "普通", "困难"];
+    for d in JudgeDifficulty::ALL {
+        assert_eq!(d.label(), options[d.index()]);
+    }
 }
 
 /// 原版评分对象 +0x8/+0xc：O2Jam 按判定难度给 500/750/1000 血，

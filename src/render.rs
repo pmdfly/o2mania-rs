@@ -562,28 +562,33 @@ fn draw_select(
     }
 
     // ---------- 列表内右侧滚动条：只滚动列表，不改动选择 ----------
-    let track_h = bottom_top - list_top;
-    rect(out, sb_x, list_top, sb_w, track_h, skin.progress_track);
+    // 高度上限为列表区高 -10px，且相对列表区垂直居中。
+    let list_h = bottom_top - list_top;
+    let sb_h = (list_h - 10.0).max(0.0);
+    let sb_y = list_top + (list_h - sb_h) * 0.5;
+    rect(out, sb_x, sb_y, sb_w, sb_h, skin.progress_track);
     if !vis.is_empty() {
-        let thumb_h = (track_h * (max_rows as f32 / vis.len() as f32)).max(18.0);
+        let thumb_h = (sb_h * (max_rows as f32 / vis.len() as f32)).max(18.0).min(sb_h);
         let denom = vis.len().saturating_sub(max_rows).max(1);
         let f = (start as f32 / denom as f32).min(1.0);
-        rect(out, sb_x, list_top + (track_h - thumb_h) * f, sb_w, thumb_h, skin.accent.with_alpha(0.75));
+        rect(out, sb_x, sb_y + (sb_h - thumb_h) * f, sb_w, thumb_h, skin.accent.with_alpha(0.75));
     }
     // 轨道等分 20 段给出命中矩形；game::update 按指针 y 在整条轨道上的
     // 比例换算滚动位置，所以点击和按住拖动都有效。
     const SB_SEG: usize = 20;
-    let seg_h = track_h / SB_SEG as f32;
+    let seg_h = sb_h / SB_SEG as f32;
     for i in 0..SB_SEG {
         hits.push(Hit {
-            rect: [sb_x, list_top + i as f32 * seg_h, sb_w, seg_h + 0.5],
+            rect: [sb_x, sb_y + i as f32 * seg_h, sb_w, seg_h + 0.5],
             action: Action::ScrollBar(i as u8),
         });
     }
 
     // ---------- 列表内左侧快速跳转：锚点应取尽取，固定行高 ----------
     // 一屏放不下时，鼠标移入锚点栏后滚轮滚动该栏（不滚动歌曲列表）。
-    let n_show = (track_h / jh).floor() as usize;
+    // 锚点栏最大高度为列表区高 -10px。
+    let jump_max_h = (list_h - 10.0).max(0.0);
+    let n_show = (jump_max_h / jh).floor() as usize;
     let max_j = groups.len().saturating_sub(n_show.min(groups.len()));
     let jstart = app.select.jump_scroll.min(max_j);
     for k in 0..n_show.min(groups.len().saturating_sub(jstart)) {
@@ -899,6 +904,11 @@ fn draw_settings(
     label(out, "拖动滑块或点击选项，改动立即保存。", 30.0, 78.0, 17.0, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     button(out, hits, "< 返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
+    button(
+        out, hits, "重置为默认",
+        [w - 140.0 - 12.0 - 160.0, 98.0, 160.0, 36.0],
+        Action::ResetSettings, skin, mouse,
+    );
 
     let x = 40.0;
     // 音量行的整体右端与下方判定方式/难度、帧率/垂直同步各行对齐：
@@ -1008,6 +1018,20 @@ fn draw_settings(
     if let Some(err) = &app.notice {
         center(out, err, h - 78.0, 16.0, skin.error);
     }
+
+    // 「重置为默认」的二次确认：背板吞掉背景点击，面板内只有确认 / 取消。
+    if app.confirm_reset {
+        backdrop(hits, vp);
+        let pw = 460.0;
+        let px = (w - pw) * 0.5;
+        let py = h * 0.34;
+        rect(out, px - 20.0, py, pw + 40.0, 176.0, skin.key_cap);
+        label(out, "重置为默认值", px, py + 40.0, 24.0, skin.accent);
+        label(out, "将设置页所有选项恢复为默认值，并立即保存。", px, py + 74.0, 16.0, skin.dim);
+        label(out, "下落速度、封面尺寸与曲库列表不受影响。", px, py + 98.0, 16.0, skin.dim);
+        button(out, hits, "确认重置", [px, py + 126.0, 120.0, 36.0], Action::ResetSettingsConfirm, skin, mouse);
+        button(out, hits, "取消", [px + 132.0, py + 126.0, 120.0, 36.0], Action::ResetSettingsCancel, skin, mouse);
+    }
 }
 
 fn volume_row(
@@ -1022,7 +1046,8 @@ fn volume_row(
     row_w: f32,
     skin: &Skin,
 ) {
-    label(out, title, x, y, 20.0, skin.text);
+    // 与拖动条同高同 y，按实际字形墨迹垂直居中；水平仍左对齐。
+    box_text(out, title, [x, y + 14.0, 150.0, 18.0], 20.0, skin.text, false);
     let bar_x = x + 160.0;
     let value_w = 68.0;
     let value_x = x + row_w - value_w;
@@ -1232,12 +1257,10 @@ fn draw_play(
 
     rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
 
-    // 轨道背景与按下高亮。
+    // 轨道背景与分隔线。按下不再铺整轨高亮：那会与 25% 高的按下光柱
+    // 叠成两层，其中一层始终与轨道同高。
     for lane in 0..LANE_COUNT {
         let x = l.x0 + lane as f32 * l.lane_w;
-        if play.down[lane] {
-            rect(out, x, l.top, l.lane_w, l.judge_y - l.top, skin.lane_down);
-        }
         if lane > 0 {
             line(out, x, l.top, x, l.judge_y, 1.0, skin.divider);
         }
@@ -1318,20 +1341,26 @@ fn draw_play(
         );
     }
 
-    // 按键反馈：按下瞬间亮起一道光柱，高度恒为轨道区的 25%，下端与判定
-    // 线（轨道下端）对齐，往上线性渐隐到全透明；键帽同时亮起，180ms 内
-    // 淡出。用时间戳而不是 `down[]`，所以短于一帧的快按也能看见。
-    // 长音符按住期间循环播放这套短音符触发效果，而不是保持常亮。
+    // 按下反馈：与触发反馈分开。按住时从 0 渐入，松开后从当时的亮度渐出，
+    // 不循环播放、不叠横向亮线。光柱高度恒为轨道区的 25%，下端与判定线
+    // 对齐，往上线性渐隐到全透明；横带精确拼接，不留重叠造成的亮线。
     let press_h = track_h * 0.25;
     const PRESS_BANDS: usize = 24;
+    const FADE_IN_MS: f64 = 120.0;
+    const FADE_OUT_MS: f64 = 180.0;
     for lane in 0..LANE_COUNT {
-        let holding = play.holding[lane].is_some();
-        let raw = now - play.press_ms[lane];
-        if !holding && (raw < 0.0 || raw >= 180.0) {
+        let released = play.release_ms[lane] >= play.press_ms[lane];
+        let a = if !released {
+            ((now - play.press_ms[lane]) / FADE_IN_MS).clamp(0.0, 1.0)
+        } else {
+            let peak = ((play.release_ms[lane] - play.press_ms[lane]) / FADE_IN_MS)
+                .clamp(0.0, 1.0);
+            peak * (1.0 - (now - play.release_ms[lane]) / FADE_OUT_MS).clamp(0.0, 1.0)
+        };
+        if a <= 0.0 {
             continue;
         }
-        let age = if holding { raw.rem_euclid(180.0) } else { raw };
-        let fade = 1.0 - (age as f32) / 180.0;
+        let a = a as f32;
         let x = l.x0 + lane as f32 * l.lane_w;
         let bh = press_h / PRESS_BANDS as f32;
         for b in 0..PRESS_BANDS {
@@ -1339,14 +1368,10 @@ fn draw_play(
             let up = (b as f32 + 0.5) / PRESS_BANDS as f32;
             rect(
                 out, x + 2.0, fx_line - press_h + b as f32 * bh,
-                l.lane_w - 4.0, bh + 0.5,
-                skin.accent.with_alpha(0.30 * fade * up),
+                l.lane_w - 4.0, bh,
+                skin.accent.with_alpha(0.30 * a * up),
             );
         }
-        rect(out, x, fx_line - 3.0, l.lane_w, 6.0,
-             skin.accent.with_alpha(0.90 * fade));
-        rect(out, x + 2.0, fx_line + 8.0, l.lane_w - 4.0, 3.0,
-             skin.accent.with_alpha(0.95 * fade));
     }
 
     // 命中反馈：按判定档位着色，从判定线向上下扩散，320ms 内淡出。
@@ -1413,9 +1438,9 @@ fn draw_play(
     let bar_w = 20.0;
     let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
     let bar_y = bar_bottom - bar_h;
-    // #4B5064 同时作为描边与刻度颜色，#353B4D 作为未填充区背景色。
+    // #4B5064 同时作为描边与刻度颜色；未填充区直接用播放界面的背景色。
     let bar_stroke = Color::new(75.0 / 255.0, 80.0 / 255.0, 100.0 / 255.0, 1.0);
-    let bar_track = Color::new(53.0 / 255.0, 59.0 / 255.0, 77.0 / 255.0, 1.0);
+    let bar_track = skin.bg.with_alpha(1.0);
     let life_x = l.x0 - bar_w - 12.0;
     life_bar(
         out, life_x, bar_y, bar_w, bar_h,
@@ -1453,7 +1478,7 @@ fn draw_play(
         let bump = (1.0 - ((now - play.last_judge_ms) / 260.0) as f32).clamp(0.0, 1.0);
         let pulse = 0.5 + 0.5 * (now as f64 / 620.0 * std::f64::consts::TAU).sin() as f32;
         center(
-            out, &format!("{} 连击", play.score.combo), fx_y - 104.0,
+            out, &format!("{} COMBO", play.score.combo), fx_y - 104.0,
             30.0 + 6.0 * bump + 2.0 * pulse, skin.combo,
         );
     }
@@ -1566,11 +1591,11 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
         .unwrap_or(app.config.judge_mode);
     let heads: [&str; 10] = match mode {
         JudgeMode::O2Jam => [
-            "#", "歌曲", "等级", "得分", "准确率", "最大连击", "精准", "良好", "不良", "失误",
+            "#", "歌曲", "等级", "得分", "准确率", "最大连击", "COOL", "GOOD", "BAD", "MISS",
         ],
         JudgeMode::Mania => [
             "#", "歌曲", "等级", "得分", "准确率", "最大连击",
-            "max100%", "max90~50", "max40%~10%", "失误",
+            "MAX100%", "MAX90~50", "MAX40%~10%", "BREAK",
         ],
     };
     let cols = [c0, c1, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
@@ -1661,9 +1686,9 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
     let mut rows: Vec<(String, u32, Judgement)> = Vec::new();
     match r.judge_mode {
         JudgeMode::O2Jam => {
-            rows.push(("精准".to_string(), r.counts[3], Judgement::Perfect));
-            rows.push(("良好".to_string(), r.counts[2], Judgement::Great));
-            rows.push(("不良".to_string(), r.counts[1], Judgement::Good));
+            for g in [3u32, 2, 1] {
+                rows.push((rule.grade_label(g), r.counts[g as usize], rule.display_judgement(g)));
+            }
         }
         JudgeMode::Mania => {
             for g in (1..=10u32).rev() {
@@ -1671,11 +1696,10 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
             }
         }
     }
-    rows.push(("失误".to_string(), r.misses, Judgement::Miss));
+    rows.push((rule.grade_label(MISS), r.misses, Judgement::Miss));
     let step = if rows.len() > 8 { 24.0 } else { 28.0 };
     let mut y = 320.0;
-    // 中文标签按字符数补齐会把「失误」补得比 Max 100% 少两格，数字列就不齐；
-    // 按显示宽度（CJK 记 2 格）补到同一宽度，整行居中后数字自然对齐。
+    // 标签按显示宽度（CJK 记 2 格）补到同一宽度，整行居中后数字自然对齐。
     let dispw = |s: &str| s.chars().map(|c| if (c as u32) > 0x2e80 { 2 } else { 1 }).sum::<usize>();
     for (text_label, n, j) in &rows {
         let pad = 12usize.saturating_sub(dispw(text_label));

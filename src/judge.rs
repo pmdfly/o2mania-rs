@@ -110,11 +110,12 @@ impl JudgeDifficulty {
         JudgeDifficulty::from_index(self.index() + JudgeDifficulty::ALL.len() - 1)
     }
 
+    /// 与设置页「简单 / 普通 / 困难」三个选项同名，播放 HUD 和结算页共用。
     pub fn label(self) -> &'static str {
         match self {
-            JudgeDifficulty::Easy => "宽松",
-            JudgeDifficulty::Normal => "标准",
-            JudgeDifficulty::Hard => "严格",
+            JudgeDifficulty::Easy => "简单",
+            JudgeDifficulty::Normal => "普通",
+            JudgeDifficulty::Hard => "困难",
         }
     }
 }
@@ -263,25 +264,29 @@ impl JudgeRule {
         self.mode.max_grade()
     }
 
-    /// 游玩 HUD 上的判定文字。O2Jam 的原始三档是
-    /// `1=BAD / 2=GOOD / 3=COOL`，分别落在「不良 / 良好 / 精准」；
-    /// Mania 的 1..10 档按 `Max 10%` … `Max 100%` 显示。
+    /// 游玩 HUD 与结算明细上的判定文字。直接沿用原版的英文档名：
+    /// O2Jam 三档 `BAD / GOOD / COOL`，失误 `MISS`；Mania 十档
+    /// `MAX 10%` … `MAX 100%`，失误 `BREAK`。
     pub fn grade_label(self, grade: u32) -> String {
         if grade == MISS {
-            return "失误".to_string();
+            return match self.mode {
+                JudgeMode::O2Jam => "MISS",
+                JudgeMode::Mania => "BREAK",
+            }
+            .to_string();
         }
         if grade == 0 {
             return String::new();
         }
         match self.mode {
             JudgeMode::O2Jam => match grade {
-                1 => "不良",
-                2 => "良好",
-                3 => "精准",
+                1 => "BAD",
+                2 => "GOOD",
+                3 => "COOL",
                 _ => "?",
             }
             .to_string(),
-            JudgeMode::Mania => format!("Max {}%", grade * 10),
+            JudgeMode::Mania => format!("MAX {}%", grade * 10),
         }
     }
 

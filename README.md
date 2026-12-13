@@ -19,7 +19,7 @@ Linux 编译需 `libx11-dev libxi-dev libasound2-dev`，运行需 Vulkan loader 
 
 曲库：把 `.ojn` / `.ojm` 放进 `assets/songs`，或在程序内添加任意多个文件夹并分别命名、启用 / 停用。默认目录 `assets/songs` 始终存在。
 
-主程序**没有命令行参数**，在游戏界面内操作。`ojninfo.exe` 是独立的命令行诊断工具，参数见 `--help`。配色与布局可通过 `assets/skin.txt` 调整。
+主程序**没有命令行参数**，在游戏界面内操作。`ojninfo.exe` 是独立的命令行诊断工具，参数见 `--help`。配色与布局可通过 `assets/skin.ini` 调整。
 
 ## 边界
 

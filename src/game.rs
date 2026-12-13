@@ -567,6 +567,8 @@ pub struct App {
     pub edit: Option<(EditField, String)>,
     /// Short status / error line shared by the select and settings screens.
     pub notice: Option<String>,
+    /// 设置页「重置为默认」的二次确认窗体。
+    pub confirm_reset: bool,
     pub filter: SelectFilter,
     pub select: SelectState,
     pub sort: SortKey,
@@ -656,6 +658,7 @@ impl App {
             lib_ui: LibUi::new(),
             edit: None,
             notice: None,
+            confirm_reset: false,
             filter: SelectFilter::default(),
             select: SelectState {
                 cursor: 0, scroll: 0, jump_scroll: 0, difficulty, error: None,
@@ -748,9 +751,11 @@ pub struct Play {
     /// Raw grade (1..3 / 1..10 / MISS), i.e. what O2Mania's OnJudge receives.
     pub last_judge: Option<u32>,
     pub last_judge_ms: f64,
-    /// Per-lane feedback: when the key was last pressed, and when / with what
-    /// grade the lane was last judged. `-10_000` means "never this run".
+    /// Per-lane feedback: when the key was last pressed / released, and when
+    /// / with what grade the lane was last judged. `-10_000` means "never this
+    /// run"; `release_ms < press_ms` means the key is still down.
     pub press_ms: [f64; LANE_COUNT],
+    pub release_ms: [f64; LANE_COUNT],
     pub hit_fx: [(f64, u32); LANE_COUNT],
     pub done: bool,
     pub abort: bool,
@@ -894,6 +899,7 @@ impl Play {
             last_judge: None,
             last_judge_ms: -10_000.0,
             press_ms: [-10_000.0; LANE_COUNT],
+            release_ms: [-10_000.0; LANE_COUNT],
             hit_fx: [(-10_000.0, 0); LANE_COUNT],
             done: false,
             abort: false,
@@ -924,21 +930,27 @@ impl Play {
         }
     }
 
-    /// Hold tails: releasing before the end is a forced 0xffff MISS
-    /// (`0x442469` / `0x43d16d`); holding to the end uses the zero-delta grade.
-    fn finish_hold(&mut self, lane: usize, _now: f64, held_to_end: bool) {
+    /// Hold tails: the tail is graded by the chart-coordinate distance from
+    /// the moment the key is released to the tail (zero when held to the end).
+    /// After that judgement, a hold whose tail has not arrived yet fades and
+    /// keeps falling; a hold that reached its tail is consumed.
+    fn finish_hold(&mut self, lane: usize, now: f64, held_to_end: bool) {
         if let Some(idx) = self.holding[lane].take() {
-            // 提前松开：尾判直接 MISS，音符变淡继续下落不再消除；
-            // Missed 状态不会再被 expire / on_press 取到。
+            let end = self.notes[idx].note.end_ms();
+            let dc = if held_to_end {
+                0.0
+            } else {
+                self.chart.chart_delta(now, end) as f32
+            };
+            let g = self.rule.judge_chart(dc);
+            // Mania reports an out-of-window hit as Some(0) ("no judgement"),
+            // O2Jam as None. Both mean the window was missed.
+            let missed_window = g.is_none() || g == Some(0);
+            let grade = if missed_window { MISS } else { g.unwrap() };
             self.notes[idx].state = if held_to_end {
                 NoteState::Done
             } else {
                 NoteState::Missed
-            };
-            let grade = if held_to_end {
-                self.rule.judge_chart(0.0).unwrap_or(0)
-            } else {
-                MISS
             };
             self.score.apply(grade);
             self.flash(grade, lane);
@@ -1013,6 +1025,9 @@ impl Play {
     }
 
     fn on_release(&mut self, lane: usize, now: f64) {
+        // The press feedback fades out from here; short taps that had no hold
+        // still need a release timestamp.
+        self.release_ms[lane] = now;
         if let Some(idx) = self.holding[lane] {
             let end = self.notes[idx].note.end_ms();
             self.finish_hold(lane, now, now >= end);
@@ -1065,7 +1080,10 @@ impl Play {
                 self.score.apply(g);
                 self.flash(g, n.lane);
                 if n.lane < LANE_COUNT {
+                    // AUTO "presses" the key for this note; the release is
+                    // recorded at the tail or after a short tap hold.
                     self.press_ms[n.lane] = now;
+                    self.release_ms[n.lane] = -10_000.0;
                 }
                 match n.kind {
                     NoteKind::Tap => self.notes[i].state = NoteState::Done,
@@ -1081,7 +1099,13 @@ impl Play {
                     let end = self.notes[idx].note.end_ms();
                     if now >= end {
                         self.finish_hold(lane, now, true);
+                        self.release_ms[lane] = now;
                     }
+                } else if self.release_ms[lane] < self.press_ms[lane]
+                    && now - self.press_ms[lane] >= 90.0
+                {
+                    // AUTO taps have no tail; let the press feedback fade out.
+                    self.release_ms[lane] = now;
                 }
             }
         } else {
@@ -1094,6 +1118,9 @@ impl Play {
                 let edge = input.lane_pressed[lane] || (held && !self.down[lane]);
                 if edge {
                     self.press_ms[lane] = now;
+                    // A press shorter than a frame has no release edge: give
+                    // it a short hold so the feedback still fades out.
+                    self.release_ms[lane] = if held { -10_000.0 } else { now + 90.0 };
                     self.on_press(lane, now, audio);
                 } else if !held && self.down[lane] {
                     self.on_release(lane, now);
@@ -1483,6 +1510,27 @@ fn set_offset(app: &mut App, v: f64) {
     save_cfg(app);
 }
 
+/// 把设置页的十项选项复位为默认值，并立即应用到音频与设置文件。
+/// 下落速度、封面尺寸、谱面难度与曲库列表不在设置页内，保持不变。
+fn reset_settings(app: &mut App) {
+    let d = crate::settings::Settings::default();
+    app.config.master_volume = d.master_volume;
+    app.config.key_volume = d.key_volume;
+    app.config.bg_volume = d.bg_volume;
+    app.config.offset_ms = d.offset_ms;
+    app.config.judge_mode = d.judge_mode;
+    app.config.judge_difficulty = d.judge_difficulty;
+    app.config.fps_limit = d.fps_limit;
+    app.config.vsync = d.vsync;
+    app.config.show_warning = d.show_warning;
+    app.config.show_fps = d.show_fps;
+    app.audio.set_master_volume(d.master_volume);
+    app.audio.set_key_volume(d.key_volume);
+    app.audio.set_bg_volume(d.bg_volume);
+    app.notice = None;
+    save_cfg(app);
+}
+
 fn set_volume(app: &mut App, v: f32) {
     let value = v.clamp(0.0, 1.0);
     app.config.master_volume = value;
@@ -1552,7 +1600,8 @@ fn pinyin_initial(c: char) -> Option<char> {
 }
 
 /// 首字分组键：日文假名合并成「日」，韩文音节合并成「韩」，汉字按拼音
-/// 声母，其它标点 / 符号并入「#」。
+/// 声母（小写，与英文的大写锚点区分），英文/数字大写，其它标点 / 符号
+/// 并入「#」。
 fn jump_key(c: char) -> String {
     let u = c as u32;
     if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D) {
@@ -1566,7 +1615,9 @@ fn jump_key(c: char) -> String {
         return "韩".to_string();
     }
     if let Some(i) = pinyin_initial(c) {
-        return i.to_string();
+        // 拼音声母必须是小写，否则与 ASCII 首字的大写锚点同键合并，
+        // 汉字分组会被吞掉，锚点栏里看不到任何声母。
+        return i.to_ascii_lowercase().to_string();
     }
     if c.is_ascii_alphanumeric() {
         return c.to_ascii_uppercase().to_string();
@@ -2074,6 +2125,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 app.lib_ui.browse = None;
                 None
             } else {
+                app.confirm_reset = false;
                 Some(Screen::Select)
             }
         }
@@ -2118,6 +2170,19 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ToggleShowFps => {
             app.config.show_fps = !app.config.show_fps;
             save_cfg(app);
+            None
+        }
+        Action::ResetSettings => {
+            app.confirm_reset = true;
+            None
+        }
+        Action::ResetSettingsCancel => {
+            app.confirm_reset = false;
+            None
+        }
+        Action::ResetSettingsConfirm => {
+            app.confirm_reset = false;
+            reset_settings(app);
             None
         }
         // Everything below belongs to the library screen.
@@ -2225,7 +2290,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     // 音量滑块：按下或按住拖动时按指针 x 在整条轨道上取 1% 粒度的值。
     // 命中矩形来自本帧绘制，所以拖动过程中坐标永远和画面一致。
-    if matches!(&app.screen, Screen::Settings) && (input.click.is_some() || input.mouse_held) {
+    if matches!(&app.screen, Screen::Settings) && !app.confirm_reset
+        && (input.click.is_some() || input.mouse_held)
+    {
         if let Some(h) = hits.iter().rev().find(|h| {
             matches!(h.action, Action::VolumeSlider(_)) && h.contains(input.mouse.0, input.mouse.1)
         }) {
@@ -2399,7 +2466,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         Screen::Settings => {
             if input.escape {
-                next = Some(Screen::Select);
+                if app.confirm_reset {
+                    app.confirm_reset = false;
+                } else {
+                    next = Some(Screen::Select);
+                }
             }
         }
         Screen::Playing(p) => {

@@ -86,6 +86,9 @@ fn main() {
     let window = match WindowBuilder::new()
         .with_title("o2mania-rs")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 800.0f64))
+        // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
+        // / equivalent, so the play-field layout never gets a smaller viewport.
+        .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
         .build(&event_loop)
     {
         Ok(w) => w,
@@ -107,7 +110,7 @@ fn main() {
     };
     log_line("[wgpu] renderer ready");
 
-    // Gfx::new 固定用 AutoVsync；启动时先按 settings.cfg 纠正一次，否则
+    // Gfx::new 固定用 AutoVsync；启动时先按 settings.ini 纠正一次，否则
     // 存了「垂直同步关」的机器会一直跑在 AutoVsync 上。
     let startup_vsync = config.vsync;
     gfx.set_vsync(startup_vsync);
@@ -135,6 +138,10 @@ fn main() {
     let mut left_held = false;
     let mut applied_vsync = app.config.vsync;
     let mut last_frame = Instant::now();
+    // 连续帧的绝对截止时刻。鼠标移动等事件会不断唤醒事件循环；若每轮
+    // MainEventsCleared 都重设「now + 帧间隔」，redraw 就会跟着鼠标事件
+    // 走，绕过 fps_limit。锁住下一次允许绘制的时刻才真正限流。
+    let mut next_frame = Instant::now();
     // Events are collected every MainEventsCleared, but game::update only runs
     // in RedrawRequested. On a continuous (WaitUntil) loop those are not 1:1,
     // so edges must accumulate until a redraw actually consumes them --
@@ -392,12 +399,15 @@ fn main() {
                         (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
                     ))
                 };
-                if dirty || animate {
+                // 连续动画界面上，未到闸门就不请求新帧；dirty 保留到闸门
+                // 到达的那一轮，输入仍由上面的 accumulate 无损累积。
+                let gated = animate && frame.is_some() && Instant::now() < next_frame;
+                if (dirty || animate) && !gated {
                     dirty = false;
                     window.request_redraw();
                 }
                 *control_flow = match (animate, frame) {
-                    (true, Some(f)) => ControlFlow::WaitUntil(Instant::now() + f),
+                    (true, Some(_)) => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
                     (true, None) => ControlFlow::Poll,
                     (false, _) => ControlFlow::Wait,
                 };
@@ -457,12 +467,19 @@ fn main() {
                         (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
                     ))
                 };
-                if covers_changed
+                let animating_now = covers_changed
                     || matches!(app.screen, Screen::Playing(_))
-                    || (animating && focused)
-                {
+                    || (animating && focused);
+                // 每次真正绘制后重新锚定闸门，避免用相对延时把截止时刻
+                // 一轮轮往后推。垂直同步开启时没有闸门，由 Fifo 决定节拍。
+                if let Some(f) = frame {
+                    if animating_now {
+                        next_frame = Instant::now() + f;
+                    }
+                }
+                if animating_now {
                     *control_flow = match frame {
-                        Some(f) => ControlFlow::WaitUntil(Instant::now() + f),
+                        Some(_) => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
                         None => ControlFlow::Poll,
                     };
                 } else {

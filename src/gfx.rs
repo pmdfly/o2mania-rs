@@ -161,10 +161,17 @@ impl Gfx {
         .map_err(|e| format!("request_device failed: {e:?}"))?;
 
         let caps = surface.get_capabilities(&adapter);
+        // Palette values are authored as sRGB byte values (see skin.ini). An
+        // *Srgb swap-chain format makes the GPU treat shader output as linear
+        // light and applies a second linear->sRGB encode, visibly brightening
+        // every colour (#353B4D showed up as #7E8495). Prefer the Unorm
+        // counterpart; Bgra8Unorm is guaranteed by wgpu for any surface.
         let format = caps
             .formats
-            .first()
+            .iter()
             .copied()
+            .find(|f| !f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "surface exposes no texture format".to_string())?;
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
