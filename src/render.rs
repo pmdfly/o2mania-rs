@@ -1524,6 +1524,7 @@ fn draw_results(
     app: &App,
     skin: &Skin,
     vp: Viewport,
+    mouse: Mouse,
 ) {
     out.push(Draw::Clear(skin.bg));
     if app.set_total > 1 {
@@ -1711,7 +1712,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
                 app.config.show_warning, app.config.show_fps, skin, vp, mouse,
             )
         }
-        Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp),
+        Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
     }
     Scene { draws, hits, cover_songs }
 }
