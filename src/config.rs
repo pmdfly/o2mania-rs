@@ -63,7 +63,7 @@ impl Config {
         let s = settings::load();
         Self {
             songs_dir: default_songs_dir(),
-            difficulty: Difficulty::Hard,
+            difficulty: Difficulty::Easy,
             offset_ms: s.offset_ms,
             scroll_speed: s.scroll_speed,
             master_volume: s.master_volume,

@@ -256,13 +256,14 @@ fn judge_windows_and_score() {
     let mut s = ScoreBoard::with_rule(rule);
     s.apply(3);
     s.apply(3);
-    assert_eq!(s.combo, 2);
-    assert_eq!(s.max_combo, 2);
+    // 原版 O2Jam 的 +0x10 从 -1 起步，两个 COOL 后 combo = 1。
+    assert_eq!(s.combo, 1);
+    assert_eq!(s.max_combo, 1);
     assert_eq!(s.score, 400); // 2 * (100 + 5*0) per COOL
     assert!((s.accuracy() - 1.0).abs() < 1e-9);
     s.apply(MISS);
     assert_eq!(s.combo, 0);
-    assert_eq!(s.max_combo, 2);
+    assert_eq!(s.max_combo, 1);
     assert_eq!(s.score, 390); // MISS subtracts 10
     assert!((s.accuracy() - 2.0 / 3.0).abs() < 1e-9);
 }

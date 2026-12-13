@@ -409,8 +409,12 @@ pub fn visible(app: &App) -> Vec<Row> {
 
 #[derive(Debug, Clone)]
 pub struct SelectState {
-    /// Index into `visible()`, NOT into `App::songs`.
+    /// 当前选中行（点击 / 回车才更新），索引进 `list_rows()`，不是 `songs`。
     pub cursor: usize,
+    /// 列表顶部可见行：只由滚轮 / 方向键 / 跳转 / 滚动条改变，与选择解耦。
+    pub scroll: usize,
+    /// 左侧快速跳转锚点栏自己的滚动位置（鼠标移入后滚轮改变）。
+    pub jump_scroll: usize,
     /// 新扫描到的歌曲默认使用的谱面难度。
     pub difficulty: Difficulty,
     pub error: Option<String>,
@@ -653,7 +657,9 @@ impl App {
             edit: None,
             notice: None,
             filter: SelectFilter::default(),
-            select: SelectState { cursor: 0, difficulty, error: None },
+            select: SelectState {
+                cursor: 0, scroll: 0, jump_scroll: 0, difficulty, error: None,
+            },
             sort: SortKey::Title,
             sort_desc: false,
             multi_select: false,
@@ -918,19 +924,21 @@ impl Play {
         }
     }
 
-    /// Hold tails use the very same window comparison (`0x442469` /
-    /// `0x43d16d`); a release outside it becomes a forced 0xffff MISS.
-    fn finish_hold(&mut self, lane: usize, now: f64, held_to_end: bool) {
+    /// Hold tails: releasing before the end is a forced 0xffff MISS
+    /// (`0x442469` / `0x43d16d`); holding to the end uses the zero-delta grade.
+    fn finish_hold(&mut self, lane: usize, _now: f64, held_to_end: bool) {
         if let Some(idx) = self.holding[lane].take() {
-            self.notes[idx].state = NoteState::Done;
-            let end = self.notes[idx].note.end_ms();
-            // 判定窗口是谱面小节单位：把长键尾与当前时刻之间的真实毫秒
-            // 按 tempo 段逐段积分，而不是按当前段的单一 BPM 换算。
-            let dc = self.chart.chart_delta(end, now) as f32;
+            // 提前松开：尾判直接 MISS，音符变淡继续下落不再消除；
+            // Missed 状态不会再被 expire / on_press 取到。
+            self.notes[idx].state = if held_to_end {
+                NoteState::Done
+            } else {
+                NoteState::Missed
+            };
             let grade = if held_to_end {
                 self.rule.judge_chart(0.0).unwrap_or(0)
             } else {
-                self.rule.judge_chart(dc).unwrap_or(MISS)
+                MISS
             };
             self.score.apply(grade);
             self.flash(grade, lane);
@@ -1192,6 +1200,8 @@ fn rescan(app: &mut App) {
     app.cover_lru.clear();
     app.selected.clear();
     app.select.cursor = 0;
+    app.select.scroll = 0;
+    app.select.jump_scroll = 0;
     app.context = None;
     sync_selection(app);
 }
@@ -1465,7 +1475,7 @@ fn commit_edit(app: &mut App) {
             }
         },
     }
-    sync_selection(app);
+    scroll_to_selection(app);
 }
 
 fn set_offset(app: &mut App, v: f64) {
@@ -1495,16 +1505,90 @@ fn set_bg_volume(app: &mut App, v: f32) {
 }
 
 /// 筛选 / 排序变化后，把勾选集合与光标限制在可见行内。
+/// 列表实际显示的行 = 筛选结果 + 已选但不在筛选结果里的行。
+/// 返回 (行, 追加段起点)，渲染据此给追加行加标记。切换排序/筛选不再清空已选。
+pub fn list_rows(app: &App) -> (Vec<Row>, usize) {
+    let mut rows = visible(app);
+    let base = rows.len();
+    let mut extra: Vec<Row> = app
+        .selected
+        .iter()
+        .copied()
+        .filter(|r| !rows.contains(r))
+        .collect();
+    extra.sort_by_key(|r| (r.song, r.difficulty.index()));
+    rows.extend(extra);
+    (rows, base)
+}
+
+/// 左侧快速跳转的分组：返回 (标签, 该组首行在 list_rows 中的位置)。
+/// 歌曲名/文件名排序按首字分组，标点符号统一并入「#」；等级排序按等级值；
+/// 收藏排序按收藏/未收藏。相同键只取第一次出现的位置。
+pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
+    let key = |r: &Row| -> String {
+        match app.sort {
+            SortKey::Level => app
+                .songs
+                .get(r.song)
+                .map(|s| s.level(r.difficulty).to_string())
+                .unwrap_or_default(),
+            SortKey::Favorite => {
+                let fav = app
+                    .songs
+                    .get(r.song)
+                    .map(|s| app.favorites.contains(&s.path))
+                    .unwrap_or(false);
+                if fav { "★" } else { "○" }.to_string()
+            }
+            SortKey::Title | SortKey::File => {
+                let s = app.songs.get(r.song);
+                let text = match app.sort {
+                    SortKey::Title => s.map(|x| x.title.clone()).unwrap_or_default(),
+                    _ => s.map(|x| x.file_stem()).unwrap_or_default(),
+                };
+                match text.chars().next() {
+                    None => "#".to_string(),
+                    Some(c) if c.is_alphanumeric() => c.to_uppercase().to_string(),
+                    // 标点 / 符号 / 空白统一合并。CJK 汉字也是 alphanumeric，
+                    // 所以中文歌名仍按首字分组。
+                    Some(_) => "#".to_string(),
+                }
+            }
+        }
+    };
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let k = key(r);
+        if !out.iter().any(|(x, _)| *x == k) {
+            out.push((k, i));
+        }
+    }
+    out
+}
+
 fn sync_selection(app: &mut App) {
-    let v = visible(app);
-    app.selected.retain(|r| v.contains(r));
+    let (v, _) = list_rows(app);
     app.select.cursor = app.select.cursor.min(v.len().saturating_sub(1));
+    app.select.scroll = app.select.scroll.min(v.len().saturating_sub(1));
+    let n = jump_groups(app, &v).len();
+    app.select.jump_scroll = app.select.jump_scroll.min(n.saturating_sub(1));
+}
+
+/// 切换排序 / 筛选后把列表滚到首个已选歌曲，不动已选集合。
+fn scroll_to_selection(app: &mut App) {
+    let (v, _) = list_rows(app);
+    if let Some(pos) = v.iter().position(|r| app.selected.contains(r)) {
+        app.select.scroll = pos;
+        app.select.cursor = pos;
+    } else {
+        sync_selection(app);
+    }
 }
 
 /// 播放按钮要启动的行：多选模式下取所有勾选项（按显示顺序），
 /// 没有勾选时回退到光标所在行；单选模式直接播放光标行。
 fn playback_targets(app: &App) -> Vec<Row> {
-    let v = visible(app);
+    let (v, _) = list_rows(app);
     if app.multi_select {
         let checked: Vec<Row> = v
             .iter()
@@ -1522,7 +1606,8 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
     if row.song >= app.songs.len() {
         return None;
     }
-    let vis = visible(app);
+    // 追加显示的「筛选外已选歌曲」也必须能播放，所以查完整列表而非筛选结果。
+    let (vis, _) = list_rows(app);
     let Some(pos) = vis.iter().position(|&r| r == row) else {
         return None;
     };
@@ -1692,7 +1777,8 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::Noop => None,
         Action::ToggleRow(s, d) => {
             let row = row_from(s, d);
-            if let Some(pos) = visible(app).iter().position(|&r| r == row) {
+            let (v, _) = list_rows(app);
+            if let Some(pos) = v.iter().position(|&r| r == row) {
                 app.select.cursor = pos;
             }
             if app.multi_select {
@@ -1709,7 +1795,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::SetSongDifficulty(s, d) => {
             if s < app.song_difficulty.len() {
                 app.song_difficulty[s] = Difficulty::ALL[(d as usize).min(2)];
-                sync_selection(app);
+                scroll_to_selection(app);
             }
             None
         }
@@ -1721,8 +1807,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 app.sort = key;
                 app.sort_desc = key.default_desc();
             }
-            app.select.cursor = 0;
-            sync_selection(app);
+            scroll_to_selection(app);
             None
         }
         Action::CycleCoverSize => {
@@ -1739,11 +1824,42 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ToggleSelectAll => {
-            let v = visible(app);
-            let all = !v.is_empty() && v.iter().all(|r| app.selected.contains(r));
-            app.selected = if all { HashSet::new() } else { v.into_iter().collect() };
+            app.selected = visible(app).into_iter().collect();
             None
         }
+        Action::ClearSelection => {
+            app.selected.clear();
+            None
+        }
+        Action::BulkDifficulty(d) => {
+            let want = Difficulty::ALL[(d as usize).min(2)];
+            let songs: Vec<usize> = app.selected.iter().map(|r| r.song).collect();
+            let mut next = HashSet::new();
+            for s in songs {
+                if s >= app.song_difficulty.len() {
+                    continue;
+                }
+                app.song_difficulty[s] = want;
+                // 该曲若没有这一段，pick_difficulty 落到实际存在的段。
+                if let Some(got) = pick_difficulty(&app.songs[s], want) {
+                    next.insert(Row { song: s, difficulty: got });
+                }
+            }
+            app.selected = next;
+            scroll_to_selection(app);
+            None
+        }
+        Action::QuickJump(g) => {
+            let (v, _) = list_rows(app);
+            let groups = jump_groups(app, &v);
+            if let Some((_, pos)) = groups.get(g as usize) {
+                app.select.scroll = *pos;
+            }
+            None
+        }
+        // 轨道分段只用于给出命中矩形；实际位置在 update() 里按指针 y 算，
+        // 这样点击与按住拖动都只滚动列表，不改动选择。
+        Action::ScrollBar(_) => None,
         Action::ToggleOrder => {
             app.random_order = !app.random_order;
             None
@@ -1757,7 +1873,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ToggleDifficulty(i) => {
             let i = (i as usize).min(2);
             app.filter.difficulties[i] = !app.filter.difficulties[i];
-            sync_selection(app);
+            scroll_to_selection(app);
             None
         }
         Action::FocusLevelMin => {
@@ -1771,12 +1887,12 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ToggleGenre(i) => {
             let i = (i as usize).min(app.filter.genres.len().saturating_sub(1));
             app.filter.genres[i] = !app.filter.genres[i];
-            sync_selection(app);
+            scroll_to_selection(app);
             None
         }
         Action::SearchMode => {
             app.filter.mode = app.filter.mode.next();
-            sync_selection(app);
+            scroll_to_selection(app);
             None
         }
         Action::FocusSearch => {
@@ -1786,14 +1902,13 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             app.filter.search.clear();
             app.edit = Some((EditField::Search, String::new()));
             app.context = None;
-            sync_selection(app);
+            scroll_to_selection(app);
             None
         }
         Action::ClearFilters => {
             app.filter.clear();
             app.edit = None;
-            app.select.cursor = 0;
-            sync_selection(app);
+            scroll_to_selection(app);
             None
         }
         Action::EditConfirm => {
@@ -1966,10 +2081,10 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
 
 fn apply_wheel(app: &mut App, wheel: i32) {
     if matches!(&app.screen, Screen::Select) {
-        let n = visible(app).len();
-        if n > 0 {
-            let p = (app.select.cursor as i32 + wheel).clamp(0, n as i32 - 1) as usize;
-            app.select.cursor = p;
+        let (v, _) = list_rows(app);
+        if !v.is_empty() {
+            let p = (app.select.scroll as i32 + wheel).clamp(0, v.len() as i32 - 1) as usize;
+            app.select.scroll = p;
         }
         return;
     }
@@ -2088,8 +2203,46 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             next = apply_action(app, Action::PlayRow(s, d));
         }
     }
+    // 右侧滚动条：点击某段或按住拖动都按指针 y 在整条轨道上的位置换算，
+    // 只改列表滚动位置，不触碰选择。
+    if matches!(&app.screen, Screen::Select) && (input.click.is_some() || input.mouse_held) {
+        let track: Vec<&Hit> = hits
+            .iter()
+            .filter(|h| matches!(h.action, Action::ScrollBar(_)))
+            .collect();
+        if track.len() >= 2 {
+            let x0 = track[0].rect[0];
+            let x1 = x0 + track[0].rect[2];
+            // 只在指针确实落在轨道（拖动时留 8px 容差）才换算，
+            // 否则点击歌曲行 / 按住左键也会意外把列表滚走。
+            if input.mouse.0 >= x0 - 8.0 && input.mouse.0 <= x1 + 8.0 {
+                let y0 = track.iter().map(|h| h.rect[1]).fold(f32::INFINITY, f32::min);
+                let y1 = track
+                    .iter()
+                    .map(|h| h.rect[1] + h.rect[3])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let frac = ((input.mouse.1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                let (v, _) = list_rows(app);
+                let max_scroll = v.len().saturating_sub(1);
+                app.select.scroll = (frac * max_scroll as f32).round() as usize;
+            }
+        }
+    }
     if input.wheel != 0 {
-        apply_wheel(app, input.wheel);
+        // 鼠标移入左侧锚点栏时，滚轮只滚动锚点栏；否则照常滚动歌曲列表。
+        let over_jump = matches!(&app.screen, Screen::Select)
+            && hits.iter().any(|h| {
+                matches!(h.action, Action::QuickJump(_))
+                    && h.contains(input.mouse.0, input.mouse.1)
+            });
+        if over_jump {
+            let (v, _) = list_rows(app);
+            let n = jump_groups(app, &v).len();
+            app.select.jump_scroll = (app.select.jump_scroll as i32 + input.wheel)
+                .clamp(0, n.saturating_sub(1) as i32) as usize;
+        } else {
+            apply_wheel(app, input.wheel);
+        }
     }
     if next.is_some() {
         app.screen = next.unwrap();
@@ -2098,11 +2251,10 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
 
     let has_queue = app.set_index < app.set_total;
     let vis_len = if matches!(&app.screen, Screen::Select) {
-        visible(app).len()
+        list_rows(app).0.len()
     } else {
         0
     };
-    let mut start_play = false;
     let mut need_commit = false;
     let mut need_clamp = false;
     let mut need_rescan = false;
@@ -2142,15 +2294,28 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 next = Some(Screen::Libraries);
             } else {
                 if vis_len > 0 {
+                    // 滚动与选择解耦：方向键只移动列表，不改选中行。
                     if input.up {
-                        app.select.cursor = app.select.cursor.saturating_sub(1);
+                        app.select.scroll = app.select.scroll.saturating_sub(1);
                     }
                     if input.down_key {
-                        app.select.cursor = (app.select.cursor + 1).min(vis_len - 1);
+                        app.select.scroll = (app.select.scroll + 1).min(vis_len - 1);
                     }
-                }
-                if input.enter && vis_len > 0 {
-                    start_play = true;
+                    if input.enter {
+                        // 回车 = 选中当前列表顶部那一行，绝不开始播放。
+                        let pos = app.select.scroll.min(vis_len - 1);
+                        let (v, _) = list_rows(app);
+                        let row = v[pos];
+                        app.select.cursor = pos;
+                        if app.multi_select {
+                            if !app.selected.remove(&row) {
+                                app.selected.insert(row);
+                            }
+                        } else {
+                            app.selected.clear();
+                            app.selected.insert(row);
+                        }
+                    }
                 }
             }
         }
@@ -2232,10 +2397,6 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     if need_rescan {
         rescan(app);
-    }
-    if start_play {
-        let list = playback_targets(app);
-        next = start_playback(app, list, false);
     }
     if advance {
         let idx = app.set_index + 1;

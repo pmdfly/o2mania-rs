@@ -116,6 +116,14 @@ pub enum Action {
     SpeedCustom,
     ToggleMultiSelect,
     ToggleSelectAll,
+    /// 多选时清空已勾选的行（全选按钮不再兼作取消全选）。
+    ClearSelection,
+    /// 左侧快速跳转栏：u16 是 jump_groups 的组索引。
+    QuickJump(u16),
+    /// 右侧滚动条轨道的等分段（0..19），点击/拖动按指针 y 换算位置。
+    ScrollBar(u8),
+    /// 多选且非等级排序：把已选歌曲的谱面难度批量切到 0/1/2。
+    BulkDifficulty(u8),
     /// 多选时切换连播顺序：顺序 / 随机。随机只在开播那一刻洗牌。
     ToggleOrder,
     /// 生存模式：血量归零即终止播放进结算页。

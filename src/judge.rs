@@ -14,7 +14,7 @@
 //!   `0x5020f4/0x5020f8/0x502104` (diff 0), `0x5020fc/0x502100/0x502104`
 //!   (diff 1), `0x502108/0x50210c/0x502110` (diff 2) into `this+0x50/0x4c/0x48`.
 //!   The comparison at `0x44240f` is `W > |delta|` -- equality falls OUT.
-//! * Mania window: `0x43d380` loads `0x501680/0x501688/0x501684`
+//! * Mania window: `0x43d380` loads `0x501680/0x501684/0x501688`
 //!   (0.125 / 0.100 / 0.080 measures) into `this+0x6c`, and initialises the 11-entry
 //!   base-score table at `this+0x2c` (`0x43d3b1` / `0x43d406` / `0x43d438`).
 //!   `0x43d0d3` quantises `grade = 10 - trunc(10*|delta|/W)` with f32 maths
@@ -170,8 +170,8 @@ impl JudgeRule {
     pub fn mania_window(self) -> f32 {
         match self.difficulty {
             JudgeDifficulty::Easy => 0.125,   // 0x501680
-            JudgeDifficulty::Normal => 0.100, // 0x501688
-            JudgeDifficulty::Hard => 0.080,   // 0x501684
+            JudgeDifficulty::Normal => 0.100, // 0x501684
+            JudgeDifficulty::Hard => 0.080,   // 0x501688
         }
     }
 
@@ -201,8 +201,9 @@ impl JudgeRule {
     pub fn base_scores(self) -> [u32; 11] {
         match self.difficulty {
             JudgeDifficulty::Easy => [0, 11, 22, 33, 44, 55, 66, 77, 88, 99, 121],
-            JudgeDifficulty::Normal => [0, 14, 26, 38, 50, 73, 96, 119, 158, 209, 279],
-            JudgeDifficulty::Hard => [0, 11, 22, 33, 44, 65, 86, 107, 138, 179, 239],
+            // 0x43d406 (idx 1) / 0x43d3b1 (idx 2)：两张表此前对调了。
+            JudgeDifficulty::Normal => [0, 11, 22, 33, 44, 65, 86, 107, 138, 179, 239],
+            JudgeDifficulty::Hard => [0, 14, 26, 38, 50, 73, 96, 119, 158, 209, 279],
         }
     }
 
@@ -262,8 +263,9 @@ impl JudgeRule {
         self.mode.max_grade()
     }
 
-    /// 游玩 HUD 上的中文判定文字。O2Jam 的原始三档是
-    /// `1=BAD / 2=GOOD / 3=COOL`，分别落在「不良 / 良好 / 精准」。
+    /// 游玩 HUD 上的判定文字。O2Jam 的原始三档是
+    /// `1=BAD / 2=GOOD / 3=COOL`，分别落在「不良 / 良好 / 精准」；
+    /// Mania 的 1..10 档按 `Max 10%` … `Max 100%` 显示。
     pub fn grade_label(self, grade: u32) -> String {
         if grade == MISS {
             return "失误".to_string();
@@ -279,7 +281,7 @@ impl JudgeRule {
                 _ => "?",
             }
             .to_string(),
-            JudgeMode::Mania => format!("{} 档", grade),
+            JudgeMode::Mania => format!("Max {}%", grade * 10),
         }
     }
 
@@ -313,8 +315,10 @@ impl JudgeRule {
                 _ => 0,
             },
             JudgeMode::Mania => match grade {
+                // 0x43cf9e / 0x43cf96 (MISS)、0x43cf3f (push 2)、
+                // 0x43cf5d (push 1) 都走 vtable+0x3c = 0x461160。
                 MISS => if self.difficulty == JudgeDifficulty::Hard { -120 } else { -70 },
-                10 => 3,
+                10 => 2,
                 7..=9 => 1,
                 _ => 0,
             },
@@ -401,7 +405,7 @@ pub struct ScoreBoard {
     pub shield: i32,
     /// +0x44: consecutive COOL counter (reset to -1).
     pub cool_streak: i32,
-    /// +0x10: true combo; -1 marks a broken chain.
+    /// +0x10: true combo; -1 marks a broken chain (and is the O2Jam initial value).
     pub o2_streak: i32,
     /// +0x38: 0..50 combo gauge whose roll-over raises `level`.
     pub o2_gauge: u32,
@@ -438,8 +442,22 @@ impl Default for ScoreBoard {
 }
 
 impl ScoreBoard {
+    /// +0x3c 护盾数量上限（0x4428fe 起的连续 COOL 链钳制）。
+    pub const SHIELD_MAX: i32 = 5;
+
     pub fn with_rule(rule: JudgeRule) -> Self {
-        ScoreBoard { rule, life: rule.life_max(), life_max: rule.life_max(), ..ScoreBoard::default() }
+        // 原版 0x4422a0（O2Jam 的 vtable+0x04 重置）把 +0x10 combo 与
+        // +0x44 cool_streak 都置为 -1；Mania 的 0x43ce80 只调 0x4610c0
+        // 清零，所以只有 O2Jam 用 -1 起步。差 1 会在全连时一直保留到结算。
+        let o2jam = rule.mode == JudgeMode::O2Jam;
+        ScoreBoard {
+            rule,
+            life: rule.life_max(),
+            life_max: rule.life_max(),
+            o2_streak: if o2jam { -1 } else { 0 },
+            cool_streak: if o2jam { -1 } else { 0 },
+            ..ScoreBoard::default()
+        }
     }
 
     /// Fraction of the life bar (0..1).
@@ -507,7 +525,7 @@ impl ScoreBoard {
         self.o2_gauge = 0;
         self.level = 0;
         self.cool_streak = -1;
-        self.shield = self.shield.min(5);
+        self.shield = self.shield.min(Self::SHIELD_MAX);
         self.high_combo = 0;
     }
 
@@ -548,7 +566,7 @@ impl ScoreBoard {
         self.o2_gauge += 2;
         self.cool_streak += 1;
         if self.cool_streak >= 14 {
-            self.shield = (self.shield + 1).min(5);
+            self.shield = (self.shield + 1).min(Self::SHIELD_MAX);
             self.cool_streak = -1;
         }
         self.roll_gauge();
@@ -589,8 +607,11 @@ impl ScoreBoard {
         }
         let c = (self.high_combo / 75).min(20) as f64;
         let mult = 1.0 + 0.05 * c * c;
-        let add = (base[g] as f64 * mult).round() as u64;
-        self.score = self.score.saturating_add(add);
+        // 0x43cec0: ST0 = (1+0.05c²)*base[grade]，0x43cf2a `fiadd [esi+0x14]`
+        // 把旧分加到同一条 x87 栈上，0x4a3e80 再整体转 int（cvttsd2si = 截断）。
+        // 不是「每次命中 round 后累加」——那样每步最多多吃 1 分。
+        let total = base[g] as f64 * mult + self.score as f64;
+        self.score = total as u64;
         self.grade_sum = self.grade_sum.saturating_add(grade as u64);
         self.combo = self.high_combo;
         self.max_combo = self.max_combo.max(self.high_combo);

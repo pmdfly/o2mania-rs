@@ -72,10 +72,10 @@ fn o2jam_scoring_matches_the_disassembly() {
 fn o2jam_cool_shield_absorbs_a_bad() {
     let r = o2jam(JudgeDifficulty::Normal);
     let mut s = ScoreBoard::with_rule(r);
-    for _ in 0..14 {
+    for _ in 0..15 {
         s.apply(3);
     }
-    assert_eq!(s.shield, 1); // 14 consecutive COOLs
+    assert_eq!(s.shield, 1); // +0x44 从 -1 起步，15 个连续 COOL 才发盾
     let before = s.score;
     s.apply(1); // BAD, but the shield promotes it to COOL
     assert_eq!(s.shield, 0);
@@ -95,8 +95,8 @@ fn mania_difficulty_tables_match_the_exe() {
 
     // Base-score tables at this+0x2c (0x43d3b1 / 0x43d406 / 0x43d438).
     assert_eq!(mania(JudgeDifficulty::Easy).base_scores()[10], 121);
-    assert_eq!(mania(JudgeDifficulty::Normal).base_scores()[10], 279);
-    assert_eq!(mania(JudgeDifficulty::Hard).base_scores()[10], 239);
+    assert_eq!(mania(JudgeDifficulty::Normal).base_scores()[10], 239);
+    assert_eq!(mania(JudgeDifficulty::Hard).base_scores()[10], 279);
 }
 
 #[test]
@@ -129,15 +129,29 @@ fn mania_scoring_and_hit_rate() {
     let r = mania(JudgeDifficulty::Normal);
     let mut s = ScoreBoard::with_rule(r);
     s.total_points = 4;
-    s.apply(10); // base[10] = 279, c = 0 -> 279
-    assert_eq!(s.score, 279);
-    s.apply(5); // base[5] = 73, grade < 6 so high_combo stays 1
-    assert_eq!(s.score, 352);
+    s.apply(10); // base[10] = 239, c = 0 -> 239
+    assert_eq!(s.score, 239);
+    s.apply(5); // base[5] = 65, grade < 6 so high_combo stays 1
+    assert_eq!(s.score, 304);
     s.apply(MISS);
     assert_eq!(s.misses, 1);
-    assert_eq!(s.score, 352); // Mania MISS does not subtract score
+    assert_eq!(s.score, 304); // Mania MISS does not subtract score
     // grade_sum = 15, denominator = 10 * 4 = 40
     assert!((s.accuracy() - 15.0 / 40.0).abs() < 1e-9);
+}
+
+/// 0x43cf2a `fiadd [esi+0x14]` + 0x4a3e80：旧分与本次浮点值在同一条 x87
+/// 栈上相加后整体截断，不是「每次命中 round 再累加」。第 75 次命中恰好跨
+/// c=0→1 边界，两种语义在这里相差 1 分，长连击会把它放大成上千分。
+#[test]
+fn mania_score_truncates_the_whole_x87_sum() {
+    let r = mania(JudgeDifficulty::Normal);
+    let mut s = ScoreBoard::with_rule(r);
+    for _ in 0..75 {
+        s.apply(10);
+    }
+    assert_eq!(s.score, 17936);
+    assert_eq!(s.high_combo, 75);
 }
 
 #[test]
@@ -201,6 +215,10 @@ fn five_judgement_labels_match_the_original_grades() {
     assert_eq!(r.grade_label(1), "不良");
     assert_eq!(r.grade_label(2), "良好");
     assert_eq!(r.grade_label(3), "精准");
+
+    let m = JudgeRule::new(JudgeMode::Mania, JudgeDifficulty::Normal);
+    assert_eq!(m.grade_label(1), "Max 10%");
+    assert_eq!(m.grade_label(10), "Max 100%");
 }
 
 /// 原版评分对象 +0x8/+0xc：O2Jam 按判定难度给 500/750/1000 血，
@@ -250,13 +268,13 @@ fn o2jam_life_deltas_match_the_exe() {
 }
 
 /// 0x43cf3a / 0x43cf58 / 0x43cf91 / 0x43cf9e：Mania
-/// 10 档 +3、7..9 档 +1、MISS 在宽松/标准扣 70、严格扣 120。
+/// 10 档 +2、7..9 档 +1、MISS 在宽松/标准扣 70、严格扣 120。
 #[test]
 fn mania_life_deltas_match_the_exe() {
     let r = mania(JudgeDifficulty::Normal);
     assert_eq!(r.life_delta(MISS), -70);
     assert_eq!(mania(JudgeDifficulty::Hard).life_delta(MISS), -120);
-    assert_eq!(r.life_delta(10), 3);
+    assert_eq!(r.life_delta(10), 2);
     assert_eq!(r.life_delta(7), 1);
     assert_eq!(r.life_delta(6), 0);
 
@@ -264,20 +282,20 @@ fn mania_life_deltas_match_the_exe() {
     s.apply(MISS);
     assert_eq!(s.life, 930);
     s.apply(10);
-    assert_eq!(s.life, 933);
+    assert_eq!(s.life, 932);
     s.apply(7);
-    assert_eq!(s.life, 934);
+    assert_eq!(s.life, 933);
 
     // 护盾把 BAD 提升成 COOL 后再走回血回调。
     let o = o2jam(JudgeDifficulty::Normal);
     let mut t = ScoreBoard::with_rule(o);
     t.life = 700;
-    for _ in 0..14 {
+    for _ in 0..15 {
         t.apply(3);
     }
     assert_eq!(t.shield, 1);
     t.apply(1);
-    assert_eq!(t.life, 730); // 14*2=28 回血到 728，再 +2 = 730，不是 -5
+    assert_eq!(t.life, 732); // 15*2=30 回血到 730，再 +2 = 732，不是 -5
     assert_eq!(t.shield, 0);
 }
 
