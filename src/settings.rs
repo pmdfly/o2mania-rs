@@ -36,6 +36,10 @@ pub struct Settings {
     pub fps_limit: u32,
     /// 交换链垂直同步；开启后帧率由显示器决定。
     pub vsync: bool,
+    /// 播放界面是否显示警告信息（如 M30 缺失样本提示）。
+    pub show_warning: bool,
+    /// 播放界面是否显示实测帧率。
+    pub show_fps: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +55,8 @@ impl Default for Settings {
             cover_size: 0,
             fps_limit: FPS_MIN,
             vsync: true,
+            show_warning: true,
+            show_fps: true,
         }
     }
 }
@@ -67,7 +73,7 @@ fn config_path() -> PathBuf {
 
 pub fn serialize(s: &Settings) -> String {
     format!(
-        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\nJ {}\nD {}\nK {:.3}\nB {:.3}\nC {}\nF {}\nY {}\n",
+        "# o2mania-rs settings\nO {:.2}\nV {:.3}\nS {:.2}\nJ {}\nD {}\nK {:.3}\nB {:.3}\nC {}\nF {}\nY {}\nW {}\nP {}\n",
         s.offset_ms,
         s.master_volume,
         s.scroll_speed,
@@ -77,7 +83,9 @@ pub fn serialize(s: &Settings) -> String {
         s.bg_volume,
         s.cover_size.min(2),
         s.fps_limit,
-        if s.vsync { 1 } else { 0 }
+        if s.vsync { 1 } else { 0 },
+        if s.show_warning { 1 } else { 0 },
+        if s.show_fps { 1 } else { 0 }
     )
 }
 
@@ -123,6 +131,10 @@ pub fn parse(text: &str) -> Settings {
             }
         } else if let Some(v) = line.strip_prefix("Y ") {
             s.vsync = v.trim() != "0";
+        } else if let Some(v) = line.strip_prefix("W ") {
+            s.show_warning = v.trim() != "0";
+        } else if let Some(v) = line.strip_prefix("P ") {
+            s.show_fps = v.trim() != "0";
         }
     }
     s

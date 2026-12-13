@@ -152,6 +152,9 @@ pub enum Action {
     FpsDown,
     FpsUp,
     VsyncToggle,
+    /// 播放界面 HUD 显示开关。
+    ToggleShowWarning,
+    ToggleShowFps,
     /// Leave the song immediately and return to the song list. Also used by
     /// the results screen's 返回 button.
     BackToSelect,

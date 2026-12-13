@@ -47,6 +47,9 @@ pub struct Config {
     /// 播放界面目标帧率（60..300，步幅 30）；垂直同步开启时由显示器决定。
     pub fps_limit: u32,
     pub vsync: bool,
+    /// 播放界面 HUD：警告信息 / 实测帧率是否显示。
+    pub show_warning: bool,
+    pub show_fps: bool,
 }
 
 impl Default for Config {
@@ -71,6 +74,8 @@ impl Config {
             cover_size: s.cover_size,
             fps_limit: s.fps_limit,
             vsync: s.vsync,
+            show_warning: s.show_warning,
+            show_fps: s.show_fps,
         }
     }
 
@@ -86,6 +91,8 @@ impl Config {
             cover_size: self.cover_size,
             fps_limit: self.fps_limit,
             vsync: self.vsync,
+            show_warning: self.show_warning,
+            show_fps: self.show_fps,
         })
     }
 }

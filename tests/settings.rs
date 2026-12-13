@@ -96,6 +96,21 @@ fn frame_limit_and_vsync_survive_a_restart() {
 }
 
 #[test]
+fn hud_display_toggles_survive_a_restart() {
+    for (warn, fps) in [(true, true), (false, true), (true, false), (false, false)] {
+        let s = Settings { show_warning: warn, show_fps: fps, ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains("W "));
+        assert!(text.contains("P "));
+        assert_eq!(parse(&text), s);
+    }
+    assert!(!parse("W 0\n").show_warning);
+    assert!(!parse("P 0\n").show_fps);
+    assert!(parse("W nope\nP nope\n").show_warning);
+    assert!(parse("W nope\nP nope\n").show_fps);
+}
+
+#[test]
 fn out_of_range_values_are_clamped_on_load() {
     // 150 > 99.0：自定义速度上限放宽后，越界值仍被钳到 MAX_SPEED。
     let s = parse("# o2mania-rs settings\nO 99999\nV 4\nS 150\n");

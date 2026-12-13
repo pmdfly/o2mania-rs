@@ -907,6 +907,20 @@ fn draw_settings(
         Action::VsyncToggle, skin, mouse,
     );
 
+    // 播放界面 HUD 显示开关。
+    label(out, "警告信息", x, 650.0, 20.0, skin.text);
+    toggle_button(
+        out, hits, if app.config.show_warning { "显示" } else { "隐藏" },
+        [x + 120.0, 628.0, 96.0, 34.0], 15.0, app.config.show_warning,
+        Action::ToggleShowWarning, skin, mouse,
+    );
+    label(out, "帧率显示", x + 420.0, 650.0, 20.0, skin.text);
+    toggle_button(
+        out, hits, if app.config.show_fps { "显示" } else { "隐藏" },
+        [x + 520.0, 628.0, 96.0, 34.0], 15.0, app.config.show_fps,
+        Action::ToggleShowFps, skin, mouse,
+    );
+
     label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, 14.0, skin.dim);
     if let Some(err) = &app.notice {
         center(out, err, h - 78.0, 16.0, skin.error);
@@ -943,12 +957,114 @@ fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], skin: &Skin) {
     center_in(out, text, r, 15.0, skin.divider);
 }
 
+/// 竖向胶囊条的一条横带：半径 = 内宽/2，逐带算出圆角处的水平半宽。
+/// `color_at` 收到的是「距整条底端的比例」，用来做从下往上的渐变。
+fn capsule_strips(
+    out: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    inset: f32,
+    y0: f32,
+    y1: f32,
+    color_at: impl Fn(f32) -> Color,
+) {
+    let iw = w - 2.0 * inset;
+    if iw <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let r = iw * 0.5;
+    let ct = y + inset + r;
+    let cb = y + h - inset - r;
+    let step = 2.0;
+    let lo = y0.max(y + inset);
+    let hi = y1.min(y + h - inset);
+    let mut sy = lo;
+    while sy < hi {
+        let cy = sy + step * 0.5;
+        let half = if cy < ct {
+            (r * r - (ct - cy) * (ct - cy)).max(0.0).sqrt()
+        } else if cy > cb {
+            (r * r - (cy - cb) * (cy - cb)).max(0.0).sqrt()
+        } else {
+            r
+        };
+        let sh = step.min(hi - sy);
+        if half > 0.0 && sh > 0.0 {
+            let f = (1.0 - (cy - y) / h).clamp(0.0, 1.0);
+            rect(out, x + w * 0.5 - half, sy, 2.0 * half, sh, color_at(f));
+        }
+        sy += step;
+    }
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    Color::new(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
+}
+
+/// 生命条：从下往上红→黄→绿渐变，10px 圆角、1px 描边、每 5% 一道刻度。
+fn life_bar(
+    out: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ratio: f32,
+    stroke: Color,
+    track: Color,
+    red: Color,
+    yellow: Color,
+    green: Color,
+) {
+    capsule_strips(out, x, y, w, h, 0.0, y, y + h, |_| stroke);
+    capsule_strips(out, x, y, w, h, 1.0, y, y + h, |_| track);
+    let fy = y + h * (1.0 - ratio.clamp(0.0, 1.0));
+    capsule_strips(out, x, y, w, h, 1.0, fy, y + h, |f| {
+        if f < 0.5 {
+            lerp_color(red, yellow, f * 2.0)
+        } else {
+            lerp_color(yellow, green, (f - 0.5) * 2.0)
+        }
+    });
+    // 刻度间隔 5%，去掉 0% / 100%；25/50/75% 用 10px，其余 6px。
+    for i in 1..20 {
+        let tw = if i % 5 == 0 { 10.0 } else { 6.0 };
+        rect(out, x + (w - tw) * 0.5, y + h * (1.0 - i as f32 / 20.0), tw, 1.0, stroke);
+    }
+}
+
+/// 连击加成条：与生命条同形，填充用连击色，不叠刻度。
+fn combo_bar(
+    out: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ratio: f32,
+    stroke: Color,
+    track: Color,
+    fill: Color,
+) {
+    capsule_strips(out, x, y, w, h, 0.0, y, y + h, |_| stroke);
+    capsule_strips(out, x, y, w, h, 1.0, y, y + h, |_| track);
+    let fy = y + h * (1.0 - ratio.clamp(0.0, 1.0));
+    capsule_strips(out, x, y, w, h, 1.0, fy, y + h, |_| fill);
+}
+
 fn draw_play(
     out: &mut Frame,
     hits: &mut Hits,
     play: &Play,
     fps: f64,
     remaining_s: u32,
+    show_warning: bool,
+    show_fps: bool,
     skin: &Skin,
     vp: Viewport,
     mouse: Mouse,
@@ -1006,6 +1122,8 @@ fn draw_play(
         if pn.state == NoteState::Done {
             continue;
         }
+        // 长键开头漏击后不再消除，只把颜色变淡继续下落。
+        let base_a = if pn.state == NoteState::Missed { 0.22 } else { 1.0 };
         let head_y = y_at(pn.note.time_ms);
         let tail_y = y_at(pn.note.end_ms());
         if head_y < l.top - 60.0 || tail_y > l.judge_y + 40.0 {
@@ -1013,13 +1131,13 @@ fn draw_play(
         }
         let x = l.x0 + pn.note.lane as f32 * l.lane_w + 3.0;
         let w = l.lane_w - 6.0;
-        let c = skin.lane_color(pn.note.lane);
+        let c = skin.lane_color(pn.note.lane).with_alpha(base_a);
         match pn.note.kind {
             NoteKind::Hold { .. } => {
                 let top = head_y.min(tail_y).max(l.top);
                 let bottom = head_y.max(tail_y).min(l.judge_y);
                 if bottom > top {
-                    rect(out, x + w * 0.22, top, w * 0.56, bottom - top, c.with_alpha(0.4));
+                    rect(out, x + w * 0.22, top, w * 0.56, bottom - top, c.with_alpha(0.4 * base_a));
                 }
                 if head_y >= l.top && head_y <= l.judge_y + 20.0 {
                     rect(out, x, head_y - note_h * 0.5, w, note_h, c);
@@ -1031,41 +1149,47 @@ fn draw_play(
             NoteKind::Tap => {
                 if head_y >= l.top && head_y <= l.judge_y + 20.0 {
                     rect(out, x, head_y - note_h * 0.5, w, note_h, c);
-                    rect(out, x, head_y - note_h * 0.5, w, 3.0, skin.note_glint);
+                    rect(out, x, head_y - note_h * 0.5, w, 3.0, skin.note_glint.with_alpha(base_a));
                 }
             }
         }
     }
 
-    // 判定线与键帽。
-    line(out, l.x0 - 6.0, l.judge_y, l.x0 + l.field_w + 6.0, l.judge_y, 3.0, skin.accent);
+    // 判定线与键帽。判定线高度与短音符相同，判定点取它的中心（judge_y），
+    // 与 y_at(now) 给出的音符中心完全一致；缓慢闪烁只改透明度。
+    let blink = 0.65 + 0.35 * (0.5 + 0.5 * (now as f64 / 1400.0 * std::f64::consts::TAU).sin());
+    rect(
+        out, l.x0 - 6.0, l.judge_y - note_h * 0.5,
+        l.field_w + 12.0, note_h,
+        skin.accent.with_alpha(blink as f32),
+    );
     for lane in 0..LANE_COUNT {
         let x = l.x0 + lane as f32 * l.lane_w;
+        let cap = skin.lane_color(lane);
         rect(
             out, x + 2.0, l.judge_y + 8.0, l.lane_w - 4.0, 26.0,
-            if play.down[lane] { skin.accent } else { skin.key_cap },
+            if play.down[lane] { skin.accent } else { cap },
         );
         let text = LANE_LABELS[lane];
         label(
             out, text,
-            x + (l.lane_w - text.len() as f32 * 7.0) * 0.5,
-            l.judge_y + 27.0, 15.0,
-            if play.down[lane] { skin.bg } else { skin.dim },
+            x + (l.lane_w - text.len() as f32 * 9.5) * 0.5,
+            l.judge_y + 29.0, 19.0, skin.bg,
         );
     }
 
     // 按键反馈：按下瞬间从判定线升起一道光柱，键帽同时亮起，180ms 内淡出。
     // 用时间戳而不是 `down[]`，所以短于一帧的快按也能看见。
-    // `holding[lane]` 只在长音符结束或玩家松开按键时清空，因此按住期间
-    // 让这套反馈保持常亮，不按时间戳淡出。
+    // 长音符按住期间循环播放这套短音符触发效果，而不是保持常亮。
     for lane in 0..LANE_COUNT {
-        let age = now - play.press_ms[lane];
         let holding = play.holding[lane].is_some();
-        if !holding && (age < 0.0 || age >= 180.0) {
+        let raw = now - play.press_ms[lane];
+        if !holding && (raw < 0.0 || raw >= 180.0) {
             continue;
         }
-        let fade = if holding { 1.0 } else { 1.0 - (age as f32) / 180.0 };
-        let rise = if holding { 1.0 } else { (age as f32) / 180.0 };
+        let age = if holding { raw.rem_euclid(180.0) } else { raw };
+        let fade = 1.0 - (age as f32) / 180.0;
+        let rise = (age as f32) / 180.0;
         let x = l.x0 + lane as f32 * l.lane_w;
         let h = 6.0 + 72.0 * rise;
         rect(out, x + 2.0, l.judge_y - h, l.lane_w - 4.0, h,
@@ -1078,17 +1202,18 @@ fn draw_play(
 
     // 命中反馈：按判定档位着色，从判定线向上下扩散，320ms 内淡出。
     // 漏击也走同一条路径，显示为失误色；多键同时命中时各自独立显示。
-    // 长音符按住期间保持常亮；尾判定 / 松开后会写入新的 hit_fx，
-    // 由新时间戳正常淡出。
+    // 长音符按住期间循环播放短音符的触发效果；尾判定 / 松开后会写入
+    // 新的 hit_fx，由新时间戳正常淡出。
     for lane in 0..LANE_COUNT {
         let (t, grade) = play.hit_fx[lane];
-        let age = now - t;
         let holding = play.holding[lane].is_some();
-        if !holding && (age < 0.0 || age >= 320.0) {
+        let raw = now - t;
+        if !holding && (raw < 0.0 || raw >= 320.0) {
             continue;
         }
-        let fade = if holding { 1.0 } else { 1.0 - (age as f32) / 320.0 };
-        let grow = if holding { 1.0 } else { 1.0 - fade };
+        let age = if holding { raw.rem_euclid(320.0) } else { raw };
+        let fade = 1.0 - (age as f32) / 320.0;
+        let grow = age as f32 / 320.0;
         let c = skin.judge_color(play.rule.display_judgement(grade));
         let x = l.x0 + lane as f32 * l.lane_w;
         let h = 4.0 + 46.0 * grow;
@@ -1101,70 +1226,84 @@ fn draw_play(
              2.0, c.with_alpha(0.80 * fade));
     }
 
-    // HUD。
-    label(out, &play.chart.title, 24.0, 26.0, 22.0, skin.text);
+    // HUD：播放界面文字统一放大。
+    label(out, &play.chart.title, 24.0, 30.0, 28.0, skin.text);
     label(
         out,
         &format!(
-            "{}  等级 {}  BPM {:.1}  {} 个自动音",
-            play.chart.difficulty.label(), play.chart.level,
-            play.chart.base_bpm, play.chart.auto.len()
+            "{}  等级 {}  BPM {:.1}",
+            play.chart.difficulty.label(), play.chart.level, play.chart.base_bpm
         ),
-        24.0, 46.0, 15.0, skin.dim,
+        24.0, 56.0, 19.0, skin.dim,
     );
-    label(out, &format!("得分 {:>9}", play.score.score), vp.w - 250.0, 26.0, 20.0, skin.text);
-    label(out, &format!("准确率 {:.2}%", play.score.accuracy() * 100.0), vp.w - 250.0, 46.0, 16.0, skin.dim);
+    label(out, &format!("得分 {:>9}", play.score.score), vp.w - 280.0, 30.0, 26.0, skin.text);
+    label(out, &format!("准确率 {:.2}%", play.score.accuracy() * 100.0), vp.w - 280.0, 56.0, 20.0, skin.dim);
     label(
         out,
         &format!("{} 判定 / {}", play.rule.mode.label(), play.rule.difficulty.label()),
-        vp.w - 250.0, 66.0, 14.0, skin.dim,
+        vp.w - 280.0, 80.0, 18.0, skin.dim,
     );
-    label(
-        out,
-        &format!("帧率 {:.0}", fps),
-        vp.w - 250.0, 86.0, 14.0, skin.accent,
-    );
+    if show_fps {
+        label(
+            out,
+            &format!("帧率 {:.0}", fps),
+            vp.w - 280.0, 104.0, 18.0, skin.accent,
+        );
+    }
+    if show_warning {
+        if let Some(w) = &play.warning {
+            label(out, w, 24.0, 84.0, 18.0, skin.warn);
+        }
+    }
 
-    // 血条（原版评分对象 +0x8 / +0xc）与 combo 加成进度条。
-    // 后者用各自判定方式的原版计数：O2Jam 的 +0x38 每 50 点升级，
+    // 生命条（原版评分对象 +0x8 / +0xc）与 combo 加成条：竖向胶囊，
+    // 宽 20px、高轨道区一半，下端与判定线底端对齐，无标签。
+    // combo 加成用各自判定方式的原版计数：O2Jam 的 +0x38 每 50 点升级，
     // Mania 的 high_combo/75 喂给 1+0.05c²。
-    let life_ratio = play.score.life_ratio();
-    let life_color = if life_ratio > 0.5 {
-        skin.perfect
-    } else if life_ratio > 0.2 {
-        skin.good
-    } else {
-        skin.error
-    };
-    label(
-        out,
-        &format!(
-            "{}生命 {}/{}",
-            if play.survival { "生存 · " } else { "" },
-            play.score.life, play.score.life_max
-        ),
-        24.0, 96.0, 13.0, skin.dim,
+    let track_h = l.judge_y - l.top;
+    let bar_h = track_h * 0.5;
+    let bar_w = 20.0;
+    let bar_bottom = l.judge_y + note_h * 0.5;
+    let bar_y = bar_bottom - bar_h;
+    let bar_stroke = skin.dim;
+    life_bar(
+        out, l.x0 - bar_w - 12.0, bar_y, bar_w, bar_h,
+        play.score.life_ratio(), bar_stroke, skin.progress_track,
+        skin.error, skin.good, skin.perfect,
     );
-    rect(out, 24.0, 104.0, 176.0, 10.0, skin.progress_track);
-    rect(out, 24.0, 104.0, 176.0 * life_ratio, 10.0, life_color);
-    let (bonus_ratio, bonus_text) = play.score.combo_bonus();
-    label(out, &format!("连击加成 {}", bonus_text), 24.0, 132.0, 13.0, skin.dim);
-    rect(out, 24.0, 140.0, 176.0, 8.0, skin.progress_track);
-    rect(out, 24.0, 140.0, 176.0 * bonus_ratio, 8.0, skin.combo);
+    let (bonus_ratio, _bonus_text) = play.score.combo_bonus();
+    combo_bar(
+        out, l.x0 + l.field_w + 12.0, bar_y, bar_w, bar_h,
+        bonus_ratio, bar_stroke, skin.progress_track, skin.combo,
+    );
 
+    // 判定档位与连击数上移到「底端向上 30% 轨道高度」附近，并带动效。
+    let fx_y = l.judge_y - 0.30 * track_h;
     if let Some(g) = play.last_judge {
-        if now - play.last_judge_ms < 420.0 {
+        let age = now - play.last_judge_ms;
+        if age >= 0.0 && age < 420.0 {
+            let t = (age / 420.0) as f32;
+            let pop = 1.0 - (t * 3.0).min(1.0);
             let j = play.rule.display_judgement(g);
-            center(out, &play.rule.grade_label(g), l.judge_y - 96.0, 32.0, skin.judge_color(j));
+            center(
+                out, &play.rule.grade_label(g), fx_y,
+                36.0 + 8.0 * pop,
+                skin.judge_color(j).with_alpha(1.0 - t * t),
+            );
         }
     }
     if play.score.combo >= 3 {
-        center(out, &format!("{} 连击", play.score.combo), l.judge_y - 148.0, 26.0, skin.combo);
+        let bump = (1.0 - ((now - play.last_judge_ms) / 260.0) as f32).clamp(0.0, 1.0);
+        let pulse = 0.5 + 0.5 * (now as f64 / 620.0 * std::f64::consts::TAU).sin() as f32;
+        center(
+            out, &format!("{} 连击", play.score.combo), fx_y - 52.0,
+            30.0 + 6.0 * bump + 2.0 * pulse, skin.combo,
+        );
     }
 
     if now < crate::chart::LEAD_IN_MS {
         let n = ((crate::chart::LEAD_IN_MS - now) / 500.0).ceil() as i32;
-        center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 34.0, skin.accent);
+        center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 42.0, skin.accent);
     }
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
@@ -1177,54 +1316,49 @@ fn draw_play(
     } else {
         format!("{} / {}", played, total)
     };
-    let cw = clock.chars().count() as f32 * 8.0;
-    label(out, &clock, vp.w - 24.0 - cw, vp.h - 30.0, 15.0, skin.text);
+    let cw = clock.chars().count() as f32 * 10.5;
+    label(out, &clock, vp.w - 24.0 - cw, vp.h - 30.0, 19.0, skin.text);
     let set = if play.set_total > 1 {
         format!("   第 {}/{} 首", play.set_index, play.set_total)
     } else {
         String::new()
     };
-    label(
-        out,
-        &format!(
-            "偏移 {:+.0} 毫秒   速度 x{:.2}（ - 减速 / = 加速 ）{}{}",
-            play.offset_ms, play.speed,
-            if play.autoplay { "   自动演奏" } else { "   玩家演奏" },
-            set
-        ),
-        24.0, vp.h - 30.0, 13.0, skin.dim,
+    let info = format!(
+        "偏移 {:+.0} 毫秒   速度 x{:.2}（ - 减速 / = 加速 ）{}{}",
+        play.offset_ms, play.speed,
+        if play.autoplay { "   自动演奏" } else { "   玩家演奏" },
+        set
     );
-
-    if let Some(w) = &play.warning {
-        label(out, w, 24.0, 66.0, 14.0, skin.warn);
-    }
-
-    // 常驻退出按钮：立即终止播放并返回选曲。
-    button(
-        out, hits, "< 退出",
-        [vp.w - 250.0, 110.0, 110.0, 34.0],
-        Action::BackToSelect, skin, mouse,
-    );
-    button(
-        out, hits, "重新开始",
-        [vp.w - 250.0, 152.0, 110.0, 34.0],
-        Action::RestartSong, skin, mouse,
-    );
-    // 只有多选连播才可能切曲，且首尾两端不显示对应方向的按钮。
+    label(out, &info, 24.0, vp.h - 30.0, 17.0, skin.dim);
+    // 上一首 / 下一首移到「第 i/N 首」右侧，与底部信息同一行。
+    let info_w: f32 = info
+        .chars()
+        .map(|c| if (c as u32) > 0x2e80 { 17.0 } else { 9.5 })
+        .sum();
+    let mut bx = 24.0 + info_w + 12.0;
     if play.set_total > 1 && play.set_index > 1 {
-        button(
-            out, hits, "上一首",
-            [vp.w - 134.0, 110.0, 110.0, 34.0],
-            Action::PrevSong, skin, mouse,
+        button_sized(
+            out, hits, "上一首", [bx, vp.h - 50.0, 84.0, 30.0],
+            17.0, Action::PrevSong, skin, mouse,
         );
+        bx += 90.0;
     }
     if play.set_total > 1 && play.set_index < play.set_total {
-        button(
-            out, hits, "下一首",
-            [vp.w - 134.0, 152.0, 110.0, 34.0],
-            Action::NextSong, skin, mouse,
+        button_sized(
+            out, hits, "下一首", [bx, vp.h - 50.0, 84.0, 30.0],
+            17.0, Action::NextSong, skin, mouse,
         );
     }
+
+    // 重新开始 / 退出同行：左重新开始，右退出。
+    button_sized(
+        out, hits, "重新开始", [vp.w - 250.0, 120.0, 110.0, 36.0],
+        18.0, Action::RestartSong, skin, mouse,
+    );
+    button_sized(
+        out, hits, "退出", [vp.w - 134.0, 120.0, 110.0, 36.0],
+        18.0, Action::BackToSelect, skin, mouse,
+    );
 }
 
 fn draw_results(
@@ -1378,7 +1512,10 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
                         .unwrap_or(0)
                 })
                 .sum();
-            draw_play(&mut draws, &mut hits, p, app.fps, remaining_s, skin, vp, mouse)
+            draw_play(
+                &mut draws, &mut hits, p, app.fps, remaining_s,
+                app.config.show_warning, app.config.show_fps, skin, vp, mouse,
+            )
         }
         Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
     }

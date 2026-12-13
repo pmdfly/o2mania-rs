@@ -227,6 +227,8 @@ impl Clock {
 pub enum NoteState {
     Pending,
     Holding,
+    /// 长音符开头漏击：不再消除，只把颜色变淡继续下落，也不再参与判定 / 发声。
+    Missed,
     Done,
 }
 
@@ -1115,9 +1117,11 @@ impl Play {
                     continue;
                 }
                 if self.chart.chart_delta(self.notes[idx].note.time_ms, now) > expire_w {
-                    self.notes[idx].state = NoteState::Done;
+                    // 长键开头漏击后保留可见的音符，只把颜色变淡；短音符仍消除。
+                    let faded = matches!(self.notes[idx].note.kind, NoteKind::Hold { .. });
+                    self.notes[idx].state = if faded { NoteState::Missed } else { NoteState::Done };
                     self.score.apply(MISS);
-                    if matches!(self.notes[idx].note.kind, NoteKind::Hold { .. }) {
+                    if faded {
                         self.score.apply(MISS); // head + tail
                     }
                     if self.holding[lane] == Some(idx) {
@@ -1921,6 +1925,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::VsyncToggle => {
             app.config.vsync = !app.config.vsync;
+            save_cfg(app);
+            None
+        }
+        Action::ToggleShowWarning => {
+            app.config.show_warning = !app.config.show_warning;
+            save_cfg(app);
+            None
+        }
+        Action::ToggleShowFps => {
+            app.config.show_fps = !app.config.show_fps;
             save_cfg(app);
             None
         }
