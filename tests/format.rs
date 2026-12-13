@@ -1,16 +1,16 @@
 //! Golden tests for the OJN/OJM implementation.
 //!
-//! The bundled demo chart was produced by `tools/make_demo.py`, which also
-//! contains an independent Python implementation of the timeline. The numbers
-//! below come from that reference run, so a Rust regression shows up here.
+//! The bundled chart is `assets/songs/london_bridge/`. The numbers below were
+//! cross-checked against an independent Python replay of the same header /
+//! timeline / M30 layouts, so a Rust regression shows up here.
 
 use o2mania_rs::chart::{Chart, NoteKind};
 use o2mania_rs::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
 use o2mania_rs::ojm::{M30Mode, OjmFormat, SampleBank};
 use o2mania_rs::ojn::{Difficulty, OjnFile};
 
-const OJN: &[u8] = include_bytes!("../assets/songs/rustymania/rustymania.ojn");
-const OJM: &[u8] = include_bytes!("../assets/songs/rustymania/rustymania.ojm");
+const OJN: &[u8] = include_bytes!("../assets/songs/london_bridge/london_bridge.ojn");
+const OJM: &[u8] = include_bytes!("../assets/songs/london_bridge/london_bridge.ojm");
 
 const MASK_NAMI: [u8; 4] = [0x6E, 0x61, 0x6D, 0x69];
 const MASK_0412: [u8; 4] = [0x30, 0x34, 0x31, 0x32];
@@ -48,20 +48,20 @@ fn make_m30(flag: i32, payload: &[u8], codec: i16, reference: i16) -> Vec<u8> {
 fn ojn_header_layout() {
     let ojn = OjnFile::from_bytes(OJN.to_vec()).unwrap();
     let h = &ojn.header;
-    assert_eq!(h.song_id, 1000);
-    assert_eq!(h.title, "Rusty Mania");
-    assert_eq!(h.artist, "o2mania-rs");
-    assert_eq!(h.ojm_file, "rustymania.ojm");
-    assert!((h.bpm - 130.0).abs() < 1e-4);
-    assert_eq!(h.levels, [3, 7, 12]);
-    assert_eq!(h.genre_name(), "舞曲");
-    assert_eq!(h.note_offsets, [300, 300, 300, 1908]);
-    assert_eq!(OJN.len(), 1908);
+    assert_eq!(h.song_id, 1001);
+    assert_eq!(h.title, "London Bridge Is Falling Down");
+    assert_eq!(h.artist, "Traditional");
+    assert_eq!(h.ojm_file, "london_bridge.ojm");
+    assert!((h.bpm - 120.0).abs() < 1e-4);
+    assert_eq!(h.levels, [2, 5, 9]);
+    assert_eq!(h.genre_name(), "民族");
+    assert_eq!(h.note_offsets, [300, 2700, 5740, 8780]);
+    assert_eq!(OJN.len(), 8780);
     assert!(!ojn.encrypted);
-    assert!(!h.has_section(Difficulty::Easy));
+    assert!(h.has_section(Difficulty::Easy));
     assert!(h.has_section(Difficulty::Hard));
-    assert_eq!(ojn.packages(Difficulty::Hard).unwrap().len(), 67);
-    assert!(ojn.packages(Difficulty::Easy).unwrap().is_empty());
+    assert_eq!(ojn.packages(Difficulty::Hard).unwrap().len(), 76);
+    assert_eq!(ojn.packages(Difficulty::Easy).unwrap().len(), 60);
 }
 
 #[test]
@@ -69,25 +69,25 @@ fn chart_timeline_matches_python_reference() {
     let ojn = OjnFile::from_bytes(OJN.to_vec()).unwrap();
     let chart = Chart::build(&ojn, Difficulty::Hard).unwrap();
 
-    assert_eq!(chart.notes.len(), 64, "playable notes");
-    assert_eq!(chart.auto.len(), 32, "autoplay keysounds");
-    assert_eq!(chart.total_judgement_points, 66);
-    assert_eq!(chart.timings.len(), 3, "base + two BPM changes");
-    assert!((chart.timings[1].bpm - 160.0).abs() < 1e-4);
+    assert_eq!(chart.notes.len(), 112, "playable notes");
+    assert_eq!(chart.auto.len(), 64, "autoplay keysounds");
+    assert_eq!(chart.total_judgement_points, 126);
+    assert_eq!(chart.timings.len(), 1, "constant 120 BPM, no tempo events");
+    assert!((chart.timings[0].bpm - 120.0).abs() < 1e-4);
 
     assert!((chart.notes.first().unwrap().time_ms - 1500.0).abs() < 1e-6);
-    assert!((chart.notes.last().unwrap().end_ms() - 14567.3077).abs() < 0.01);
+    assert!((chart.notes.last().unwrap().end_ms() - 33250.0).abs() < 0.01);
     assert_eq!(
         chart
             .notes
             .iter()
             .filter(|n| matches!(n.kind, NoteKind::Hold { .. }))
             .count(),
-        2
+        14
     );
     assert!(chart.notes.iter().any(|n| n.sample_ref == 3));
-    assert!(chart.auto.iter().any(|a| a.sample_ref == 1000));
-    assert!(chart.duration_ms > 15_000.0);
+    assert!(chart.auto.iter().any(|a| a.sample_ref == 7));
+    assert!(chart.duration_ms > 30_000.0);
 }
 
 #[test]
@@ -95,16 +95,16 @@ fn m30_nami_decrypts_bundled_ogg() {
     let bank = SampleBank::from_bytes(OJM.to_vec(), M30Mode::Auto).unwrap();
     assert_eq!(bank.format, OjmFormat::M30);
     assert_eq!(bank.encryption_flag, 16);
-    assert_eq!(bank.len(), 5);
+    assert_eq!(bank.len(), 11);
     assert!(bank.warnings.is_empty(), "{:?}", bank.warnings);
 
-    for id in [0u32, 1, 2, 3, 1000] {
+    for id in 0u32..=10 {
         let s = bank.get(id).unwrap_or_else(|| panic!("missing ref {id}"));
         assert!(s.data.starts_with(b"OggS"), "ref {id} is not Ogg");
         assert_eq!(s.ref_id, id);
+        assert_eq!(s.codec_code, 5);
     }
-    assert_eq!(bank.get(1000).unwrap().codec_code, 0);
-    assert_eq!(bank.get(0).unwrap().codec_code, 5);
+    assert!(bank.get(1000).is_none(), "all samples are W-bank Ogg");
 }
 
 #[test]
@@ -148,9 +148,9 @@ fn korean_new_wrapper_roundtrip() {
     }
     let ojn = OjnFile::from_bytes(wrapped).unwrap();
     assert!(ojn.encrypted);
-    assert_eq!(ojn.header.title, "Rusty Mania");
-    assert_eq!(ojn.header.note_offsets[3], 1908);
-    assert_eq!(Chart::build(&ojn, Difficulty::Hard).unwrap().notes.len(), 64);
+    assert_eq!(ojn.header.title, "London Bridge Is Falling Down");
+    assert_eq!(ojn.header.note_offsets[3], 8780);
+    assert_eq!(Chart::build(&ojn, Difficulty::Hard).unwrap().notes.len(), 112);
 }
 
 #[test]
@@ -212,8 +212,8 @@ const GBK_TITLE: &[u8] = b"\x5b\xb9\xfa\xb7\xfe\x5d\xbb\xa8\xba\xc3\xd4\xc2\xd4\
 fn chinese_title_is_not_misread_as_korean() {
     use o2mania_rs::binary::decode_text;
     assert_eq!(decode_text(GBK_TITLE), "[国服]花好月元(圆)");
-    // ASCII must remain untouched (bundled demo + all structural fields).
-    assert_eq!(decode_text(b"Rusty Mania\0\0"), "Rusty Mania");
+    // ASCII metadata must remain untouched.
+    assert_eq!(decode_text(b"Traditional\0\0"), "Traditional");
     assert_eq!(decode_text("测试曲目".as_bytes()), "测试曲目");
 }
 
