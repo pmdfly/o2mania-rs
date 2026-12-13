@@ -12,6 +12,7 @@ use crate::game::{
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
 use crate::library::BrowseItem;
 use crate::ojn::{Difficulty, OjnHeader};
+use crate::settings::FieldPosition;
 use crate::songdb::SongEntry;
 use crate::skin::Skin;
 
@@ -179,17 +180,30 @@ struct Layout {
     top: f32,
 }
 
-fn layout(skin: &Skin, vp: Viewport) -> Layout {
+fn layout(skin: &Skin, vp: Viewport, pos: FieldPosition) -> Layout {
     let lane_w = (vp.w * skin.lane_w_ratio).clamp(44.0, 92.0);
     let field_w = lane_w * LANE_COUNT as f32;
+    // 两侧竖条（血条/护盾/连击条）各 20px + 12px 间距，位置偏移要给它们留位。
+    let side = 20.0 + 12.0;
+    let x0 = match pos {
+        FieldPosition::Left => 24.0 + side,
+        FieldPosition::Center => (vp.w - field_w) * 0.5,
+        FieldPosition::Right => vp.w - 24.0 - side - field_w,
+    };
     Layout {
-        x0: (vp.w - field_w) * 0.5,
+        x0,
         lane_w,
         field_w,
         judge_y: vp.h - skin.judge_y_offset,
         // 警告信息画在左上 y=84（18px 字号），轨道从它下方开始，避免叠字。
         top: 104.0,
     }
+}
+
+/// 以弹奏区中心为基准居中文字（y 为基线）；居中位置仍走 `center()` 保持原样。
+fn center_field(out: &mut Frame, text: &str, y: f32, size: f32, color: Color, cx: f32, w: f32) {
+    // BoxText 按墨迹垂直居中，盒高取字号时基线约落在 y。
+    box_text(out, text, [cx - w * 0.5, y - size * 0.8, w, size], size, color, true);
 }
 
 fn fmt_duration(sec: u32) -> String {
@@ -376,7 +390,7 @@ fn draw_select(
     let hy = fy + fh + 14.0;
     let hh = 30.0;
     rect(out, 20.0, hy, w - 40.0, hh, skin.field);
-    let heads = ["歌曲名", "文件名", "等级", "收藏"];
+    let heads = ["歌曲名", "文件名", "等级", "BPM", "收藏"];
     let cover_x = w - 28.0 - 128.0;
     let mut hx = 28.0;
     for (i, name) in heads.iter().enumerate() {
@@ -427,7 +441,6 @@ fn draw_select(
     // 快速跳转栏与滚动条都画在歌曲列表区内：列表矩形是 [20, w-20]。
     let jx = 20.0;
     let jw = 36.0;
-    let jh = 24.0;
     let sb_w = 20.0;
     let sb_x = w - 20.0 - sb_w;
 
@@ -562,40 +575,59 @@ fn draw_select(
     }
 
     // ---------- 列表内右侧滚动条：只滚动列表，不改动选择 ----------
-    // 高度上限为列表区高 -10px，且相对列表区垂直居中。
+    // 总高度（含上下两个按钮）相对列表区垂直居中，且上下各留 10px，
+    // 避开下方放大后的播放 / 自动播放按钮（它们的顶端比 bottom_top 还高 6px）。
     let list_h = bottom_top - list_top;
-    let sb_h = (list_h - 10.0).max(0.0);
-    let sb_y = list_top + (list_h - sb_h) * 0.5;
-    rect(out, sb_x, sb_y, sb_w, sb_h, skin.progress_track);
-    if !vis.is_empty() {
+    let total_h = (list_h - 20.0).max(0.0);
+    let total_y = list_top + (list_h - total_h) * 0.5;
+    let btn_h = sb_w; // 20px，与滚动条同宽
+    let sb_h = (total_h - 2.0 * btn_h).max(0.0);
+    let sb_y = total_y + btn_h;
+    // 列表短到无需滚动时整组隐藏。
+    if vis.len() > max_rows {
+        // 两个按钮占用总高度预算，文字水平居中，与轨道同一 x。
+        button(out, hits, "▲", [sb_x, total_y, sb_w, btn_h], Action::ScrollTop, skin, mouse);
+        button(
+            out, hits, "▼",
+            [sb_x, sb_y + sb_h, sb_w, btn_h],
+            Action::ScrollBottom, skin, mouse,
+        );
+        rect(out, sb_x, sb_y, sb_w, sb_h, skin.progress_track);
         let thumb_h = (sb_h * (max_rows as f32 / vis.len() as f32)).max(18.0).min(sb_h);
         let denom = vis.len().saturating_sub(max_rows).max(1);
         let f = (start as f32 / denom as f32).min(1.0);
         rect(out, sb_x, sb_y + (sb_h - thumb_h) * f, sb_w, thumb_h, skin.accent.with_alpha(0.75));
-    }
-    // 轨道等分 20 段给出命中矩形；game::update 按指针 y 在整条轨道上的
-    // 比例换算滚动位置，所以点击和按住拖动都有效。
-    const SB_SEG: usize = 20;
-    let seg_h = sb_h / SB_SEG as f32;
-    for i in 0..SB_SEG {
-        hits.push(Hit {
-            rect: [sb_x, sb_y + i as f32 * seg_h, sb_w, seg_h + 0.5],
-            action: Action::ScrollBar(i as u8),
-        });
+        // 轨道等分 20 段给出命中矩形；game::update 按指针 y 在整条轨道上的
+        // 比例换算滚动位置，所以点击和按住拖动都有效。
+        const SB_SEG: usize = 20;
+        let seg_h = sb_h / SB_SEG as f32;
+        for i in 0..SB_SEG {
+            hits.push(Hit {
+                rect: [sb_x, sb_y + i as f32 * seg_h, sb_w, seg_h + 0.5],
+                action: Action::ScrollBar(i as u8),
+            });
+        }
     }
 
-    // ---------- 列表内左侧快速跳转：锚点应取尽取，固定行高 ----------
-    // 一屏放不下时，鼠标移入锚点栏后滚轮滚动该栏（不滚动歌曲列表）。
-    // 锚点栏最大高度为列表区高 -10px。
+    // ---------- 列表内左侧快速跳转 ----------
+    // 背景占满最大高度（列表区高 -10px），相对列表区垂直居中；锚点是
+    // 边长 = 背景宽 -4px 的正方形，水平居中于背景，间距 2px。
+    // 一屏放不下时，鼠标移入锚点后滚轮滚动锚点栏（不滚动歌曲列表）。
     let jump_max_h = (list_h - 10.0).max(0.0);
-    let n_show = (jump_max_h / jh).floor() as usize;
+    let bg_y = list_top + (list_h - jump_max_h) * 0.5;
+    rect(out, jx, bg_y, jw, jump_max_h, skin.field);
+    let jd = jw - 4.0;          // 锚点边长 32px（jw=36）
+    let jstep = jd + 2.0;       // 垂直间距 2px
+    let jax = jx + (jw - jd) * 0.5;
+    let n_show = ((jump_max_h + 2.0) / jstep).floor() as usize;
     let max_j = groups.len().saturating_sub(n_show.min(groups.len()));
     let jstart = app.select.jump_scroll.min(max_j);
     for k in 0..n_show.min(groups.len().saturating_sub(jstart)) {
         let gi = jstart + k;
-        let jr = [jx, list_top + k as f32 * jh, jw, jh];
-        rect(out, jr[0], jr[1], jr[2], jr[3], skin.field);
-        center_in(out, &groups[gi].0, jr, 18.0, skin.dim);
+        let jr = [jax, bg_y + k as f32 * jstep, jd, jd];
+        let over = hovered(jr, mouse);
+        rect(out, jr[0], jr[1], jr[2], jr[3], if over { skin.hover } else { skin.progress_track });
+        center_in(out, &groups[gi].0, jr, 18.0, if over { skin.text } else { skin.dim });
         hits.push(Hit { rect: jr, action: Action::QuickJump(gi as u16) });
     }
 
@@ -788,7 +820,7 @@ fn draw_libraries(
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     // 添加文件夹界面把操作按钮放在这一行，不再画「< 返回」。
     if ui.browse.is_none() {
-        button(out, hits, "< 返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
+        button(out, hits, "返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
     }
 
     if let Some((_, text)) = &ui.rename {
@@ -903,7 +935,7 @@ fn draw_settings(
     label(out, "设置", 28.0, 52.0, 38.0, skin.accent);
     label(out, "拖动滑块或点击选项，改动立即保存。", 30.0, 78.0, 17.0, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
-    button(out, hits, "< 返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
+    button(out, hits, "返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
     button(
         out, hits, "重置为默认",
         [w - 140.0 - 12.0 - 160.0, 98.0, 160.0, 36.0],
@@ -1006,6 +1038,21 @@ fn draw_settings(
         [x + 120.0, 628.0, 96.0, 34.0], 15.0, app.config.show_warning,
         Action::ToggleShowWarning, skin, mouse,
     );
+    // 弹奏区位置：与两个 HUD 开关同一行，三个互斥单选。
+    label(out, "弹奏区位置", x + 260.0, 650.0, 15.0, skin.text);
+    for (i, p) in [
+        FieldPosition::Left, FieldPosition::Center, FieldPosition::Right,
+    ]
+    .iter()
+    .enumerate()
+    {
+        toggle_button(
+            out, hits, p.label(),
+            [x + 340.0 + i as f32 * 66.0, 628.0, 62.0, 34.0],
+            15.0, app.config.field_position == *p,
+            Action::FieldPositionSet(i as u8), skin, mouse,
+        );
+    }
     // 与上一行的「垂直同步」同列对齐。
     label(out, "帧率显示", x + 560.0, 650.0, 20.0, skin.text);
     toggle_button(
@@ -1167,16 +1214,16 @@ fn life_bar(
             lerp_color(yellow, green, (f - 0.5) * 2.0)
         }
     });
-    // 刻度间隔 5%，去掉 0% / 100%；25/50/75% 用 14px，其余 6px，高 2px。
+    // 刻度间隔 5%，去掉 0% / 100%；25/50/75% 用 14px，其余 6px，高 1px。
     for i in 1..20 {
         let tw = if i % 5 == 0 { 14.0 } else { 6.0 };
-        rect(out, x + (w - tw) * 0.5, y + h * (1.0 - i as f32 / 20.0), tw, 2.0, stroke);
+        rect(out, x + (w - tw) * 0.5, y + h * (1.0 - i as f32 / 20.0), tw, 1.0, stroke);
     }
 }
 
-/// 护盾指示：血条上方竖排的 20px 正方形，与血条同宽同 x，互相间隔
-/// 10px，最下面一个与血条顶端间隔 20px。描边 / 背景沿用血条两色，
-/// 从下往上给当前护盾数量的方块填 #81EDF9。
+/// 护盾指示（仅 O2Jam 规则）：血条上方竖排的 20px 正方形，与血条同宽
+/// 同 x，互相间隔 10px，最下面一个与血条顶端间隔 20px。描边 / 背景
+/// 沿用血条两色，从下往上给当前护盾数量的方块填判定线色（带 2s 闪烁）。
 fn shield_dots(
     out: &mut Frame,
     x: f32,
@@ -1227,6 +1274,7 @@ fn draw_play(
     remaining_s: u32,
     show_warning: bool,
     show_fps: bool,
+    field_pos: FieldPosition,
     skin: &Skin,
     vp: Viewport,
     mouse: Mouse,
@@ -1235,7 +1283,7 @@ fn draw_play(
     if skin.show_bga && play.bga.is_some() {
         out.push(Draw::Bga { alpha: skin.bga_alpha });
     }
-    let l = layout(skin, vp);
+    let l = layout(skin, vp, field_pos);
     let now = play.now_ms;
     // 社区实测：BPM × speed × T(秒) ≈ 275，T 是音符从出现到判定线的耗时。
     // 原版按谱面坐标绘制：可见窗口恒为 (275/240)/speed 小节，即固定像素/
@@ -1254,6 +1302,19 @@ fn draw_play(
     let track_h = l.judge_y - l.top;
     // 判定线与触发效果整体上移一个音符高度后的基准线。
     let fx_line = l.judge_y - note_h;
+    // 统计栏（得分/准确率/连击档位/各档位数量）：居左时放到弹奏区右侧，
+    // 其余位置沿用左侧。20px 是连击条宽，12px 是它与轨道的间距。
+    let stats_x = if field_pos == FieldPosition::Left {
+        l.x0 + l.field_w + 12.0 + 20.0 + 16.0
+    } else {
+        24.0
+    };
+    // 右上角一整行都放在轨道顶端（104）之上：判定方式 / 难度、帧率、
+    // 重新开始 / 退出。帧率紧挨重新开始按钮左侧，三种位置都不会压住音符。
+    let btn_y = 58.0;
+    let fps_baseline = 80.0;
+    let fps_x = vp.w - 348.0; // 重新开始按钮（vp.w-250）左侧
+    let judge_x = vp.w - 560.0;
 
     rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
 
@@ -1410,25 +1471,44 @@ fn draw_play(
         ),
         24.0, 56.0, 19.0, skin.dim,
     );
-    label(out, &format!("得分 {:>9}", play.score.score), vp.w - 280.0, 30.0, 26.0, skin.text);
-    label(out, &format!("准确率 {:.2}%", play.score.accuracy() * 100.0), vp.w - 280.0, 56.0, 20.0, skin.dim);
     label(
         out,
         &format!("{} 判定 / {}", play.rule.mode.label(), play.rule.difficulty.label()),
-        vp.w - 280.0, 80.0, 18.0, skin.dim,
+        judge_x, 80.0, 18.0, skin.dim,
     );
+    // 帧率显示在重新开始按钮左侧。
     if show_fps {
-        label(
-            out,
-            &format!("帧率 {:.0}", fps),
-            vp.w - 280.0, 104.0, 18.0, skin.accent,
-        );
+        label(out, &format!("帧率 {:.0}", fps), fps_x, fps_baseline, 18.0, skin.accent);
     }
     if show_warning {
         if let Some(w) = &play.warning {
             label(out, w, 24.0, 84.0, 18.0, skin.warn);
         }
     }
+
+    // 得分 -> 准确率 -> 连击档位 -> 各档位判定数量，依次往下。
+    let (bonus_ratio, bonus_text) = play.score.combo_bonus();
+    label(out, &format!("得分 {:>9}", play.score.score), stats_x, 110.0, 26.0, skin.text);
+    label(
+        out, &format!("准确率 {:.2}%", play.score.accuracy() * 100.0),
+        stats_x, 138.0, 20.0, skin.accent,
+    );
+    label(out, &bonus_text, stats_x, 160.0, 18.0, skin.combo);
+    // 各档位判定数量：与结算明细共用 grade_label / judge_color。
+    let mut stat_y = 184.0;
+    for g in (1..=play.rule.max_grade()).rev() {
+        label(
+            out,
+            &format!("{}  {:>4}", play.rule.grade_label(g), play.score.counts[g as usize]),
+            stats_x, stat_y, 15.0,
+            skin.judge_color(play.rule.display_judgement(g)),
+        );
+        stat_y += 18.0;
+    }
+    label(
+        out, &format!("{}  {:>4}", play.rule.grade_label(MISS), play.score.misses),
+        stats_x, stat_y, 15.0, skin.miss,
+    );
 
     // 生命条（原版评分对象 +0x8 / +0xc）与 combo 加成条：直角竖条，
     // 宽 20px、高轨道区 30%，下端与判定线底端对齐后整体上移一个音符高度，
@@ -1438,28 +1518,46 @@ fn draw_play(
     let bar_w = 20.0;
     let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
     let bar_y = bar_bottom - bar_h;
-    // #4B5064 同时作为描边与刻度颜色；未填充区直接用播放界面的背景色。
-    let bar_stroke = Color::new(75.0 / 255.0, 80.0 / 255.0, 100.0 / 255.0, 1.0);
-    let bar_track = skin.bg.with_alpha(1.0);
+    // 未填充区与轨道背景同色，描边/刻度与轨道分隔线同色。
+    let bar_stroke = skin.divider.with_alpha(1.0);
+    let bar_track = skin.field.with_alpha(1.0);
     let life_x = l.x0 - bar_w - 12.0;
     life_bar(
         out, life_x, bar_y, bar_w, bar_h,
         play.score.life_ratio(), bar_stroke, bar_track,
     );
-    let shield_fill = Color::new(129.0 / 255.0, 237.0 / 255.0, 249.0 / 255.0, 1.0);
-    shield_dots(
-        out, life_x, bar_y, bar_w,
-        (play.score.shield.max(0) as usize).min(ScoreBoard::SHIELD_MAX as usize),
-        ScoreBoard::SHIELD_MAX as usize,
-        bar_stroke, bar_track, shield_fill,
-    );
-    let (bonus_ratio, _bonus_text) = play.score.combo_bonus();
+    // 护盾填充取判定线颜色，并沿用判定线的闪烁曲线，周期 2s。
+    let shield_blink = 0.25
+        + 0.70 * (0.5 + 0.5 * (now as f64 / 2000.0 * std::f64::consts::TAU).sin());
+    let shield_fill = skin.accent.with_alpha(shield_blink as f32);
+    // Mania 规则没有护盾（+0x3c 是 O2Jam 的 COOL 连击产物），不画指示器。
+    if play.rule.mode == JudgeMode::O2Jam {
+        shield_dots(
+            out, life_x, bar_y, bar_w,
+            (play.score.shield.max(0) as usize).min(ScoreBoard::SHIELD_MAX as usize),
+            ScoreBoard::SHIELD_MAX as usize,
+            bar_stroke, bar_track, shield_fill,
+        );
+    }
+    let combo_fill = play
+        .combo_color_lane
+        .map(|lane| skin.lane_color(lane))
+        .unwrap_or(skin.combo);
     combo_bar(
         out, l.x0 + l.field_w + 12.0, bar_y, bar_w, bar_h,
-        bonus_ratio, bar_stroke, bar_track, skin.combo,
+        bonus_ratio, bar_stroke, bar_track, combo_fill,
     );
 
     // 判定档位与连击数上移到「底端向上 30% 轨道高度」附近，并带动效。
+    // 它们属于弹奏区，跟随轨道水平位置居中。
+    let field_cx = l.x0 + l.field_w * 0.5;
+    let field_center = |out: &mut Frame, text: &str, y: f32, size: f32, color: Color| {
+        if field_pos == FieldPosition::Center {
+            center(out, text, y, size, color);
+        } else {
+            center_field(out, text, y, size, color, field_cx, l.field_w);
+        }
+    };
     let fx_y = l.judge_y - 0.30 * track_h;
     if let Some(g) = play.last_judge {
         let age = now - play.last_judge_ms;
@@ -1467,7 +1565,7 @@ fn draw_play(
             let t = (age / 420.0) as f32;
             let pop = 1.0 - (t * 3.0).min(1.0);
             let j = play.rule.display_judgement(g);
-            center(
+            field_center(
                 out, &play.rule.grade_label(g), fx_y,
                 54.0 + 12.0 * pop,
                 skin.judge_color(j).with_alpha(1.0 - t * t),
@@ -1477,7 +1575,7 @@ fn draw_play(
     if play.score.combo >= 3 {
         let bump = (1.0 - ((now - play.last_judge_ms) / 260.0) as f32).clamp(0.0, 1.0);
         let pulse = 0.5 + 0.5 * (now as f64 / 620.0 * std::f64::consts::TAU).sin() as f32;
-        center(
+        field_center(
             out, &format!("{} COMBO", play.score.combo), fx_y - 104.0,
             30.0 + 6.0 * bump + 2.0 * pulse, skin.combo,
         );
@@ -1485,7 +1583,7 @@ fn draw_play(
 
     if now < crate::chart::LEAD_IN_MS {
         let n = ((crate::chart::LEAD_IN_MS - now) / 500.0).ceil() as i32;
-        center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 42.0, skin.accent);
+        field_center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 42.0, skin.accent);
     }
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
@@ -1534,11 +1632,11 @@ fn draw_play(
 
     // 重新开始 / 退出同行：左重新开始，右退出。
     button_sized(
-        out, hits, "重新开始", [vp.w - 250.0, 120.0, 110.0, 36.0],
+        out, hits, "重新开始", [vp.w - 250.0, btn_y, 110.0, 36.0],
         18.0, Action::RestartSong, skin, mouse,
     );
     button_sized(
-        out, hits, "退出", [vp.w - 134.0, 120.0, 110.0, 36.0],
+        out, hits, "退出", [vp.w - 134.0, btn_y, 110.0, 36.0],
         18.0, Action::BackToSelect, skin, mouse,
     );
 }
@@ -1566,7 +1664,6 @@ fn draw_results(
 /// 重试覆盖槽位后表里自然就是新成绩。滚轮翻页。
 fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
     let total = app.set_total;
-    center(out, "结算", 80.0, 46.0, skin.accent);
     center(out, &format!("共 {} 首 · 滚轮翻页", total), 124.0, 20.0, skin.dim);
 
     // 表头与每行共用同一组列坐标；数值列按可用宽度整体缩放，窄窗口也不越界。
@@ -1659,7 +1756,6 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
 }
 
 fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin) {
-    center(out, "结算", 80.0, 46.0, skin.accent);
     center(out, &r.title, 124.0, 26.0, skin.text);
     center(
         out,
@@ -1733,7 +1829,8 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse) -> Scene {
                 .sum();
             draw_play(
                 &mut draws, &mut hits, p, app.fps, remaining_s,
-                app.config.show_warning, app.config.show_fps, skin, vp, mouse,
+                app.config.show_warning, app.config.show_fps,
+                app.config.field_position, skin, vp, mouse,
             )
         }
         Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),

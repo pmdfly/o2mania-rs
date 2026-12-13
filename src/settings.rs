@@ -17,6 +17,38 @@ pub const FPS_MIN: u32 = 60;
 pub const FPS_MAX: u32 = 300;
 pub const FPS_STEP: u32 = 30;
 
+/// 播放界面弹奏区在窗口中的水平位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldPosition {
+    Left,
+    Center,
+    Right,
+}
+
+impl FieldPosition {
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => FieldPosition::Left,
+            2 => FieldPosition::Right,
+            _ => FieldPosition::Center,
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            FieldPosition::Left => 0,
+            FieldPosition::Center => 1,
+            FieldPosition::Right => 2,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            FieldPosition::Left => "居左",
+            FieldPosition::Center => "居中",
+            FieldPosition::Right => "居右",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     /// Audio/visual offset in milliseconds.
@@ -43,6 +75,8 @@ pub struct Settings {
     pub show_warning: bool,
     /// 播放界面是否显示实测帧率。
     pub show_fps: bool,
+    /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
+    pub field_position: FieldPosition,
 }
 
 impl Default for Settings {
@@ -60,6 +94,7 @@ impl Default for Settings {
             vsync: false,
             show_warning: false,
             show_fps: false,
+            field_position: FieldPosition::Center,
         }
     }
 }
@@ -135,7 +170,9 @@ pub fn serialize(s: &Settings) -> String {
          ; 播放界面警告信息显示开关\n\
          show_warning = {}\n\
          ; 播放界面帧率显示开关\n\
-         show_fps = {}\n",
+         show_fps = {}\n\
+         ; 弹奏区位置：0 居左 / 1 居中 / 2 居右\n\
+         field_position = {}\n",
         s.offset_ms,
         s.master_volume * 100.0,
         s.key_volume * 100.0,
@@ -148,6 +185,7 @@ pub fn serialize(s: &Settings) -> String {
         if s.vsync { 1 } else { 0 },
         if s.show_warning { 1 } else { 0 },
         if s.show_fps { 1 } else { 0 },
+        s.field_position.index(),
     )
 }
 
@@ -198,6 +236,11 @@ pub fn parse(text: &str) -> Settings {
             "vsync" => s.vsync = flag(v, s.vsync),
             "show_warning" => s.show_warning = flag(v, s.show_warning),
             "show_fps" => s.show_fps = flag(v, s.show_fps),
+            "field_position" => {
+                if let Ok(x) = v.parse::<usize>() {
+                    s.field_position = FieldPosition::from_index(x);
+                }
+            }
             _ => {}
         }
     }

@@ -4,7 +4,7 @@
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
 use crate::ojn::Difficulty;
-use crate::settings::{self, Settings};
+use crate::settings::{self, FieldPosition, Settings};
 use std::path::PathBuf;
 
 /// The bundled songs folder is the first library in the in-game manager. It is
@@ -50,6 +50,8 @@ pub struct Config {
     /// 播放界面 HUD：警告信息 / 实测帧率是否显示。
     pub show_warning: bool,
     pub show_fps: bool,
+    /// 播放界面弹奏区的水平位置（居左 / 居中 / 居右）。
+    pub field_position: FieldPosition,
 }
 
 impl Default for Config {
@@ -76,6 +78,7 @@ impl Config {
             vsync: s.vsync,
             show_warning: s.show_warning,
             show_fps: s.show_fps,
+            field_position: s.field_position,
         }
     }
 
@@ -93,6 +96,7 @@ impl Config {
             vsync: self.vsync,
             show_warning: self.show_warning,
             show_fps: self.show_fps,
+            field_position: self.field_position,
         })
     }
 }

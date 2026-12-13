@@ -252,6 +252,8 @@ pub enum SortKey {
     Title,
     File,
     Level,
+    /// 按谱面基准 BPM 排序；快速跳转按 BPM 值分组。
+    Bpm,
     Favorite,
 }
 
@@ -261,6 +263,7 @@ impl SortKey {
             0 => SortKey::Title,
             1 => SortKey::File,
             2 => SortKey::Level,
+            3 => SortKey::Bpm,
             _ => SortKey::Favorite,
         }
     }
@@ -269,7 +272,8 @@ impl SortKey {
             SortKey::Title => 0,
             SortKey::File => 1,
             SortKey::Level => 2,
-            SortKey::Favorite => 3,
+            SortKey::Bpm => 3,
+            SortKey::Favorite => 4,
         }
     }
     /// 等级默认从高到低，其余列默认升序。
@@ -379,10 +383,8 @@ pub fn visible(app: &App) -> Vec<Row> {
     };
     match app.sort {
         SortKey::Title => rows.sort_by(|&a, &b| {
-            app.songs[a.song]
-                .title
-                .to_lowercase()
-                .cmp(&app.songs[b.song].title.to_lowercase())
+            pinyin_sort_key(&app.songs[a.song].title)
+                .cmp(&pinyin_sort_key(&app.songs[b.song].title))
                 .then_with(|| tie(a, b))
         }),
         SortKey::File => rows.sort_by(|&a, &b| {
@@ -393,6 +395,13 @@ pub fn visible(app: &App) -> Vec<Row> {
             app.songs[a.song]
                 .level(a.difficulty)
                 .cmp(&app.songs[b.song].level(b.difficulty))
+                .then_with(|| tie(a, b))
+        }),
+        SortKey::Bpm => rows.sort_by(|&a, &b| {
+            app.songs[a.song]
+                .bpm
+                .partial_cmp(&app.songs[b.song].bpm)
+                .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| tie(a, b))
         }),
         SortKey::Favorite => rows.sort_by(|&a, &b| {
@@ -751,6 +760,12 @@ pub struct Play {
     /// Raw grade (1..3 / 1..10 / MISS), i.e. what O2Mania's OnJudge receives.
     pub last_judge: Option<u32>,
     pub last_judge_ms: f64,
+    /// 连击条填充色：取最后一次触发的音符所在轨道的音符颜色（None 用默认连击色）。
+    /// `combo_batch_*` 用来识别同一时刻触发多个音符：那种情况保持批次前的颜色不变。
+    pub combo_color_lane: Option<usize>,
+    combo_batch_ms: f64,
+    combo_batch_count: u32,
+    combo_batch_prev: Option<usize>,
     /// Per-lane feedback: when the key was last pressed / released, and when
     /// / with what grade the lane was last judged. `-10_000` means "never this
     /// run"; `release_ms < press_ms` means the key is still down.
@@ -898,6 +913,10 @@ impl Play {
             rule,
             last_judge: None,
             last_judge_ms: -10_000.0,
+            combo_color_lane: None,
+            combo_batch_ms: -10_000.0,
+            combo_batch_count: 0,
+            combo_batch_prev: None,
             press_ms: [-10_000.0; LANE_COUNT],
             release_ms: [-10_000.0; LANE_COUNT],
             hit_fx: [(-10_000.0, 0); LANE_COUNT],
@@ -928,6 +947,22 @@ impl Play {
         if lane < LANE_COUNT {
             self.hit_fx[lane] = (self.now_ms, grade);
         }
+        // 连击条取最后触发的那个音符的轨道色；MISS 是漏击，不算触发音符。
+        // 同一时刻触发多个音符时，整批都保持批次开始前的颜色不变。
+        if grade == MISS || lane >= LANE_COUNT {
+            return;
+        }
+        if self.combo_batch_ms != self.now_ms {
+            self.combo_batch_ms = self.now_ms;
+            self.combo_batch_count = 0;
+            self.combo_batch_prev = self.combo_color_lane;
+        }
+        self.combo_batch_count += 1;
+        self.combo_color_lane = if self.combo_batch_count == 1 {
+            Some(lane)
+        } else {
+            self.combo_batch_prev
+        };
     }
 
     /// Hold tails: the tail is graded by the chart-coordinate distance from
@@ -937,11 +972,10 @@ impl Play {
     fn finish_hold(&mut self, lane: usize, now: f64, held_to_end: bool) {
         if let Some(idx) = self.holding[lane].take() {
             let end = self.notes[idx].note.end_ms();
-            let dc = if held_to_end {
-                0.0
-            } else {
-                self.chart.chart_delta(now, end) as f32
-            };
+            // 持到尾、提前松开、过晚松开都按「松开时与尾端的谱面距离」
+            // 判定：chart_delta 对 now > end 给负值，judge_chart 取 abs，
+            // 所以过晚不会再被强制记成 COOL / MAX100%。
+            let dc = self.chart.chart_delta(now, end) as f32;
             let g = self.rule.judge_chart(dc);
             // Mania reports an out-of-window hit as Some(0) ("no judgement"),
             // O2Jam as None. Both mean the window was missed.
@@ -1524,6 +1558,7 @@ fn reset_settings(app: &mut App) {
     app.config.vsync = d.vsync;
     app.config.show_warning = d.show_warning;
     app.config.show_fps = d.show_fps;
+    app.config.field_position = d.field_position;
     app.audio.set_master_volume(d.master_volume);
     app.audio.set_key_volume(d.key_volume);
     app.audio.set_bg_volume(d.bg_volume);
@@ -1578,6 +1613,29 @@ const PINYIN_BOUNDS: [i32; 24] = [
 ];
 const PINYIN_INITIALS: &[u8; 23] = b"ABCDEFGHJKLMNOPQRSTWXYZ";
 
+/// 每个字符的排序键。GB2312 一级汉字的区位码本身就是按拼音排列的
+/// （见 `PINYIN_BOUNDS`），所以汉字直接用区位码 + 固定偏置，落在同一
+/// 拼音序里；其它字符用小写码点放在汉字之前。歌曲名按这个键逐字符
+/// 比较，中文名即按拼音顺序排列。
+fn pinyin_sort_char(c: char) -> u32 {
+    let mut src = [0u8; 4];
+    let s = c.encode_utf8(&mut src);
+    let mut dst = [0u8; 32];
+    let (_, _, written, unmappable) =
+        encoding_rs::GBK.new_encoder().encode_from_utf8(s, &mut dst, true);
+    if !unmappable && written == 2 {
+        let code = (dst[0] as i32 - 0xA0) * 100 + (dst[1] as i32 - 0xA0);
+        if (PINYIN_BOUNDS[0]..PINYIN_BOUNDS[23]).contains(&code) {
+            return 0x10_0000 + code as u32;
+        }
+    }
+    c.to_ascii_lowercase() as u32
+}
+
+fn pinyin_sort_key(s: &str) -> Vec<u32> {
+    s.chars().map(pinyin_sort_char).collect()
+}
+
 fn pinyin_initial(c: char) -> Option<char> {
     let mut src = [0u8; 4];
     let s = c.encode_utf8(&mut src);
@@ -1599,9 +1657,10 @@ fn pinyin_initial(c: char) -> Option<char> {
     None
 }
 
-/// 首字分组键：日文假名合并成「日」，韩文音节合并成「韩」，汉字按拼音
-/// 声母（小写，与英文的大写锚点区分），英文/数字大写，其它标点 / 符号
-/// 并入「#」。
+/// 两种名称排序（歌曲名 / 文件名）的首字分组键：日文假名合并成「日」，
+/// 韩文音节合并成「韩」，GB2312 一级汉字按拼音声母（小写，与英文大写锚点
+/// 区分），英文与 ASCII 数字用大写；除此之外非中英日韩文字及非数字的
+/// 字符（标点、符号、其它语种字符）一律并入标点组「#」。
 fn jump_key(c: char) -> String {
     let u = c as u32;
     if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D) {
@@ -1635,6 +1694,11 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
                 .songs
                 .get(r.song)
                 .map(|s| s.level(r.difficulty).to_string())
+                .unwrap_or_default(),
+            SortKey::Bpm => app
+                .songs
+                .get(r.song)
+                .map(|s| format!("{:.0}", s.bpm))
                 .unwrap_or_default(),
             SortKey::Favorite => {
                 let fav = app
@@ -1913,7 +1977,9 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                     }
                     app.selected.insert(Row { song: s, difficulty: got });
                 }
-                scroll_to_selection(app);
+                // 只把滚动/光标钳到新列表范围内；不跳到首个已选歌曲，
+                // 否则改一首歌的难度会把当前查看的列表位置整个拽走。
+                sync_selection(app);
             }
             None
         }
@@ -1978,6 +2044,15 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         // 轨道分段只用于给出命中矩形；实际位置在 update() 里按指针 y 算，
         // 这样点击与按住拖动都只滚动列表，不改动选择。
         Action::ScrollBar(_) => None,
+        Action::ScrollTop => {
+            app.select.scroll = 0;
+            None
+        }
+        Action::ScrollBottom => {
+            let (v, _) = list_rows(app);
+            app.select.scroll = v.len().saturating_sub(1);
+            None
+        }
         Action::ToggleOrder => {
             app.random_order = !app.random_order;
             None
@@ -2169,6 +2244,11 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::ToggleShowFps => {
             app.config.show_fps = !app.config.show_fps;
+            save_cfg(app);
+            None
+        }
+        Action::FieldPositionSet(i) => {
+            app.config.field_position = crate::settings::FieldPosition::from_index(i as usize);
             save_cfg(app);
             None
         }

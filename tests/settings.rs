@@ -6,7 +6,9 @@
 //! EX/NM/HD note section of an OJN.
 
 use o2mania_rs::judge::{JudgeDifficulty, JudgeMode};
-use o2mania_rs::settings::{parse, serialize, MAX_SPEED, MIN_SPEED, SPEED_STEP, Settings};
+use o2mania_rs::settings::{
+    parse, serialize, FieldPosition, MAX_SPEED, MIN_SPEED, SPEED_STEP, Settings,
+};
 
 #[test]
 fn defaults_and_roundtrip() {
@@ -111,6 +113,22 @@ fn hud_display_toggles_survive_a_restart() {
     assert!(!parse("show_fps = 0\n").show_fps);
     assert!(!parse("show_warning = nope\nshow_fps = nope\n").show_warning);
     assert!(!parse("show_warning = nope\nshow_fps = nope\n").show_fps);
+}
+
+#[test]
+fn field_position_survives_a_restart() {
+    assert_eq!(Settings::default().field_position, FieldPosition::Center);
+    for p in [FieldPosition::Left, FieldPosition::Center, FieldPosition::Right] {
+        let s = Settings { field_position: p, ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains(&format!("field_position = {}\n", p.index())));
+        assert_eq!(parse(&text), s);
+    }
+    assert_eq!(parse("field_position = 99\n").field_position, FieldPosition::Center);
+    assert_eq!(
+        parse("field_position = nope\n").field_position,
+        FieldPosition::Center
+    );
 }
 
 #[test]

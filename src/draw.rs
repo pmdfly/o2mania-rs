@@ -95,7 +95,7 @@ pub enum Action {
     PlayRow(usize, u8),
     /// 行内难度按钮：非等级排序下选择这首歌用哪个谱面难度。
     SetSongDifficulty(usize, u8),
-    /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 收藏。
+    /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 BPM / 4 收藏。
     SortBy(u8),
     /// 表头行切换封面尺寸（写入 settings.ini）。
     CycleCoverSize,
@@ -122,6 +122,9 @@ pub enum Action {
     QuickJump(u16),
     /// 右侧滚动条轨道的等分段（0..19），点击/拖动按指针 y 换算位置。
     ScrollBar(u8),
+    /// 滚动条上方 / 下方按钮：直接跳到列表首 / 尾。
+    ScrollTop,
+    ScrollBottom,
     /// 多选且非等级排序：把已选歌曲的谱面难度批量切到 0/1/2。
     BulkDifficulty(u8),
     /// 多选时切换连播顺序：顺序 / 随机。随机只在开播那一刻洗牌。
@@ -163,6 +166,8 @@ pub enum Action {
     /// 播放界面 HUD 显示开关。
     ToggleShowWarning,
     ToggleShowFps,
+    /// 弹奏区位置互斥单选：0 居左 / 1 居中 / 2 居右。
+    FieldPositionSet(u8),
     /// 设置页「重置为默认」：先弹二次确认，确认后把设置页选项复位。
     ResetSettings,
     ResetSettingsConfirm,
