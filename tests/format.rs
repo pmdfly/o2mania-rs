@@ -210,11 +210,33 @@ const GBK_TITLE: &[u8] = b"\x5b\xb9\xfa\xb7\xfe\x5d\xbb\xa8\xba\xc3\xd4\xc2\xd4\
 
 #[test]
 fn chinese_title_is_not_misread_as_korean() {
-    use o2mania_rs::binary::decode_text;
+    use o2mania_rs::binary::{decode_text, detect_encoding, TextEncoding};
     assert_eq!(decode_text(GBK_TITLE), "[国服]花好月元(圆)");
     // ASCII metadata must remain untouched.
     assert_eq!(decode_text(b"Traditional\0\0"), "Traditional");
     assert_eq!(decode_text("测试曲目".as_bytes()), "测试曲目");
+
+    // cp949's KS X 1001 Hangul block overlaps GBK's level-1 Han block: these
+    // titles decode to ordinary-looking Hangul without any error, and a few
+    // are byte-for-byte identical to real Korean strings ("卡农" == "엥크").
+    // A Hangul bonus therefore mislabels Chinese songs as Korean.
+    for (raw, want) in [
+        (&b"\xbf\xa8\xc5\xa9"[..], "卡农"),
+        (&b"\xbb\xc3\xcf\xeb\xbd\xf8\xd0\xd0\xc7\xfa"[..], "幻想进行曲"),
+        (&b"\xb9\xfa\xb7\xfe"[..], "国服"),
+        (&b"\xb3\xf6\xb0\xa3\xbc\xb0\xbc\xc7"[..], "出埃及记"),
+    ] {
+        assert_eq!(decode_text(raw), want);
+    }
+    // Whole-song detection (title + artist + noter + genre) must also pick GBK.
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    for (n, raw) in [(64usize, &b"\xbf\xa8\xc5\xa9"[..]), (32, &b""[..]), (32, &b""[..]), (32, &b""[..])] {
+        let mut f = raw.to_vec();
+        f.resize(n, 0);
+        fields.push(f);
+    }
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    assert_eq!(detect_encoding(&refs), TextEncoding::Gbk);
 }
 
 #[test]

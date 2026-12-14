@@ -141,6 +141,10 @@ pub enum Action {
     ContextFavorite,
     ContextDelete,
     ContextDeleteConfirm,
+    /// 多选时批量操作已选歌曲。
+    ContextFavoriteSelected,
+    ContextDeleteSelected,
+    ContextDeleteSelectedConfirm,
     /// 页面。
     OpenLibraries,
     OpenSettings,
@@ -168,8 +172,7 @@ pub enum Action {
     FpsDown,
     FpsUp,
     VsyncToggle,
-    /// 播放界面 HUD 显示开关。
-    ToggleShowWarning,
+    /// 播放界面帧率显示开关（警告信息固定显示）。
     ToggleShowFps,
     /// 弹奏区位置互斥单选：0 居左 / 1 居中 / 2 居右。
     FieldPositionSet(u8),

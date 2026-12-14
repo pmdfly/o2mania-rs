@@ -149,14 +149,22 @@ fn is_kana(c: char) -> bool {
     ('\u{3040}'..='\u{30ff}').contains(&c)
 }
 
-/// Reward one coherent script, punish mixed scripts (Chinese bytes decoded as
-/// EUC-KR produce Han+Hangul soup) and replacement/control characters.
+/// Reward one coherent script, punish mixed scripts and replacement/control
+/// characters.
 ///
 /// Japanese (Han+Kana) and Korean (Han+Hangul) titles are *legitimate* mixed
 /// scripts, so the mix penalty must not apply when the candidate's own script
 /// is present. Otherwise GBK mis-decodes Shift-JIS/EUC-KR bytes into a clean
-/// run of Han characters, wins by avoiding the penalty, and the title turns
-/// into Chinese mojibake -- the "Japanese/Korean text still looks wrong" bug.
+/// run of Han characters and wins by avoiding the penalty.
+///
+/// Kana is decisive evidence for Shift-JIS: no Chinese candidate decodes to
+/// kana. Hangul is NOT decisive for EUC-KR: cp949's KS X 1001 Hangul block
+/// (lead 0xB0..0xC8, trail 0xA1..0xFE) overlaps GBK's level-1 Han block, so
+/// Chinese titles can decode to perfectly ordinary Hangul syllables -- and
+/// sometimes the bytes are literally identical (GBK "卡农" and cp949 "엥크"
+/// are both bf a8 c5 a9). Rewarding Hangul therefore makes EUC-KR win every
+/// ambiguous field, which is the "Chinese titles shown as Korean" bug. Leave
+/// it as a plain score tie so the candidate order (GBK first) decides.
 fn score(s: &str, enc: TextEncoding) -> i32 {
     let (mut han, mut hangul, mut kana, mut ascii, mut other) = (0, 0, 0, 0, 0);
     for c in s.chars() {
@@ -192,16 +200,16 @@ fn score(s: &str, enc: TextEncoding) -> i32 {
     if scripts > 1 && penalize_mix {
         v -= 40 * (scripts - 1);
     }
-    // Kana/Hangul are decisive evidence for their own encoding; a Chinese
-    // candidate producing them is almost certainly mojibake. Require two
-    // feature characters so one stray byte cannot flip a Chinese title.
+    // Kana is decisive evidence for Shift-JIS; a Chinese candidate producing
+    // it is almost certainly mojibake. Require two feature characters so one
+    // stray byte cannot flip a title. Hangul gets no bonus: GBK and cp949
+    // share the same byte block, so a bonus there can only mislabel Chinese.
     match enc {
         TextEncoding::ShiftJis => {
             if kana >= 2 { v += 4 * kana; }
             v -= 10 * hangul;
         }
         TextEncoding::EucKr => {
-            if hangul >= 2 && hangul > 2 * han { v += 4 * hangul; }
             v -= 10 * kana;
         }
         TextEncoding::Gbk | TextEncoding::Big5 => {

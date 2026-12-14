@@ -296,6 +296,8 @@ pub struct ContextMenu {
     pub song: usize,
     /// 删除是不可恢复的，菜单里再点一次「确认删除」才真正动手。
     pub confirm_delete: bool,
+    /// 多选态「删除已选」的二次确认。
+    pub confirm_bulk_delete: bool,
 }
 
 /// 数字段按数值比较（去前导零后先比长度再比字典序），其余字符按小写
@@ -582,6 +584,9 @@ pub struct App {
     pub notice: Option<String>,
     /// 设置页「重置为默认」的二次确认窗体。
     pub confirm_reset: bool,
+    /// 音量拖动中只改内存/音频，松手后统一写一次 settings.ini，避免每个
+    /// 1% 步长都做一次同步读盘+写盘。
+    pub volume_dirty: bool,
     pub filter: SelectFilter,
     pub select: SelectState,
     pub sort: SortKey,
@@ -637,6 +642,20 @@ fn save_favorites(set: &HashSet<PathBuf>) -> std::io::Result<()> {
 }
 
 impl App {
+    /// 多选右键菜单「收藏已选」的标签与动作共用这个判定：按歌曲去重后
+    /// 全部已收藏才为 true。空选、混合、全未收藏都为 false（显示「收藏已选」）。
+    pub fn selected_all_favorited(&self) -> bool {
+        if self.selected.is_empty() {
+            return false;
+        }
+        self.selected.iter().all(|r| {
+            self.songs
+                .get(r.song)
+                .map(|s| self.favorites.contains(&s.path))
+                .unwrap_or(false)
+        })
+    }
+
     pub fn new(config: Config) -> Self {
         let font = load_cjk_font();
         let skin = Skin::load();
@@ -675,6 +694,7 @@ impl App {
             edit: None,
             notice: None,
             confirm_reset: false,
+            volume_dirty: false,
             filter: SelectFilter::default(),
             select: SelectState {
                 cursor: 0, scroll: 0, jump_scroll: 0, difficulty, error: None,
@@ -779,6 +799,9 @@ pub struct Play {
     /// 连击条填充色：取最后一次触发的音符所在轨道的音符颜色（None 用默认连击色）。
     /// `combo_batch_*` 用来识别同一时刻触发多个音符：那种情况保持批次前的颜色不变。
     pub combo_color_lane: Option<usize>,
+    /// 上次允许连击条换色的时刻；两次变化至少间隔 100ms，避免密集音符
+    /// 让填充色在每帧之间乱跳。
+    combo_color_ms: f64,
     combo_batch_ms: f64,
     combo_batch_count: u32,
     combo_batch_prev: Option<usize>,
@@ -869,12 +892,8 @@ impl Play {
                 uniq.len(),
                 &uniq[..uniq.len().min(6)]
             );
+            // 细节只进诊断输出，界面不提示。
             eprintln!("[ojm] {note}");
-            // 界面省略引用个数、种类与 ref 列表，只留分类标签。
-            warning = Some(match warning {
-                Some(w) => format!("{w} | 缺少按键音"),
-                None => "缺少按键音".to_string(),
-            });
         }
 
         if let Some(r) = bgm_ref {
@@ -890,11 +909,7 @@ impl Play {
                 });
                 chart.auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
             }
-            // 该文件没有按键音样本，击打音不可用；界面省略解释性长句。
-            warning = Some(match warning {
-                Some(w) => format!("{w} | 仅有 BGM"),
-                None => "仅有 BGM".to_string(),
-            });
+            // 该文件没有按键音样本，击打音不可用；细节只进诊断输出。
         }
         if chart.notes.is_empty() {
             return Err(Error::Parse("该难度没有可演奏的音符".into()));
@@ -933,6 +948,7 @@ impl Play {
             last_judge: None,
             last_judge_ms: -10_000.0,
             combo_color_lane: None,
+            combo_color_ms: -10_000.0,
             combo_batch_ms: -10_000.0,
             combo_batch_count: 0,
             combo_batch_prev: None,
@@ -972,10 +988,15 @@ impl Play {
         if grade == MISS || lane >= LANE_COUNT {
             return;
         }
+        // 0.1s 内不再次换色：间隔未到时连击条颜色保持不变。
+        if self.now_ms - self.combo_color_ms < 100.0 {
+            return;
+        }
         if self.combo_batch_ms != self.now_ms {
             self.combo_batch_ms = self.now_ms;
             self.combo_batch_count = 0;
             self.combo_batch_prev = self.combo_color_lane;
+            self.combo_color_ms = self.now_ms;
         }
         self.combo_batch_count += 1;
         if self.combo_batch_count == 1 {
@@ -1661,7 +1682,6 @@ fn reset_settings(app: &mut App) {
     app.config.judge_difficulty = d.judge_difficulty;
     app.config.fps_limit = d.fps_limit;
     app.config.vsync = d.vsync;
-    app.config.show_warning = d.show_warning;
     app.config.show_fps = d.show_fps;
     app.config.field_position = d.field_position;
     app.audio.set_master_volume(d.master_volume);
@@ -1675,21 +1695,21 @@ fn set_volume(app: &mut App, v: f32) {
     let value = v.clamp(0.0, 1.0);
     app.config.master_volume = value;
     app.audio.set_master_volume(value);
-    save_cfg(app);
+    app.volume_dirty = true;
 }
 
 fn set_key_volume(app: &mut App, v: f32) {
     let value = v.clamp(0.0, 1.0);
     app.config.key_volume = value;
     app.audio.set_key_volume(value);
-    save_cfg(app);
+    app.volume_dirty = true;
 }
 
 fn set_bg_volume(app: &mut App, v: f32) {
     let value = v.clamp(0.0, 1.0);
     app.config.bg_volume = value;
     app.audio.set_bg_volume(value);
-    save_cfg(app);
+    app.volume_dirty = true;
 }
 
 /// 筛选 / 排序变化后，把勾选集合与光标限制在可见行内。
@@ -1863,6 +1883,15 @@ fn layout_fingerprint(app: &App) -> LayoutFingerprint {
         favorites_len: app.favorites.len(),
         selected_len: app.selected.len(),
         select_difficulty: app.select.difficulty,
+    }
+}
+
+/// 清空已选集合，并让单选态的光标不再停在此前选中的那首：单选态的
+/// 「>」标记与播放目标都取光标行，只清 selected 会留下「又被选中」的假象。
+fn clear_selection(app: &mut App) {
+    app.selected.clear();
+    if !app.multi_select {
+        app.select.cursor = app.select.scroll;
     }
 }
 
@@ -2071,6 +2100,45 @@ fn delete_song_files(app: &mut App, song: usize) {
     rescan(app);
 }
 
+/// 批量删除已选歌曲的文件；按歌曲去重，只删每首的 .ojn / .ojm。
+/// 与单曲删除共用同一套失败收集与收藏清理，但收藏列表只保存一次。
+fn delete_selected_files(app: &mut App, songs: &[usize]) {
+    let mut failed = Vec::new();
+    let mut deleted = 0usize;
+    for &song in songs {
+        let (ojn, ojm) = {
+            let Some(s) = app.songs.get(song) else { continue };
+            (s.path.clone(), s.ojm_path.clone())
+        };
+        let mut ok = true;
+        if let Err(e) = fs::remove_file(&ojn) {
+            failed.push(format!("{}: {e}", ojn.display()));
+            ok = false;
+        }
+        if ojm != ojn && ojm.is_file() {
+            if let Err(e) = fs::remove_file(&ojm) {
+                failed.push(format!("{}: {e}", ojm.display()));
+                ok = false;
+            }
+        }
+        if ok {
+            deleted += 1;
+        }
+        // 有文件删掉了才从收藏里摘掉；部分失败时仍保留收藏项。
+        if ok {
+            app.favorites.remove(&ojn);
+        }
+    }
+    app.notice = match save_favorites(&app.favorites) {
+        Err(e) => Some(format!("收藏列表保存失败：{e}")),
+        Ok(()) if failed.is_empty() => Some(format!("已删除 {} 首", deleted)),
+        Ok(()) => Some(format!("已删除 {} 首；部分文件未能删除：{}", deleted, failed.join("; "))),
+    };
+    app.context = None;
+    app.edit = None;
+    rescan(app);
+}
+
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     match a {
@@ -2127,6 +2195,8 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 app.sort_desc = key.default_desc();
             }
             scroll_to_selection(app);
+            // 新排序的分组完全不同，锚点栏回到第一个锚点。
+            app.select.jump_scroll = 0;
             None
         }
         Action::CycleCoverSize => {
@@ -2138,7 +2208,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ToggleMultiSelect => {
             app.multi_select = !app.multi_select;
             if !app.multi_select {
-                app.selected.clear();
+                clear_selection(app);
             }
             None
         }
@@ -2147,7 +2217,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ClearSelection => {
-            app.selected.clear();
+            clear_selection(app);
             None
         }
         Action::BulkDifficulty(d) => {
@@ -2279,6 +2349,44 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             }
             None
         }
+        Action::ContextFavoriteSelected => {
+            // 混合/全未收藏时补齐未收藏的（已在集合里的 insert 无副作用）；
+            // 全部已收藏时按钮写成「取消收藏已选」，这里就整批移除。
+            let paths: Vec<PathBuf> = app
+                .selected
+                .iter()
+                .filter_map(|r| app.songs.get(r.song).map(|s| s.path.clone()))
+                .collect();
+            let unfavorite = app.selected_all_favorited();
+            for path in paths {
+                if unfavorite {
+                    app.favorites.remove(&path);
+                } else {
+                    app.favorites.insert(path);
+                }
+            }
+            if let Err(e) = save_favorites(&app.favorites) {
+                app.notice = Some(format!("收藏列表保存失败：{e}"));
+            }
+            app.context = None;
+            None
+        }
+        Action::ContextDeleteSelected => {
+            if app.selected.is_empty() {
+                app.context = None;
+            } else if let Some(m) = app.context.as_mut() {
+                m.confirm_bulk_delete = true;
+            }
+            None
+        }
+        Action::ContextDeleteSelectedConfirm => {
+            // 按歌曲去重：等级排序下同一首歌可能勾了多个难度行。
+            let mut songs: Vec<usize> = app.selected.iter().map(|r| r.song).collect();
+            songs.sort_unstable();
+            songs.dedup();
+            delete_selected_files(app, &songs);
+            None
+        }
         Action::SpeedDown => {
             set_speed(app, app.config.scroll_speed - SPEED_STEP);
             None
@@ -2368,11 +2476,6 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::VsyncToggle => {
             app.config.vsync = !app.config.vsync;
-            save_cfg(app);
-            None
-        }
-        Action::ToggleShowWarning => {
-            app.config.show_warning = !app.config.show_warning;
             save_cfg(app);
             None
         }
@@ -2491,7 +2594,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 app.context = None;
             } else if let Some(song) = context_song_at(hits, x, y) {
                 commit_edit(app);
-                app.context = Some(ContextMenu { x, y, song, confirm_delete: false });
+                app.context = Some(ContextMenu {
+                    x, y, song, confirm_delete: false, confirm_bulk_delete: false,
+                });
             } else {
                 app.edit = None;
             }
@@ -2748,6 +2853,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     if need_clamp {
         sync_selection(app);
+    }
+    // 音量拖动只在松手后写一次配置，不与每个鼠标移动帧争主线程。
+    if app.volume_dirty && !input.mouse_held {
+        save_cfg(app);
+        app.volume_dirty = false;
     }
     if need_rescan {
         rescan(app);

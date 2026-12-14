@@ -71,9 +71,7 @@ pub struct Settings {
     pub fps_limit: u32,
     /// 交换链垂直同步；开启后帧率由显示器决定。
     pub vsync: bool,
-    /// 播放界面是否显示警告信息（如 M30 缺失样本提示）。
-    pub show_warning: bool,
-    /// 播放界面是否显示实测帧率。
+    /// 播放界面是否显示实测帧率（警告信息固定显示）。
     pub show_fps: bool,
     /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
     pub field_position: FieldPosition,
@@ -92,7 +90,6 @@ impl Default for Settings {
             cover_size: 0,
             fps_limit: FPS_MIN,
             vsync: false,
-            show_warning: false,
             show_fps: false,
             field_position: FieldPosition::Center,
         }
@@ -167,8 +164,6 @@ pub fn serialize(s: &Settings) -> String {
          fps_limit = {}\n\
          ; 垂直同步开关\n\
          vsync = {}\n\
-         ; 播放界面警告信息显示开关\n\
-         show_warning = {}\n\
          ; 播放界面帧率显示开关\n\
          show_fps = {}\n\
          ; 弹奏区位置：0 居左 / 1 居中 / 2 居右\n\
@@ -183,7 +178,6 @@ pub fn serialize(s: &Settings) -> String {
         s.cover_size.min(2),
         s.fps_limit,
         if s.vsync { 1 } else { 0 },
-        if s.show_warning { 1 } else { 0 },
         if s.show_fps { 1 } else { 0 },
         s.field_position.index(),
     )
@@ -234,7 +228,6 @@ pub fn parse(text: &str) -> Settings {
                 }
             }
             "vsync" => s.vsync = flag(v, s.vsync),
-            "show_warning" => s.show_warning = flag(v, s.show_warning),
             "show_fps" => s.show_fps = flag(v, s.show_fps),
             "field_position" => {
                 if let Ok(x) = v.parse::<usize>() {

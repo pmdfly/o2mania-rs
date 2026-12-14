@@ -22,7 +22,6 @@ fn defaults_and_roundtrip() {
     assert_eq!(s.judge_difficulty, JudgeDifficulty::Normal);
     assert_eq!(s.fps_limit, 60);
     assert!(!s.vsync);
-    assert!(!s.show_warning);
     assert!(!s.show_fps);
     assert_eq!(parse(&serialize(&s)), s);
 }
@@ -101,18 +100,18 @@ fn frame_limit_and_vsync_survive_a_restart() {
 }
 
 #[test]
-fn hud_display_toggles_survive_a_restart() {
-    for (warn, fps) in [(true, true), (false, true), (true, false), (false, false)] {
-        let s = Settings { show_warning: warn, show_fps: fps, ..Settings::default() };
+fn hud_display_toggle_survives_a_restart() {
+    for fps in [true, false] {
+        let s = Settings { show_fps: fps, ..Settings::default() };
         let text = serialize(&s);
-        assert!(text.contains("show_warning = "));
         assert!(text.contains("show_fps = "));
+        assert!(!text.contains("show_warning"));
         assert_eq!(parse(&text), s);
     }
-    assert!(!parse("show_warning = 0\n").show_warning);
     assert!(!parse("show_fps = 0\n").show_fps);
-    assert!(!parse("show_warning = nope\nshow_fps = nope\n").show_warning);
-    assert!(!parse("show_warning = nope\nshow_fps = nope\n").show_fps);
+    assert!(!parse("show_fps = nope\n").show_fps);
+    // 旧配置里残留的 show_warning 行被忽略，不会让解析失败。
+    assert_eq!(parse("show_warning = 1\n").show_fps, Settings::default().show_fps);
 }
 
 #[test]

@@ -41,6 +41,10 @@ optional = true
 default-features = false
 features = ["vorbis", "wav"]
 
+# build.rs uses the Windows SDK rc.exe to embed assets/o2mania-rs.ico.
+[build-dependencies]
+winresource = "0.1"
+
 [[bin]]
 name = "o2mania-rs"
 path = "src/main.rs"

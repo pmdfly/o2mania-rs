@@ -10,15 +10,15 @@
 use crate::color::Color;
 use crate::draw::{BgaImage, CoverState, Draw, Viewport};
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use winit::window::Window;
 
 /// Resident font source: just the file bytes. `fontdue::Font::from_bytes`
-/// eagerly expands every glyph outline in the font, so keeping even one full
-/// CJK font alive costs tens of MB. The renderer constructs a Font only for
-/// the frame that needs a new glyph and drops it at the frame boundary; the
-/// rasterised result lives in the bounded `glyphs` cache / atlas instead.
+/// eagerly expands every glyph outline in the font, so keeping a full CJK font
+/// alive costs tens of MB. Parsed fonts live in a pool that survives frames and
+/// is released after a quiet stretch; rasterised results stay in the bounded
+/// `glyphs` cache / atlas.
 pub struct FontBytes {
     pub bytes: Vec<u8>,
 }
@@ -33,6 +33,10 @@ const BGA_MAX: u32 = 1024;
 const THUMB_X0: u32 = 1024;
 const THUMB_Y0: u32 = BGA_Y;
 const THUMB_TILE: u32 = 160;
+/// Frames with no new glyph before dropping the parsed font outlines (~3s at
+/// 60fps). Long enough to cover the browse -> play transition, short enough
+/// that the outlines do not become a permanent second residency.
+const FONT_POOL_IDLE_FRAMES: u32 = 180;
 const THUMB_COLS: u32 = 6;
 // Matches `App::COVER_CACHE_MAX`: `thumbs` holds an Arc to each decoded image,
 // so it too must be bounded or evicted covers would stay resident anyway.
@@ -119,10 +123,20 @@ pub struct Gfx {
     instance_cap: usize,
     quads: Vec<Quad>,
     glyphs: HashMap<(char, u16), Glyph>,
-    /// Frame-local pool of parsed `fontdue::Font`s, indexed like the font chain.
-    /// Only fonts that had a new glyph this frame are constructed; cleared at
-    /// the end of `draw`, so no full outline set stays resident.
-    frame_fonts: Vec<Option<fontdue::Font>>,
+    /// Parsed `fontdue::Font`s, indexed like the font chain. Clearing this at
+    /// every frame boundary made each newly seen character re-parse a whole
+    /// CJK font: scrolling a 4000-song list and the first seconds of a song
+    /// both allocate/free 100+ MB repeatedly, which shows up as heap high-water
+    /// and sustained frame drops. Kept across frames, released after
+    /// FONT_POOL_IDLE_FRAMES frames with no new glyph.
+    font_pool: Vec<Option<fontdue::Font>>,
+    /// Consecutive frames without a cold glyph.
+    font_idle: u32,
+    /// Whether this frame rasterised a glyph through the cold path.
+    font_cold: bool,
+    /// Glyphs that could not be cached (atlas full / no covering font). Without
+    /// this, every frame would retry the expensive cold path for the same char.
+    glyph_misses: HashSet<(char, u16)>,
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
@@ -395,7 +409,10 @@ impl Gfx {
             instance_cap,
             quads: Vec::with_capacity(instance_cap),
             glyphs: HashMap::new(),
-            frame_fonts: Vec::new(),
+            font_pool: Vec::new(),
+            font_idle: 0,
+            font_cold: false,
+            glyph_misses: HashSet::new(),
             cursor_x: 2,
             cursor_y: 2,
             row_h: 0,
@@ -487,17 +504,23 @@ impl Gfx {
         if let Some(g) = self.glyphs.get(&key) {
             return Some(*g);
         }
-        // Take the frame-local pool out of `self` so the rest of the renderer
-        // (glyph cache, atlas cursor, queue) can be borrowed freely below.
-        let mut pool = std::mem::take(&mut self.frame_fonts);
+        if self.glyph_misses.contains(&key) {
+            return None;
+        }
+        self.font_cold = true;
+        // Take the pool out of `self` so the rest of the renderer (glyph cache,
+        // atlas cursor, queue) can be borrowed freely below.
+        let mut pool = std::mem::take(&mut self.font_pool);
         let out = self.rasterize_glyph(fonts, ch, px, &mut pool);
-        self.frame_fonts = pool;
+        self.font_pool = pool;
+        if out.is_none() {
+            self.glyph_misses.insert(key);
+        }
         out
     }
 
     /// Cold path: pick the first font that really has the glyph, parse that
-    /// font once for this frame, rasterise, and cache the result. `pool` is
-    /// dropped by `draw()` at the frame boundary.
+    /// font once (reused on later frames), rasterise, and cache the result.
     fn rasterize_glyph(
         &mut self,
         fonts: &[FontBytes],
@@ -505,7 +528,10 @@ impl Gfx {
         px: u16,
         pool: &mut Vec<Option<fontdue::Font>>,
     ) -> Option<Glyph> {
-        pool.resize_with(fonts.len(), || None);
+        if pool.len() != fonts.len() {
+            pool.clear();
+            pool.resize_with(fonts.len(), || None);
+        }
         // A missing glyph must not be rasterised as .notdef and cached as a
         // box: `glyph_index` gives the real glyph id (0 = .notdef), which is
         // stricter than a bare cmap lookup. This is what makes mixed Han /
@@ -864,8 +890,7 @@ impl Gfx {
     ) -> Result<bool, String> {
         self.quads.clear();
         self.animating = false;
-        // Any Font left by an early-error frame is released here.
-        self.frame_fonts.clear();
+        self.font_cold = false;
         self.phase = self.phase.wrapping_add(1);
         let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
@@ -996,8 +1021,16 @@ impl Gfx {
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-        // No full CJK outline set survives the frame; only `glyphs` / atlas do.
-        self.frame_fonts.clear();
+        // Release the outline sets only after a quiet stretch, so a run of new
+        // characters pays the parse cost once instead of once per frame.
+        if self.font_cold {
+            self.font_idle = 0;
+        } else {
+            self.font_idle = self.font_idle.saturating_add(1);
+            if self.font_idle >= FONT_POOL_IDLE_FRAMES {
+                self.font_pool.clear();
+            }
+        }
         Ok(self.animating)
     }
 }
