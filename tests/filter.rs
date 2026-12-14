@@ -7,11 +7,19 @@ use o2mania_rs::songdb::SongEntry;
 use std::path::PathBuf;
 
 fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongEntry {
+    let file_stem = PathBuf::from(path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     SongEntry {
         path: PathBuf::from(path),
         ojm_path: PathBuf::from(path).with_extension("ojm"),
         library: "Music".into(),
         title: title.into(),
+        title_sort: o2mania_rs::songdb::pinyin_sort_key(title).into_boxed_slice(),
+        file_sort: file_stem.chars().collect::<Vec<char>>().into_boxed_slice(),
+        file_stem,
         artist: "Someone".into(),
         noter: "N".into(),
         genre: "抒情".into(),

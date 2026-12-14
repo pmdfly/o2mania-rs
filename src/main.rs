@@ -1,5 +1,4 @@
-// No black console window behind the game on Windows. Startup diagnostics go
-// to o2mania-rs.log beside the exe instead (see log_line below).
+// No black console window behind the game on Windows.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use o2mania_rs::chart::LANE_COUNT;
@@ -18,28 +17,6 @@ use winit::window::WindowBuilder;
 
 const LANE_VK: [Vk; LANE_COUNT] = [Vk::S, Vk::D, Vk::F, Vk::Space, Vk::J, Vk::K, Vk::L];
 
-#[cfg(target_os = "windows")]
-fn log_line(line: &str) {
-    use std::io::Write;
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let path = dir.join("o2mania-rs.log");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(f, "{line}");
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn log_line(line: &str) {
-    eprintln!("{line}");
-}
-
 /// Merge one MainEventsCleared batch into the not-yet-consumed input.
 /// Key edges and clicks are kept until a RedrawRequested consumes them; held
 /// state and the pointer are snapshots, so the newest batch wins there.
@@ -55,9 +32,6 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.enter |= batch.enter;
     pending.escape |= batch.escape;
     pending.tab |= batch.tab;
-    pending.add |= batch.add;
-    pending.rename |= batch.rename;
-    pending.toggle |= batch.toggle;
     pending.delete |= batch.delete;
     pending.backspace |= batch.backspace;
     pending.slower |= batch.slower;
@@ -75,27 +49,18 @@ fn main() {
     // No command-line flags at all. Offset / volume / speed live in the GUI
     // settings, song folders in the library manager, auto-play on a button.
     let config = Config::load();
-    if !config.songs_dir.exists() {
-        log_line(&format!(
-            "[songs] default folder not found: {} (add one in the library manager)",
-            config.songs_dir.display()
-        ));
-    }
 
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
         .with_title("o2mania-rs")
-        .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 800.0f64))
+        .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
         // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
         // / equivalent, so the play-field layout never gets a smaller viewport.
         .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
         .build(&event_loop)
     {
         Ok(w) => w,
-        Err(e) => {
-            log_line(&format!("[window] cannot create window: {e:?}"));
-            return;
-        }
+        Err(_) => return,
     };
     // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
     // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
@@ -103,12 +68,8 @@ fn main() {
 
     let mut gfx = match Gfx::new(&window) {
         Ok(g) => g,
-        Err(e) => {
-            log_line(&format!("[wgpu] cannot start renderer: {e}"));
-            return;
-        }
+        Err(_) => return,
     };
-    log_line("[wgpu] renderer ready");
 
     // Gfx::new 固定用 AutoVsync；启动时先按 settings.ini 纠正一次，否则
     // 存了「垂直同步关」的机器会一直跑在 AutoVsync 上。
@@ -147,13 +108,19 @@ fn main() {
     // so edges must accumulate until a redraw actually consumes them --
     // otherwise a `-` / `=` press is overwritten by the next empty iteration.
     let mut pending_input = Input::default();
-    let mut gpu_error_logged = false;
     // Redraw only when something changed or something is actually moving.
     // A static song-select screen parked in the background must not keep
     // rebuilding the scene and submitting identical frames 60 times a second.
     let mut dirty = true;
     let mut animating = false;
     let mut focused = true;
+    // Dragging a window edge fires WM_SIZE far faster than we can draw. Keep
+    // only the newest size and reconfigure the surface once per actual frame.
+    let mut pending_size: Option<(u32, u32)> = None;
+    // 选曲列表布局在 hits 与 draws 两次 build 之间复用。
+    let mut list_cache = o2mania_rs::game::ListCache::default();
+    // winit 0.28 没有剪贴板接口；文本复制/粘贴只在 GUI 进程里需要。
+    let mut clipboard = arboard::Clipboard::new().ok();
 
     event_loop.run(move |event, _, control_flow| {
         if let Event::WindowEvent { event: we, .. } = &event {
@@ -185,7 +152,9 @@ fn main() {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
-                gfx.resize(size.width, size.height);
+                // `surface.configure` rebuilds swapchain resources; doing it
+                // for every WM_SIZE during an edge drag stalls the UI thread.
+                pending_size = Some((size.width.max(1), size.height.max(1)));
             }
             Event::WindowEvent {
                 event:
@@ -343,6 +312,11 @@ fn main() {
                 for (lane, key) in LANE_VK.iter().enumerate() {
                     input.lane_down[lane] = held.contains(key);
                 }
+                // Ctrl/Command 组合键只用于文本复制粘贴。
+                let ctrl = held.contains(&Vk::LControl)
+                    || held.contains(&Vk::RControl)
+                    || held.contains(&Vk::LWin)
+                    || held.contains(&Vk::RWin);
                 for vk in just.drain(..) {
                     // A tap shorter than one frame is invisible in `held`, but
                     // it still happened: record it as an edge so the keysound
@@ -357,9 +331,22 @@ fn main() {
                         Vk::Right => input.right = true,
                         Vk::Return | Vk::NumpadEnter => input.enter = true,
                         Vk::Tab => input.tab = true,
-                        Vk::A => input.add = true,
-                        Vk::R => input.rename = true,
-                        Vk::E => input.toggle = true,
+                        Vk::C if ctrl => {
+                            if let (Some(cb), Some(text)) =
+                                (clipboard.as_mut(), o2mania_rs::game::text_for_clipboard(&app))
+                            {
+                                let _ = cb.set_text(text);
+                            }
+                        }
+                        // 粘贴走 input.typed，所有文本输入框（含路径框、
+                        // 搜索框、重命名框）共用同一条字符输入链。
+                        Vk::V if ctrl => {
+                            if let Some(cb) = clipboard.as_mut() {
+                                if let Ok(text) = cb.get_text() {
+                                    input.typed.extend(text.chars().filter(|c| !c.is_control()));
+                                }
+                            }
+                        }
                         Vk::Delete => input.delete = true,
                         Vk::Back => input.backspace = true,
                         Vk::Escape => input.escape = true,
@@ -399,16 +386,28 @@ fn main() {
                         (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
                     ))
                 };
-                // 连续动画界面上，未到闸门就不请求新帧；dirty 保留到闸门
-                // 到达的那一轮，输入仍由上面的 accumulate 无损累积。
-                let gated = animate && frame.is_some() && Instant::now() < next_frame;
+                // 未到闸门就不请求新帧；dirty 保留到闸门到达的那一轮，输入
+                // 仍由上面的 accumulate 无损累积。静止界面也要过闸门：拖窗口
+                // 时 Moved/CursorMoved 会高频置 dirty，若无节流就每个事件都
+                // 重画整帧（build 两次 + present），在模态移动循环里明显卡。
+                let gated = frame.is_some() && Instant::now() < next_frame;
                 if (dirty || animate) && !gated {
+                    let on_demand = !animate;
                     dirty = false;
+                    // 按需帧没有 RedrawRequested 里的动画锚定，自己锁一次截止
+                    // 时刻，否则下一轮 MainEventsCleared 又会立刻通过闸门。
+                    if on_demand {
+                        if let Some(f) = frame {
+                            next_frame = Instant::now() + f;
+                        }
+                    }
                     window.request_redraw();
                 }
                 *control_flow = match (animate, frame) {
                     (true, Some(_)) => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
                     (true, None) => ControlFlow::Poll,
+                    // 闸门拦住了脏帧：安排一次唤醒，否则 Wait 不会再醒来。
+                    (false, Some(_)) if dirty => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
                     (false, _) => ControlFlow::Wait,
                 };
             }
@@ -424,6 +423,9 @@ fn main() {
                     applied_vsync = app.config.vsync;
                     gfx.set_vsync(applied_vsync);
                 }
+                if let Some((w, h)) = pending_size.take() {
+                    gfx.resize(w, h);
+                }
                 let size = window.inner_size();
                 let vp = Viewport {
                     w: size.width.max(1) as f32,
@@ -432,10 +434,13 @@ fn main() {
                 // Hits come from the SAME layout pass that draws the scene.
                 // A click can switch screen, so rebuild afterwards to keep the
                 // displayed frame and the next frame's hit regions in sync.
-                let scene = o2mania_rs::render::build(&app, vp, mouse);
+                o2mania_rs::game::ensure_list_cache(&app, &mut list_cache);
+                let scene = o2mania_rs::render::build(&app, vp, mouse, &list_cache);
                 let input = std::mem::take(&mut pending_input);
                 game::update(&mut app, &input, &scene.hits);
-                let scene = o2mania_rs::render::build(&app, vp, mouse);
+                // 一次点击可能改筛选/排序：版本变化时才重算这一份布局。
+                o2mania_rs::game::ensure_list_cache(&app, &mut list_cache);
+                let scene = o2mania_rs::render::build(&app, vp, mouse, &list_cache);
                 // `cover_songs` is exactly the on-screen window of rows, so the
                 // cache decodes those songs only -- not every matching song.
                 let covers_changed = app.ensure_covers(&scene.cover_songs);
@@ -445,13 +450,7 @@ fn main() {
                 };
                 match gfx.draw(&scene.draws, &app.font, bga, &app.covers, vp) {
                     Ok(a) => animating = a,
-                    Err(e) => {
-                        animating = false;
-                        if !gpu_error_logged {
-                            log_line(&format!("[wgpu] {e}"));
-                            gpu_error_logged = true;
-                        }
-                    }
+                    Err(_) => animating = false,
                 }
                 // `update` may just have switched to Play, and `animating` is
                 // only known after the draw. The next actual redraw is queued by

@@ -14,6 +14,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use winit::window::Window;
 
+/// Resident font source: just the file bytes. `fontdue::Font::from_bytes`
+/// eagerly expands every glyph outline in the font, so keeping even one full
+/// CJK font alive costs tens of MB. The renderer constructs a Font only for
+/// the frame that needs a new glyph and drops it at the frame boundary; the
+/// rasterised result lives in the bounded `glyphs` cache / atlas instead.
+pub struct FontBytes {
+    pub bytes: Vec<u8>,
+}
+
 const ATLAS_W: u32 = 2048;
 const ATLAS_H: u32 = 2048;
 const BGA_Y: u32 = 1024;
@@ -110,6 +119,10 @@ pub struct Gfx {
     instance_cap: usize,
     quads: Vec<Quad>,
     glyphs: HashMap<(char, u16), Glyph>,
+    /// Frame-local pool of parsed `fontdue::Font`s, indexed like the font chain.
+    /// Only fonts that had a new glyph this frame are constructed; cleared at
+    /// the end of `draw`, so no full outline set stays resident.
+    frame_fonts: Vec<Option<fontdue::Font>>,
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
@@ -382,6 +395,7 @@ impl Gfx {
             instance_cap,
             quads: Vec::with_capacity(instance_cap),
             glyphs: HashMap::new(),
+            frame_fonts: Vec::new(),
             cursor_x: 2,
             cursor_y: 2,
             row_h: 0,
@@ -468,17 +482,51 @@ impl Gfx {
         Some(pos)
     }
 
-    fn ensure_glyph(&mut self, fonts: &[fontdue::Font], ch: char, px: u16) -> Option<Glyph> {
+    fn ensure_glyph(&mut self, fonts: &[FontBytes], ch: char, px: u16) -> Option<Glyph> {
         let key = (ch, px);
         if let Some(g) = self.glyphs.get(&key) {
             return Some(*g);
         }
+        // Take the frame-local pool out of `self` so the rest of the renderer
+        // (glyph cache, atlas cursor, queue) can be borrowed freely below.
+        let mut pool = std::mem::take(&mut self.frame_fonts);
+        let out = self.rasterize_glyph(fonts, ch, px, &mut pool);
+        self.frame_fonts = pool;
+        out
+    }
+
+    /// Cold path: pick the first font that really has the glyph, parse that
+    /// font once for this frame, rasterise, and cache the result. `pool` is
+    /// dropped by `draw()` at the frame boundary.
+    fn rasterize_glyph(
+        &mut self,
+        fonts: &[FontBytes],
+        ch: char,
+        px: u16,
+        pool: &mut Vec<Option<fontdue::Font>>,
+    ) -> Option<Glyph> {
+        pool.resize_with(fonts.len(), || None);
         // A missing glyph must not be rasterised as .notdef and cached as a
-        // box: try the next font in the chain. This is what makes mixed Han /
-        // Hangul / traditional / symbol titles render correctly.
-        let Some(font) = fonts.iter().find(|f| f.has_glyph(ch)) else {
-            return None;
-        };
+        // box: `glyph_index` gives the real glyph id (0 = .notdef), which is
+        // stricter than a bare cmap lookup. This is what makes mixed Han /
+        // Kana / Hangul / symbol titles render correctly.
+        let idx = fonts.iter().position(|fb| {
+            ttf_parser::Face::parse(&fb.bytes, 0)
+                .ok()
+                .and_then(|face| face.glyph_index(ch))
+                .map_or(false, |gid| gid.0 != 0)
+        })?;
+        if pool[idx].is_none() {
+            let settings = fontdue::FontSettings {
+                collection_index: 0,
+                scale: 40.0,
+                load_substitutions: false,
+            };
+            if let Ok(f) = fontdue::Font::from_bytes(fonts[idx].bytes.as_slice(), settings) {
+                pool[idx] = Some(f);
+            }
+        }
+        let font = pool[idx].as_ref()?;
         let (metrics, coverage) = font.rasterize(ch, px as f32);
         let (w, h) = (metrics.width as u32, metrics.height as u32);
         if w == 0 || h == 0 {
@@ -491,7 +539,7 @@ impl Gfx {
                 ymin: 0.0,
                 advance: metrics.advance_width,
             };
-            self.glyphs.insert(key, g);
+            self.glyphs.insert((ch, px), g);
             return Some(g);
         }
         let (x, y) = self.alloc(w, h)?;
@@ -514,7 +562,7 @@ impl Gfx {
             ymin: metrics.ymin as f32,
             advance: metrics.advance_width,
         };
-        self.glyphs.insert(key, g);
+        self.glyphs.insert((ch, px), g);
         Some(g)
     }
 
@@ -643,7 +691,7 @@ impl Gfx {
         size: f32,
         color: Color,
         scroll: bool,
-        fonts: &[fontdue::Font],
+        fonts: &[FontBytes],
     ) {
         let px = (size.round().max(6.0).min(96.0)) as u16;
         let mut glyphs = Vec::with_capacity(text.chars().count());
@@ -691,7 +739,7 @@ impl Gfx {
         color: Color,
         centered: bool,
         box_w: f32,
-        fonts: &[fontdue::Font],
+        fonts: &[FontBytes],
     ) {
         let px = (size.round().max(6.0).min(96.0)) as u16;
         let mut glyphs = Vec::with_capacity(text.chars().count());
@@ -734,7 +782,8 @@ impl Gfx {
         size: f32,
         color: Color,
         centered: bool,
-        fonts: &[fontdue::Font],
+        right: bool,
+        fonts: &[FontBytes],
     ) {
         let px = (size.round().max(6.0).min(96.0)) as u16;
         let mut glyphs = Vec::with_capacity(text.chars().count());
@@ -757,19 +806,22 @@ impl Gfx {
                 }
             }
         }
-        // No ink (spaces / empty caption): fall back to the font's line metrics.
+        // No ink (spaces / empty caption): there is nothing to draw, so an
+        // approximate line box is enough to keep the baseline finite. Parsing
+        // a whole font just for its metrics would defeat the byte-only source.
         if above == 0.0 && below == 0.0 {
-            for f in fonts {
-                if let Some(m) = f.horizontal_line_metrics(px as f32) {
-                    above = m.ascent;
-                    below = m.descent;
-                    break;
-                }
-            }
+            above = px as f32 * 0.8;
+            below = -px as f32 * 0.2;
         }
         let ink_h = above - below;
         let baseline = y + (h - ink_h) * 0.5 + above;
-        let mut cx = if centered { x + (w - total) * 0.5 } else { x + 8.0 };
+        let mut cx = if right {
+            x + w - total - 8.0
+        } else if centered {
+            x + (w - total) * 0.5
+        } else {
+            x + 8.0
+        };
         for item in glyphs {
             match item {
                 Some(g) => {
@@ -805,13 +857,15 @@ impl Gfx {
     pub fn draw(
         &mut self,
         frame: &[Draw],
-        fonts: &[fontdue::Font],
+        fonts: &[FontBytes],
         bga: Option<&Arc<BgaImage>>,
         covers: &[CoverState],
         vp: Viewport,
     ) -> Result<bool, String> {
         self.quads.clear();
         self.animating = false;
+        // Any Font left by an early-error frame is released here.
+        self.frame_fonts.clear();
         self.phase = self.phase.wrapping_add(1);
         let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
@@ -867,8 +921,8 @@ impl Gfx {
                 Draw::Center { text, y, size, color } => {
                     self.push_text(text, 0.0, *y, *size, *color, true, vp.w, fonts);
                 }
-                Draw::BoxText { text, x, y, w, h, size, color, centered } => {
-                    self.push_box_text(text, *x, *y, *w, *h, *size, *color, *centered, fonts);
+                Draw::BoxText { text, x, y, w, h, size, color, centered, right } => {
+                    self.push_box_text(text, *x, *y, *w, *h, *size, *color, *centered, *right, fonts);
                 }
                 Draw::TextClip { text, x, y, w, size, color, scroll } => {
                     self.push_text_clipped(text, *x, *y, *w, *size, *color, *scroll, fonts);
@@ -942,6 +996,8 @@ impl Gfx {
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
+        // No full CJK outline set survives the frame; only `glyphs` / atlas do.
+        self.frame_fonts.clear();
         Ok(self.animating)
     }
 }

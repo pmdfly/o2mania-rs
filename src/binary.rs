@@ -151,7 +151,13 @@ fn is_kana(c: char) -> bool {
 
 /// Reward one coherent script, punish mixed scripts (Chinese bytes decoded as
 /// EUC-KR produce Han+Hangul soup) and replacement/control characters.
-fn score(s: &str) -> i32 {
+///
+/// Japanese (Han+Kana) and Korean (Han+Hangul) titles are *legitimate* mixed
+/// scripts, so the mix penalty must not apply when the candidate's own script
+/// is present. Otherwise GBK mis-decodes Shift-JIS/EUC-KR bytes into a clean
+/// run of Han characters, wins by avoiding the penalty, and the title turns
+/// into Chinese mojibake -- the "Japanese/Korean text still looks wrong" bug.
+fn score(s: &str, enc: TextEncoding) -> i32 {
     let (mut han, mut hangul, mut kana, mut ascii, mut other) = (0, 0, 0, 0, 0);
     for c in s.chars() {
         if (' '..='~').contains(&c) {
@@ -175,8 +181,33 @@ fn score(s: &str) -> i32 {
         .filter(|&x| x)
         .count() as i32;
     let mut v = 3 * (han + hangul + kana) + ascii - 8 * other;
-    if scripts > 1 {
+    // Shift-JIS titles are legitimately Han+Kana, so Kana exempts the mix
+    // penalty. EUC-KR is the opposite: Chinese bytes decoded as EUC-KR give
+    // a Han+Hangul soup, so Hangul only counts when it clearly dominates Han.
+    let penalize_mix = match enc {
+        TextEncoding::ShiftJis => kana == 0,
+        TextEncoding::EucKr => hangul <= 2 * han,
+        _ => true,
+    };
+    if scripts > 1 && penalize_mix {
         v -= 40 * (scripts - 1);
+    }
+    // Kana/Hangul are decisive evidence for their own encoding; a Chinese
+    // candidate producing them is almost certainly mojibake. Require two
+    // feature characters so one stray byte cannot flip a Chinese title.
+    match enc {
+        TextEncoding::ShiftJis => {
+            if kana >= 2 { v += 4 * kana; }
+            v -= 10 * hangul;
+        }
+        TextEncoding::EucKr => {
+            if hangul >= 2 && hangul > 2 * han { v += 4 * hangul; }
+            v -= 10 * kana;
+        }
+        TextEncoding::Gbk | TextEncoding::Big5 => {
+            v -= 8 * kana + 8 * hangul;
+        }
+        _ => {}
     }
     v
 }
@@ -268,7 +299,7 @@ pub fn detect_encoding(fields: &[&[u8]]) -> TextEncoding {
         let mut all_ok = true;
         for raw in &raws {
             match decode_with(enc, raw) {
-                Some(s) => total += score(&s),
+                Some(s) => total += score(&s, e),
                 None => {
                     all_ok = false;
                     break;

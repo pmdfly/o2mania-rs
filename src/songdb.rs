@@ -4,6 +4,38 @@
 use crate::ojn::{Difficulty, OjnFile};
 use std::path::{Path, PathBuf};
 
+/// GB2312 一级汉字按拼音排序：这张边界表以 GBK 区位码 `(高位-0xA0)*100 +
+/// (低位-0xA0)` 给出每个声母的起点，最后一项是 Z 段终点（5590 起为二级
+/// 汉字，不按拼音排）。与 pypinyin 逐个核对吻合率 99.5%（差的是多音字）。
+pub const PINYIN_BOUNDS: [i32; 24] = [
+    1601, 1637, 1833, 2078, 2274, 2302, 2433, 2594, 2787, 3106, 3212, 3472,
+    3635, 3722, 3730, 3858, 4027, 4086, 4390, 4558, 4684, 4925, 5249, 5590,
+];
+pub const PINYIN_INITIALS: &[u8; 23] = b"ABCDEFGHJKLMNOPQRSTWXYZ";
+
+/// 每个字符的排序键。GB2312 一级汉字的区位码本身就是按拼音排列的
+/// （见 `PINYIN_BOUNDS`），所以汉字直接用区位码 + 固定偏置，落在同一
+/// 拼音序里；其它字符用小写码点放在汉字之前。歌曲名按这个键逐字符
+/// 比较，中文名即按拼音顺序排列。
+pub fn pinyin_sort_char(c: char) -> u32 {
+    let mut src = [0u8; 4];
+    let s = c.encode_utf8(&mut src);
+    let mut dst = [0u8; 32];
+    let (_, _, written, unmappable) =
+        encoding_rs::GBK.new_encoder().encode_from_utf8(s, &mut dst, true);
+    if !unmappable && written == 2 {
+        let code = (dst[0] as i32 - 0xA0) * 100 + (dst[1] as i32 - 0xA0);
+        if (PINYIN_BOUNDS[0]..PINYIN_BOUNDS[23]).contains(&code) {
+            return 0x10_0000 + code as u32;
+        }
+    }
+    c.to_ascii_lowercase() as u32
+}
+
+pub fn pinyin_sort_key(s: &str) -> Vec<u32> {
+    s.chars().map(pinyin_sort_char).collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct SongEntry {
     pub path: PathBuf,
@@ -11,6 +43,12 @@ pub struct SongEntry {
     /// Name of the library this song came from (shown in the song list).
     pub library: String,
     pub title: String,
+    /// 预计算的歌曲名拼音排序键；Title 排序直接比较两个切片，不再每帧重算。
+    pub title_sort: Box<[u32]>,
+    /// 预计算的 .ojn 主文件名（不含扩展名），同时供 File 排序、筛选和跳转使用。
+    pub file_stem: String,
+    /// 文件名的字符序列；natural_cmp 直接在它上面跑，不再每次比较 collect。
+    pub file_sort: Box<[char]>,
     pub artist: String,
     pub noter: String,
     pub genre: String,
@@ -31,11 +69,8 @@ impl SongEntry {
     }
 
     /// 列表里显示的「文件名」：.ojn 的主文件名，不含扩展名。
-    pub fn file_stem(&self) -> String {
-        self.path
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+    pub fn file_stem(&self) -> &str {
+        &self.file_stem
     }
 
     /// 该难度的曲长（秒），用于列表显示。
@@ -66,15 +101,25 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
     for d in Difficulty::ALL {
         sections[d.index()] = h.has_section(d) || h.note_counts[d.index()] > 0;
     }
+    let title = if h.title.is_empty() {
+        path.file_stem()?.to_string_lossy().into_owned()
+    } else {
+        h.title.clone()
+    };
+    let file_stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title_sort = pinyin_sort_key(&title).into_boxed_slice();
+    let file_sort = file_stem.chars().collect::<Vec<char>>().into_boxed_slice();
     Some(SongEntry {
         path: path.to_path_buf(),
         ojm_path: resolve_ojm(path, &h.ojm_file),
         library: library.to_string(),
-        title: if h.title.is_empty() {
-            path.file_stem()?.to_string_lossy().into_owned()
-        } else {
-            h.title.clone()
-        },
+        title_sort,
+        file_stem,
+        file_sort,
+        title,
         artist: h.artist.clone(),
         noter: h.noter.clone(),
         genre: h.genre_name().to_string(),

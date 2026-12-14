@@ -11,13 +11,14 @@ use crate::draw::{hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
 use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
-use crate::library::{browse, folder_name, load as load_libraries, save as save_libraries, BrowseItem, Library};
+use crate::library::{browse, exe_dir, folder_name, is_abs_path, load as load_libraries, save as save_libraries, BrowseItem, Library};
 use crate::ojm::{M30Mode, SampleBank};
 use crate::ojn::{Difficulty, OjnFile};
 use crate::draw::BgaImage;
+use crate::gfx::FontBytes;
 use crate::settings::{FPS_MAX, FPS_MIN, FPS_STEP, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
-use crate::songdb::{scan, SongEntry};
+use crate::songdb::{scan, SongEntry, PINYIN_BOUNDS, PINYIN_INITIALS};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,9 +43,6 @@ pub struct Input {
     /// Library manager. Only read while `Screen::Libraries` is active, so these
     /// keys stay inert during play.
     pub tab: bool,
-    pub add: bool,
-    pub rename: bool,
-    pub toggle: bool,
     pub delete: bool,
     pub backspace: bool,
     /// 游玩界面 `-` / `=` 调整音符下落倍率（每次按下一步，不动时间轴）。
@@ -67,60 +65,59 @@ pub struct Input {
     pub right_click: Option<(f32, f32)>,
 }
 
-/// Load a FALLBACK CHAIN of fonts, not a single font.
+/// Load a FALLBACK CHAIN of font *files*, not parsed font objects.
 ///
 /// No one font covers every script a song library throws at the UI: the bundled
-/// subset has all 6763 GB2312 Han characters but zero Hangul, no traditional
-/// characters and no typographic symbols. Windows ships malgun.ttf (Hangul)
-/// next to simhei/msyh (Han); picking only the first parseable font silently
-/// drops whichever script that font lacks -- the remaining "some text is still
-/// mojibake". `gfx.rs` now asks each font `has_glyph()` per character.
-pub fn load_cjk_font() -> Vec<fontdue::Font> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-
-    #[cfg(target_os = "windows")]
-    {
-        let windir = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let fonts = windir.join("Fonts");
-        // TTF only: fontdue cannot reliably parse TTC collections or CFF OTFs.
-        // 中文 / 日文 / 韩文 / 符号各自可能落在不同字体里，全部列进链，
-        // 由 gfx.rs 逐字符挑第一个真正有该字形的字体。
-        for name in [
-            "msyh.ttf",
-            "simhei.ttf",
-            "msyhbd.ttf",
-            "malgun.ttf",
-            "malgunbd.ttf",
-            "meiryo.ttf",
-            "msgothic.ttf",
-            "YuGothM.ttf",
-            "NotoSansCJK-Regular.ttf",
-            "NotoSansJP-Regular.ttf",
-            "NotoSansKR-Regular.ttf",
-            "arialuni.ttf",
-            "seguisym.ttf",
-            "segoeui.ttf",
-        ] {
-            paths.push(fonts.join(name));
+/// subset has all 6763 GB2312 Han characters but zero Hangul; Windows ships
+/// malgun.ttf (Hangul) and meiryo.ttf (Kana) next to simhei/msyh (Han). Take
+/// one usable file per script so Japanese / Korean titles do not fall through
+/// to a Chinese face (or to .notdef boxes). `gfx.rs` picks the first face with
+/// a real glyph id per character and rasterises it on demand.
+pub fn load_cjk_font() -> Vec<FontBytes> {
+    // One group per script; the first parseable file in each group wins.
+    let groups: Vec<Vec<PathBuf>> = {
+        #[cfg(target_os = "windows")]
+        {
+            let windir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let fonts = windir.join("Fonts");
+            // TTF only: TTC collections / CFF OTFs are not reliably handled.
+            [
+                ["msyh.ttf", "simhei.ttf", "msyhbd.ttf", "NotoSansCJK-Regular.ttf"],
+                ["meiryo.ttf", "msgothic.ttf", "YuGothM.ttf", "NotoSansJP-Regular.ttf"],
+                ["malgun.ttf", "malgunbd.ttf", "NotoSansKR-Regular.ttf"],
+                ["arialuni.ttf", "seguisym.ttf", "segoeui.ttf"],
+            ]
+            .iter()
+            .map(|g| g.iter().map(|n| fonts.join(n)).collect())
+            .collect()
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    for p in [
-        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        "/usr/share/fonts/truetype/misans/MiSans-Normal.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/Library/Fonts/NotoSansCJK-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-    ] {
-        paths.push(PathBuf::from(p));
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            [
+                [
+                    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
+                    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                    "/usr/share/fonts/truetype/misans/MiSans-Normal.ttf",
+                    "/Library/Fonts/NotoSansCJK-Regular.ttf",
+                ],
+                [
+                    "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+                    "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                ],
+                ["/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf"],
+                [
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                ],
+            ]
+            .iter()
+            .map(|g| g.iter().map(PathBuf::from).collect())
+            .collect()
+        }
+    };
 
     // Bundled offline fallbacks. The first covers 简体中文 + 日文假名,
     // the second covers 11172 个韩文音节以及 ♥ / · 等界面符号；两者合起来
@@ -137,33 +134,29 @@ pub fn load_cjk_font() -> Vec<fontdue::Font> {
         }
     }
 
-    fn parse(path: &Path, fonts: &mut Vec<fontdue::Font>) {
+    fn parse(path: &Path, fonts: &mut Vec<FontBytes>) {
         let Ok(bytes) = fs::read(path) else { return };
-        // `gfx.rs` rasterises by `char`, never by index, so GSUB substitution
-        // glyphs are never used. Leaving them out keeps one full outline set
-        // per font instead of two.
-        let settings = fontdue::FontSettings {
-            collection_index: 0,
-            scale: 40.0,
-            load_substitutions: false,
-        };
-        match fontdue::Font::from_bytes(bytes, settings) {
-            Ok(font) => {
-                eprintln!("[font] #{} {} ({} glyphs)", fonts.len() + 1, path.display(), font.glyph_count());
-                fonts.push(font);
-            }
-            Err(e) => eprintln!("[font] {} rejected: {e:?}", path.display()),
+        // Just validate the face; do NOT expand outlines here. `fontdue::Font`
+        // is constructed only for a frame that needs a new glyph (see gfx.rs).
+        if ttf_parser::Face::parse(&bytes, 0).is_err() {
+            eprintln!("[font] {} rejected: not a usable TTF", path.display());
+            return;
         }
+        eprintln!("[font] #{} {}", fonts.len() + 1, path.display());
+        fonts.push(FontBytes { bytes });
     }
 
-    let mut fonts = Vec::new();
-    for path in &paths {
-        if fonts.len() >= 2 {
-            break; // 每个完整 CJK 字体都会常驻一套轮廓，随包子集已覆盖中英日韩
+    let mut fonts: Vec<FontBytes> = Vec::new();
+    for group in &groups {
+        let before = fonts.len();
+        for path in group {
+            parse(path, &mut fonts);
+            if fonts.len() > before {
+                break;
+            }
         }
-        parse(path, &mut fonts);
     }
-    // 兜底字体无条件尝试，不受系统字体数量上限影响。
+    // 兜底字体无条件尝试，不受系统字体分组上限影响。
     let mut got_cjk = false;
     let mut got_ko = false;
     for path in &bundled {
@@ -252,8 +245,10 @@ pub enum SortKey {
     Title,
     File,
     Level,
-    /// 按谱面基准 BPM 排序；快速跳转按 BPM 值分组。
+    /// 按谱面基准 BPM 排序；快速跳转按 BPM 每 10 一档分组。
     Bpm,
+    /// 按当前难度段的曲长排序；不设快速跳转。
+    Duration,
     Favorite,
 }
 
@@ -264,6 +259,7 @@ impl SortKey {
             1 => SortKey::File,
             2 => SortKey::Level,
             3 => SortKey::Bpm,
+            4 => SortKey::Duration,
             _ => SortKey::Favorite,
         }
     }
@@ -273,7 +269,8 @@ impl SortKey {
             SortKey::File => 1,
             SortKey::Level => 2,
             SortKey::Bpm => 3,
-            SortKey::Favorite => 4,
+            SortKey::Duration => 4,
+            SortKey::Favorite => 5,
         }
     }
     /// 等级默认从高到低，其余列默认升序。
@@ -303,10 +300,8 @@ pub struct ContextMenu {
 
 /// 数字段按数值比较（去前导零后先比长度再比字典序），其余字符按小写
 /// 逐字比较。于是 o2ma100 后面是 o2ma101，而不是 o2ma1000。
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+fn natural_cmp(ca: &[char], cb: &[char]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let ca: Vec<char> = a.chars().collect();
-    let cb: Vec<char> = b.chars().collect();
     let (mut i, mut j) = (0usize, 0usize);
     while i < ca.len() && j < cb.len() {
         if ca[i].is_ascii_digit() && cb[j].is_ascii_digit() {
@@ -383,12 +378,13 @@ pub fn visible(app: &App) -> Vec<Row> {
     };
     match app.sort {
         SortKey::Title => rows.sort_by(|&a, &b| {
-            pinyin_sort_key(&app.songs[a.song].title)
-                .cmp(&pinyin_sort_key(&app.songs[b.song].title))
+            app.songs[a.song]
+                .title_sort
+                .cmp(&app.songs[b.song].title_sort)
                 .then_with(|| tie(a, b))
         }),
         SortKey::File => rows.sort_by(|&a, &b| {
-            natural_cmp(&app.songs[a.song].file_stem(), &app.songs[b.song].file_stem())
+            natural_cmp(&app.songs[a.song].file_sort, &app.songs[b.song].file_sort)
                 .then_with(|| tie(a, b))
         }),
         SortKey::Level => rows.sort_by(|&a, &b| {
@@ -402,6 +398,12 @@ pub fn visible(app: &App) -> Vec<Row> {
                 .bpm
                 .partial_cmp(&app.songs[b.song].bpm)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| tie(a, b))
+        }),
+        SortKey::Duration => rows.sort_by(|&a, &b| {
+            app.songs[a.song]
+                .duration_s(a.difficulty)
+                .cmp(&app.songs[b.song].duration_s(b.difficulty))
                 .then_with(|| tie(a, b))
         }),
         SortKey::Favorite => rows.sort_by(|&a, &b| {
@@ -465,6 +467,8 @@ pub struct BrowseState {
     pub dir: PathBuf,
     pub cursor: usize,
     pub items: Vec<BrowseItem>,
+    /// 直接输入路径的编辑框；None 表示显示当前目录标签。
+    pub path_edit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -582,6 +586,9 @@ pub struct App {
     pub select: SelectState,
     pub sort: SortKey,
     pub sort_desc: bool,
+    /// 布局输入版本号；`game::update` 发现筛选/排序等变化时递增，
+    /// `ListCache` 据此决定是否需要重算列表。
+    pub layout_rev: u64,
     pub multi_select: bool,
     /// 多选连播的顺序模式；false=顺序，true=随机（开播时洗牌一次）。
     pub random_order: bool,
@@ -591,7 +598,7 @@ pub struct App {
     pub screen: Screen,
     pub audio: AudioEngine,
     /// Ordered fallback chain; `gfx.rs` picks the first font with the glyph.
-    pub font: Vec<fontdue::Font>,
+    pub font: Vec<FontBytes>,
     pub skin: Skin,
 }
 
@@ -674,6 +681,7 @@ impl App {
             },
             sort: SortKey::Title,
             sort_desc: false,
+            layout_rev: 0,
             multi_select: false,
             random_order: false,
             context: None,
@@ -688,6 +696,9 @@ impl App {
     /// Bounds the decoded-cover cache; kept in sync with `THUMB_SLOTS` in
     /// `gfx.rs`, which also holds one Arc per cached cover.
     const COVER_CACHE_MAX: usize = 24;
+    /// 一帧最多同步解码几张封面。窗口拉高会一次露出很多新行，若全部在
+    /// 这一帧里读盘 + 解 JPEG，主线程会出现一次明显的卡顿。
+    const COVER_DECODE_PER_FRAME: usize = 2;
 
     /// Decode covers for the rows actually drawn, and evict decoded RGBA past
     /// the LRU cap. `Missing` costs no memory, so it stays cached and a
@@ -726,10 +737,15 @@ impl App {
             self.cover_lru.truncate(Self::COVER_CACHE_MAX);
         }
         let mut changed = false;
+        let mut decoded = 0;
         for i in want {
+            if decoded >= Self::COVER_DECODE_PER_FRAME {
+                break;
+            }
             if !matches!(self.covers[i], CoverState::Pending) {
                 continue;
             }
+            decoded += 1;
             let bytes = OjnFile::load(&self.songs[i].path).ok();
             let decoded = bytes
                 .as_ref()
@@ -821,7 +837,9 @@ impl Play {
                 audio.load_bank(&bank, mode);
             }
             Err(e) => {
-                warning = Some(format!("OJM 不可用（{}）：{e}", song.ojm_path.display()));
+                // 路径与错误详情只进诊断输出，界面用精简标签。
+                eprintln!("[ojm] OJM 不可用（{}）：{e}", song.ojm_path.display());
+                warning = Some("OJM 不可用".to_string());
                 audio.clear_bank();
             }
         }
@@ -852,9 +870,10 @@ impl Play {
                 &uniq[..uniq.len().min(6)]
             );
             eprintln!("[ojm] {note}");
+            // 界面省略引用个数、种类与 ref 列表，只留分类标签。
             warning = Some(match warning {
-                Some(w) => format!("{w} | {note}"),
-                None => note,
+                Some(w) => format!("{w} | 缺少按键音"),
+                None => "缺少按键音".to_string(),
             });
         }
 
@@ -871,10 +890,10 @@ impl Play {
                 });
                 chart.auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
             }
-            let note = "仅有整曲 BGM 的 OJM：本文件没有按键音样本，击打音不可用";
+            // 该文件没有按键音样本，击打音不可用；界面省略解释性长句。
             warning = Some(match warning {
-                Some(w) => format!("{w} | {note}"),
-                None => note.to_string(),
+                Some(w) => format!("{w} | 仅有 BGM"),
+                None => "仅有 BGM".to_string(),
             });
         }
         if chart.notes.is_empty() {
@@ -948,7 +967,8 @@ impl Play {
             self.hit_fx[lane] = (self.now_ms, grade);
         }
         // 连击条取最后触发的那个音符的轨道色；MISS 是漏击，不算触发音符。
-        // 同一时刻触发多个音符时，整批都保持批次开始前的颜色不变。
+        // 同一时刻触发多个音符时，优先采用与批次开始前颜色不同的轨道色；
+        // 整批颜色都和原来相同时才保持原色。
         if grade == MISS || lane >= LANE_COUNT {
             return;
         }
@@ -958,11 +978,14 @@ impl Play {
             self.combo_batch_prev = self.combo_color_lane;
         }
         self.combo_batch_count += 1;
-        self.combo_color_lane = if self.combo_batch_count == 1 {
-            Some(lane)
-        } else {
-            self.combo_batch_prev
-        };
+        if self.combo_batch_count == 1 {
+            self.combo_color_lane = Some(lane);
+        } else if self.combo_color_lane == self.combo_batch_prev
+            && Some(lane) != self.combo_batch_prev
+        {
+            // 同刻批里第一个「和当前不同」的颜色胜出，不再保持原色。
+            self.combo_color_lane = Some(lane);
+        }
     }
 
     /// Hold tails: the tail is graded by the chart-coordinate distance from
@@ -1251,6 +1274,8 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
 /// 曲库增删 / 歌曲文件删除后重建整张表。行索引、勾选集合、封面缓存
 /// 全部按新的 songs 顺序重置，避免旧索引指向别的歌。
 fn rescan(app: &mut App) {
+    // 曲库增删可能换掉整张表而歌曲数量恰好不变：显式让布局缓存失效。
+    app.layout_rev = app.layout_rev.wrapping_add(1);
     app.songs = collect_songs(&app.libraries);
     app.song_difficulty = app
         .songs
@@ -1290,13 +1315,29 @@ fn persist_ctx(c: &mut LibCtx) {
     c.dirty = true;
 }
 
+/// 文件夹选择默认显示根目录。Windows 上 `browse()` 会额外列出盘符，
+/// 这样另一块盘上的曲库也能一步点到；相对路径从这里开始解析。
+fn fs_root() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.ancestors().last().map(|a| a.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
 fn open_browse(c: &mut LibCtx) {
-    let dir = c
-        .libs
-        .get(c.ui.cursor)
-        .map(|l| l.path.clone())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    c.ui.browse = Some(BrowseState { items: browse(&dir), dir, cursor: 0 });
+    let dir = fs_root();
+    c.ui.browse = Some(BrowseState { items: browse(&dir), dir, cursor: 0, path_edit: None });
+}
+
+/// 路径输入框接受绝对路径与相对路径；相对路径按 exe 所在目录解析，
+/// 与 settings.ini 里相对 `path` 的口径一致。
+fn resolve_browse_path(text: &str) -> PathBuf {
+    let t = text.trim();
+    if t.is_empty() {
+        return exe_dir();
+    }
+    let p = PathBuf::from(t);
+    if is_abs_path(&p) { p } else { exe_dir().join(p) }
 }
 
 fn rename_apply(c: &mut LibCtx, idx: usize, text: &str) {
@@ -1342,6 +1383,7 @@ fn browse_enter(c: &mut LibCtx, k: usize) {
         b.dir = dir;
         b.items = browse(&b.dir);
         b.cursor = 0;
+        b.path_edit = None;
     }
 }
 
@@ -1352,14 +1394,35 @@ fn browse_up(c: &mut LibCtx) {
         b.dir = p;
         b.items = browse(&b.dir);
         b.cursor = 0;
+        b.path_edit = None;
     }
 }
 
 fn browse_add(c: &mut LibCtx) {
-    let dir = match &c.ui.browse {
-        Some(b) => b.dir.clone(),
+    // 输入框里打了路径但还没回车时，直接按「添加此文件夹」也生效。
+    let mut bad: Option<String> = None;
+    let dir: Option<PathBuf> = match &mut c.ui.browse {
+        Some(b) => match b.path_edit.take() {
+            Some(text) => {
+                let p = resolve_browse_path(&text);
+                if p.is_dir() {
+                    Some(p)
+                } else {
+                    b.path_edit = Some(text);
+                    bad = Some(format!("不是有效文件夹：{}", p.display()));
+                    None
+                }
+            }
+            None => Some(b.dir.clone()),
+        },
         None => return,
     };
+    if let Some(msg) = bad {
+        c.ui.error = Some(msg);
+        return;
+    }
+    let Some(dir) = dir else { return };
+    c.ui.error = None;
     c.libs.push(Library::new(dir));
     c.ui.cursor = c.libs.len() - 1;
     c.ui.browse = None;
@@ -1382,6 +1445,14 @@ fn lib_action(c: &mut LibCtx, a: Action) {
         Action::BrowseSelect(k) => browse_enter(c, k),
         Action::BrowseUp => browse_up(c),
         Action::BrowseAdd => browse_add(c),
+        Action::FocusBrowsePath => {
+            // 点路径显示区开始一次全新输入；已处于编辑状态时不覆盖内容。
+            if let Some(b) = c.ui.browse.as_mut() {
+                if b.path_edit.is_none() {
+                    b.path_edit = Some(String::new());
+                }
+            }
+        }
         Action::RenameConfirm => {
             if let Some((idx, text)) = c.ui.rename.clone() {
                 rename_apply(c, idx, &text);
@@ -1415,6 +1486,32 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
 
     // Folder picker.
     if let Some(mut b) = std::mem::take(&mut c.ui.browse) {
+        // 路径输入框优先：编辑期间方向键 / 回车 / 快捷键都不生效，
+        // 打字与粘贴走 input.typed（与主编辑框同一条输入链）。
+        if let Some(mut text) = b.path_edit.take() {
+            for &ch in &input.typed {
+                text.push(ch);
+            }
+            if input.backspace {
+                text.pop();
+            }
+            if input.enter {
+                let dir = resolve_browse_path(&text);
+                if dir.is_dir() {
+                    b.dir = dir;
+                    b.items = browse(&b.dir);
+                    b.cursor = 0;
+                    c.ui.error = None;
+                } else {
+                    c.ui.error = Some(format!("不是有效文件夹：{}", dir.display()));
+                    b.path_edit = Some(text);
+                }
+            } else if !input.escape {
+                b.path_edit = Some(text);
+            }
+            c.ui.browse = Some(b);
+            return false;
+        }
         if input.tab || input.escape {
             return false;
         }
@@ -1431,9 +1528,6 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
         } else if input.backspace {
             c.ui.browse = Some(b);
             browse_up(c);
-        } else if input.add {
-            c.ui.browse = Some(b);
-            browse_add(c);
         } else {
             c.ui.browse = Some(b);
         }
@@ -1452,13 +1546,9 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
             c.ui.cursor = (c.ui.cursor + 1).min(c.libs.len() - 1);
         }
     }
-    if input.add {
-        open_browse(c);
-    } else if (input.enter || input.rename) && !c.libs.is_empty() {
+    if input.enter && !c.libs.is_empty() {
         let k = c.ui.cursor;
         c.ui.rename = Some((k, c.libs[k].name.clone()));
-    } else if input.toggle && !c.libs.is_empty() {
-        toggle_lib(c, c.ui.cursor);
     } else if input.delete && !c.libs.is_empty() {
         delete_lib(c, c.ui.cursor);
     }
@@ -1477,6 +1567,21 @@ fn set_speed(app: &mut App, v: f32) {
     // Snap step changes onto the 0.5 grid; a custom value can be any decimal.
     app.config.scroll_speed = (value * 100.0).round() / 100.0;
     save_cfg(app);
+}
+
+/// Ctrl+C 要复制的内容：当前获得键盘输入的文本，或文件夹选择页显示的路径。
+/// 剪贴板对象由 main.rs 持有，这里只给出要复制的字符串。
+pub fn text_for_clipboard(app: &App) -> Option<String> {
+    if let Some((_, text)) = &app.edit {
+        return Some(text.clone());
+    }
+    if let Some((_, text)) = &app.lib_ui.rename {
+        return Some(text.clone());
+    }
+    if let Some(b) = &app.lib_ui.browse {
+        return Some(b.path_edit.clone().unwrap_or_else(|| b.dir.to_string_lossy().into_owned()));
+    }
+    None
 }
 
 /// 打开一个文本输入框。先把上一个框提交，避免切换时丢输入。
@@ -1591,49 +1696,19 @@ fn set_bg_volume(app: &mut App, v: f32) {
 /// 列表实际显示的行 = 筛选结果 + 已选但不在筛选结果里的行。
 /// 返回 (行, 追加段起点)，渲染据此给追加行加标记。切换排序/筛选不再清空已选。
 pub fn list_rows(app: &App) -> (Vec<Row>, usize) {
-    let mut rows = visible(app);
+    let rows = visible(app);
     let base = rows.len();
+    let in_rows: HashSet<Row> = rows.iter().copied().collect();
     let mut extra: Vec<Row> = app
         .selected
         .iter()
         .copied()
-        .filter(|r| !rows.contains(r))
+        .filter(|r| !in_rows.contains(r))
         .collect();
     extra.sort_by_key(|r| (r.song, r.difficulty.index()));
-    rows.extend(extra);
-    (rows, base)
-}
-
-/// GB2312 一级汉字按拼音排序：这张边界表以 GBK 区位码 `(高位-0xA0)*100 +
-/// (低位-0xA0)` 给出每个声母的起点，最后一项是 Z 段终点（5590 起为二级
-/// 汉字，不按拼音排）。与 pypinyin 逐个核对吻合率 99.5%（差的是多音字）。
-const PINYIN_BOUNDS: [i32; 24] = [
-    1601, 1637, 1833, 2078, 2274, 2302, 2433, 2594, 2787, 3106, 3212, 3472,
-    3635, 3722, 3730, 3858, 4027, 4086, 4390, 4558, 4684, 4925, 5249, 5590,
-];
-const PINYIN_INITIALS: &[u8; 23] = b"ABCDEFGHJKLMNOPQRSTWXYZ";
-
-/// 每个字符的排序键。GB2312 一级汉字的区位码本身就是按拼音排列的
-/// （见 `PINYIN_BOUNDS`），所以汉字直接用区位码 + 固定偏置，落在同一
-/// 拼音序里；其它字符用小写码点放在汉字之前。歌曲名按这个键逐字符
-/// 比较，中文名即按拼音顺序排列。
-fn pinyin_sort_char(c: char) -> u32 {
-    let mut src = [0u8; 4];
-    let s = c.encode_utf8(&mut src);
-    let mut dst = [0u8; 32];
-    let (_, _, written, unmappable) =
-        encoding_rs::GBK.new_encoder().encode_from_utf8(s, &mut dst, true);
-    if !unmappable && written == 2 {
-        let code = (dst[0] as i32 - 0xA0) * 100 + (dst[1] as i32 - 0xA0);
-        if (PINYIN_BOUNDS[0]..PINYIN_BOUNDS[23]).contains(&code) {
-            return 0x10_0000 + code as u32;
-        }
-    }
-    c.to_ascii_lowercase() as u32
-}
-
-fn pinyin_sort_key(s: &str) -> Vec<u32> {
-    s.chars().map(pinyin_sort_char).collect()
+    let mut all = rows;
+    all.extend(extra);
+    (all, base)
 }
 
 fn pinyin_initial(c: char) -> Option<char> {
@@ -1685,20 +1760,23 @@ fn jump_key(c: char) -> String {
 }
 
 /// 列表内快速跳转的分组：返回 (标签, 该组首行在 list_rows 中的位置)。
-/// 歌曲名/文件名排序按首字分组；等级排序按等级值；收藏排序按收藏/未收藏。
-/// 相同键只取第一次出现的位置。
+/// 歌曲名/文件名排序按首字分组；等级每 5 级、BPM 每 10 一档；收藏按收藏/
+/// 未收藏；时长排序不设快速跳转。相同键只取第一次出现的位置。
 pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
+    if app.sort == SortKey::Duration {
+        return Vec::new();
+    }
     let key = |r: &Row| -> String {
         match app.sort {
             SortKey::Level => app
                 .songs
                 .get(r.song)
-                .map(|s| s.level(r.difficulty).to_string())
+                .map(|s| (s.level(r.difficulty) / 5 * 5).to_string())
                 .unwrap_or_default(),
             SortKey::Bpm => app
                 .songs
                 .get(r.song)
-                .map(|s| format!("{:.0}", s.bpm))
+                .map(|s| ((s.bpm / 10.0).floor() as u32 * 10).to_string())
                 .unwrap_or_default(),
             SortKey::Favorite => {
                 let fav = app
@@ -1708,11 +1786,10 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
                     .unwrap_or(false);
                 if fav { "★" } else { "○" }.to_string()
             }
-            SortKey::Title | SortKey::File => {
-                let s = app.songs.get(r.song);
-                let text = match app.sort {
-                    SortKey::Title => s.map(|x| x.title.clone()).unwrap_or_default(),
-                    _ => s.map(|x| x.file_stem()).unwrap_or_default(),
+            SortKey::Duration | SortKey::Title | SortKey::File => {
+                let text: &str = match app.sort {
+                    SortKey::Title => app.songs.get(r.song).map(|x| x.title.as_str()).unwrap_or(""),
+                    _ => app.songs.get(r.song).map(|x| x.file_stem()).unwrap_or(""),
                 };
                 match text.chars().next() {
                     None => "#".to_string(),
@@ -1729,6 +1806,64 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
         }
     }
     out
+}
+
+/// 选曲列表的一次布局结果。`render::build` 每帧调用两次（hits 与 draws），
+/// 只有布局输入变化时才重算 `list_rows` + `jump_groups`，两次调用共用同一份。
+#[derive(Debug, Clone)]
+pub struct ListCache {
+    rev: u64,
+    pub rows: Vec<Row>,
+    pub extra_start: usize,
+    pub groups: Vec<(String, usize)>,
+}
+
+impl Default for ListCache {
+    fn default() -> Self {
+        // u64::MAX 保证首帧一定重算；layout_rev 从 0 起。
+        Self { rev: u64::MAX, rows: Vec::new(), extra_start: 0, groups: Vec::new() }
+    }
+}
+
+/// 版本号不变就直接复用缓存。调用点在每次 `render::build` 之前，
+/// 所以 `game::update` 若改了筛选/排序，第二次 build 会自动拿到新布局。
+pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
+    if cache.rev == app.layout_rev {
+        return;
+    }
+    let (rows, extra_start) = list_rows(app);
+    let groups = jump_groups(app, &rows);
+    cache.rows = rows;
+    cache.extra_start = extra_start;
+    cache.groups = groups;
+    cache.rev = app.layout_rev;
+}
+
+/// `visible()` 的全部输入。帧初/帧末比较它来决定是否让缓存失效，
+/// 比在每个 Action 分支里手工标记更不容易漏。
+#[derive(PartialEq)]
+struct LayoutFingerprint {
+    sort: SortKey,
+    sort_desc: bool,
+    filter: SelectFilter,
+    songs_len: usize,
+    song_difficulty: Vec<Difficulty>,
+    favorites_len: usize,
+    selected_len: usize,
+    select_difficulty: Difficulty,
+}
+
+fn layout_fingerprint(app: &App) -> LayoutFingerprint {
+    LayoutFingerprint {
+        sort: app.sort,
+        sort_desc: app.sort_desc,
+        filter: app.filter.clone(),
+        songs_len: app.songs.len(),
+        song_difficulty: app.song_difficulty.clone(),
+        favorites_len: app.favorites.len(),
+        selected_len: app.selected.len(),
+        select_difficulty: app.select.difficulty,
+    }
 }
 
 fn sync_selection(app: &mut App) {
@@ -2083,19 +2218,18 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             scroll_to_selection(app);
             None
         }
-        Action::SearchMode => {
-            app.filter.mode = app.filter.mode.next();
+        Action::Search => {
+            // 搜索词本来就是边打边筛的；按钮负责收起输入框（占位符恢复）
+            // 并把列表滚到已选歌曲，方便直接看结果。
+            commit_edit(app);
+            app.context = None;
             scroll_to_selection(app);
             None
         }
         Action::FocusSearch => {
-            // 点搜索框即开始一次全新输入：先让其它编辑框收尾，再清空已有
-            // 搜索词和输入框文本，只留下占位符。
-            commit_edit(app);
-            app.filter.search.clear();
-            app.edit = Some((EditField::Search, String::new()));
-            app.context = None;
-            scroll_to_selection(app);
+            // 点搜索框接着已有搜索词编辑，不清空：搜索后输入仍保留。
+            // 占位符只在聚焦时隐藏，空且失焦 / 重置时才恢复「搜索歌曲」。
+            open_edit(app, EditField::Search);
             None
         }
         Action::ClearFilters => {
@@ -2274,6 +2408,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         | Action::BrowseSelect(_)
         | Action::BrowseUp
         | Action::BrowseAdd
+        | Action::FocusBrowsePath
         | Action::RenameConfirm
         | Action::RenameCancel => {
             let dirty = {
@@ -2335,6 +2470,7 @@ fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 }
 
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
+    let fp_before = layout_fingerprint(app);
     // 切上一首 / 下一首在下面的点击分支就 early-return，走不到 Playing
     // 分支，所以先把本曲血量同步给 App，保证跨曲目继承。
     if let Screen::Playing(p) = &app.screen {
@@ -2481,7 +2617,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         Screen::Select => {
             if let Some((field, mut text)) = app.edit.take() {
                 // ReceivedCharacter / Ime::Commit 把输入法提交的中文、日文、
-                // 韩文字符原样送进来；编辑框激活时 Tab / 字母快捷键都不生效。
+                // 韩文字符原样送进来；编辑框激活时 Tab 等快捷键不生效。
                 for &ch in &input.typed {
                     text.push(ch);
                 }
@@ -2622,5 +2758,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     if let Some(screen) = next {
         app.screen = screen;
+    }
+    // 布局输入变了就作废列表缓存，让本次帧的第二次 build 重算一次。
+    if layout_fingerprint(app) != fp_before {
+        app.layout_rev = app.layout_rev.wrapping_add(1);
     }
 }

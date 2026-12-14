@@ -56,6 +56,8 @@ pub enum Draw {
         size: f32,
         color: Color,
         centered: bool,
+        /// 数值列右对齐（同一盒内墨迹仍垂直居中）。
+        right: bool,
     },
     /// Song-list line: clipped to `w`, horizontally scrolling when `scroll`
     /// is set (mouse over the row) and the text does not fit.
@@ -104,7 +106,8 @@ pub enum Action {
     FocusLevelMin,
     FocusLevelMax,
     ToggleGenre(u8),
-    SearchMode,
+    /// 搜索框右侧按钮：提交搜索词并把列表滚到已选歌曲。
+    Search,
     FocusSearch,
     ClearFilters,
     /// 通用文本输入框的确认 / 取消（搜索、等级上下限、自定义速度共用）。
@@ -150,6 +153,8 @@ pub enum Action {
     BrowseSelect(usize),
     BrowseUp,
     BrowseAdd,
+    /// 点击路径显示区，进入可直接输入 / 粘贴路径的编辑框。
+    FocusBrowsePath,
     RenameConfirm,
     RenameCancel,
     /// 判定偏移输入框（单位毫秒，整数 -500..500）。

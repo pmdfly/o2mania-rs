@@ -32,7 +32,7 @@ impl SearchMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectFilter {
     /// Checkbox per difficulty, indexed by `Difficulty::index()`.
     /// A song passes when ANY checked difficulty has a note section whose

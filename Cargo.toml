@@ -18,6 +18,8 @@ game = [
     "dep:bytemuck",
     "dep:image",
     "dep:rodio",
+    "dep:ttf-parser",
+    "dep:arboard",
 ]
 
 [dependencies]
@@ -28,6 +30,10 @@ fontdue = { version = "0.9", optional = true }
 pollster = { version = "0.3", optional = true }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
 image = { version = "0.24", optional = true, default-features = false, features = ["jpeg", "bmp", "png"] }
+# Same version fontdue 0.9 uses internally; no extra crate in the build.
+ttf-parser = { version = "0.25", optional = true }
+# Text clipboard for Ctrl+C / Ctrl+V in the path and search inputs (winit 0.28 has none).
+arboard = { version = "3", optional = true, default-features = false }
 
 [dependencies.rodio]
 version = "=0.17.3"

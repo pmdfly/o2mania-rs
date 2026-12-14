@@ -34,6 +34,14 @@ pub fn config_path() -> PathBuf {
     crate::settings::path()
 }
 
+/// exe 所在目录（= settings.ini 所在目录），相对路径一律按它解析。
+pub fn exe_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
 /// `[曲库.1]`, `[曲库.2]`, ... one section per library, in list order.
 pub fn serialize(libs: &[Library]) -> String {
     let mut out = String::new();
@@ -48,6 +56,18 @@ pub fn serialize(libs: &[Library]) -> String {
         out.push_str(&format!("enabled = {}\n", if l.enabled { 1 } else { 0 }));
     }
     out
+}
+
+/// `D:/O2Jam` is absolute on Windows but not on a Linux test host; keep it
+/// verbatim so the ini round-trips identically everywhere.
+pub fn is_abs_path(p: &Path) -> bool {
+    if p.is_absolute() {
+        return true;
+    }
+    let b = p.to_string_lossy();
+    let b = b.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
 }
 
 /// Only `[曲库.*]` sections are read: the same file also holds `[设置]`.
@@ -80,7 +100,12 @@ pub fn parse(text: &str) -> Vec<Library> {
             if let Some(l) = cur.as_mut() {
                 match k {
                     "name" => l.name = v.to_string(),
-                    "path" => l.path = PathBuf::from(v),
+                    "path" => {
+                        let p = PathBuf::from(v);
+                        // 相对路径按 settings.ini 所在目录（= exe 目录）解析，
+                        // 这样便携包整体挪动后曲库仍然可用。
+                        l.path = if is_abs_path(&p) { p } else { exe_dir().join(p) };
+                    }
                     "enabled" => l.enabled = v.trim() == "1",
                     _ => {}
                 }
