@@ -83,11 +83,11 @@ pub fn load_cjk_font() -> Vec<FontBytes> {
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
             let fonts = windir.join("Fonts");
             // TTF only: TTC collections / CFF OTFs are not reliably handled.
-            [
-                ["msyh.ttf", "simhei.ttf", "msyhbd.ttf", "NotoSansCJK-Regular.ttf"],
-                ["meiryo.ttf", "msgothic.ttf", "YuGothM.ttf", "NotoSansJP-Regular.ttf"],
-                ["malgun.ttf", "malgunbd.ttf", "NotoSansKR-Regular.ttf"],
-                ["arialuni.ttf", "seguisym.ttf", "segoeui.ttf"],
+            vec![
+                vec!["msyh.ttf", "simhei.ttf", "msyhbd.ttf", "NotoSansCJK-Regular.ttf"],
+                vec!["meiryo.ttf", "msgothic.ttf", "YuGothM.ttf", "NotoSansJP-Regular.ttf"],
+                vec!["malgun.ttf", "malgunbd.ttf", "NotoSansKR-Regular.ttf"],
+                vec!["arialuni.ttf", "seguisym.ttf", "segoeui.ttf"],
             ]
             .iter()
             .map(|g| g.iter().map(|n| fonts.join(n)).collect())
@@ -95,26 +95,26 @@ pub fn load_cjk_font() -> Vec<FontBytes> {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            [
-                [
+            vec![
+                vec![
                     "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
                     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
                     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
                     "/usr/share/fonts/truetype/misans/MiSans-Normal.ttf",
                     "/Library/Fonts/NotoSansCJK-Regular.ttf",
                 ],
-                [
+                vec![
                     "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
                     "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
                 ],
-                ["/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf"],
-                [
+                vec!["/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf"],
+                vec![
                     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
                     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 ],
             ]
             .iter()
-            .map(|g| g.iter().map(PathBuf::from).collect())
+            .map(|g| g.iter().map(|n| PathBuf::from(*n)).collect())
             .collect()
         }
     };

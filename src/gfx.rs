@@ -811,7 +811,7 @@ impl Gfx {
         // a whole font just for its metrics would defeat the byte-only source.
         if above == 0.0 && below == 0.0 {
             above = px as f32 * 0.8;
-            below = -px as f32 * 0.2;
+            below = -(px as f32) * 0.2;
         }
         let ink_h = above - below;
         let baseline = y + (h - ink_h) * 0.5 + above;
