@@ -266,6 +266,53 @@ fn japanese_gbk_title_is_not_misread_as_korean() {
     }
 }
 
+/// Real cp949 bytes from Korean originals in a mixed CN/KR library. GBK
+/// accepts the same bytes and produces a meaningless Han soup such as
+/// "辑怕瘤" for "서태지". Plain Hangul must not be rewarded (that would
+/// mislabel 卡农 as 엥크), but Korean word separation / particles are
+/// decisive text structure and must recover these titles.
+#[test]
+fn korean_original_is_recovered() {
+    use o2mania_rs::binary::{decode_text, decode_text_with, detect_encoding, TextEncoding};
+    let meta: [&[u8]; 3] = [b"Impact Line", b"o2jam", b"o2mania"];
+    for (raw, want) in [
+        (&b"\xc8\xaf\xbb\xf3\xbc\xd3\xc0\xc7\xb1\xd7\xb4\xeb"[..], "환상속의그대"),
+        (&b"\xbc\xad\xc5\xc2\xc1\xf6"[..], "서태지"),
+        (&b"\xc1\xd6\xc0\xc7\x20\xc0\xda\xba\xf1\xb0\xa1\x20\xb3\xbb\xb7\xc1\xbf\xcd"[..], "주의 자비가 내려와"),
+        (&b"\xbc\xd2\xb3\xaa\xc6\xbc\xb3\xd7\x20\x31\x34\xb9\xf8\x20\x31\xbe\xc7\xc0\xe5"[..], "소나티네 14번 1악장"),
+        (&b"\xb3\xad\xbe\xcb\xbe\xc6\xbf\xe4\x21"[..], "난알아요!"),
+    ] {
+        let mut all: Vec<&[u8]> = vec![raw];
+        all.extend_from_slice(&meta);
+        assert_eq!(detect_encoding(&all), TextEncoding::EucKr, "{want}");
+        assert_eq!(decode_text_with(raw, TextEncoding::EucKr), want);
+        assert_eq!(decode_text(raw), want);
+    }
+    // A pure ambiguous tie stays GBK: no space, no particle, both decodings
+    // are equally plausible byte-for-byte ("卡农" == "엥크").
+    assert_eq!(decode_text(b"\xbf\xa8\xc5\xa9"), "卡农");
+    assert_eq!(decode_text(b"\x31\x2f\x33\xa4\xce\xbc\x83\xc7\xe9\xa4\xca\xb8\xd0\xc7\xe9"), "1/3の純情な感情");
+}
+
+/// `ce a8 d2 bb` is valid UTF-8 ("Ψһ", Greek + Cyrillic) but is really the
+/// GBK title "唯一". A bare "is this valid UTF-8" short-circuit turns it into
+/// Greek/Cyrillic mojibake; only scripts this library stores may short-circuit.
+#[test]
+fn utf8_short_circuit_needs_a_real_script() {
+    use o2mania_rs::binary::{decode_text, detect_encoding, TextEncoding};
+    let raw = b"\xce\xa8\xd2\xbb";
+    assert_eq!(decode_text(raw), "唯一");
+    assert_eq!(detect_encoding(&[raw]), TextEncoding::Gbk);
+    // Genuine UTF-8 titles still take the short-circuit, including later
+    // charts that use private-use-area glyphs for custom symbols.
+    let utf8 = "奇幻旅程".as_bytes();
+    assert_eq!(decode_text(utf8), "奇幻旅程");
+    assert_eq!(detect_encoding(&[utf8]), TextEncoding::Utf8);
+    let pua = "[迷恋]渚の小悪魔ラヴリィ\u{e067}".as_bytes();
+    assert_eq!(decode_text(pua), "[迷恋]渚の小悪魔ラヴリィ\u{e067}");
+    assert_eq!(detect_encoding(&[pua]), TextEncoding::Utf8);
+}
+
 #[test]
 fn bgm_only_omc_is_marked() {
     let ogg = b"OggSdemo".to_vec();
@@ -315,4 +362,60 @@ fn judge_windows_and_score() {
     assert_eq!(s.max_combo, 1);
     assert_eq!(s.score, 390); // MISS subtracts 10
     assert!((s.accuracy() - 2.0 / 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn reported_encoding_overrides_are_per_file_and_per_field() {
+    use o2mania_rs::binary::{
+        decode_text_with, field_override, forced_euckr, TextEncoding,
+    };
+    use o2mania_rs::ojn::OjnFile;
+
+    // Big5 fields the song-wide vote would call GBK.
+    let title570 = [0xbd, 0x73, 0xb8, 0xb9, b'8', b'9', b'7', b'5', b'7'];
+    assert_eq!(field_override("o2ma570.ojn", 0), Some(TextEncoding::Big5));
+    assert_eq!(decode_text_with(&title570, TextEncoding::Big5), "編號89757");
+    assert_eq!(decode_text_with(&title570, TextEncoding::Gbk), "絪腹89757");
+
+    // cp949 fields the vote would call GBK.
+    let na = [0xb3, 0xaa];
+    assert_eq!(field_override("o2ma221.ojn", 0), Some(TextEncoding::EucKr));
+    assert_eq!(decode_text_with(&na, TextEncoding::EucKr), "나");
+    assert_eq!(decode_text_with(&na, TextEncoding::Gbk), "唱");
+
+    // Whole-file override only fires for listed names whose fields EUC-KR
+    // can strictly decode.
+    let empty: &[u8] = &[];
+    let fields: [&[u8]; 4] = [&na[..], empty, empty, empty];
+    assert!(forced_euckr("o2ma205.ojn", &fields));
+    assert!(!forced_euckr("o2ma110.ojn", &fields));
+
+    // End-to-end through OjnFile::load: Chinese title keeps the voted GBK,
+    // Korean artist uses only its own override.
+    let title = [
+        0xd3, 0xa3, 0xbb, 0xa8, 0xb4, 0xf3, 0xd5, 0xbd, 0x32,
+    ]; // GBK 樱花大战2
+    let artist = [
+        0xbb, 0xe7, 0xc4, 0xed, 0xb6, 0xf3, 0xb4, 0xeb, 0xc0, 0xfc, 0x32, 0x20,
+        0x72, 0x65, 0x6d, 0x69, 0x78,
+    ]; // cp949 사쿠라대전2 remix, read as GBK gives 荤捻扼措傈2 remix
+    let mut h = vec![0u8; 300];
+    h[4..8].copy_from_slice(b"ojn\0");
+    h[82..82 + title.len()].copy_from_slice(&title);
+    h[140..140 + artist.len()].copy_from_slice(&artist);
+
+    let dir = std::env::temp_dir().join(format!("o2mania_ovr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let named = dir.join("o2ma1532.ojn");
+    let other = dir.join("o2ma9999.ojn");
+    std::fs::write(&named, &h).unwrap();
+    std::fs::write(&other, &h).unwrap();
+    let a = OjnFile::load(&named).unwrap();
+    let b = OjnFile::load(&other).unwrap();
+    assert_eq!(a.header.title, "樱花大战2");
+    assert_eq!(a.header.artist, "사쿠라대전2 remix");
+    assert_eq!(b.header.title, "樱花大战2");
+    assert_eq!(b.header.artist, "荤捻扼措傈2 remix");
+    std::fs::remove_file(named).unwrap();
+    std::fs::remove_file(other).unwrap();
 }

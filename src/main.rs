@@ -177,6 +177,11 @@ fn main() {
                     },
                 ..
             } => {
+                // 只有 `held` 真正发生增删才是按键边沿。Windows 按住键会
+                // 以 ~30Hz 补发 Pressed（自动重复），若把它们都记进
+                // lane_events，长键按住期间就会不断 on_press：反复取下一个
+                // keysound、重建 Sink、复制 PCM，长音被一次次重触发且明显卡顿。
+                let mut edge = false;
                 if state == ElementState::Pressed {
                     // `held_sc` 去重让按住自动重复不会连发调速。
                     if held_sc.insert(scancode) {
@@ -185,23 +190,26 @@ fn main() {
                     if let Some(vk) = virtual_keycode {
                         if held.insert(vk) {
                             just.push(vk);
+                            edge = true;
                         }
                     }
                 } else {
                     held_sc.remove(&scancode);
                     if let Some(vk) = virtual_keycode {
-                        held.remove(&vk);
+                        edge = held.remove(&vk);
                     }
                 }
                 // 事件到达的瞬间就换算成谱面毫秒，而不是等下一帧用
                 // Clock::tick() 的 now：原版 Judge 用的是消息时戳。
-                if let Some(lane) = virtual_keycode
-                    .and_then(|vk| LANE_VK.iter().position(|&k| k == vk))
-                {
-                    // 非播放界面不记录：否则切进游玩后，选曲页残留的按键
-                    // 会以无效时戳被当成一次真实判定。
-                    if let Some(t) = o2mania_rs::game::chart_time_at(&app, Instant::now()) {
-                        lane_events.push((lane as u8, state == ElementState::Pressed, t));
+                if edge {
+                    if let Some(lane) = virtual_keycode
+                        .and_then(|vk| LANE_VK.iter().position(|&k| k == vk))
+                    {
+                        // 非播放界面不记录：否则切进游玩后，选曲页残留的按键
+                        // 会以无效时戳被当成一次真实判定。
+                        if let Some(t) = o2mania_rs::game::chart_time_at(&app, Instant::now()) {
+                            lane_events.push((lane as u8, state == ElementState::Pressed, t));
+                        }
                     }
                 }
             }

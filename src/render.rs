@@ -686,16 +686,9 @@ fn draw_select(
     let jax = jx + (jw - jd) * 0.5;
     let n_show = ((jump_max_h + 2.0) / jstep).floor() as usize;
     let max_j = items.len().saturating_sub(n_show.min(items.len()));
-    let mut jstart = app.select.jump_scroll.min(max_j);
-    // 列表滚动后所属的锚点必须可见：展开由 sync_jump 完成，这里只把
-    // 可视窗口拉到含高亮锚点的那一屏。
-    if let Some(active) = items.iter().position(|it| it.active) {
-        if active < jstart {
-            jstart = active;
-        } else if active >= jstart + n_show {
-            jstart = active + 1 - n_show;
-        }
-    }
+    // 可视窗口完全由 jump_scroll 决定：列表滚动后的自动展开 / 高亮定位在
+    // game::sync_jump 里做，绘制端不再强拉窗口，否则用户滚轮会被立刻拽回。
+    let jstart = app.select.jump_scroll.min(max_j);
     for k in 0..n_show.min(items.len().saturating_sub(jstart)) {
         let it = &items[jstart + k];
         let jr = [jax, bg_y + k as f32 * jstep, jd, jd];
@@ -982,10 +975,12 @@ fn draw_libraries(
                 true, Action::FocusBrowsePath, skin,
             );
         } else {
+            // 这一行就是可点击的输入命中区，直接把用途写在标签上；
+            // 后缀仍显示当前目录 / 磁盘，便于确认输入的相对路径基准。
             let shown = if b.drives_view {
-                "添加文件夹  -  选择磁盘".to_string()
+                "点击此处直接输入  -  选择磁盘".to_string()
             } else {
-                format!("添加文件夹  -  {}", b.dir.display())
+                format!("点击此处直接输入  -  {}", b.dir.display())
             };
             label(out, &shown, 30.0, 122.0, 19.0, skin.accent);
             hits.push(Hit { rect: path_rect, action: Action::FocusBrowsePath });

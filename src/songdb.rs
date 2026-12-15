@@ -13,23 +13,60 @@ pub const PINYIN_BOUNDS: [i32; 24] = [
 ];
 pub const PINYIN_INITIALS: &[u8; 23] = b"ABCDEFGHJKLMNOPQRSTWXYZ";
 
-/// 每个字符的排序键。GB2312 一级汉字的区位码本身就是按拼音排列的
-/// （见 `PINYIN_BOUNDS`），所以汉字直接用区位码 + 固定偏置，落在同一
-/// 拼音序里；其它字符用小写码点放在汉字之前。歌曲名按这个键逐字符
-/// 比较，中文名即按拼音顺序排列。
-pub fn pinyin_sort_char(c: char) -> u32 {
-    let mut src = [0u8; 4];
-    let s = c.encode_utf8(&mut src);
-    let mut dst = [0u8; 32];
-    let (_, _, written, unmappable) =
-        encoding_rs::GBK.new_encoder().encode_from_utf8(s, &mut dst, true);
-    if !unmappable && written == 2 {
-        let code = (dst[0] as i32 - 0xA0) * 100 + (dst[1] as i32 - 0xA0);
-        if (PINYIN_BOUNDS[0]..PINYIN_BOUNDS[23]).contains(&code) {
-            return 0x10_0000 + code as u32;
-        }
+/// 首字脚本分类，顺序与选曲页第一层锚点 `# 0 中 英 日 韩` 完全一致：
+/// 0 标点/其它、1 数字、2 汉字、3 英文、4 假名、5 谚文。
+/// 排序键与 jump_key 共用它，列表分组和锚点分类就不会各判各的。
+pub fn title_rank(c: char) -> u8 {
+    let u = c as u32;
+    if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D) {
+        return 4;
     }
-    c.to_ascii_lowercase() as u32
+    if matches!(
+        u,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF | 0xFFA0..=0xFFDC
+    ) {
+        return 5;
+    }
+    if matches!(u, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        | 0x20000..=0x2FA1F) {
+        return 2;
+    }
+    if c.is_ascii_alphabetic() {
+        return 3;
+    }
+    if c.is_ascii_digit() {
+        return 1;
+    }
+    0
+}
+
+/// 每个字符的排序键：高位是 `title_rank`，低位是该脚本内的次序。于是
+/// 逐字符比较自然得到 符号→数字→中文→英文→日文→韩文 的分段，中文段内
+/// 仍按 GB2312 区位码（拼音）排。GB2312 一级之外的汉字排在拼音段之后，
+/// 其余脚本用小写码点，所有低位都 < 2^24。
+pub fn pinyin_sort_char(c: char) -> u32 {
+    let rank = title_rank(c) as u32;
+    let low = if rank == 2 {
+        let mut src = [0u8; 4];
+        let s = c.encode_utf8(&mut src);
+        let mut dst = [0u8; 32];
+        let (_, _, written, unmappable) =
+            encoding_rs::GBK.new_encoder().encode_from_utf8(s, &mut dst, true);
+        let code = if !unmappable && written == 2 {
+            (dst[0] as i32 - 0xA0) * 100 + (dst[1] as i32 - 0xA0)
+        } else {
+            -1
+        };
+        if (PINYIN_BOUNDS[0]..PINYIN_BOUNDS[23]).contains(&code) {
+            code as u32
+        } else {
+            0x1_0000 + c as u32
+        }
+    } else {
+        c.to_ascii_lowercase() as u32
+    };
+    (rank << 24) | (low & 0x00FF_FFFF)
 }
 
 pub fn pinyin_sort_key(s: &str) -> Vec<u32> {

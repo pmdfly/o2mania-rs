@@ -1886,49 +1886,28 @@ fn pinyin_initial(c: char) -> Option<char> {
 /// 区分），英文与 ASCII 数字用大写；除此之外非中英日韩文字及非数字的
 /// 字符（标点、符号、其它语种字符）一律并入标点组「#」。
 /// 歌曲名排序的第一层分类：标点 / 数字 / 中文 / 英文 / 日文 / 韩文。
+/// 序号就是 `songdb::title_rank`，排序键与锚点分类共用同一套脚本判定。
 pub const JUMP_SECTIONS: [&str; 6] = ["#", "0", "中", "英", "日", "韩"];
-
-fn is_kana(u: u32) -> bool {
-    matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D)
-}
-
-fn is_hangul(u: u32) -> bool {
-    matches!(
-        u,
-        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F
-            | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF | 0xFFA0..=0xFFDC
-    )
-}
-
-fn is_han(u: u32) -> bool {
-    matches!(u, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
-        | 0x20000..=0x2FA1F)
-}
 
 /// (锚点标签, 第一层分类序号)。日文假名与韩文谚文按各自首字给锚点，
 /// 不再把整类塞进单个「日」/「韩」锚点。
 fn jump_key(c: char) -> (String, u8) {
-    let u = c as u32;
-    if is_kana(u) {
-        return (c.to_string(), 4);
+    let section = crate::songdb::title_rank(c);
+    match section {
+        4 | 5 => (c.to_string(), section),
+        2 => {
+            // 拼音声母必须是小写，否则与 ASCII 首字的大写锚点同键合并。
+            // GB2312 一级之外的汉字（繁体 / 生僻 / 扩展区）没有声母，
+            // 统一收进一个 ASCII「~」锚点，中文栏里不会再冒出单个汉字。
+            let label = pinyin_initial(c)
+                .map(|i| i.to_ascii_lowercase().to_string())
+                .unwrap_or_else(|| "~".to_string());
+            (label, section)
+        }
+        3 => (c.to_ascii_uppercase().to_string(), section),
+        1 => (c.to_string(), section),
+        _ => ("#".to_string(), 0),
     }
-    if is_hangul(u) {
-        return (c.to_string(), 5);
-    }
-    if is_han(u) {
-        // 拼音声母必须是小写，否则与 ASCII 首字的大写锚点同键合并。
-        let label = pinyin_initial(c)
-            .map(|i| i.to_ascii_lowercase().to_string())
-            .unwrap_or_else(|| c.to_string());
-        return (label, 2);
-    }
-    if c.is_ascii_alphabetic() {
-        return (c.to_ascii_uppercase().to_string(), 3);
-    }
-    if c.is_ascii_digit() {
-        return (c.to_string(), 1);
-    }
-    ("#".to_string(), 0)
 }
 
 #[derive(Debug, Clone)]
@@ -2139,9 +2118,17 @@ fn sync_selection(app: &mut App) {
     app.select.jump_scroll = app.select.jump_scroll.min(n.saturating_sub(1));
 }
 
+/// 锚点栏一屏能放几个条目。render 只把可见条目压进 hits，所以从 hits
+/// 反推容量，与绘制端用同一个数字，不用重复一份布局常量。
+fn jump_capacity(hits: &[Hit]) -> usize {
+    hits.iter()
+        .filter(|h| matches!(h.action, Action::QuickJump(_) | Action::JumpSection(_)))
+        .count()
+}
+
 /// 列表滚动后，两层栏自动展开到当前所属锚点，并把锚点栏滚到该锚点，
 /// 使 `jump_items` 标出的高亮落在可见范围内。
-fn sync_jump(app: &mut App) {
+fn sync_jump(app: &mut App, hits: &[Hit]) {
     if !matches!(&app.screen, Screen::Select) {
         return;
     }
@@ -2163,7 +2150,7 @@ fn sync_jump(app: &mut App) {
     };
     let items = jump_items(app, &groups);
     if let Some(i) = items.iter().position(|it| it.active) {
-        app.select.jump_scroll = i;
+        app.select.jump_scroll = i.min(items.len().saturating_sub(jump_capacity(hits)));
     }
 }
 
@@ -2994,8 +2981,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             let (v, _) = list_rows(app);
             let groups = jump_groups(app, &v);
             let n = jump_items(app, &groups).len();
+            // 最大可滚位置是「条目数 - 一屏容量」；按 n-1 夹紧会让前
+            // capacity-1 次滚轮全部落在 clamp 之外，看起来就是滚不动。
+            let max_j = n.saturating_sub(jump_capacity(hits));
             app.select.jump_scroll = (app.select.jump_scroll as i32 + input.wheel)
-                .clamp(0, n.saturating_sub(1) as i32) as usize;
+                .clamp(0, max_j as i32) as usize;
         } else {
             apply_wheel(app, input.wheel);
         }
@@ -3177,6 +3167,6 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     // 滚动列表 / 换排序后自动展开到所属锚点并高亮它。
     if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
-        sync_jump(app);
+        sync_jump(app, hits);
     }
 }

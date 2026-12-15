@@ -4,7 +4,9 @@
 //! O2Game `OJN.h`. The header is exactly 300 bytes; the last four offsets are
 //! [easy, normal, hard, cover] and delimit the three note sections.
 
-use crate::binary::{decode_text_with, detect_encoding, Reader};
+use crate::binary::{
+    decode_text_with, detect_encoding, field_override, forced_euckr, Reader, TextEncoding,
+};
 use crate::error::{parse_err, Error, Result};
 use std::path::Path;
 
@@ -105,7 +107,7 @@ impl OjnHeader {
 /// `title[58] artist[64]` at 82. All *structural* fields (bpm, counts,
 /// offsets at 284) agree; only the string block differs. Score both readings
 /// by printable characters and keep the better one.
-fn read_strings(raw: &[u8]) -> (String, String, String, String) {
+fn read_strings(raw: &[u8], file_name: Option<&str>) -> (String, String, String, String) {
     // Pick the layout from RAW bytes. Decoded mojibake is just as printable as
     // real text, so the old "count non-control characters" test could pick the
     // wrong layout; raw non-NUL byte counts cannot be fooled that way.
@@ -128,10 +130,22 @@ fn read_strings(raw: &[u8]) -> (String, String, String, String) {
 
     // One encoding for the whole song. Guessing per field is what made short
     // artist/noter strings turn into Korean while the long title stayed right.
-    let enc = detect_encoding(&fields);
+    let enc = if file_name.map_or(false, |n| forced_euckr(n, &fields)) {
+        TextEncoding::EucKr
+    } else {
+        detect_encoding(&fields)
+    };
+    // Only a reported, byte-verified field may deviate from that song-wide
+    // choice; see FIELD_OVERRIDES in binary.rs.
     let decoded: Vec<String> = fields
         .iter()
-        .map(|f| decode_text_with(f, enc))
+        .enumerate()
+        .map(|(i, f)| {
+            let e = file_name
+                .and_then(|n| field_override(n, i))
+                .unwrap_or(enc);
+            decode_text_with(f, e)
+        })
         .collect();
     (
         decoded[0].clone(),
@@ -141,7 +155,7 @@ fn read_strings(raw: &[u8]) -> (String, String, String, String) {
     )
 }
 
-fn parse_header(raw: &[u8]) -> Result<OjnHeader> {
+fn parse_header(raw: &[u8], file_name: Option<&str>) -> Result<OjnHeader> {
     if raw.len() < HEADER_SIZE {
         return Err(parse_err(format!(
             "OJN 头部过短：{} < {HEADER_SIZE}",
@@ -190,7 +204,7 @@ fn parse_header(raw: &[u8]) -> Result<OjnHeader> {
     // String block: 160 bytes from 108..268. Parsed from `raw` above so both
     // known layouts are tolerated; the cursor just skips over it.
     r.skip(160)?;
-    let (title, artist, noter, ojm_file) = read_strings(raw);
+    let (title, artist, noter, ojm_file) = read_strings(raw, file_name);
 
     let cover_size = r.u32()?;
     let mut durations_s = [0u32; 3];
@@ -309,9 +323,15 @@ pub struct OjnFile {
 
 impl OjnFile {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes_named(bytes, None)
+    }
+
+    /// The reported encoding overrides are keyed by file name; `from_bytes`
+    /// has no name, so `load` passes one through here.
+    fn from_bytes_named(bytes: Vec<u8>, name: Option<&str>) -> Result<Self> {
         let encrypted = !(bytes.len() >= HEADER_SIZE && &bytes[4..8] == MAGIC.as_slice());
         let raw = decode_container(&bytes)?;
-        let header = parse_header(&raw)?;
+        let header = parse_header(&raw, name)?;
         let mut cover = Vec::new();
         let mut thumbnail = Vec::new();
         let cover_at = header.note_offsets[3] as usize;
@@ -330,7 +350,8 @@ impl OjnFile {
         let bytes = std::fs::read(path.as_ref()).map_err(|e| {
             Error::Parse(format!("{}: {e}", path.as_ref().display()))
         })?;
-        Self::from_bytes(bytes)
+        let name = path.as_ref().file_name().and_then(|n| n.to_str());
+        Self::from_bytes_named(bytes, name)
     }
 
     /// Read the note section delimited by consecutive offsets. We iterate over

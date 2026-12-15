@@ -148,6 +148,16 @@ fn is_hangul(c: char) -> bool {
 fn is_kana(c: char) -> bool {
     ('\u{3040}'..='\u{30ff}').contains(&c)
 }
+/// Common Korean particles / endings as single Hangul syllables. A Chinese
+/// GBK title decoded as cp949 yields a random syllable soup; hitting one of
+/// these (or a word space) is strong evidence the bytes really are Korean.
+fn korean_structure(s: &str) -> bool {
+    const PARTICLES: &[char] = &[
+        '의', '가', '은', '는', '이', '를', '와', '과', '때', '번', '들', '지', '고', '하',
+        '에', '을', '도', '만', '로', '서', '며', '요', '야', '랑', '께', '부', '터',
+    ];
+    s.contains(' ') || s.chars().any(|c| PARTICLES.contains(&c))
+}
 
 /// Reward one coherent script, punish mixed scripts and replacement/control
 /// characters.
@@ -173,6 +183,14 @@ fn is_kana(c: char) -> bool {
 /// are both bf a8 c5 a9). Rewarding Hangul therefore makes EUC-KR win every
 /// ambiguous field, which is the "Chinese titles shown as Korean" bug. Leave
 /// it as a plain score tie so the candidate order (GBK first) decides.
+///
+/// Korean *text structure* IS decisive, though. Real Korean titles are word-
+/// separated and carry particles/endings; the Hangul syllable soup produced
+/// by decoding Chinese GBK bytes as cp949 is a single unbroken run of
+/// meaningless syllables. So reward a pure-Hangul EUC-KR decoding only when
+/// it shows spaces or a common particle. This recovers Korean originals in
+/// mixed CN/KR libraries without ever touching a plain ambiguous tie like
+/// "卡农" / "엥크".
 fn score(s: &str, enc: TextEncoding) -> i32 {
     let (mut han, mut hangul, mut kana, mut ascii, mut other) = (0, 0, 0, 0, 0);
     for c in s.chars() {
@@ -223,6 +241,12 @@ fn score(s: &str, enc: TextEncoding) -> i32 {
         }
         TextEncoding::EucKr => {
             v -= 10 * kana;
+            // Korean text structure: spaces or a particle/ending after a
+            // Hangul run. Chinese bytes mis-decoded as cp949 never produce
+            // this, so it can safely break the plain GBK/EUC-KR tie.
+            if han == 0 && hangul >= 2 && korean_structure(s) {
+                v += 2 * hangul;
+            }
         }
         TextEncoding::Gbk => {
             v -= 8 * hangul;
@@ -233,6 +257,33 @@ fn score(s: &str, enc: TextEncoding) -> i32 {
         _ => {}
     }
     v
+}
+
+/// Scripts that can legitimately appear in an OJN string field. Anything else
+/// (Greek, Cyrillic, ...) means "valid UTF-8 bytes" is a false positive for
+/// some legacy multi-byte encoding, not a real UTF-8 title.
+fn utf8_sane(raw: &[u8]) -> bool {
+    let s = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    s.chars().all(|c| {
+        let u = c as u32;
+        c.is_ascii()
+            || (0x4e00..=0x9fff).contains(&u)      // CJK unified
+            || (0x3400..=0x4dbf).contains(&u)      // CJK ext A
+            || (0xf900..=0xfaff).contains(&u)      // CJK compatibility
+            || (0x3040..=0x30ff).contains(&u)      // kana
+            || (0xac00..=0xd7a3).contains(&u)      // hangul syllables
+            || (0x1100..=0x11ff).contains(&u) || (0x3130..=0x318f).contains(&u)
+            || (0x3000..=0x303f).contains(&u)      // CJK punctuation
+            || (0xff01..=0xff9f).contains(&u)      // fullwidth / halfwidth kana
+            || (0x2000..=0x2bff).contains(&u)      // general symbols (☆, Ⅱ, ...)
+            // Later O2Jam/BMS charts use PUA glyphs for custom symbols;
+            // those titles really are UTF-8, so they must not lose the
+            // short-circuit either.
+            || (0xe000..=0xf8ff).contains(&u)      // private use area
+    })
 }
 
 fn latin1(raw: &[u8]) -> String {
@@ -306,7 +357,13 @@ pub fn detect_encoding(fields: &[&[u8]]) -> TextEncoding {
     if raws.iter().all(|r| r.is_ascii()) {
         return TextEncoding::Utf8;
     }
-    if raws.iter().all(|r| std::str::from_utf8(r).is_ok()) {
+    // Passing as UTF-8 is not enough: bytes like `ce a8 d2 bb` are valid
+    // UTF-8 ("Ψһ", Greek + Cyrillic) but are really GBK "唯一". Only short-
+    // circuit when the decoded characters belong to a script this library
+    // actually stores; otherwise fall through to the four candidates.
+    if raws.iter().all(|r| std::str::from_utf8(r).is_ok())
+        && raws.iter().all(|r| utf8_sane(r))
+    {
         return TextEncoding::Utf8;
     }
 
@@ -339,4 +396,71 @@ pub fn detect_encoding(fields: &[&[u8]]) -> TextEncoding {
 /// Convenience wrapper for a single field (no song-level context).
 pub fn decode_text(bytes: &[u8]) -> String {
     decode_text_with(bytes, current_encoding())
+}
+
+// ---- Reported, byte-verified overrides -------------------------------------
+//
+// Some byte strings are mathematically identical under two code pages: GBK
+// "荐龋玫荤" and cp949 "수호천사" are the same bytes, with no space or Korean
+// particle for `korean_structure` to catch. No byte-only score can separate
+// those, so the library's confirmed originals are listed here. This mirrors
+// KOREAN_FILES / FIELD_OVERRIDES in the standalone ojn_export tool.
+
+/// Whole-file EUC-KR overrides (all four fields are real Korean text).
+const EUCKR_FILES: &[&str] = &[
+    "o2ma205.ojn", "o2ma207.ojn", "o2ma215.ojn", "o2ma236.ojn",
+];
+
+/// Per-field overrides: (file name, field index, encoding).
+/// `field` follows `read_strings`: 0 = title, 1 = artist, 2 = noter, 3 = ojm.
+/// Only the named field is re-decoded; the rest of the song keeps the voted
+/// encoding (many songs mix a Chinese title with a Korean artist).
+const FIELD_OVERRIDES: &[(&str, usize, TextEncoding)] = &[
+    ("o2ma221.ojn", 0, TextEncoding::EucKr),
+    ("o2ma251.ojn", 0, TextEncoding::EucKr),
+    ("o2ma255.ojn", 0, TextEncoding::EucKr),
+    ("o2ma288.ojn", 0, TextEncoding::EucKr),
+    ("o2ma291.ojn", 0, TextEncoding::EucKr),
+    ("o2ma313.ojn", 0, TextEncoding::EucKr),
+    ("o2ma331.ojn", 1, TextEncoding::EucKr),
+    ("o2ma340.ojn", 0, TextEncoding::Big5),
+    ("o2ma384.ojn", 0, TextEncoding::Big5),
+    ("o2ma392.ojn", 0, TextEncoding::EucKr),
+    ("o2ma427.ojn", 0, TextEncoding::EucKr),
+    ("o2ma570.ojn", 0, TextEncoding::Big5),
+    ("o2ma570.ojn", 1, TextEncoding::Big5),
+    ("o2ma625.ojn", 0, TextEncoding::EucKr),
+    ("o2ma625.ojn", 1, TextEncoding::EucKr),
+    ("o2ma696.ojn", 0, TextEncoding::EucKr),
+    ("o2ma696.ojn", 1, TextEncoding::EucKr),
+    ("o2ma699.ojn", 0, TextEncoding::EucKr),
+    ("o2ma699.ojn", 1, TextEncoding::EucKr),
+    ("o2ma700.ojn", 0, TextEncoding::EucKr),
+    ("o2ma700.ojn", 1, TextEncoding::EucKr),
+    ("o2ma706.ojn", 1, TextEncoding::EucKr),
+    ("o2ma1082.ojn", 1, TextEncoding::EucKr),
+    ("o2ma1532.ojn", 1, TextEncoding::EucKr),
+    ("o2ma1552.ojn", 1, TextEncoding::EucKr),
+    ("o2ma1572.ojn", 1, TextEncoding::EucKr),
+    ("o2ma1648.ojn", 1, TextEncoding::EucKr),
+    ("o2ma1649.ojn", 1, TextEncoding::EucKr),
+    ("o2ma3800.ojn", 1, TextEncoding::EucKr),
+    ("o2ma3844.ojn", 1, TextEncoding::EucKr),
+    ("o2ma3996.ojn", 0, TextEncoding::EucKr),
+];
+
+/// A whole-file override only applies when EUC-KR can strictly decode every
+/// field; otherwise fall through to the normal vote.
+pub fn forced_euckr(name: &str, fields: &[&[u8]]) -> bool {
+    EUCKR_FILES.contains(&name)
+        && fields
+            .iter()
+            .all(|f| decode_with(encoding_rs::EUC_KR, trim_nul(*f)).is_some())
+}
+
+pub fn field_override(name: &str, field: usize) -> Option<TextEncoding> {
+    FIELD_OVERRIDES
+        .iter()
+        .find(|entry| entry.0 == name && entry.1 == field)
+        .map(|entry| entry.2)
 }
