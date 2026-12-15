@@ -151,13 +151,17 @@ pub enum BrowseItem {
     Dir(PathBuf),
 }
 
-pub fn browse(dir: &Path) -> Vec<BrowseItem> {
-    let mut items = vec![BrowseItem::Parent];
-    // At a filesystem root there is no parent to walk into, so Windows shows
-    // its drives instead (that is how a second library on D: gets added).
-    if dir.parent().is_none() {
-        items.extend(drives().into_iter().map(BrowseItem::Dir));
+/// `drives_view` is the virtual root of the picker: Windows shows only the
+/// drives there, with no dead ".." row and no folders from the current drive.
+/// Entering a drive clears it, so `browse(C:\)` then lists real subfolders.
+pub fn browse(dir: &Path, drives_view: bool) -> Vec<BrowseItem> {
+    if drives_view {
+        let ds = drives();
+        if !ds.is_empty() {
+            return ds.into_iter().map(BrowseItem::Dir).collect();
+        }
     }
+    let mut items = vec![BrowseItem::Parent];
     if let Ok(rd) = fs::read_dir(dir) {
         let mut subs: Vec<PathBuf> = rd
             .flatten()

@@ -157,8 +157,16 @@ fn is_kana(c: char) -> bool {
 /// is present. Otherwise GBK mis-decodes Shift-JIS/EUC-KR bytes into a clean
 /// run of Han characters and wins by avoiding the penalty.
 ///
-/// Kana is decisive evidence for Shift-JIS: no Chinese candidate decodes to
-/// kana. Hangul is NOT decisive for EUC-KR: cp949's KS X 1001 Hangul block
+/// Kana is decisive evidence for Shift-JIS *when the bytes are Shift-JIS*,
+/// but GBK has its own kana block (GB2312 0xA4/0xA5 rows), so a Chinese-
+/// archived Japanese title encoded in GBK legitimately decodes to Han+Kana.
+/// Treating that as mojibake (a mix penalty plus a per-kana penalty) lets the
+/// EUC-KR candidate win: cp949 maps those same 0xA4/0xA5 bytes to KS X 1001
+/// compatibility jamo, producing a meaningless Hangul run such as
+/// "1/3ㅞ펱헙ㅚ먁헙" for GBK "1/3の純情な感情". That is the "Japanese titles
+/// shown as Korean" bug.
+///
+/// Hangul is NOT decisive for EUC-KR: cp949's KS X 1001 Hangul block
 /// (lead 0xB0..0xC8, trail 0xA1..0xFE) overlaps GBK's level-1 Han block, so
 /// Chinese titles can decode to perfectly ordinary Hangul syllables -- and
 /// sometimes the bytes are literally identical (GBK "卡农" and cp949 "엥크"
@@ -190,20 +198,24 @@ fn score(s: &str, enc: TextEncoding) -> i32 {
         .count() as i32;
     let mut v = 3 * (han + hangul + kana) + ascii - 8 * other;
     // Shift-JIS titles are legitimately Han+Kana, so Kana exempts the mix
-    // penalty. EUC-KR is the opposite: Chinese bytes decoded as EUC-KR give
-    // a Han+Hangul soup, so Hangul only counts when it clearly dominates Han.
+    // penalty. GBK is the same for Japanese titles stored in its own kana
+    // rows: Han+Kana there is real text, not a cross-script mojibake soup.
+    // EUC-KR is the opposite: Chinese bytes decoded as EUC-KR give a
+    // Han+Hangul soup, so Hangul only counts when it clearly dominates Han.
     let penalize_mix = match enc {
-        TextEncoding::ShiftJis => kana == 0,
+        TextEncoding::ShiftJis | TextEncoding::Gbk => kana == 0,
         TextEncoding::EucKr => hangul <= 2 * han,
         _ => true,
     };
     if scripts > 1 && penalize_mix {
         v -= 40 * (scripts - 1);
     }
-    // Kana is decisive evidence for Shift-JIS; a Chinese candidate producing
-    // it is almost certainly mojibake. Require two feature characters so one
-    // stray byte cannot flip a title. Hangul gets no bonus: GBK and cp949
-    // share the same byte block, so a bonus there can only mislabel Chinese.
+    // Kana is decisive evidence for Shift-JIS when the bytes are Shift-JIS;
+    // require two feature characters so one stray byte cannot flip a title.
+    // Hangul gets no bonus: GBK and cp949 share the same byte block, so a
+    // bonus there can only mislabel Chinese.
+    // GBK keeps the hangul penalty but drops the kana one: its own kana rows
+    // make Han+Kana a legitimate Japanese title, while Big5 has no such rows.
     match enc {
         TextEncoding::ShiftJis => {
             if kana >= 2 { v += 4 * kana; }
@@ -212,7 +224,10 @@ fn score(s: &str, enc: TextEncoding) -> i32 {
         TextEncoding::EucKr => {
             v -= 10 * kana;
         }
-        TextEncoding::Gbk | TextEncoding::Big5 => {
+        TextEncoding::Gbk => {
+            v -= 8 * hangul;
+        }
+        TextEncoding::Big5 => {
             v -= 8 * kana + 8 * hangul;
         }
         _ => {}

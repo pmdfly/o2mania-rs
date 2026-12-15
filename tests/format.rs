@@ -239,6 +239,33 @@ fn chinese_title_is_not_misread_as_korean() {
     assert_eq!(detect_encoding(&refs), TextEncoding::Gbk);
 }
 
+/// Real bytes from a Japanese O2Jam chart header (o2ma1749.ojn), stored in
+/// GBK rather than Shift-JIS. GB2312's 0xA4/0xA5 kana rows overlap cp949's
+/// KS X 1001 compatibility-jamo rows, so EUC-KR accepts the same bytes and
+/// yields a meaningless Hangul run ("1/3ㅞ펱헙ㅚ먁헙"). GBK's Han+Kana is
+/// legitimate Japanese text and must not be graded as cross-script mojibake.
+#[test]
+fn japanese_gbk_title_is_not_misread_as_korean() {
+    use o2mania_rs::binary::{decode_text, decode_text_with, detect_encoding, TextEncoding};
+    let fields: [&[u8]; 3] = [b"FLOW", b"Exit", b"o2ma1749.ojm"];
+    for (raw, want) in [
+        (&b"\x31\x2f\x33\xa4\xce\xbc\x83\xc7\xe9\xa4\xca\xb8\xd0\xc7\xe9"[..], "1/3の純情な感情"),
+        (&b"\xb2\xd0\xbf\xe1\xa4\xca\xcc\xec\xca\xb9\xa4\xce\xa5\xc6\xa9\x60\xa5\xbc"[..], "残酷な天使のテーゼ"),
+        (&b"\xa5\xb5\xa5\xaf\xa5\xe9"[..], "サクラ"),
+        (&b"\xbe\xfd\xa4\xce\xd6\xaa\xa4\xe9\xa4\xca\xa4\xa4\xce\xef\xd5\x5a"[..], "君の知らない物語"),
+        (&b"\xa5\xc8\xa5\xea\xa5\xce\xa5\xb3\xa5\xb7\xa5\xc6\xa5\xa3"[..], "トリノコシティ"),
+        (&b"\xc7\xa7\xb1\xbe\x97\x40"[..], "千本桜"),
+    ] {
+        // Single-field detection (OJM sample names) and the whole-song vote
+        // (title + artist + noter + genre) must agree on GBK.
+        assert_eq!(decode_text(raw), want);
+        assert_eq!(decode_text_with(raw, TextEncoding::Gbk), want);
+        let mut all: Vec<&[u8]> = vec![raw];
+        all.extend_from_slice(&fields);
+        assert_eq!(detect_encoding(&all), TextEncoding::Gbk);
+    }
+}
+
 #[test]
 fn bgm_only_omc_is_marked() {
     let ogg = b"OggSdemo".to_vec();

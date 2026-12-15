@@ -14,7 +14,7 @@ use o2mania_rs::settings::{
 fn defaults_and_roundtrip() {
     let s = Settings::default();
     assert_eq!(s.offset_ms, 0.0);
-    assert_eq!(s.master_volume, 0.8);
+    assert_eq!(s.master_volume, 1.0);
     assert_eq!(s.key_volume, 1.0);
     assert_eq!(s.bg_volume, 1.0);
     assert_eq!(s.scroll_speed, 1.0);

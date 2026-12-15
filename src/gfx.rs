@@ -961,17 +961,17 @@ impl Gfx {
                         }
                     }
                 }
-                Draw::Cover { song, x, y, size } => {
+                Draw::Cover { song, x, y, w, h } => {
                     if let Some(CoverState::Ready(img)) = covers.get(*song) {
                         if let Some((uv, sw, sh)) = self.ensure_thumb(img) {
-                            // Letterbox instead of stretching a non-square
-                            // cover into the square slot.
-                            let k = *size / (sw.max(sh) as f32).max(1.0);
+                            // Letterbox into the w x h slot instead of
+                            // stretching a cover to the slot's aspect ratio.
+                            let k = (*w / sw as f32).min(*h / sh as f32);
                             let dw = sw as f32 * k;
                             let dh = sh as f32 * k;
                             self.push_quad(
-                                *x + (*size - dw) * 0.5,
-                                *y + (*size - dh) * 0.5,
+                                *x + (*w - dw) * 0.5,
+                                *y + (*h - dh) * 0.5,
                                 dw,
                                 dh,
                                 uv,

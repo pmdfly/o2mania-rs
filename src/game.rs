@@ -29,11 +29,13 @@ use std::time::Instant;
 /// `main.rs`; the game state machine never sees a `VirtualKeyCode`.
 #[derive(Debug, Clone, Default)]
 pub struct Input {
-    /// Held state, read every frame. Alone it loses a press that goes down and
-    /// up between two frames (fast tapping), so `lane_pressed` carries the edge.
+    /// Held snapshot, read every frame. Alone it loses a press that goes down
+    /// and up between two frames (fast tapping), so `lane_events` carries edges.
     pub lane_down: [bool; LANE_COUNT],
-    /// True on the frame a lane key went down, even if it is already released.
-    pub lane_pressed: [bool; LANE_COUNT],
+    /// Every lane key edge in arrival order: (lane, down, chart-time ms).
+    /// The original dispatches each keyboard event with its own timestamp
+    /// (0x458440 -> 0x44236f), so judgement never waits for a frame.
+    pub lane_events: Vec<(u8, bool, f64)>,
     pub up: bool,
     pub down_key: bool,
     pub left: bool,
@@ -214,6 +216,16 @@ impl Clock {
         self.last = t;
         self.elapsed_ms + self.offset_ms
     }
+
+    /// Chart-time coordinate of an absolute real-time instant, without
+    /// advancing the clock. `elapsed_ms` is the total real time at `last`, so
+    /// this is exact for any instant after the last tick and independent of
+    /// frame boundaries. Used to stamp keyboard events as they arrive.
+    pub fn at(&self, t: Instant) -> f64 {
+        self.elapsed_ms
+            + t.saturating_duration_since(self.last).as_secs_f64() * 1000.0
+            + self.offset_ms
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,9 +285,9 @@ impl SortKey {
             SortKey::Favorite => 5,
         }
     }
-    /// 等级默认从高到低，其余列默认升序。
+    /// 所有列统一默认升序；点同一列表头才切换升 / 降序。
     pub fn default_desc(self) -> bool {
-        self == SortKey::Level
+        false
     }
 }
 
@@ -426,8 +438,11 @@ pub struct SelectState {
     pub cursor: usize,
     /// 列表顶部可见行：只由滚轮 / 方向键 / 跳转 / 滚动条改变，与选择解耦。
     pub scroll: usize,
-    /// 左侧快速跳转锚点栏自己的滚动位置（鼠标移入后滚轮改变）。
+    /// 左侧快速跳转锚点栏自己的滚动位置（鼠标移入后滚轮改变），索引进
+    /// `jump_items` 的可见条目。
     pub jump_scroll: usize,
+    /// 歌曲名排序时当前展开的第一层分类；一次只展开一个。
+    pub jump_open: Option<u8>,
     /// 新扫描到的歌曲默认使用的谱面难度。
     pub difficulty: Difficulty,
     pub error: Option<String>,
@@ -469,6 +484,8 @@ pub struct BrowseState {
     pub dir: PathBuf,
     pub cursor: usize,
     pub items: Vec<BrowseItem>,
+    /// 虚拟根视图：只列盘符，不列当前盘的子目录。
+    pub drives_view: bool,
     /// 直接输入路径的编辑框；None 表示显示当前目录标签。
     pub path_edit: Option<String>,
 }
@@ -513,11 +530,32 @@ impl CoverSize {
         }
     }
 
-    pub fn px(self) -> f32 {
+    /// (width, height) of the cover slot in the song list. Only the large
+    /// slot is non-square; it matches the 4:3 aspect of OJN full covers.
+    pub fn size(self) -> (f32, f32) {
         match self {
-            CoverSize::Small => 40.0,
-            CoverSize::Medium => 80.0,
-            CoverSize::Large => 150.0,
+            CoverSize::Small => (40.0, 40.0),
+            CoverSize::Medium => (80.0, 80.0),
+            CoverSize::Large => (160.0, 120.0),
+        }
+    }
+
+    pub fn h(self) -> f32 {
+        self.size().1
+    }
+
+    /// The 40/80 slots are no larger than the OJN's embedded 80x80 BMP, so
+    /// they use that tiny thumbnail first and avoid decoding the 800x600
+    /// JPEG. The 160x120 slot must use the full cover.
+    pub fn use_thumbnail(self) -> bool {
+        !matches!(self, CoverSize::Large)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CoverSize::Small => "小",
+            CoverSize::Medium => "中",
+            CoverSize::Large => "大",
         }
     }
 
@@ -530,7 +568,7 @@ impl CoverSize {
     }
 
     pub fn row_h(self) -> f32 {
-        self.px() + 8.0
+        self.h() + 8.0
     }
 
     pub fn next(self) -> Self {
@@ -553,6 +591,10 @@ pub struct App {
     /// 收藏歌曲的 .ojn 路径（持久化到 favorites.cfg）。
     pub favorites: HashSet<PathBuf>,
     pub cover_size: CoverSize,
+    /// Which size the decoded `covers` were built for. Small/Medium read the
+    /// OJN thumbnail while Large reads the full JPEG, so switching sizes must
+    /// invalidate the cache instead of reusing the wrong image.
+    pub cover_cache_size: CoverSize,
     /// Cover cache, one slot per song index. Only the rows actually drawn are
     /// decoded; `cover_lru` bounds how many decoded RGBA images stay alive.
     pub covers: Vec<CoverState>,
@@ -570,6 +612,9 @@ pub struct App {
     pub set_results: Vec<Option<ResultState>>,
     /// 选曲页的生存模式开关；血量归零时终止播放进结算页。
     pub survival: bool,
+    /// 手动演奏轨道数（3 / 5 / 7），默认 7。少于 7 时保留中间轨道，
+    /// 其余轨道隐藏并由原版等价的逐通道 AUTO 演奏。
+    pub key_count: u8,
     /// 连播当前血量，跨曲目继承。
     pub set_life: i32,
     /// 进入当前曲时的血量；播放页「重新开始」回到这个值。
@@ -587,6 +632,8 @@ pub struct App {
     /// 音量拖动中只改内存/音频，松手后统一写一次 settings.ini，避免每个
     /// 1% 步长都做一次同步读盘+写盘。
     pub volume_dirty: bool,
+    /// 拖动中的音量轨道 kind（0/1/2）；按下时锁定，松手时清空。
+    pub volume_drag: Option<u8>,
     pub filter: SelectFilter,
     pub select: SelectState,
     pub sort: SortKey,
@@ -641,6 +688,25 @@ fn save_favorites(set: &HashSet<PathBuf>) -> std::io::Result<()> {
     fs::write(favorites_path(), text)
 }
 
+/// Chart-millisecond timestamp for an input event arriving at `t`. `None`
+/// when no song is running; those events never reach `Play::update`.
+pub fn chart_time_at(app: &App, t: Instant) -> Option<f64> {
+    match &app.screen {
+        Screen::Playing(p) => Some(p.clock.at(t)),
+        _ => None,
+    }
+}
+
+/// Visible lane range for a key count: the centre `n` of the 7 OJN channels.
+pub fn lane_range(key_count: u8) -> (usize, usize) {
+    let n = match key_count {
+        3 => 3,
+        5 => 5,
+        _ => LANE_COUNT,
+    };
+    ((LANE_COUNT - n) / 2, n)
+}
+
 impl App {
     /// 多选右键菜单「收藏已选」的标签与动作共用这个判定：按歌曲去重后
     /// 全部已收藏才为 true。空选、混合、全未收藏都为 false（显示「收藏已选」）。
@@ -679,6 +745,7 @@ impl App {
             selected: HashSet::new(),
             favorites: load_favorites(),
             cover_size,
+            cover_cache_size: cover_size,
             covers,
             cover_lru: Vec::new(),
             set_list: Vec::new(),
@@ -686,6 +753,7 @@ impl App {
             set_total: 0,
             set_results: Vec::new(),
             survival: false,
+            key_count: 7,
             set_life: life_max,
             set_entry_life: life_max,
             results_scroll: 0,
@@ -695,9 +763,11 @@ impl App {
             notice: None,
             confirm_reset: false,
             volume_dirty: false,
+            volume_drag: None,
             filter: SelectFilter::default(),
             select: SelectState {
-                cursor: 0, scroll: 0, jump_scroll: 0, difficulty, error: None,
+                cursor: 0, scroll: 0, jump_scroll: 0, jump_open: None,
+                difficulty, error: None,
             },
             sort: SortKey::Title,
             sort_desc: false,
@@ -740,6 +810,18 @@ impl App {
             self.covers = (0..self.songs.len()).map(|_| CoverState::Pending).collect();
             self.cover_lru.clear();
         }
+        // Switching sizes also switches the source bytes (thumbnail vs full
+        // JPEG), so already-decoded RGBA is the wrong image. `Missing` stays:
+        // a chart without either cover is missing at every size.
+        if self.cover_cache_size != self.cover_size {
+            for c in &mut self.covers {
+                if matches!(c, CoverState::Ready(_)) {
+                    *c = CoverState::Pending;
+                }
+            }
+            self.cover_lru.clear();
+            self.cover_cache_size = self.cover_size;
+        }
         let mut want: Vec<usize> = drawn_songs.to_vec();
         want.sort_unstable();
         want.dedup(); // 按等级排序时同一首歌有多行，封面只需解码一次
@@ -758,6 +840,7 @@ impl App {
         }
         let mut changed = false;
         let mut decoded = 0;
+        let use_thumb = self.cover_size.use_thumbnail();
         for i in want {
             if decoded >= Self::COVER_DECODE_PER_FRAME {
                 break;
@@ -767,10 +850,17 @@ impl App {
             }
             decoded += 1;
             let bytes = OjnFile::load(&self.songs[i].path).ok();
-            let decoded = bytes
-                .as_ref()
-                .and_then(|o| decode_bga(&o.cover).or_else(|| decode_bga(&o.thumbnail)));
-            self.covers[i] = match decoded {
+            let img = bytes.as_ref().and_then(|o| {
+                // 40/80 slots fit the embedded 80x80 BMP; only 160x120 needs
+                // the full 800x600 JPEG. The other one is the fallback.
+                let (first, second) = if use_thumb {
+                    (&o.thumbnail, &o.cover)
+                } else {
+                    (&o.cover, &o.thumbnail)
+                };
+                decode_bga(first).or_else(|| decode_bga(second))
+            });
+            self.covers[i] = match img {
                 Some(img) => CoverState::Ready(img),
                 None => CoverState::Missing,
             };
@@ -796,15 +886,16 @@ pub struct Play {
     /// Raw grade (1..3 / 1..10 / MISS), i.e. what O2Mania's OnJudge receives.
     pub last_judge: Option<u32>,
     pub last_judge_ms: f64,
-    /// 连击条填充色：取最后一次触发的音符所在轨道的音符颜色（None 用默认连击色）。
-    /// `combo_batch_*` 用来识别同一时刻触发多个音符：那种情况保持批次前的颜色不变。
-    pub combo_color_lane: Option<usize>,
-    /// 上次允许连击条换色的时刻；两次变化至少间隔 100ms，避免密集音符
-    /// 让填充色在每帧之间乱跳。
-    combo_color_ms: f64,
-    combo_batch_ms: f64,
-    combo_batch_count: u32,
-    combo_batch_prev: Option<usize>,
+    /// 可见轨道范围 [lane_first, lane_first + lane_count)；其余隐藏。
+    pub lane_first: usize,
+    pub lane_count: usize,
+    /// 自动演奏事件，按谱面时刻排序：(时刻 ms, 音符索引, 按下, -1 哨兵模式)。
+    /// `autoplay` 时全部音符走与手动相同的判定路径；3/5 键时只有隐藏轨道
+    /// 的音符走原版 -1 哨兵（绕过判定窗口直接最高档）。
+    pub auto_events: Vec<(f64, usize, bool, bool)>,
+    pub auto_event_cursor: usize,
+    /// 原版 -1 哨兵持有的长键尾（按轨道存音符索引）。
+    auto_holding: [Option<usize>; LANE_COUNT],
     /// Per-lane feedback: when the key was last pressed / released, and when
     /// / with what grade the lane was last judged. `-10_000` means "never this
     /// run"; `release_ms < press_ms` means the key is still down.
@@ -828,10 +919,9 @@ pub struct Play {
     pub set_index: usize,
     pub set_total: usize,
     pub bgm_ref: Option<u32>,
-    /// Started from the AUTO button: the program plays the chart itself.
+    /// Started from the AUTO button: the program plays the chart itself,
+    /// through the same judgement path as the player (exact chart-time edges).
     pub autoplay: bool,
-    /// Monotonic index into the time-sorted notes for auto-play firing.
-    pub auto_note_cursor: usize,
     /// OJN cover decoded once at song start, uploaded into the wgpu atlas.
     pub bga: Option<Arc<BgaImage>>,
 }
@@ -847,6 +937,7 @@ impl Play {
         set_total: usize,
         life: i32,
         survival: bool,
+        key_count: u8,
     ) -> Result<Self> {
         let ojn = OjnFile::load(&song.path)?;
         let mode = M30Mode::Auto;
@@ -933,6 +1024,37 @@ impl Play {
         // 多选连播在不同曲目间继承血量；开局由 start_playback 设为满血。
         score.life = life.clamp(0, score.life_max);
 
+        let (lane_first, lane_count) = lane_range(key_count);
+        let mut auto_lanes = [false; LANE_COUNT];
+        for lane in 0..LANE_COUNT {
+            auto_lanes[lane] = !autoplay && (lane < lane_first || lane >= lane_first + lane_count);
+        }
+        // 两套自动演奏共用一条按谱面时刻排序的事件队列：
+        //   autoplay  -> 所有音符，走与手动相同的 on_press / on_release；
+        //   3/5 键    -> 隐藏轨道的音符，走原版 -1 哨兵（直接最高档）。
+        // 短音符合成按住 66ms（原版 0x45871c 的 push $0x42），长键在尾端松开。
+        let mut auto_events: Vec<(f64, usize, bool, bool)> = Vec::new();
+        for (i, pn) in notes.iter().enumerate() {
+            let lane = pn.note.lane;
+            if lane >= LANE_COUNT || !(autoplay || auto_lanes[lane]) {
+                continue;
+            }
+            let sentinel = auto_lanes[lane];
+            let t = pn.note.time_ms;
+            let release = match pn.note.kind {
+                NoteKind::Tap => t + 66.0,
+                NoteKind::Hold { .. } => pn.note.end_ms(),
+            };
+            auto_events.push((t, i, true, sentinel));
+            auto_events.push((release, i, false, sentinel));
+        }
+        // 同一时刻先按下再松开；sort_by 保持稳定，邻轨顺序不影响判定。
+        auto_events.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap()
+                .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
+        });
+
         Ok(Play {
             song,
             chart,
@@ -947,11 +1069,11 @@ impl Play {
             rule,
             last_judge: None,
             last_judge_ms: -10_000.0,
-            combo_color_lane: None,
-            combo_color_ms: -10_000.0,
-            combo_batch_ms: -10_000.0,
-            combo_batch_count: 0,
-            combo_batch_prev: None,
+            lane_first,
+            lane_count,
+            auto_events,
+            auto_event_cursor: 0,
+            auto_holding: [None; LANE_COUNT],
             press_ms: [-10_000.0; LANE_COUNT],
             release_ms: [-10_000.0; LANE_COUNT],
             hit_fx: [(-10_000.0, 0); LANE_COUNT],
@@ -967,7 +1089,6 @@ impl Play {
             set_total,
             bgm_ref,
             autoplay,
-            auto_note_cursor: 0,
             bga,
         })
     }
@@ -981,31 +1102,6 @@ impl Play {
         self.last_judge_ms = self.now_ms;
         if lane < LANE_COUNT {
             self.hit_fx[lane] = (self.now_ms, grade);
-        }
-        // 连击条取最后触发的那个音符的轨道色；MISS 是漏击，不算触发音符。
-        // 同一时刻触发多个音符时，优先采用与批次开始前颜色不同的轨道色；
-        // 整批颜色都和原来相同时才保持原色。
-        if grade == MISS || lane >= LANE_COUNT {
-            return;
-        }
-        // 0.1s 内不再次换色：间隔未到时连击条颜色保持不变。
-        if self.now_ms - self.combo_color_ms < 100.0 {
-            return;
-        }
-        if self.combo_batch_ms != self.now_ms {
-            self.combo_batch_ms = self.now_ms;
-            self.combo_batch_count = 0;
-            self.combo_batch_prev = self.combo_color_lane;
-            self.combo_color_ms = self.now_ms;
-        }
-        self.combo_batch_count += 1;
-        if self.combo_batch_count == 1 {
-            self.combo_color_lane = Some(lane);
-        } else if self.combo_color_lane == self.combo_batch_prev
-            && Some(lane) != self.combo_batch_prev
-        {
-            // 同刻批里第一个「和当前不同」的颜色胜出，不再保持原色。
-            self.combo_color_lane = Some(lane);
         }
     }
 
@@ -1136,83 +1232,95 @@ impl Play {
             self.auto_cursor += 1;
         }
 
-        // AUTO button: the program plays the chart itself. Every note due is
-        // sounded and scored Perfect; hold tails finish at their end time.
-        // Chart notes are sorted by time_ms, so one monotonic cursor replaces
-        // scanning every note on every frame (1440 notes x 60 fps x 205 s).
-        if self.autoplay {
-            while self.auto_note_cursor < self.notes.len() {
-                let i = self.auto_note_cursor;
-                if self.notes[i].note.time_ms > now {
-                    break;
+        // 自动演奏事件按谱面时刻触发，与帧率无关。两套实现共用队列：
+        //   autoplay=true -> 所有音符走与手动相同的 on_press / on_release；
+        //   3/5 键         -> 隐藏轨道的音符走原版 -1 哨兵，绕过判定窗口
+        //                    直接取最高档（等价于 0x442317 的短路分支）。
+        while self.auto_event_cursor < self.auto_events.len() {
+            let (t, idx, down, sentinel) = self.auto_events[self.auto_event_cursor];
+            if t > now {
+                break;
+            }
+            self.auto_event_cursor += 1;
+            let lane = self.notes[idx].note.lane;
+            if lane >= LANE_COUNT {
+                continue;
+            }
+            if sentinel {
+                if down {
+                    if self.notes[idx].state != NoteState::Pending {
+                        continue;
+                    }
+                    let n = self.notes[idx].note.clone();
+                    audio.play_key(lane, n.sample_ref, n.volume, n.pan);
+                    self.score.apply(self.rule.max_grade());
+                    match n.kind {
+                        NoteKind::Tap => self.notes[idx].state = NoteState::Done,
+                        NoteKind::Hold { .. } => {
+                            self.notes[idx].state = NoteState::Holding;
+                            self.auto_holding[lane] = Some(idx);
+                        }
+                    }
+                } else if self.auto_holding[lane] == Some(idx) {
+                    // 长键尾同样走 -1：尾端时刻直接取最高档。
+                    self.auto_holding[lane] = None;
+                    self.notes[idx].state = NoteState::Done;
+                    self.score.apply(self.rule.max_grade());
                 }
-                self.auto_note_cursor += 1;
-                if self.notes[i].state != NoteState::Pending {
+                continue;
+            }
+            // 与手动完全相同的判定路径，只是按键时刻是谱面上的精确时刻。
+            if down {
+                self.press_ms[lane] = t;
+                self.release_ms[lane] = -10_000.0;
+                self.down[lane] = true;
+                self.on_press(lane, t, audio);
+            } else {
+                self.down[lane] = false;
+                self.on_release(lane, t);
+            }
+        }
+
+        // 真人按键：原版 0x458440 逐条派发事件队列，每条带自己的时戳。
+        // 布尔边沿会把「按下到下一帧」的误差和「同帧多次按下」都吃掉，
+        // 这里改为逐事件处理，判定时刻与帧边界彻底解耦。
+        if !self.autoplay {
+            for &(lane, down, t) in &input.lane_events {
+                let lane = lane as usize;
+                // 3/5 键时隐藏轨道由原版 AUTO 演奏，真人按对应键不应
+                // 再去 on_press 里挑走尚未到点的自动音符。
+                if lane < self.lane_first || lane >= self.lane_first + self.lane_count {
                     continue;
                 }
-                let n = self.notes[i].note.clone();
-                // AUTO 是程序按谱面时间「弹奏」：每个音符到点触发一次自己的
-                // keysound，与 PLAY 的玩家按键触发走同一个 play_key 通道。
-                audio.play_key(n.lane, n.sample_ref, n.volume, n.pan);
-                let g = self.rule.max_grade();
-                self.score.apply(g);
-                self.flash(g, n.lane);
-                if n.lane < LANE_COUNT {
-                    // AUTO "presses" the key for this note; the release is
-                    // recorded at the tail or after a short tap hold.
-                    self.press_ms[n.lane] = now;
-                    self.release_ms[n.lane] = -10_000.0;
-                }
-                match n.kind {
-                    NoteKind::Tap => self.notes[i].state = NoteState::Done,
-                    NoteKind::Hold { .. } if n.lane < LANE_COUNT => {
-                        self.notes[i].state = NoteState::Holding;
-                        self.holding[n.lane] = Some(i);
-                    }
-                    NoteKind::Hold { .. } => self.notes[i].state = NoteState::Done,
+                if down {
+                    self.press_ms[lane] = t;
+                    self.release_ms[lane] = -10_000.0;
+                    self.down[lane] = true;
+                    self.on_press(lane, t, audio);
+                } else {
+                    self.down[lane] = false;
+                    self.on_release(lane, t);
                 }
             }
-            for lane in 0..LANE_COUNT {
-                if let Some(idx) = self.holding[lane] {
-                    let end = self.notes[idx].note.end_ms();
-                    if now >= end {
-                        self.finish_hold(lane, now, true);
-                        self.release_ms[lane] = now;
-                    }
-                } else if self.release_ms[lane] < self.press_ms[lane]
-                    && now - self.press_ms[lane] >= 90.0
-                {
-                    // AUTO taps have no tail; let the press feedback fade out.
-                    self.release_ms[lane] = now;
-                }
-            }
-        } else {
-            // `lane_pressed` carries presses shorter than a frame; `lane_down`
-            // is the held state used for releases and hold tails. Using only
-            // the held snapshot silently swallowed fast taps, so those notes
-            // lost their keysound entirely.
-            for lane in 0..LANE_COUNT {
+            // 焦点丢失时的松开没有键盘事件边沿：用 held 快照兜住，并给
+            // 仍按住的长键补一次尾判，避免 holding 卡住。
+            for lane in self.lane_first..self.lane_first + self.lane_count {
                 let held = input.lane_down[lane];
-                let edge = input.lane_pressed[lane] || (held && !self.down[lane]);
-                if edge {
-                    self.press_ms[lane] = now;
-                    // A press shorter than a frame has no release edge: give
-                    // it a short hold so the feedback still fades out.
-                    self.release_ms[lane] = if held { -10_000.0 } else { now + 90.0 };
-                    self.on_press(lane, now, audio);
-                } else if !held && self.down[lane] {
+                if self.down[lane] && !held && self.holding[lane].is_some() {
                     self.on_release(lane, now);
                 }
                 self.down[lane] = held;
             }
+        }
 
-            // Hold tails complete automatically while the key stays down.
-            for lane in 0..LANE_COUNT {
-                if let Some(idx) = self.holding[lane] {
-                    let end = self.notes[idx].note.end_ms();
-                    if self.down[lane] && now >= end {
-                        self.finish_hold(lane, now, true);
-                    }
+        // 持到尾：判定时刻取尾端谱面时间，而不是处理这一帧的 now。
+        // 原版在松开事件里判尾，持到尾等价于恰在 end 松开，故 dc=0。
+        for lane in self.lane_first..self.lane_first + self.lane_count {
+            if let Some(idx) = self.holding[lane] {
+                let end = self.notes[idx].note.end_ms();
+                if self.down[lane] && now >= end {
+                    self.finish_hold(lane, end, true);
+                    self.release_ms[lane] = end;
                 }
             }
         }
@@ -1233,10 +1341,10 @@ impl Play {
                     // 长键开头漏击后保留可见的音符，只把颜色变淡；短音符仍消除。
                     let faded = matches!(self.notes[idx].note.kind, NoteKind::Hold { .. });
                     self.notes[idx].state = if faded { NoteState::Missed } else { NoteState::Done };
+                    // 原版 0x458ce0 对整条漏掉的长键只调一次 0x458c50，
+                    // 即一次 0xffff MISS；第二个判定点由命中率分母
+                    // （total_points 里长键算 2 点）按零档消化。
                     self.score.apply(MISS);
-                    if faded {
-                        self.score.apply(MISS); // head + tail
-                    }
                     if self.holding[lane] == Some(idx) {
                         self.holding[lane] = None;
                     }
@@ -1309,6 +1417,7 @@ fn rescan(app: &mut App) {
     app.select.cursor = 0;
     app.select.scroll = 0;
     app.select.jump_scroll = 0;
+    app.select.jump_open = None;
     app.context = None;
     sync_selection(app);
 }
@@ -1336,8 +1445,8 @@ fn persist_ctx(c: &mut LibCtx) {
     c.dirty = true;
 }
 
-/// 文件夹选择默认显示根目录。Windows 上 `browse()` 会额外列出盘符，
-/// 这样另一块盘上的曲库也能一步点到；相对路径从这里开始解析。
+/// 文件夹选择默认显示根目录；Windows 上 `drives_view` 让这一屏只列盘符，
+/// 另一块盘上的曲库也能一步点到。相对路径从 exe 所在目录解析。
 fn fs_root() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -1347,7 +1456,14 @@ fn fs_root() -> PathBuf {
 
 fn open_browse(c: &mut LibCtx) {
     let dir = fs_root();
-    c.ui.browse = Some(BrowseState { items: browse(&dir), dir, cursor: 0, path_edit: None });
+    let items = browse(&dir, true);
+    c.ui.browse = Some(BrowseState {
+        items,
+        dir,
+        cursor: 0,
+        drives_view: true,
+        path_edit: None,
+    });
 }
 
 /// 路径输入框接受绝对路径与相对路径；相对路径按 exe 所在目录解析，
@@ -1393,16 +1509,20 @@ fn delete_lib(c: &mut LibCtx, k: usize) {
 
 fn browse_enter(c: &mut LibCtx, k: usize) {
     let Some(b) = c.ui.browse.as_mut() else { return };
-    let next_dir = {
-        match b.items.get(k) {
-            Some(BrowseItem::Parent) => b.dir.parent().map(|p| p.to_path_buf()),
-            Some(BrowseItem::Dir(p)) => Some(p.clone()),
+    // (dir, drives_view)。盘根没有 parent，所以「..」在那里回到盘符视图。
+    let next = match b.items.get(k) {
+        Some(BrowseItem::Parent) => match b.dir.parent() {
+            Some(p) => Some((p.to_path_buf(), false)),
+            None if !b.drives_view => Some((b.dir.clone(), true)),
             None => None,
-        }
+        },
+        Some(BrowseItem::Dir(p)) => Some((p.clone(), false)),
+        None => None,
     };
-    if let Some(dir) = next_dir {
+    if let Some((dir, drives_view)) = next {
         b.dir = dir;
-        b.items = browse(&b.dir);
+        b.drives_view = drives_view;
+        b.items = browse(&b.dir, drives_view);
         b.cursor = 0;
         b.path_edit = None;
     }
@@ -1410,13 +1530,17 @@ fn browse_enter(c: &mut LibCtx, k: usize) {
 
 fn browse_up(c: &mut LibCtx) {
     let Some(b) = c.ui.browse.as_mut() else { return };
-    let up = b.dir.parent().map(|p| p.to_path_buf());
-    if let Some(p) = up {
+    if let Some(p) = b.dir.parent() {
         b.dir = p;
-        b.items = browse(&b.dir);
-        b.cursor = 0;
-        b.path_edit = None;
+        b.drives_view = false;
+    } else if !b.drives_view {
+        b.drives_view = true;
+    } else {
+        return;
     }
+    b.items = browse(&b.dir, b.drives_view);
+    b.cursor = 0;
+    b.path_edit = None;
 }
 
 fn browse_add(c: &mut LibCtx) {
@@ -1433,6 +1557,10 @@ fn browse_add(c: &mut LibCtx) {
                     bad = Some(format!("不是有效文件夹：{}", p.display()));
                     None
                 }
+            }
+            None if b.drives_view => {
+                bad = Some("请先进入一个盘符再添加文件夹".to_string());
+                None
             }
             None => Some(b.dir.clone()),
         },
@@ -1520,7 +1648,8 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
                 let dir = resolve_browse_path(&text);
                 if dir.is_dir() {
                     b.dir = dir;
-                    b.items = browse(&b.dir);
+                    b.drives_view = false;
+                    b.items = browse(&b.dir, false);
                     b.cursor = 0;
                     c.ui.error = None;
                 } else {
@@ -1756,55 +1885,91 @@ fn pinyin_initial(c: char) -> Option<char> {
 /// 韩文音节合并成「韩」，GB2312 一级汉字按拼音声母（小写，与英文大写锚点
 /// 区分），英文与 ASCII 数字用大写；除此之外非中英日韩文字及非数字的
 /// 字符（标点、符号、其它语种字符）一律并入标点组「#」。
-fn jump_key(c: char) -> String {
-    let u = c as u32;
-    if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D) {
-        return "日".to_string();
-    }
-    if matches!(
+/// 歌曲名排序的第一层分类：标点 / 数字 / 中文 / 英文 / 日文 / 韩文。
+pub const JUMP_SECTIONS: [&str; 6] = ["#", "0", "中", "英", "日", "韩"];
+
+fn is_kana(u: u32) -> bool {
+    matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D)
+}
+
+fn is_hangul(u: u32) -> bool {
+    matches!(
         u,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F
             | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF | 0xFFA0..=0xFFDC
-    ) {
-        return "韩".to_string();
-    }
-    if let Some(i) = pinyin_initial(c) {
-        // 拼音声母必须是小写，否则与 ASCII 首字的大写锚点同键合并，
-        // 汉字分组会被吞掉，锚点栏里看不到任何声母。
-        return i.to_ascii_lowercase().to_string();
-    }
-    if c.is_ascii_alphanumeric() {
-        return c.to_ascii_uppercase().to_string();
-    }
-    "#".to_string()
+    )
 }
 
-/// 列表内快速跳转的分组：返回 (标签, 该组首行在 list_rows 中的位置)。
-/// 歌曲名/文件名排序按首字分组；等级每 5 级、BPM 每 10 一档；收藏按收藏/
-/// 未收藏；时长排序不设快速跳转。相同键只取第一次出现的位置。
-pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
+fn is_han(u: u32) -> bool {
+    matches!(u, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        | 0x20000..=0x2FA1F)
+}
+
+/// (锚点标签, 第一层分类序号)。日文假名与韩文谚文按各自首字给锚点，
+/// 不再把整类塞进单个「日」/「韩」锚点。
+fn jump_key(c: char) -> (String, u8) {
+    let u = c as u32;
+    if is_kana(u) {
+        return (c.to_string(), 4);
+    }
+    if is_hangul(u) {
+        return (c.to_string(), 5);
+    }
+    if is_han(u) {
+        // 拼音声母必须是小写，否则与 ASCII 首字的大写锚点同键合并。
+        let label = pinyin_initial(c)
+            .map(|i| i.to_ascii_lowercase().to_string())
+            .unwrap_or_else(|| c.to_string());
+        return (label, 2);
+    }
+    if c.is_ascii_alphabetic() {
+        return (c.to_ascii_uppercase().to_string(), 3);
+    }
+    if c.is_ascii_digit() {
+        return (c.to_string(), 1);
+    }
+    ("#".to_string(), 0)
+}
+
+#[derive(Debug, Clone)]
+pub struct JumpGroup {
+    pub label: String,
+    /// 该组首行在 list_rows 中的位置。
+    pub pos: usize,
+    /// 歌曲名排序时归属的第一层分类；其它排序恒为 0（单层栏）。
+    pub section: u8,
+}
+
+/// 列表内快速跳转的分组。歌曲名按两层：第一层是首字脚本分类，第二层是
+/// 该分类下的锚点；等级每 5 级、BPM 每 10 一档；收藏按收藏/未收藏；
+/// 时长排序不设快速跳转。相同键只取第一次出现的位置。
+pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
     if app.sort == SortKey::Duration {
         return Vec::new();
     }
-    let key = |r: &Row| -> String {
+    let key = |r: &Row| -> (String, u8) {
         match app.sort {
-            SortKey::Level => app
-                .songs
-                .get(r.song)
-                .map(|s| (s.level(r.difficulty) / 5 * 5).to_string())
-                .unwrap_or_default(),
-            SortKey::Bpm => app
-                .songs
-                .get(r.song)
-                .map(|s| ((s.bpm / 10.0).floor() as u32 * 10).to_string())
-                .unwrap_or_default(),
+            SortKey::Level => (
+                app.songs
+                    .get(r.song)
+                    .map(|s| (s.level(r.difficulty) / 5 * 5).to_string())
+                    .unwrap_or_default(),
+                0,
+            ),
+            SortKey::Bpm => (
+                app.songs
+                    .get(r.song)
+                    .map(|s| ((s.bpm / 10.0).floor() as u32 * 10).to_string())
+                    .unwrap_or_default(),
+                0,
+            ),
             SortKey::Favorite => {
                 let fav = app
                     .songs
                     .get(r.song)
                     .map(|s| app.favorites.contains(&s.path))
                     .unwrap_or(false);
-                if fav { "★" } else { "○" }.to_string()
+                ((if fav { "★" } else { "○" }).to_string(), 0)
             }
             SortKey::Duration | SortKey::Title | SortKey::File => {
                 let text: &str = match app.sort {
@@ -1812,20 +1977,90 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<(String, usize)> {
                     _ => app.songs.get(r.song).map(|x| x.file_stem()).unwrap_or(""),
                 };
                 match text.chars().next() {
-                    None => "#".to_string(),
-                    Some(c) => jump_key(c),
+                    Some(c) if app.sort == SortKey::Title => jump_key(c),
+                    Some(c) => (jump_key(c).0, 0),
+                    None => ("#".to_string(), 0),
                 }
             }
         }
     };
-    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut out: Vec<JumpGroup> = Vec::new();
+    let mut seen: HashSet<(u8, String)> = HashSet::new();
     for (i, r) in rows.iter().enumerate() {
-        let k = key(r);
-        if !out.iter().any(|(x, _)| *x == k) {
-            out.push((k, i));
+        let (label, section) = key(r);
+        if seen.insert((section, label.clone())) {
+            out.push(JumpGroup { label, pos: i, section });
         }
     }
     out
+}
+
+/// 快速跳转栏的一个可见条目。歌曲名排序是两层栏：6 个第一层分类，加上
+/// 当前展开分类下的第二层锚点；其它排序仍是单层锚点列表。
+#[derive(Debug, Clone)]
+pub struct JumpItem {
+    pub label: String,
+    pub action: Action,
+    /// 第一层分类条目（level 0）记序号；第二层 / 单层锚点记 None。
+    pub section: Option<u8>,
+    /// 当前列表滚动位置所属的锚点，高亮显示。
+    pub active: bool,
+    /// 第一层分类处于展开态。
+    pub expanded: bool,
+    /// 0 = 第一层分类，1 = 锚点。
+    pub level: u8,
+}
+
+pub fn jump_items(app: &App, groups: &[JumpGroup]) -> Vec<JumpItem> {
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let active_gi = groups
+        .iter()
+        .rposition(|g| g.pos <= app.select.scroll)
+        .unwrap_or(0);
+    let mut items = Vec::new();
+    if app.sort == SortKey::Title {
+        for (s, name) in JUMP_SECTIONS.iter().enumerate() {
+            let expanded = app.select.jump_open == Some(s as u8);
+            items.push(JumpItem {
+                label: (*name).to_string(),
+                action: Action::JumpSection(s as u8),
+                section: Some(s as u8),
+                active: false,
+                expanded,
+                level: 0,
+            });
+            if !expanded {
+                continue;
+            }
+            for (gi, g) in groups.iter().enumerate() {
+                if g.section != s as u8 {
+                    continue;
+                }
+                items.push(JumpItem {
+                    label: g.label.clone(),
+                    action: Action::QuickJump(gi as u16),
+                    section: None,
+                    active: gi == active_gi,
+                    expanded: false,
+                    level: 1,
+                });
+            }
+        }
+    } else {
+        for (gi, g) in groups.iter().enumerate() {
+            items.push(JumpItem {
+                label: g.label.clone(),
+                action: Action::QuickJump(gi as u16),
+                section: None,
+                active: gi == active_gi,
+                expanded: false,
+                level: 1,
+            });
+        }
+    }
+    items
 }
 
 /// 选曲列表的一次布局结果。`render::build` 每帧调用两次（hits 与 draws），
@@ -1835,7 +2070,7 @@ pub struct ListCache {
     rev: u64,
     pub rows: Vec<Row>,
     pub extra_start: usize,
-    pub groups: Vec<(String, usize)>,
+    pub groups: Vec<JumpGroup>,
 }
 
 impl Default for ListCache {
@@ -1899,8 +2134,37 @@ fn sync_selection(app: &mut App) {
     let (v, _) = list_rows(app);
     app.select.cursor = app.select.cursor.min(v.len().saturating_sub(1));
     app.select.scroll = app.select.scroll.min(v.len().saturating_sub(1));
-    let n = jump_groups(app, &v).len();
+    let groups = jump_groups(app, &v);
+    let n = jump_items(app, &groups).len();
     app.select.jump_scroll = app.select.jump_scroll.min(n.saturating_sub(1));
+}
+
+/// 列表滚动后，两层栏自动展开到当前所属锚点，并把锚点栏滚到该锚点，
+/// 使 `jump_items` 标出的高亮落在可见范围内。
+fn sync_jump(app: &mut App) {
+    if !matches!(&app.screen, Screen::Select) {
+        return;
+    }
+    let (v, _) = list_rows(app);
+    let groups = jump_groups(app, &v);
+    if groups.is_empty() {
+        app.select.jump_open = None;
+        app.select.jump_scroll = 0;
+        return;
+    }
+    let gi = groups
+        .iter()
+        .rposition(|g| g.pos <= app.select.scroll)
+        .unwrap_or(0);
+    app.select.jump_open = if app.sort == SortKey::Title {
+        Some(groups[gi].section)
+    } else {
+        None
+    };
+    let items = jump_items(app, &groups);
+    if let Some(i) = items.iter().position(|it| it.active) {
+        app.select.jump_scroll = i;
+    }
 }
 
 /// 切换排序 / 筛选后把列表滚到首个已选歌曲，不动已选集合。
@@ -1915,7 +2179,9 @@ fn scroll_to_selection(app: &mut App) {
 }
 
 /// 播放按钮要启动的行：多选模式下取所有勾选项（按显示顺序），
-/// 没有勾选时回退到光标所在行；单选模式直接播放光标行。
+/// 没有勾选时回退到光标所在行；单选模式只播放真正选中的行，
+/// 未选择时返回空，由 start_playback 给出「没有选中的歌曲」提示，
+/// 不再把光标默认所在的顶端歌曲当成已选。
 fn playback_targets(app: &App) -> Vec<Row> {
     let (v, _) = list_rows(app);
     if app.multi_select {
@@ -1927,8 +2193,9 @@ fn playback_targets(app: &App) -> Vec<Row> {
         if !checked.is_empty() {
             return checked;
         }
+        return v.get(app.select.cursor).copied().into_iter().collect();
     }
-    v.get(app.select.cursor).copied().into_iter().collect()
+    v.iter().copied().find(|r| app.selected.contains(r)).into_iter().collect()
 }
 
 fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
@@ -1954,6 +2221,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         set_total,
         app.set_life,
         app.survival,
+        app.key_count,
     ) {
         Ok(p) => {
             app.select.error = None;
@@ -2197,6 +2465,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             scroll_to_selection(app);
             // 新排序的分组完全不同，锚点栏回到第一个锚点。
             app.select.jump_scroll = 0;
+            app.select.jump_open = None;
             None
         }
         Action::CycleCoverSize => {
@@ -2241,9 +2510,19 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::QuickJump(g) => {
             let (v, _) = list_rows(app);
             let groups = jump_groups(app, &v);
-            if let Some((_, pos)) = groups.get(g as usize) {
-                app.select.scroll = *pos;
+            if let Some(g) = groups.get(g as usize) {
+                app.select.scroll = g.pos;
             }
+            None
+        }
+        Action::JumpSection(s) => {
+            // 一次只展开一个分类；再点已展开的分类就收起。
+            if app.select.jump_open == Some(s) {
+                app.select.jump_open = None;
+            } else if (s as usize) < JUMP_SECTIONS.len() {
+                app.select.jump_open = Some(s);
+            }
+            app.select.jump_scroll = 0;
             None
         }
         // 轨道分段只用于给出命中矩形；实际位置在 update() 里按指针 y 算，
@@ -2264,6 +2543,13 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::ToggleSurvival => {
             app.survival = !app.survival;
+            None
+        }
+        Action::KeyCountSet(n) => {
+            // 互斥单选，只影响下一首开播时的可见轨道与自动演奏轨道。
+            if matches!(n, 3 | 5 | 7) {
+                app.key_count = n;
+            }
             None
         }
         Action::PlaySelected => start_playback(app, playback_targets(app), false),
@@ -2574,6 +2860,8 @@ fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let fp_before = layout_fingerprint(app);
+    let scroll_before = app.select.scroll;
+    let sort_before = app.sort;
     // 切上一首 / 下一首在下面的点击分支就 early-return，走不到 Playing
     // 分支，所以先把本曲血量同步给 App，保证跨曲目继承。
     if let Screen::Playing(p) = &app.screen {
@@ -2609,15 +2897,22 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     if let Some(a) = clicked {
         next = apply_action(app, a);
     }
-    // 音量滑块：按下或按住拖动时按指针 x 在整条轨道上取 1% 粒度的值。
-    // 命中矩形来自本帧绘制，所以拖动过程中坐标永远和画面一致。
-    if matches!(&app.screen, Screen::Settings) && !app.confirm_reset
-        && (input.click.is_some() || input.mouse_held)
-    {
-        if let Some(h) = hits.iter().rev().find(|h| {
-            matches!(h.action, Action::VolumeSlider(_)) && h.contains(input.mouse.0, input.mouse.1)
-        }) {
-            if let Action::VolumeSlider(kind) = h.action {
+    // 音量滑块：按下时锁定轨道 kind，拖动期间只按指针 x 取值（忽略 y），
+    // 松手那一帧再取一次最终值后解锁。快速拖动时指针常在两帧之间越过
+    // 整条轨道，或按下/松开落在同一帧；若只判断「本帧命中区是否包含
+    // 最后一个指针位置」，中间位置全被覆盖、整段拖动会被丢掉。
+    if matches!(&app.screen, Screen::Settings) && !app.confirm_reset {
+        if let Some((cx, cy)) = input.click {
+            if let Some(h) = hits.iter().rev().find(|h| {
+                matches!(h.action, Action::VolumeSlider(_)) && h.contains(cx, cy)
+            }) {
+                if let Action::VolumeSlider(kind) = h.action {
+                    app.volume_drag = Some(kind);
+                }
+            }
+        }
+        if let Some(kind) = app.volume_drag {
+            if let Some(h) = hits.iter().rev().find(|h| h.action == Action::VolumeSlider(kind)) {
                 let frac = ((input.mouse.0 - h.rect[0]) / h.rect[2]).clamp(0.0, 1.0);
                 let v = (frac * 100.0).round() / 100.0;
                 let old = match kind {
@@ -2633,7 +2928,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     }
                 }
             }
+            if !input.mouse_held {
+                app.volume_drag = None;
+            }
         }
+    } else {
+        app.volume_drag = None;
     }
     // 点击其它控件时自动提交正在编辑的输入框（切换输入框由 open_edit 接管）。
     if let Some(a) = clicked {
@@ -2687,12 +2987,13 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         // 鼠标移入左侧锚点栏时，滚轮只滚动锚点栏；否则照常滚动歌曲列表。
         let over_jump = matches!(&app.screen, Screen::Select)
             && hits.iter().any(|h| {
-                matches!(h.action, Action::QuickJump(_))
+                matches!(h.action, Action::QuickJump(_) | Action::JumpSection(_))
                     && h.contains(input.mouse.0, input.mouse.1)
             });
         if over_jump {
             let (v, _) = list_rows(app);
-            let n = jump_groups(app, &v).len();
+            let groups = jump_groups(app, &v);
+            let n = jump_items(app, &groups).len();
             app.select.jump_scroll = (app.select.jump_scroll as i32 + input.wheel)
                 .clamp(0, n.saturating_sub(1) as i32) as usize;
         } else {
@@ -2870,7 +3171,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         app.screen = screen;
     }
     // 布局输入变了就作废列表缓存，让本次帧的第二次 build 重算一次。
-    if layout_fingerprint(app) != fp_before {
+    let layout_changed = layout_fingerprint(app) != fp_before;
+    if layout_changed {
         app.layout_rev = app.layout_rev.wrapping_add(1);
+    }
+    // 滚动列表 / 换排序后自动展开到所属锚点并高亮它。
+    if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
+        sync_jump(app);
     }
 }

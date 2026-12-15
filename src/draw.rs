@@ -74,13 +74,14 @@ pub enum Draw {
     Bga {
         alpha: f32,
     },
-    /// Draw song `song`'s cover into a square of `size` pixels. The renderer
-    /// letterboxes non-square covers instead of stretching them.
+    /// Draw song `song`'s cover into a `w x h` slot. The renderer letterboxes
+    /// non-matching aspect ratios instead of stretching them.
     Cover {
         song: usize,
         x: f32,
         y: f32,
-        size: f32,
+        w: f32,
+        h: f32,
     },
 }
 
@@ -123,6 +124,8 @@ pub enum Action {
     ClearSelection,
     /// 左侧快速跳转栏：u16 是 jump_groups 的组索引。
     QuickJump(u16),
+    /// 歌曲名排序的两层栏：展开 / 收起某个第一层分类（序号见 JUMP_SECTIONS）。
+    JumpSection(u8),
     /// 右侧滚动条轨道的等分段（0..19），点击/拖动按指针 y 换算位置。
     ScrollBar(u8),
     /// 滚动条上方 / 下方按钮：直接跳到列表首 / 尾。
@@ -134,6 +137,8 @@ pub enum Action {
     ToggleOrder,
     /// 生存模式：血量归零即终止播放进结算页。
     ToggleSurvival,
+    /// 手动轨道数互斥单选：3 / 5 / 7，少于 7 时其余轨道自动演奏。
+    KeyCountSet(u8),
     PlaySelected,
     AutoSelected,
     /// 歌曲右键菜单。

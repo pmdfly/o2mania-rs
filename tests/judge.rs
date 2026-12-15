@@ -341,7 +341,7 @@ fn combo_bonus_progress_uses_each_engine_gauge() {
     assert_eq!(o.o2_gauge, 2);
     assert_eq!(o.level, 1);
     assert_eq!(o.combo_bonus().0, 0.04);
-    assert_eq!(o.combo_bonus().1, "加成 Lv1");
+    assert_eq!(o.combo_bonus().1, "Lv1");
 
     let mut m = ScoreBoard::with_rule(mania(JudgeDifficulty::Normal));
     for _ in 0..75 {

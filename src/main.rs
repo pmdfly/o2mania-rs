@@ -22,9 +22,9 @@ const LANE_VK: [Vk; LANE_COUNT] = [Vk::S, Vk::D, Vk::F, Vk::Space, Vk::J, Vk::K,
 /// state and the pointer are snapshots, so the newest batch wins there.
 fn accumulate(pending: &mut Input, batch: Input) {
     pending.lane_down = batch.lane_down;
-    for i in 0..LANE_COUNT {
-        pending.lane_pressed[i] |= batch.lane_pressed[i];
-    }
+    // 边沿必须无损累积：原版逐条派发事件队列，每帧只留一个布尔会把
+    // 同轨连打压成一次，也让判定时刻被量化到帧。
+    pending.lane_events.extend(batch.lane_events);
     pending.up |= batch.up;
     pending.down_key |= batch.down_key;
     pending.left |= batch.left;
@@ -51,14 +51,25 @@ fn main() {
     let config = Config::load();
 
     let event_loop = EventLoop::new();
-    let window = match WindowBuilder::new()
+    let mut builder = WindowBuilder::new()
         .with_title("o2mania-rs")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
         // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
         // / equivalent, so the play-field layout never gets a smaller viewport.
-        .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
-        .build(&event_loop)
+        .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64));
+    // winit 0.28 registers its window class with hIcon/hIconSm = 0, so the
+    // ICON resource build.rs embeds is NOT picked up automatically. Set the
+    // same resource explicitly for ICON_SMALL (title bar) and ICON_BIG
+    // (taskbar / Alt-Tab); otherwise both show the default application icon.
+    #[cfg(target_os = "windows")]
     {
+        use winit::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+        use winit::window::Icon;
+        let small = Icon::from_resource(1, None).ok();
+        let big = Icon::from_resource(1, None).ok();
+        builder = builder.with_window_icon(small).with_taskbar_icon(big);
+    }
+    let window = match builder.build(&event_loop) {
         Ok(w) => w,
         Err(_) => return,
     };
@@ -79,6 +90,8 @@ fn main() {
     let mut app = App::new(config);
     let mut held: HashSet<Vk> = HashSet::new();
     let mut just: Vec<Vk> = Vec::new();
+    // 每条轨道键的按下/松开事件，按到达顺序带谱面时刻戳。
+    let mut lane_events: Vec<(u8, bool, f64)> = Vec::new();
     // `-` / `=` 这类 OEM 键在部分布局或 IME 开启时 winit 会给
     // `virtual_keycode: None`，整个 KeyboardInput 模式就匹配不上。物理
     // scancode 与布局无关，用它兜住调速键的边沿（press 一次只走一步）。
@@ -178,6 +191,17 @@ fn main() {
                     held_sc.remove(&scancode);
                     if let Some(vk) = virtual_keycode {
                         held.remove(&vk);
+                    }
+                }
+                // 事件到达的瞬间就换算成谱面毫秒，而不是等下一帧用
+                // Clock::tick() 的 now：原版 Judge 用的是消息时戳。
+                if let Some(lane) = virtual_keycode
+                    .and_then(|vk| LANE_VK.iter().position(|&k| k == vk))
+                {
+                    // 非播放界面不记录：否则切进游玩后，选曲页残留的按键
+                    // 会以无效时戳被当成一次真实判定。
+                    if let Some(t) = o2mania_rs::game::chart_time_at(&app, Instant::now()) {
+                        lane_events.push((lane as u8, state == ElementState::Pressed, t));
                     }
                 }
             }
@@ -312,18 +336,13 @@ fn main() {
                 for (lane, key) in LANE_VK.iter().enumerate() {
                     input.lane_down[lane] = held.contains(key);
                 }
+                input.lane_events = std::mem::take(&mut lane_events);
                 // Ctrl/Command 组合键只用于文本复制粘贴。
                 let ctrl = held.contains(&Vk::LControl)
                     || held.contains(&Vk::RControl)
                     || held.contains(&Vk::LWin)
                     || held.contains(&Vk::RWin);
                 for vk in just.drain(..) {
-                    // A tap shorter than one frame is invisible in `held`, but
-                    // it still happened: record it as an edge so the keysound
-                    // is not swallowed.
-                    if let Some(lane) = LANE_VK.iter().position(|&k| k == vk) {
-                        input.lane_pressed[lane] = true;
-                    }
                     match vk {
                         Vk::Up => input.up = true,
                         Vk::Down => input.down_key = true,

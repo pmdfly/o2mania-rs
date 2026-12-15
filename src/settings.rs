@@ -81,7 +81,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             offset_ms: 0.0,
-            master_volume: 0.8,
+            master_volume: 1.0,
             scroll_speed: 1.0,
             judge_mode: JudgeMode::O2Jam,
             judge_difficulty: JudgeDifficulty::Normal,

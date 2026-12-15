@@ -6,7 +6,7 @@ use crate::chart::{NoteKind, LANE_COUNT};
 use crate::color::Color;
 use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport};
 use crate::game::{
-    App, ContextMenu, EditField, ListCache, NoteState, Play, Screen, SortKey,
+    jump_items, App, ContextMenu, EditField, ListCache, NoteState, Play, Screen, SortKey,
     LANE_LABELS,
 };
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
@@ -104,6 +104,34 @@ fn button_sized(
     hits.push(Hit { rect: r, action });
 }
 
+/// Main-action button with its own colour (blue = play, green = auto play).
+/// Hover keeps the hue and just brightens it, so the two actions stay
+/// distinguishable even under the pointer.
+fn button_colored(
+    out: &mut Frame,
+    hits: &mut Hits,
+    text: &str,
+    r: [f32; 4],
+    size: f32,
+    action: Action,
+    bg: Color,
+    mouse: Mouse,
+) {
+    let over = hovered(r, mouse);
+    let lift = if over { 0.12 } else { 0.0 };
+    rect(
+        out, r[0], r[1], r[2], r[3],
+        Color::new(
+            (bg.r + lift).min(1.0),
+            (bg.g + lift).min(1.0),
+            (bg.b + lift).min(1.0),
+            bg.a,
+        ),
+    );
+    center_in(out, text, r, size, Color::WHITE);
+    hits.push(Hit { rect: r, action });
+}
+
 /// 复选筛选用按钮：`on` 时整块背景变色，不再靠 "[√]" 文字区分。
 fn toggle_button(
     out: &mut Frame,
@@ -161,10 +189,8 @@ fn edit_box(
     hits.push(Hit { rect: r, action });
 }
 
-/// A click-to-set slider. The bar is drawn once, but the hit region is split
-/// into 20 segments so a click can carry how far across the track it landed --
-/// no drag state machine needed.
-/// 鼠标拖动滑块：命中矩形就是整条轨道，game.rs 按指针 x 取 1% 粒度的音量。
+/// 音量滑块：命中矩形就是整条 18px 高的轨道（在 SET_H 行内垂直居中），
+/// game.rs 在拖动期间只按指针 x 取 1% 粒度的音量，忽略 y。
 /// 0=主音量 / 1=按键音 / 2=背景音。
 fn volume_slider(
     out: &mut Frame,
@@ -196,9 +222,12 @@ struct Layout {
     top: f32,
 }
 
-fn layout(skin: &Skin, vp: Viewport, pos: FieldPosition) -> Layout {
-    let lane_w = (vp.w * skin.lane_w_ratio).clamp(44.0, 92.0);
-    let field_w = lane_w * LANE_COUNT as f32;
+fn layout(skin: &Skin, vp: Viewport, pos: FieldPosition, lanes: usize) -> Layout {
+    let base_w = (vp.w * skin.lane_w_ratio).clamp(44.0, 92.0);
+    // 演奏区整体宽度恒定（7 轨时的宽度）；少于 7 轨时把宽度均摊给
+    // 保留下来的中间轨道，x0 与两侧竖条 / 明细区的位置都不动。
+    let field_w = base_w * LANE_COUNT as f32;
+    let lane_w = field_w / lanes.max(1) as f32;
     // 两侧竖条（血条/护盾/连击条）各 20px + 12px 间距，位置偏移要给它们留位。
     let side = 20.0 + 12.0;
     let x0 = match pos {
@@ -412,9 +441,11 @@ fn draw_select(
     // ---------- 表头行：排序 + 封面尺寸 ----------
     let hy = fy + fh + 14.0;
     let hh = 30.0;
-    rect(out, 20.0, hy, w - 40.0, hh, skin.field);
     let heads = ["歌曲名", "文件名", "等级", "BPM", "时长", "收藏"];
     let cover_x = w - 28.0 - 128.0;
+    // Header background ends before the cover-size button, so the two never
+    // overlap (the button paints its own field/hover background).
+    rect(out, 20.0, hy, cover_x - 8.0 - 20.0, hh, skin.field);
     let mut hx = 28.0;
     for (i, name) in heads.iter().enumerate() {
         // 难度复选紧跟在「等级」排序按钮右侧，只在按等级排序时出现。
@@ -443,7 +474,7 @@ fn draw_select(
     }
     button(
         out, hits,
-        &format!("封面 {:.0}px", app.cover_size.px()),
+        &format!("封面：{}", app.cover_size.label()),
         [cover_x, hy, 128.0, hh],
         Action::CycleCoverSize, skin, mouse,
     );
@@ -452,7 +483,7 @@ fn draw_select(
     // ---------- 歌曲列表 ----------
     let list_top = hy + hh + 10.0;
     let bottom_top = h - 92.0;
-    let size = app.cover_size.px();
+    let (cw, ch) = app.cover_size.size();
     let row_h = app.cover_size.row_h();
     let lines = app.cover_size.lines();
     let max_rows = ((bottom_top - list_top - 4.0) / row_h).max(2.0) as usize;
@@ -485,16 +516,20 @@ fn draw_select(
             let d = row.difficulty;
             let checked = app.selected.contains(&row);
             let focused = pos == app.select.cursor;
+            // 单选态的 cursor 只是内部滚动/播放位置，不代表已选中。若把它
+            // 也当选中外观，开程序时 cursor=0 会让最顶端那首凭空高亮成
+            // 「已选中」；只有真正勾选的行才有选中外观。多选态保留光标指示。
+            let active = checked || (app.multi_select && focused);
             // 筛选不包含的已选歌曲追加在列表末尾，用警示色小条标出。
             let extra = pos >= extra_start;
             let y = list_top + (pos - start) as f32 * row_h;
             let r = [jx + jw, y, sb_x - (jx + jw), row_h];
-            if checked || focused {
+            if active {
                 rect(out, r[0], r[1], r[2], r[3], skin.select_hi);
             } else if hovered(r, mouse) {
                 rect(out, r[0], r[1], r[2], r[3], skin.hover);
             }
-            if focused {
+            if active {
                 rect(out, r[0], r[1], 3.0, r[3], skin.accent);
             } else if extra {
                 rect(out, r[0], r[1], 3.0, r[3], skin.warn);
@@ -505,18 +540,19 @@ fn draw_select(
             let cy = y + 4.0;
             match app.covers.get(row.song) {
                 Some(CoverState::Ready(_)) => {
-                    out.push(Draw::Cover { song: row.song, x: cx, y: cy, size });
+                    out.push(Draw::Cover { song: row.song, x: cx, y: cy, w: cw, h: ch });
                 }
                 Some(CoverState::Missing) => {
-                    rect(out, cx, cy, size, size, skin.key_cap);
-                    if size >= 80.0 {
-                        label(out, "无封面", cx + 8.0, cy + size * 0.5, 13.0, skin.dim);
+                    rect(out, cx, cy, cw, ch, skin.key_cap);
+                    if ch >= 80.0 {
+                        label(out, "无封面", cx + 8.0, cy + ch * 0.5, 13.0, skin.dim);
                     }
                 }
-                _ => rect(out, cx, cy, size, size, skin.field),
+                _ => rect(out, cx, cy, cw, ch, skin.field),
             }
             if is_favorite(app, row.song) {
-                rect(out, cx + 1.0, cy + 1.0, 20.0, 20.0, Color::new(0.05, 0.05, 0.08, 0.8));
+                // 深色偏移 1px 的投影代替实心背景块，封面亮部也不糊成一团。
+                label(out, "♥", cx + 4.0, cy + 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.75));
                 label(out, "♥", cx + 3.0, cy + 17.0, 16.0, Color::new(1.0, 0.28, 0.38, 1.0));
             }
 
@@ -525,14 +561,14 @@ fn draw_select(
             let show_diff_buttons = app.sort != SortKey::Level;
             let dbw = 52.0;
             let dbx = sb_x - 8.0 - 3.0 * (dbw + 4.0);
-            let tx = cx + size + 12.0;
+            let tx = cx + cw + 12.0;
             let text_right = if show_diff_buttons { dbx - 8.0 } else { sb_x - 8.0 };
             let tw = (text_right - tx).max(40.0);
-            let color = if checked || focused { skin.text } else { skin.dim };
+            let color = if active { skin.text } else { skin.dim };
             let mark = if app.multi_select {
                 if checked { "[√]" } else { "[ ]" }
             } else {
-                if focused { ">" } else { " " }
+                if checked { ">" } else { " " }
             };
             // 按等级排序时一行就是一个难度段，歌名右侧标出是哪一段。
             let title = if app.sort == SortKey::Level {
@@ -561,15 +597,16 @@ fn draw_select(
             let sub = if checked { skin.text } else { skin.dim };
             let scroll = hovered(r, mouse);
             match lines {
-                1 => row_line(out, &fields.join(" | "), tx, y + size * 0.5 + 5.0, tw, 18.0, color, scroll),
+                1 => row_line(out, &fields.join(" | "), tx, y + ch * 0.5 + 5.0, tw, 18.0, color, scroll),
                 2 => {
                     row_line(out, &fields[..4].join(" | "), tx, y + 32.0, tw, 20.0, color, scroll);
                     row_line(out, &fields[4..].join(" | "), tx, y + 62.0, tw, 14.0, sub, scroll);
                 }
                 _ => {
-                    row_line(out, &fields[0], tx, y + 38.0, tw, 24.0, color, scroll);
-                    row_line(out, &fields[1..4].join(" | "), tx, y + 80.0, tw, 16.0, sub, scroll);
-                    row_line(out, &fields[4..].join(" | "), tx, y + 122.0, tw, 14.0, skin.dim, scroll);
+                    // 160x120 slot: three evenly spaced lines inside row_h=128.
+                    row_line(out, &fields[0], tx, y + 34.0, tw, 24.0, color, scroll);
+                    row_line(out, &fields[1..4].join(" | "), tx, y + 72.0, tw, 16.0, sub, scroll);
+                    row_line(out, &fields[4..].join(" | "), tx, y + 110.0, tw, 14.0, skin.dim, scroll);
                 }
             }
 
@@ -638,23 +675,50 @@ fn draw_select(
     // 一屏放不下时，鼠标移入锚点后滚轮滚动锚点栏（不滚动歌曲列表）。
     let jump_max_h = (list_h - 10.0).max(0.0);
     let bg_y = list_top + (list_h - jump_max_h) * 0.5;
-    // 无锚点时连栏背景一起隐藏（时长排序、空曲库、筛选无结果等）。
-    if !groups.is_empty() {
+    // 歌曲名排序是两层栏（6 个分类 + 展开分类下的锚点），其它排序单层。
+    // 无条目时连栏背景一起隐藏（时长排序、空曲库、筛选无结果等）。
+    let items = jump_items(app, groups);
+    if !items.is_empty() {
         rect(out, jx, bg_y, jw, jump_max_h, skin.field);
     }
     let jd = jw - 4.0;          // 锚点边长 32px（jw=36）
     let jstep = jd + 2.0;       // 垂直间距 2px
     let jax = jx + (jw - jd) * 0.5;
     let n_show = ((jump_max_h + 2.0) / jstep).floor() as usize;
-    let max_j = groups.len().saturating_sub(n_show.min(groups.len()));
-    let jstart = app.select.jump_scroll.min(max_j);
-    for k in 0..n_show.min(groups.len().saturating_sub(jstart)) {
-        let gi = jstart + k;
+    let max_j = items.len().saturating_sub(n_show.min(items.len()));
+    let mut jstart = app.select.jump_scroll.min(max_j);
+    // 列表滚动后所属的锚点必须可见：展开由 sync_jump 完成，这里只把
+    // 可视窗口拉到含高亮锚点的那一屏。
+    if let Some(active) = items.iter().position(|it| it.active) {
+        if active < jstart {
+            jstart = active;
+        } else if active >= jstart + n_show {
+            jstart = active + 1 - n_show;
+        }
+    }
+    for k in 0..n_show.min(items.len().saturating_sub(jstart)) {
+        let it = &items[jstart + k];
         let jr = [jax, bg_y + k as f32 * jstep, jd, jd];
         let over = hovered(jr, mouse);
-        rect(out, jr[0], jr[1], jr[2], jr[3], if over { skin.hover } else { skin.progress_track });
-        center_in(out, &groups[gi].0, jr, 18.0, if over { skin.text } else { skin.dim });
-        hits.push(Hit { rect: jr, action: Action::QuickJump(gi as u16) });
+        let bg = if it.active {
+            skin.accent
+        } else if it.expanded {
+            skin.select_hi
+        } else if over {
+            skin.hover
+        } else {
+            skin.progress_track
+        };
+        let fg = if it.active {
+            skin.bg
+        } else if it.expanded || over {
+            skin.text
+        } else {
+            skin.dim
+        };
+        rect(out, jr[0], jr[1], jr[2], jr[3], bg);
+        center_in(out, &it.label, jr, if it.level == 0 { 18.0 } else { 15.0 }, fg);
+        hits.push(Hit { rect: jr, action: it.action });
     }
 
     // ---------- 列表下方：速度 / 选择模式 / 播放 ----------
@@ -677,20 +741,31 @@ fn draw_select(
         [276.0, by, BB_W, BB_H], BB_FS,
         Action::ToggleMultiSelect, skin, mouse,
     );
-    // 放大后的播放 / 自动播放按钮靠右，随机顺序按钮紧贴播放按钮左侧。
+    // 放大后的两个主按钮靠右且同宽：蓝色「播放」在最右，绿色「自动播放」
+    // 在其左；随机顺序按钮紧贴自动播放左侧。
     let ph = 46.0;
     let py = by + (bh - ph) * 0.5;
-    let play_w = 120.0;
-    let auto_w = 140.0;
-    let auto_x = w - 28.0 - auto_w;
-    let play_x = auto_x - 8.0 - play_w;
-    let order_x = play_x - 8.0 - BB_W;
-    let surv_x = if app.multi_select { order_x - 8.0 - BB_W } else { play_x - 8.0 - BB_W };
+    let main_w = 140.0;
+    let play_x = w - 28.0 - main_w;
+    let auto_x = play_x - 8.0 - main_w;
+    let order_x = auto_x - 8.0 - BB_W;
+    let surv_x = if app.multi_select { order_x - 8.0 - BB_W } else { auto_x - 8.0 - BB_W };
     // 生存模式：互斥开关，启用时整块按钮变色，与筛选复选一致。
     toggle_button(
         out, hits, "生存模式", [surv_x, by, BB_W, BB_H], BB_FS, app.survival,
         Action::ToggleSurvival, skin, mouse,
     );
+    // 手动轨道数互斥单选，默认 7 键；3 / 5 键时只保留中间轨道。
+    // 按钮规格与下方这一排一致，紧贴在生存模式左侧。
+    let key_step = BB_W + 8.0;
+    let keys_x = surv_x - 3.0 * key_step;
+    for (i, n) in [3u8, 5, 7].iter().enumerate() {
+        toggle_button(
+            out, hits, &format!("{}键", n),
+            [keys_x + i as f32 * key_step, by, BB_W, BB_H], BB_FS,
+            app.key_count == *n, Action::KeyCountSet(*n), skin, mouse,
+        );
+    }
     // 「取消选择」在单选态也可用：清空后不该还停在此前选中的那首。
     button_sized(out, hits, "取消选择", [428.0, by, BB_W, BB_H], BB_FS, Action::ClearSelection, skin, mouse);
     let info_x = 504.0;
@@ -704,7 +779,7 @@ fn draw_select(
         );
     }
     // 左侧留出一整块显示当前将播放的内容，右边界避让顺序/播放按钮。
-    let info_right = surv_x - 8.0;
+    let info_right = keys_x - 8.0;
     // 多选且非等级排序时，在总时长右侧批量切换已选歌曲的谱面难度。
     let bulk = app.multi_select && app.sort != SortKey::Level;
     let bulk_w = 3.0 * BB_W + 2.0 * 3.0;
@@ -731,7 +806,8 @@ fn draw_select(
             .map(|r| app.songs[r.song].duration_s(r.difficulty))
             .sum();
         format!("已选 {} 首 · 总时长 {}", rows.len(), fmt_duration(secs))
-    } else if let Some(&r) = vis.get(app.select.cursor) {
+    } else if let Some(&r) = vis.iter().find(|r| app.selected.contains(r)) {
+        // 单选态只显示真正选中的那首；未选择时留空，不再默认报出顶端行。
         let s = &app.songs[r.song];
         format!(
             "{} | {} | 等级 {} | {}",
@@ -750,11 +826,13 @@ fn draw_select(
         color: skin.accent,
         scroll: bulk,
     });
-    button_sized(out, hits, "播放", [play_x, py, play_w, ph], 20.0, Action::PlaySelected, skin, mouse);
-    button_sized(
-        out, hits, "自动播放",
-        [auto_x, py, auto_w, ph],
-        20.0, Action::AutoSelected, skin, mouse,
+    button_colored(
+        out, hits, "播放", [play_x, py, main_w, ph], 20.0,
+        Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse,
+    );
+    button_colored(
+        out, hits, "自动播放", [auto_x, py, main_w, ph], 20.0,
+        Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse,
     );
 
     // 状态提示。
@@ -904,7 +982,12 @@ fn draw_libraries(
                 true, Action::FocusBrowsePath, skin,
             );
         } else {
-            label(out, &format!("添加文件夹  -  {}", b.dir.display()), 30.0, 122.0, 19.0, skin.accent);
+            let shown = if b.drives_view {
+                "添加文件夹  -  选择磁盘".to_string()
+            } else {
+                format!("添加文件夹  -  {}", b.dir.display())
+            };
+            label(out, &shown, 30.0, 122.0, 19.0, skin.accent);
             hits.push(Hit { rect: path_rect, action: Action::FocusBrowsePath });
         }
         // 文件夹列表第一行已经是「（返回上级）」，操作按钮放在原返回按钮那一行。
@@ -992,6 +1075,11 @@ fn draw_libraries(
     }
 }
 
+/// 设置页统一的控件背景高度：按钮、开关、输入框、滑块轨道都用它。
+const SET_H: f32 = 34.0;
+/// 除「判定方式 → 判定介绍」紧贴外，其余各行的顶端间距（统一且比原来宽）。
+const SET_GAP: f32 = 58.0;
+
 fn draw_settings(
     out: &mut Frame,
     hits: &mut Hits,
@@ -1006,10 +1094,10 @@ fn draw_settings(
     label(out, "设置", 28.0, 52.0, 38.0, skin.accent);
     label(out, "拖动滑块或点击选项，改动立即保存。", 30.0, 78.0, 17.0, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
-    button(out, hits, "返回", [w - 140.0, 98.0, 112.0, 36.0], Action::ClosePanel, skin, mouse);
+    button(out, hits, "返回", [w - 140.0, 98.0, 112.0, SET_H], Action::ClosePanel, skin, mouse);
     button(
         out, hits, "重置为默认",
-        [w - 140.0 - 12.0 - 160.0, 98.0, 160.0, 36.0],
+        [w - 140.0 - 12.0 - 160.0, 98.0, 160.0, SET_H],
         Action::ResetSettings, skin, mouse,
     );
 
@@ -1017,39 +1105,45 @@ fn draw_settings(
     // 音量行的整体右端与下方判定方式/难度、帧率/垂直同步各行对齐：
     // 最宽的一行止于 x+520+2*84+76 = x+764。
     let row_w = 764.0;
+    // 统一行距；标签基线固定为行顶 +23，与 SET_H 高的控件墨迹居中对齐。
+    let y0 = 136.0;
+    let ry = |i: f32| y0 + i * SET_GAP;
+    let baseline = |y: f32| y + 23.0;
 
     // 三条音量：缩短轨道，数值放在轨道右侧，拖动按 1% 粒度设置。
-    volume_row(out, hits, "主音量", app.config.master_volume, 0, 136.0, x, row_w, skin);
-    volume_row(out, hits, "按键音音量", app.config.key_volume, 1, 192.0, x, row_w, skin);
-    volume_row(out, hits, "背景音音量", app.config.bg_volume, 2, 248.0, x, row_w, skin);
+    volume_row(out, hits, "主音量", app.config.master_volume, 0, ry(0.0), x, row_w, skin);
+    volume_row(out, hits, "按键音音量", app.config.key_volume, 1, ry(1.0), x, row_w, skin);
+    volume_row(out, hits, "背景音音量", app.config.bg_volume, 2, ry(2.0), x, row_w, skin);
 
     // 判定偏移：整数毫秒，接受 -500 .. 500。
+    let y_offset = ry(3.0);
     let offset_text = format!("{:+.0}", app.config.offset_ms);
     let off_shown = edit_text(app, EditField::Offset).unwrap_or(offset_text.as_str());
     let off_focused = matches!(&app.edit, Some((EditField::Offset, _)));
-    label(out, "判定偏移", x, 333.0, 20.0, skin.text);
+    label(out, "判定偏移", x, baseline(y_offset), 20.0, skin.text);
     edit_box(
-        out, hits, [x + 160.0, 310.0, 160.0, 34.0], off_shown, "-500 ~ 500",
+        out, hits, [x + 160.0, y_offset, 160.0, SET_H], off_shown, "-500 ~ 500",
         off_focused, Action::FocusOffset, skin,
     );
-    label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, 333.0, 15.0, skin.dim);
+    label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, baseline(y_offset), 15.0, skin.dim);
 
     // 判定方式 / 判定难度：同一行，各自互斥单选。
+    let y_judge = ry(4.0);
     let rule = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty);
-    label(out, "判定方式", x, 393.0, 20.0, skin.text);
+    label(out, "判定方式", x, baseline(y_judge), 20.0, skin.text);
     for (i, m) in JudgeMode::ALL.iter().enumerate() {
         toggle_button(
             out, hits, &format!("{} 判定", m.label()),
-            [x + 120.0 + i as f32 * 116.0, 370.0, 108.0, 34.0],
+            [x + 120.0 + i as f32 * 116.0, y_judge, 108.0, SET_H],
             15.0, app.config.judge_mode == *m, Action::JudgeModeSet(i as u8), skin, mouse,
         );
     }
-    label(out, "判定难度", x + 420.0, 393.0, 20.0, skin.text);
+    label(out, "判定难度", x + 420.0, baseline(y_judge), 20.0, skin.text);
     let jd_names = ["简单", "普通", "困难"];
     for (i, name) in jd_names.iter().enumerate() {
         toggle_button(
             out, hits, name,
-            [x + 520.0 + i as f32 * 84.0, 370.0, 76.0, 34.0],
+            [x + 520.0 + i as f32 * 84.0, y_judge, 76.0, SET_H],
             15.0, app.config.judge_difficulty.index() == i,
             Action::JudgeDifficultySet(i as u8), skin, mouse,
         );
@@ -1082,37 +1176,46 @@ fn draw_settings(
             jd, rule.mania_window(), life, method
         ),
     };
-    label_wrap(out, &desc, x, 420.0, w - x - 28.0, 13.5, 19.0, skin.dim, 3);
+    // 唯一的例外：介绍紧贴判定方式下方，其余行都走 SET_GAP。
+    let y_desc = y_judge + 50.0;
+    label_wrap(out, &desc, x, y_desc, w - x - 28.0, 13.5, 19.0, skin.dim, 3);
 
     // 帧率 / 垂直同步：同一行；开启垂直同步时帧率不可调。
-    label(out, "帧率", x, 503.0, 20.0, skin.text);
-    let fps_rects = [[x + 100.0, 480.0, 64.0, 34.0], [x + 172.0, 480.0, 64.0, 34.0]];
+    // 「-30  [数值]  +30」：+30 按钮与帧率值互换，数值落到中间槽位；
+    // 垂直同步开启时同一槽位直接显示「跟随显示器」，不再另画说明文字。
+    let y_fps = y_desc + SET_GAP;
+    label(out, "帧率", x, baseline(y_fps), 20.0, skin.text);
+    let fps_down = [x + 100.0, y_fps, 64.0, SET_H];
+    let fps_up = [x + 252.0, y_fps, 64.0, SET_H];
+    let fps_value_x = x + 172.0;
     if app.config.vsync {
-        disabled_button(out, "-30", fps_rects[0], skin);
-        disabled_button(out, "+30", fps_rects[1], skin);
-        label(out, "跟随显示器", x + 252.0, 503.0, 18.0, skin.dim);
+        disabled_button(out, "-30", fps_down, skin);
+        disabled_button(out, "+30", fps_up, skin);
+        label(out, "跟随显示器", fps_value_x, baseline(y_fps), 15.0, skin.dim);
     } else {
-        button(out, hits, "-30", fps_rects[0], Action::FpsDown, skin, mouse);
-        button(out, hits, "+30", fps_rects[1], Action::FpsUp, skin, mouse);
-        label(out, &format!("{} fps", app.config.fps_limit), x + 252.0, 503.0, 20.0, skin.accent);
+        button(out, hits, "-30", fps_down, Action::FpsDown, skin, mouse);
+        button(out, hits, "+30", fps_up, Action::FpsUp, skin, mouse);
+        label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), 20.0, skin.accent);
     }
-    label(out, "垂直同步", x + 560.0, 503.0, 20.0, skin.text);
+    label(out, "垂直同步", x + 560.0, baseline(y_fps), 20.0, skin.text);
     toggle_button(
         out, hits, if app.config.vsync { "开" } else { "关" },
-        [x + 660.0, 480.0, 96.0, 34.0], 15.0, app.config.vsync,
+        [x + 660.0, y_fps, 96.0, SET_H], 15.0, app.config.vsync,
         Action::VsyncToggle, skin, mouse,
     );
 
     // 帧率显示开关：标签与按钮都左移到上方各行同一列（警告信息固定显示，
     // 不再有开关），字号同为 20.0。
-    label(out, "帧率显示", x, 553.0, 20.0, skin.text);
+    let y_show = y_fps + SET_GAP;
+    label(out, "帧率显示", x, baseline(y_show), 20.0, skin.text);
     toggle_button(
         out, hits, if app.config.show_fps { "显示" } else { "隐藏" },
-        [x + 120.0, 530.0, 96.0, 34.0], 15.0, app.config.show_fps,
+        [x + 120.0, y_show, 96.0, SET_H], 15.0, app.config.show_fps,
         Action::ToggleShowFps, skin, mouse,
     );
     // 弹奏区位置独占下一行：标签左端与上方各行对齐，字号同为 20.0。
-    label(out, "弹奏区位置", x, 597.0, 20.0, skin.text);
+    let y_field = y_show + SET_GAP;
+    label(out, "弹奏区位置", x, baseline(y_field), 20.0, skin.text);
     for (i, p) in [
         FieldPosition::Left, FieldPosition::Center, FieldPosition::Right,
     ]
@@ -1121,7 +1224,7 @@ fn draw_settings(
     {
         toggle_button(
             out, hits, p.label(),
-            [x + 120.0 + i as f32 * 66.0, 574.0, 62.0, 34.0],
+            [x + 120.0 + i as f32 * 66.0, y_field, 62.0, SET_H],
             15.0, app.config.field_position == *p,
             Action::FieldPositionSet(i as u8), skin, mouse,
         );
@@ -1141,8 +1244,8 @@ fn draw_settings(
         label(out, "重置为默认值", px, py + 40.0, 24.0, skin.accent);
         label(out, "将设置页所有选项恢复为默认值，并立即保存。", px, py + 74.0, 16.0, skin.dim);
         label(out, "下落速度、封面尺寸与曲库列表不受影响。", px, py + 98.0, 16.0, skin.dim);
-        button(out, hits, "确认重置", [px, py + 126.0, 120.0, 36.0], Action::ResetSettingsConfirm, skin, mouse);
-        button(out, hits, "取消", [px + 132.0, py + 126.0, 120.0, 36.0], Action::ResetSettingsCancel, skin, mouse);
+        button(out, hits, "确认重置", [px, py + 126.0, 120.0, SET_H], Action::ResetSettingsConfirm, skin, mouse);
+        button(out, hits, "取消", [px + 132.0, py + 126.0, 120.0, SET_H], Action::ResetSettingsCancel, skin, mouse);
     }
 }
 
@@ -1161,15 +1264,19 @@ fn volume_row(
     // 与拖动条同高同 y，按实际字形墨迹垂直居中；水平左对齐时
     // BoxText 自带 8px 内边距，盒左移 8px 才能让墨迹左端与下方各行的
     // Draw::Text 标签（x 就是墨迹左端）精确对齐。
-    box_text(out, title, [x - 8.0, y + 14.0, 158.0, 18.0], 20.0, skin.text, false);
+    // 轨道高 18，在 SET_H 行内垂直居中；标签与数值与轨道同 y 同高，
+    // 按字形墨迹居中对齐。按钮/输入框仍是 SET_H 高，不受影响。
+    let vol_h = 18.0;
+    let vol_y = y + (SET_H - vol_h) * 0.5;
+    box_text(out, title, [x - 8.0, vol_y, 158.0, vol_h], 20.0, skin.text, false);
     let bar_x = x + 160.0;
     let value_w = 68.0;
     let value_x = x + row_w - value_w;
     let bar_w = value_x - 16.0 - bar_x;
-    volume_slider(out, hits, [bar_x, y + 14.0, bar_w, 18.0], value, kind, skin);
+    volume_slider(out, hits, [bar_x, vol_y, bar_w, vol_h], value, kind, skin);
     center_in(
         out, &format!("{:.0}%", value * 100.0),
-        [value_x, y + 14.0, value_w, 18.0], 20.0, skin.accent,
+        [value_x, vol_y, value_w, vol_h], 20.0, skin.accent,
     );
 }
 
@@ -1349,7 +1456,9 @@ fn draw_play(
     if skin.show_bga && play.bga.is_some() {
         out.push(Draw::Bga { alpha: skin.bga_alpha });
     }
-    let l = layout(skin, vp, field_pos);
+    let lane_first = play.lane_first;
+    let lane_end = lane_first + play.lane_count;
+    let l = layout(skin, vp, field_pos, play.lane_count);
     let now = play.now_ms;
     // 社区实测：BPM × speed × T(秒) ≈ 275，T 是音符从出现到判定线的耗时。
     // 原版按谱面坐标绘制：可见窗口恒为 (275/240)/speed 小节，即固定像素/
@@ -1366,13 +1475,19 @@ fn draw_play(
     };
     let note_h = skin.note_height;
     let track_h = l.judge_y - l.top;
+    // 血条 / 连击条几何：分数明细区与它们的底端对齐，所以先算出来。
+    let bar_h = track_h * 0.30;
+    let bar_w = 20.0;
+    let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
+    let bar_y = bar_bottom - bar_h;
     // 判定线与触发效果整体上移一个音符高度后的基准线。
     let fx_line = l.judge_y - note_h;
     // 分数明细区（得分/准确率/最大连击/加成档位/各档位数量）：居左、居中
-    // 时放在连击条右侧；居右时放在血条左侧。区域高度固定，底端与键帽底端
-    // 对齐，所以只是整体上下平移。20px 是竖条宽，12px 是它与轨道的间距。
+    // 时放在连击条右侧；居右时放在血条左侧。区域高度固定，底端与血条 /
+    // 连击条底端对齐，所以只是整体上下平移。行距相对上一版放大 50%。
+    // 20px 是竖条宽，12px 是它与轨道的间距。
     const STATS_W: f32 = 220.0;
-    const STATS_STEP: f32 = 28.0;
+    const STATS_STEP: f32 = 42.0;
     // 4 行固定信息 + 4 行档位（O2Jam 三档一失误；Mania 按结算表并成三组一失误）。
     const STATS_ROWS: usize = 8;
     const STATS_FS: f32 = 22.0;
@@ -1381,7 +1496,7 @@ fn draw_play(
     } else {
         l.x0 + l.field_w + 12.0 + 20.0 + 16.0
     };
-    let stats_top = l.judge_y + 8.0 + 26.0 - STATS_ROWS as f32 * STATS_STEP;
+    let stats_top = bar_bottom - STATS_ROWS as f32 * STATS_STEP;
     // 重新开始 / 退出按钮上端与歌曲名墨迹上端对齐：歌曲名 28px、基线
     // 30，实际墨迹顶随字形在 6.3..9.7 之间，取 8。帧率盒共用 btn_y /
     // btn_h，随之上移并与按钮保持同高、墨迹垂直居中。
@@ -1394,9 +1509,9 @@ fn draw_play(
 
     // 轨道背景与分隔线。按下不再铺整轨高亮：那会与 25% 高的按下光柱
     // 叠成两层，其中一层始终与轨道同高。
-    for lane in 0..LANE_COUNT {
-        let x = l.x0 + lane as f32 * l.lane_w;
-        if lane > 0 {
+    for lane in lane_first..lane_end {
+        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
+        if lane > lane_first {
             line(out, x, l.top, x, l.judge_y, 1.0, skin.divider);
         }
     }
@@ -1420,6 +1535,10 @@ fn draw_play(
         if pn.state == NoteState::Done {
             continue;
         }
+        // 隐藏轨道（3/5 键时由原版 AUTO 演奏）不绘制音符或任何反馈。
+        if pn.note.lane < lane_first || pn.note.lane >= lane_end {
+            continue;
+        }
         // 长键开头漏击后不再消除，只把颜色变淡继续下落。
         let base_a = if pn.state == NoteState::Missed { 0.22 } else { 1.0 };
         let head_y = y_at(pn.note.time_ms);
@@ -1427,7 +1546,7 @@ fn draw_play(
         if head_y < l.top - 60.0 || tail_y > l.judge_y + 40.0 {
             continue;
         }
-        let x = l.x0 + pn.note.lane as f32 * l.lane_w + 3.0;
+        let x = l.x0 + (pn.note.lane - lane_first) as f32 * l.lane_w + 3.0;
         let w = l.lane_w - 6.0;
         let c = skin.lane_color(pn.note.lane).with_alpha(base_a);
         match pn.note.kind {
@@ -1461,8 +1580,8 @@ fn draw_play(
         l.field_w + 12.0, note_h,
         skin.accent.with_alpha(blink as f32),
     );
-    for lane in 0..LANE_COUNT {
-        let x = l.x0 + lane as f32 * l.lane_w;
+    for lane in lane_first..lane_end {
+        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
         let cap = skin.lane_color(lane);
         rect(
             out, x + 2.0, l.judge_y + 8.0, l.lane_w - 4.0, 26.0,
@@ -1483,7 +1602,7 @@ fn draw_play(
     const PRESS_BANDS: usize = 24;
     const FADE_IN_MS: f64 = 120.0;
     const FADE_OUT_MS: f64 = 180.0;
-    for lane in 0..LANE_COUNT {
+    for lane in lane_first..lane_end {
         let released = play.release_ms[lane] >= play.press_ms[lane];
         let a = if !released {
             ((now - play.press_ms[lane]) / FADE_IN_MS).clamp(0.0, 1.0)
@@ -1496,7 +1615,7 @@ fn draw_play(
             continue;
         }
         let a = a as f32;
-        let x = l.x0 + lane as f32 * l.lane_w;
+        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
         let bh = press_h / PRESS_BANDS as f32;
         for b in 0..PRESS_BANDS {
             // b=0 是光柱顶端（全透明），b=last 是判定线一侧（最亮）。
@@ -1513,7 +1632,7 @@ fn draw_play(
     // 漏击也走同一条路径，显示为失误色；多键同时命中时各自独立显示。
     // 长音符按住期间循环播放短音符的触发效果；尾判定 / 松开后会写入
     // 新的 hit_fx，由新时间戳正常淡出。
-    for lane in 0..LANE_COUNT {
+    for lane in lane_first..lane_end {
         let (t, grade) = play.hit_fx[lane];
         let holding = play.holding[lane].is_some();
         let raw = now - t;
@@ -1524,7 +1643,7 @@ fn draw_play(
         let fade = 1.0 - (age as f32) / 320.0;
         let grow = age as f32 / 320.0;
         let c = skin.judge_color(play.rule.display_judgement(grade));
-        let x = l.x0 + lane as f32 * l.lane_w;
+        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
         let h = 4.0 + 46.0 * grow;
         rect(out, x + 2.0, fx_line - h * 0.5, l.lane_w - 4.0, h,
              c.with_alpha(0.55 * fade));
@@ -1621,10 +1740,6 @@ fn draw_play(
     // 宽 20px、高轨道区 30%，下端与判定线底端对齐后整体上移一个音符高度，
     // 无标签。combo 加成用各自判定方式的原版计数：O2Jam 的 +0x38 每 50
     // 点升级，Mania 的 high_combo/75 喂给 1+0.05c²。
-    let bar_h = track_h * 0.30;
-    let bar_w = 20.0;
-    let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
-    let bar_y = bar_bottom - bar_h;
     // 未填充区与轨道背景同色，描边/刻度与轨道分隔线同色。
     let bar_stroke = skin.divider.with_alpha(1.0);
     let bar_track = skin.field.with_alpha(1.0);
@@ -1633,10 +1748,10 @@ fn draw_play(
         out, life_x, bar_y, bar_w, bar_h,
         play.score.life_ratio(), bar_stroke, bar_track,
     );
-    // 护盾填充取判定线颜色，并沿用判定线的闪烁曲线，周期 2s。
-    // 幅度在上一版 0.35 上再减半到 0.175，基准亮度由 0.25 提到 0.60。
+    // 护盾填充取判定线颜色，沿用判定线的闪烁曲线，周期 2s。
+    // 幅度相对上一版 0.175 加倍回 0.35，基准亮度保持 0.60。
     let shield_blink = 0.60
-        + 0.175 * (0.5 + 0.5 * (now as f64 / 2000.0 * std::f64::consts::TAU).sin());
+        + 0.35 * (0.5 + 0.5 * (now as f64 / 2000.0 * std::f64::consts::TAU).sin());
     let shield_fill = skin.accent.with_alpha(shield_blink as f32);
     // Mania 规则没有护盾（+0x3c 是 O2Jam 的 COOL 连击产物），不画指示器。
     if play.rule.mode == JudgeMode::O2Jam {
@@ -1647,10 +1762,8 @@ fn draw_play(
             bar_stroke, bar_track, shield_fill,
         );
     }
-    let combo_fill = play
-        .combo_color_lane
-        .map(|lane| skin.lane_color(lane))
-        .unwrap_or(skin.combo);
+    // 连击条不再随触发音符变色：填充恒定取明细区「加成档位」的文字色。
+    let combo_fill = skin.combo;
     combo_bar(
         out, l.x0 + l.field_w + 12.0, bar_y, bar_w, bar_h,
         bonus_ratio, bar_stroke, bar_track, combo_fill,

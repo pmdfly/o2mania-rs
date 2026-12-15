@@ -479,7 +479,7 @@ impl ScoreBoard {
         match self.rule.mode {
             JudgeMode::O2Jam => (
                 (self.o2_gauge as f32 / 50.0).clamp(0.0, 1.0),
-                format!("加成 Lv{}", self.level),
+                format!("Lv{}", self.level),
             ),
             JudgeMode::Mania => {
                 let c = (self.high_combo / 75).min(20) as f64;
