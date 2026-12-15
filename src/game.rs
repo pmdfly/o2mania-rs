@@ -1531,7 +1531,7 @@ fn browse_enter(c: &mut LibCtx, k: usize) {
 fn browse_up(c: &mut LibCtx) {
     let Some(b) = c.ui.browse.as_mut() else { return };
     if let Some(p) = b.dir.parent() {
-        b.dir = p;
+        b.dir = p.to_path_buf();
         b.drives_view = false;
     } else if !b.drives_view {
         b.drives_view = true;
