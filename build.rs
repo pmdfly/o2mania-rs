@@ -13,7 +13,10 @@ fn main() {
     }
 
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("assets/o2mania-rs.ico");
+    // Explorer picks the group icon with the numerically lowest ID, and
+    // RelaunchIconResource names it as ",-1". set_icon's default changed from
+    // 1 to 32512 and back across 0.1.x releases, so pin it explicitly.
+    res.set_icon_with_id("assets/o2mania-rs.ico", "1");
     res.compile()
         .expect("failed to embed assets/o2mania-rs.ico into the Windows binary");
 }

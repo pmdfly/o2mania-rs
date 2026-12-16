@@ -106,6 +106,131 @@ mod appid {
     }
 }
 
+/// Win11 builds the button from the window's Shell property store, not from
+/// WM_SETICON: an explicit AppUserModelID with no relaunch properties makes the
+/// shell look for a Start Menu shortcut carrying that ID, and fall back to a
+/// generic icon when there is none. Declare the icon resource on the window
+/// itself so the taskbar group resolves to the exe's own icon.
+#[cfg(target_os = "windows")]
+mod shellprops {
+    use std::ffi::c_void;
+
+    // {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, in GUID memory layout.
+    const FMTID_APPUSERMODEL: [u8; 16] = [
+        0x55, 0x28, 0x4c, 0x9f, 0x79, 0x9f, 0x39, 0x4b,
+        0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3,
+    ];
+    // {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+    const IID_IPROPERTYSTORE: [u8; 16] = [
+        0xeb, 0x8e, 0x6d, 0x88, 0xf2, 0x8c, 0x46, 0x44,
+        0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99,
+    ];
+    const PID_RELAUNCH_COMMAND: u32 = 2;
+    const PID_RELAUNCH_ICON: u32 = 3;
+    const PID_RELAUNCH_NAME: u32 = 4;
+    const PID_ID: u32 = 5;
+    const VT_LPWSTR: u16 = 31;
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: [u8; 16],
+        pid: u32,
+    }
+
+    /// 24 bytes on x86_64: vt + 3 reserved words + 16-byte union.
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        ptr: *const u16,
+        pad: usize,
+    }
+
+    impl PropVariant {
+        fn str_value(s: &[u16]) -> Self {
+            Self {
+                vt: VT_LPWSTR,
+                r1: 0,
+                r2: 0,
+                r3: 0,
+                ptr: s.as_ptr(),
+                pad: 0,
+            }
+        }
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetPropertyStoreForWindow(
+            hwnd: isize,
+            riid: *const [u8; 16],
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    }
+
+    type SetValueFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const PropertyKey,
+        *const PropVariant,
+    ) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    fn wide(s: &str) -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_utf16().collect();
+        v.push(0);
+        v
+    }
+
+    /// Must be called after the HWND exists. Relaunch properties go first;
+    /// setting the ID triggers the taskbar refresh that reads them.
+    pub fn apply(hwnd: isize, app_id: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        // Standard resource format: a leading '-' means a resource ID, not an
+        // icon index. build.rs writes this group icon as ID 1, which is also
+        // the one Explorer shows as the file icon.
+        let icon_resource = format!("{},-1", exe.to_string_lossy());
+        let command = wide(&exe.to_string_lossy());
+        let name = wide("o2mania-rs");
+        let icon = wide(&icon_resource);
+        let id = wide(app_id);
+
+        unsafe {
+            CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            let mut store: *mut c_void = std::ptr::null_mut();
+            if SHGetPropertyStoreForWindow(hwnd, &IID_IPROPERTYSTORE, &mut store) != 0
+                || store.is_null()
+            {
+                return;
+            }
+            let vtbl = *(store as *const *const usize);
+            let set_value: SetValueFn = std::mem::transmute(*vtbl.add(6));
+            let set = |pid: u32, value: &[u16]| {
+                let key = PropertyKey {
+                    fmtid: FMTID_APPUSERMODEL,
+                    pid,
+                };
+                set_value(store, &key, &PropVariant::str_value(value));
+            };
+            set(PID_RELAUNCH_COMMAND, &command);
+            set(PID_RELAUNCH_NAME, &name);
+            set(PID_RELAUNCH_ICON, &icon);
+            set(PID_ID, &id);
+            let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+            release(store);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod winicon {
     use winit::platform::windows::WindowExtWindows;
@@ -225,6 +350,7 @@ fn main() {
         if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
             winicon::apply(&window, s, b);
         }
+        shellprops::apply(window.hwnd() as isize, "Wanshuiyin.O2ManiaRs.Game");
     }
     // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
     // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
