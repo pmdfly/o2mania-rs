@@ -1276,8 +1276,19 @@ impl Play {
                 self.down[lane] = true;
                 self.on_press(lane, t, audio);
             } else {
-                self.down[lane] = false;
-                self.on_release(lane, t);
+                // 合成事件按谱面时刻全局排序，同一时刻先按下再松开。同轨
+                // 「短音符 66ms 松开」可能与「下一颗长键按下」重合，此时
+                // on_release 不带 idx 会把刚按下的长键在起点就判尾。松开
+                // 必须认领自己的音符；down 也按该轨是否仍持有自动音符维护，
+                // 否则持到尾补判的 down[lane] 会被无关松开事件误关掉。
+                if self.holding[lane] == Some(idx) {
+                    self.on_release(lane, t);
+                }
+                let still_held = self.holding[lane].is_some();
+                self.down[lane] = still_held;
+                if !still_held {
+                    self.release_ms[lane] = t;
+                }
             }
         }
 
