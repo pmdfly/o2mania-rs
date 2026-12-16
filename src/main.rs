@@ -83,6 +83,29 @@ fn winit_icon_from_dib(dib: &[u8], size: u32) -> Option<winit::window::Icon> {
 /// builds a taskbar button, and ICON_BIG / ICON_SMALL are documented as
 /// SM_CXICON (32) and SM_CXSMICON (16) -- not the 256px image a single
 /// from_rgba icon would give both. Set all four slots to the documented sizes.
+/// Taskbar buttons are keyed by AppUserModelID. With no explicit ID the
+/// shell derives one from the exe path and caches the button icon under it;
+/// that cache entry still holds the generic icon from an earlier build even
+/// though the exe's RT_GROUP_ICON is now valid. A distinct explicit ID gets a
+/// fresh key, and with no shortcut carrying that ID the shell falls back to
+/// the process's backing executable -- the same icon the file icon uses.
+#[cfg(target_os = "windows")]
+mod appid {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+    }
+
+    /// Must run before any window exists. Pascal-cased, no spaces, not a path,
+    /// and deliberately different from the ID tried by an earlier build.
+    pub fn set() {
+        let id: Vec<u16> = "Wanshuiyin.O2ManiaRs.Game\0".encode_utf16().collect();
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod winicon {
     use winit::platform::windows::WindowExtWindows;
@@ -168,6 +191,8 @@ fn accumulate(pending: &mut Input, batch: Input) {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    appid::set();
     // No command-line flags at all. Offset / volume / speed live in the GUI
     // settings, song folders in the library manager, auto-play on a button.
     let config = Config::load();
