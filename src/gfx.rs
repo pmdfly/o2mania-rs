@@ -961,6 +961,21 @@ impl Gfx {
                         }
                     }
                 }
+                Draw::CoverBig { x, y, w, h } => {
+                    // 复用 BGA 的 <=1024px atlas 上传，而不是列表的 160px
+                    // 瓦片；render.rs 已把 x/y/w/h letterbox 到图像比例。
+                    if let Some(img) = bga {
+                        if let Some((rx, ry, rw, rh)) = self.ensure_bga(img) {
+                            let uv = [
+                                (rx as f32 + 0.5) / ATLAS_W as f32,
+                                (ry as f32 + 0.5) / ATLAS_H as f32,
+                                (rx as f32 + rw as f32 - 0.5) / ATLAS_W as f32,
+                                (ry as f32 + rh as f32 - 0.5) / ATLAS_H as f32,
+                            ];
+                            self.push_quad(*x, *y, *w, *h, uv, Color::new(1.0, 1.0, 1.0, 1.0));
+                        }
+                    }
+                }
                 Draw::Cover { song, x, y, w, h } => {
                     if let Some(CoverState::Ready(img)) = covers.get(*song) {
                         if let Some((uv, sw, sh)) = self.ensure_thumb(img) {

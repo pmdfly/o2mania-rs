@@ -15,7 +15,9 @@ fn with_tempos(timings: Vec<TimingPoint>) -> Chart {
         base_bpm: 180.0,
         notes: vec![],
         auto: vec![],
+        timing_pos: Chart::build_timing_pos(&timings),
         timings,
+        max_hold_ms: 0.0,
         duration_ms: 0.0,
         total_judgement_points: 0,
     }
@@ -76,4 +78,22 @@ fn chart_delta_matches_single_bpm_on_a_constant_chart() {
     assert!((c.chart_delta(t0, t0 + dt) - expected).abs() < 1e-12);
     // Before the lead-in there are no chart events; extrapolate with base BPM.
     assert!(c.chart_pos(t0 - 500.0) < 0.0);
+}
+
+#[test]
+fn time_at_measure_inverts_measure_at_across_segments() {
+    let t0 = LEAD_IN_MS;
+    let c = with_tempos(vec![
+        TimingPoint { time_ms: t0, bpm: 180.0 },
+        TimingPoint { time_ms: t0 + 1000.0, bpm: 360.0 },
+        TimingPoint { time_ms: t0 + 2000.0, bpm: 90.0 },
+    ]);
+    // 前导外推段、每个变速段内部、段边界、末段之后都要往返一致。
+    for t in [
+        t0 - 500.0, t0, t0 + 1.0, t0 + 500.0, t0 + 1000.0,
+        t0 + 1500.0, t0 + 2000.0, t0 + 3000.0, t0 + 12_000.0,
+    ] {
+        let back = c.time_at_measure(c.measure_at(t));
+        assert!((back - t).abs() < 1e-6, "t={t} back={back}");
+    }
 }

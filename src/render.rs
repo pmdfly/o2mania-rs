@@ -615,6 +615,11 @@ fn draw_select(
                 rect: r,
                 action: Action::ToggleRow(row.song, d.index() as u8),
             });
+            // 封面单独可点：排在整行命中之后，点小图看大图而不是勾选。
+            hits.push(Hit {
+                rect: [cx, cy, cw, ch],
+                action: Action::ViewCover(row.song),
+            });
             if show_diff_buttons {
                 let dby = y + (row_h - 24.0) * 0.5;
                 for (i, &di) in Difficulty::ALL.iter().enumerate() {
@@ -859,6 +864,34 @@ fn draw_select(
     // ---------- 歌曲右键菜单 ----------
     if let Some(m) = app.context {
         draw_context(out, hits, app, m, skin, vp, mouse);
+    }
+
+    // ---------- 封面大图（最上层模态） ----------
+    if let Some((song, img)) = &app.cover_big {
+        // 全屏背板吞掉下方所有点击并顺手关闭。
+        hits.push(Hit { rect: [0.0, 0.0, w, h], action: Action::CloseCover });
+        rect(out, 0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.86));
+        let top = 64.0;
+        let max_w = (w - 96.0).max(1.0);
+        let max_h = (h - top - 64.0).max(1.0);
+        // 按原始封面比例 letterbox；Draw::CoverBig 直接按 UV 铺满这个矩形。
+        // 显示上限固定 800x600（曲库大封面的原始尺寸），窗口再大也不插值
+        // 放大；atlas 上传的 1024x768 在这里只会被下采样，画质无损。
+        const BIG_MAX_W: f32 = 800.0;
+        const BIG_MAX_H: f32 = 600.0;
+        let k = (max_w / img.w as f32)
+            .min(max_h / img.h as f32)
+            .min(BIG_MAX_W / img.w as f32)
+            .min(BIG_MAX_H / img.h as f32);
+        let dw = img.w as f32 * k;
+        let dh = img.h as f32 * k;
+        let x = (w - dw) * 0.5;
+        let y = top + (max_h - dh) * 0.5;
+        rect(out, x - 2.0, y - 2.0, dw + 4.0, dh + 4.0, skin.divider);
+        out.push(Draw::CoverBig { x, y, w: dw, h: dh });
+        let title = app.songs.get(*song).map(|s| s.title.as_str()).unwrap_or("");
+        center(out, title, 42.0, 22.0, skin.text);
+        center(out, "点击任意处或按 Esc 关闭", h - 26.0, 15.0, skin.dim);
     }
 }
 
@@ -1525,8 +1558,19 @@ fn draw_play(
         p += 0.25;
     }
 
-    // 音符。
-    for pn in &play.notes {
+    // 音符：play.notes 按 time_ms 有序（来自 chart.notes），先由像素窗口
+    // 反解出时间区间再二分裁剪，屏幕外的音符不做任何坐标计算。下界回看
+    // max_hold_ms，以纳入"头已过判定线、尾还在窗口内"的活跃长键。
+    // 反函数是浮点除法，恰好落在窗口边界的音符可能因舍入被排除；放宽一个
+    // 音符高对应的坐标量，多出的候选仍会被下面的可见性判断剔除。
+    let slack = note_h as f64 / px_per_measure;
+    let pos_lo = pos_now - 40.0 / px_per_measure - slack;
+    let pos_hi = pos_now + window_measures + 60.0 / px_per_measure + slack;
+    let lo_t = play.chart.time_at_measure(pos_lo) - play.chart.max_hold_ms;
+    let hi_t = play.chart.time_at_measure(pos_hi);
+    let lo = play.notes.partition_point(|pn| pn.note.time_ms < lo_t);
+    let hi = play.notes.partition_point(|pn| pn.note.time_ms <= hi_t);
+    for pn in &play.notes[lo..hi] {
         if pn.state == NoteState::Done {
             continue;
         }

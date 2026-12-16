@@ -73,6 +73,13 @@ pub struct Chart {
     pub notes: Vec<Note>,
     pub auto: Vec<AutoSample>,
     pub timings: Vec<TimingPoint>,
+    /// `timings[i]` 处的绝对谱面坐标（以首个 tempo 点为 0），由
+    /// `Chart::build_timing_pos` 一次算出。`measure_at` 靠它二分定位段，
+    /// 判定与绘制共用同一份坐标，不再逐段积分。
+    pub timing_pos: Vec<f64>,
+    /// 谱面里最长长键的真实时长（ms）。绘制裁剪的下界按它回看，
+    /// 以免漏掉"头已过判定线、尾还在窗口内"的活跃长键。
+    pub max_hold_ms: f64,
     /// Last event plus tail room; also covers the declared duration when it
     /// under-reports the real chart length (which real charts do).
     pub duration_ms: f64,
@@ -272,6 +279,11 @@ impl Chart {
         let declared = head.durations_s[difficulty.index()] as f64 * 1000.0;
         let duration_ms = last.max(declared) + 2000.0;
         let total_judgement_points = notes.iter().map(|n| n.judgement_points()).sum();
+        let timing_pos = Chart::build_timing_pos(&timings);
+        let max_hold_ms = notes
+            .iter()
+            .map(|n| n.end_ms() - n.time_ms)
+            .fold(0.0, f64::max);
 
         Ok(Chart {
             difficulty,
@@ -282,6 +294,8 @@ impl Chart {
             notes,
             auto,
             timings,
+            timing_pos,
+            max_hold_ms,
             duration_ms,
             total_judgement_points,
         })
@@ -307,47 +321,67 @@ impl Chart {
         4.0 * self.beat_ms_at(time_ms)
     }
 
+    /// tempo 表的前缀和：`timing_pos[i]` = `timings[i].time_ms` 处的绝对
+    /// 谱面坐标。斜率与原逐段积分完全一致（`bpm.max(1.0)`、末段无限延长）。
+    pub fn build_timing_pos(timings: &[TimingPoint]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(timings.len());
+        let mut acc = 0.0;
+        for (i, t) in timings.iter().enumerate() {
+            out.push(acc);
+            if let Some(n) = timings.get(i + 1) {
+                acc += (n.time_ms - t.time_ms) * (t.bpm as f64).max(1.0) / 240000.0;
+            }
+        }
+        out
+    }
+
+    /// 绝对谱面坐标（小节），以第一个 tempo 点为 0。分段斜率：
+    /// `t < anchor` 用基准 BPM 外推，`t` 落在第 i 段用 `timings[i].bpm`，
+    /// 末段之后沿用最后一个 BPM。O(log T) 二分定位，不扫 tempo 点。
+    pub fn measure_at(&self, time_ms: f64) -> f64 {
+        let anchor = self.timings.first().map_or(LEAD_IN_MS, |t| t.time_ms);
+        if time_ms < anchor {
+            return (time_ms - anchor) * (self.base_bpm.max(1.0) as f64) / 240000.0;
+        }
+        let i = self
+            .timings
+            .partition_point(|t| t.time_ms <= time_ms)
+            .saturating_sub(1);
+        match self.timings.get(i) {
+            // 空 tempo 表：anchor 之后斜率为 0，与原积分口径一致。
+            None => 0.0,
+            Some(t) => self.timing_pos[i]
+                + (time_ms - t.time_ms) * (t.bpm as f64).max(1.0) / 240000.0,
+        }
+    }
+
+    /// `measure_at` 的反函数：把谱面坐标换算回时刻（ms）。绘制裁剪用它
+    /// 把像素窗口反解成时间区间。O(log T)。
+    pub fn time_at_measure(&self, m: f64) -> f64 {
+        let anchor = self.timings.first().map_or(LEAD_IN_MS, |t| t.time_ms);
+        if m <= 0.0 {
+            return anchor + m * 240000.0 / (self.base_bpm.max(1.0) as f64);
+        }
+        if self.timings.is_empty() {
+            // 空表时 anchor 之后坐标恒为 0，正坐标不可达；返回无穷，
+            // 裁剪上界取全表即可（宁可多遍历也不漏画）。
+            return f64::INFINITY;
+        }
+        let i = self.timing_pos.partition_point(|&p| p <= m).saturating_sub(1);
+        let t = &self.timings[i];
+        t.time_ms + (m - self.timing_pos[i]) * 240000.0 / (t.bpm as f64).max(1.0)
+    }
+
     /// `t0..t1` 的谱面坐标增量（小节）。原版 tempo 表是分段线性的
     /// 时间↔坐标映射，`div[k] = 240/BPM` 秒每小节，即 `BPM/240000`
-    /// 小节每毫秒；这里按 `timings` 逐段积分，而不是用判定线所在那一段
-    /// 的 BPM 一次性换算。跨变速点的绘制与判定都必须走这一条路径。
+    /// 小节每毫秒。跨变速点的绘制与判定都走这一条路径。
     /// 结果为正表示 `t1` 在 `t0` 之后。
     pub fn chart_delta(&self, t0: f64, t1: f64) -> f64 {
-        let (a, z, sign) = if t1 >= t0 {
-            (t0, t1, 1.0)
-        } else {
-            (t1, t0, -1.0)
-        };
-        let anchor = self.timings.first().map_or(LEAD_IN_MS, |t| t.time_ms);
-        let mut pos = 0.0;
-        // LEAD_IN 之前没有谱面事件，沿用基准 BPM 外推负坐标。
-        if a < anchor {
-            pos += (anchor.min(z) - a) * (self.base_bpm.max(1.0) as f64) / 240000.0;
-        }
-        // Start at the segment containing `a` instead of scanning all tempo
-        // points: this runs twice per note per frame, and a dense tempo chart
-        // (o2ma4095 has 536 points) otherwise costs millions of iterations
-        // per frame and stalls play. Only the segments inside [a, z] matter.
-        let mut i = self.timings.partition_point(|t| t.time_ms <= a).saturating_sub(1);
-        while i < self.timings.len() {
-            let t = &self.timings[i];
-            if t.time_ms >= z {
-                break;
-            }
-            let end = self.timings.get(i + 1).map_or(f64::INFINITY, |n| n.time_ms);
-            let lo = a.max(t.time_ms);
-            let hi = z.min(end);
-            if hi > lo {
-                pos += (hi - lo) * (t.bpm as f64).max(1.0) / 240000.0;
-            }
-            i += 1;
-        }
-        pos * sign
+        self.measure_at(t1) - self.measure_at(t0)
     }
 
     /// 以第一个 tempo 点（LEAD_IN_MS）为坐标 0 的绝对谱面坐标。
     pub fn chart_pos(&self, time_ms: f64) -> f64 {
-        let anchor = self.timings.first().map_or(LEAD_IN_MS, |t| t.time_ms);
-        self.chart_delta(anchor, time_ms)
+        self.measure_at(time_ms)
     }
 }

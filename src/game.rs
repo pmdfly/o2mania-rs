@@ -601,6 +601,10 @@ pub struct App {
     /// Most-recently drawn song indices, newest first, capped at
     /// `COVER_CACHE_MAX`. Entries past the cap go back to `Pending`.
     pub cover_lru: Vec<usize>,
+    /// 选曲页封面大图查看：(歌曲索引, 原始大封面 RGBA)。None 表示未打开。
+    /// 与 `covers` 分开存，因为小/中档列表封面是 80x80 缩略图，
+    /// 放大到全屏会糊；查看时单独读 OJN 的大封面段。
+    pub cover_big: Option<(usize, Arc<BgaImage>)>,
     /// The whole PLAY / AUTO set in list order. `set_index` (1-based) points
     /// at the current song, so 上一首 / 下一首 / 重新开始 are plain indexing.
     pub set_list: Vec<(Row, bool)>,
@@ -748,6 +752,7 @@ impl App {
             cover_cache_size: cover_size,
             covers,
             cover_lru: Vec::new(),
+            cover_big: None,
             set_list: Vec::new(),
             set_index: 0,
             set_total: 0,
@@ -2409,6 +2414,23 @@ fn delete_selected_files(app: &mut App, songs: &[usize]) {
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     match a {
         Action::Noop => None,
+        Action::ViewCover(s) => {
+            // 列表缓存里小/中档是 80x80 缩略图，大图必须单独读 cover 段；
+            // 只在点击那一刻解一次，之后由 cover_big 持有。
+            let img = app.songs.get(s).and_then(|song| {
+                let o = OjnFile::load(&song.path).ok()?;
+                decode_bga(&o.cover).or_else(|| decode_bga(&o.thumbnail))
+            });
+            match img {
+                Some(img) => app.cover_big = Some((s, img)),
+                None => app.notice = Some("该歌曲没有可用封面".to_string()),
+            }
+            None
+        }
+        Action::CloseCover => {
+            app.cover_big = None;
+            None
+        }
         Action::ToggleRow(s, d) => {
             let row = row_from(s, d);
             let (v, _) = list_rows(app);
@@ -2849,7 +2871,8 @@ fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
         match h.action {
             Action::ToggleRow(s, _)
             | Action::PlayRow(s, _)
-            | Action::SetSongDifficulty(s, _) => return Some(s),
+            | Action::SetSongDifficulty(s, _)
+            | Action::ViewCover(s) => return Some(s),
             _ => {}
         }
     }
@@ -2857,6 +2880,19 @@ fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 }
 
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
+    // 封面大图是模态：除关闭外吞掉所有输入。滚轮、滚动条拖动、方向键
+    // 和右键菜单不走 hit_at 的常规分支，不早退就会穿透背板生效。
+    if app.cover_big.is_some() {
+        let close = input.escape
+            || input
+                .click
+                .and_then(|(x, y)| hit_at(hits, x, y))
+                .map_or(false, |a| matches!(a, Action::CloseCover));
+        if close {
+            app.cover_big = None;
+        }
+        return;
+    }
     let fp_before = layout_fingerprint(app);
     let scroll_before = app.select.scroll;
     let sort_before = app.sort;

@@ -17,6 +17,53 @@ use winit::window::WindowBuilder;
 
 const LANE_VK: [Vk; LANE_COUNT] = [Vk::S, Vk::D, Vk::F, Vk::Space, Vk::J, Vk::K, Vk::L];
 
+/// 任务栏按 AppUserModelID 分组并缓存图标。不显式设置时 shell 按 exe
+/// 路径缓存，反复替换同一路径的 exe 会一直沿用第一次缓存的默认图标。
+#[cfg(target_os = "windows")]
+fn set_app_user_model_id() {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let id: Vec<u16> = std::ffi::OsStr::new("o2mania-rs.app")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
+}
+
+/// build.rs 用 winresource::set_icon 把 ico 编成 ID=1 的 RT_GROUP_ICON。
+/// 万一资源编译器产物没进 exe，退回发布包里 exe 旁的 assets/o2mania-rs.ico。
+#[cfg(target_os = "windows")]
+fn load_app_icon() -> Option<winit::window::Icon> {
+    use winit::platform::windows::IconExtWindows;
+    use winit::window::Icon;
+    Icon::from_resource(1, None).ok().or_else(|| {
+        let path = std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("assets")
+            .join("o2mania-rs.ico");
+        Icon::from_path(path, None).ok()
+    })
+}
+
+/// ICON_BIG 管任务栏 / Alt-Tab，ICON_SMALL 管标题栏。两者各自加载一份，
+/// 句柄由窗口持有到窗口销毁，不会被临时对象提前 DestroyIcon。
+#[cfg(target_os = "windows")]
+fn apply_window_icons(window: &winit::window::Window) {
+    use winit::platform::windows::WindowExtWindows;
+    if let Some(icon) = load_app_icon() {
+        window.set_taskbar_icon(Some(icon));
+    }
+    if let Some(icon) = load_app_icon() {
+        window.set_window_icon(Some(icon));
+    }
+}
+
 /// Merge one MainEventsCleared batch into the not-yet-consumed input.
 /// Key edges and clicks are kept until a RedrawRequested consumes them; held
 /// state and the pointer are snapshots, so the newest batch wins there.
@@ -48,31 +95,28 @@ fn accumulate(pending: &mut Input, batch: Input) {
 fn main() {
     // No command-line flags at all. Offset / volume / speed live in the GUI
     // settings, song folders in the library manager, auto-play on a button.
+    #[cfg(target_os = "windows")]
+    set_app_user_model_id();
     let config = Config::load();
 
     let event_loop = EventLoop::new();
-    let mut builder = WindowBuilder::new()
+    let builder = WindowBuilder::new()
         .with_title("o2mania-rs")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
         // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
         // / equivalent, so the play-field layout never gets a smaller viewport.
         .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64));
-    // winit 0.28 registers its window class with hIcon/hIconSm = 0, so the
-    // ICON resource build.rs embeds is NOT picked up automatically. Set the
-    // same resource explicitly for ICON_SMALL (title bar) and ICON_BIG
-    // (taskbar / Alt-Tab); otherwise both show the default application icon.
-    #[cfg(target_os = "windows")]
-    {
-        use winit::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
-        use winit::window::Icon;
-        let small = Icon::from_resource(1, None).ok();
-        let big = Icon::from_resource(1, None).ok();
-        builder = builder.with_window_icon(small).with_taskbar_icon(big);
-    }
     let window = match builder.build(&event_loop) {
         Ok(w) => w,
         Err(_) => return,
     };
+    // winit 0.28 registers its window class with hIcon/hIconSm = 0, so the
+    // ICON resource build.rs embeds is NOT picked up automatically. Set both
+    // sizes AFTER the window exists: icons passed to WindowBuilder are dropped
+    // during window creation (WinIcon::drop destroys the HICON), leaving the
+    // taskbar with an invalid ICON_BIG and the default application icon.
+    #[cfg(target_os = "windows")]
+    apply_window_icons(&window);
     // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
     // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
     window.set_ime_allowed(true);
@@ -473,7 +517,8 @@ fn main() {
                 let covers_changed = app.ensure_covers(&scene.cover_songs);
                 let bga = match &app.screen {
                     Screen::Playing(p) => p.bga.as_ref(),
-                    _ => None,
+                    // 选曲页查看封面大图时，把大封面交给 gfx 的 BGA 上传路径。
+                    _ => app.cover_big.as_ref().map(|(_, img)| img),
                 };
                 match gfx.draw(&scene.draws, &app.font, bga, &app.covers, vp) {
                     Ok(a) => animating = a,

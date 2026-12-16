@@ -83,6 +83,15 @@ pub enum Draw {
         w: f32,
         h: f32,
     },
+    /// Full-size cover viewer: samples the <=1024px atlas upload supplied as
+    /// `bga` (see gfx::draw) instead of a 160px list tile. `render.rs` has
+    /// already letterboxed `x/y/w/h` to the image's aspect ratio.
+    CoverBig {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
 }
 
 pub type Frame = Vec<Draw>;
@@ -94,6 +103,10 @@ pub type Frame = Vec<Draw>;
 pub enum Action {
     /// 列表行（song 索引 + 难度序号 0..2）：单击勾选 / 聚焦。
     ToggleRow(usize, u8),
+    /// 点击行内封面：打开该歌曲的封面大图。
+    ViewCover(usize),
+    /// 关闭封面大图（模态背板 / Esc）。
+    CloseCover,
     /// 双击某行直接播放该行对应的难度。
     PlayRow(usize, u8),
     /// 行内难度按钮：非等级排序下选择这首歌用哪个谱面难度。
