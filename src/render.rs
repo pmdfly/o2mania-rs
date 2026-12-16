@@ -1595,7 +1595,7 @@ fn draw_play(
                 let top = head_y.min(tail_y).max(l.top);
                 let bottom = head_y.max(tail_y).min(judge_line);
                 if bottom > top {
-                    rect(out, x + w * 0.22, top, w * 0.56, bottom - top, c.with_alpha(0.4 * base_a));
+                    rect(out, x + w * 0.22, top, w * 0.56, bottom - top, c.with_alpha(0.7 * base_a));
                 }
                 if head_y >= l.top && head_y <= judge_line + 20.0 {
                     rect(out, x, head_y - note_h * 0.5, w, note_h, c);

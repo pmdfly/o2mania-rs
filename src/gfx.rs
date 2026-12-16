@@ -38,6 +38,10 @@ const THUMB_COLS: u32 = 6;
 // Matches `App::COVER_CACHE_MAX`: `thumbs` holds an Arc to each decoded image,
 // so it too must be bounded or evicted covers would stay resident anyway.
 const THUMB_SLOTS: u32 = 24;
+/// Draws without a cold glyph rasterisation before the parsed-font pool is
+/// dropped. `fontdue::Font` expands every outline in the font, so the pool is
+/// only worth keeping while characters are actually being added.
+const FONT_POOL_IDLE_FRAMES: u32 = 180;
 const WHITE_UV: [f32; 4] = {
     let u = 0.5 / ATLAS_W as f32;
     let v = 0.5 / ATLAS_H as f32;
@@ -133,9 +137,19 @@ pub struct Gfx {
     /// cold rasterisations and trigger one replay of the Draw list. Cleared at
     /// the start of every draw and by `reset_glyph_cache`.
     glyph_full: bool,
+    /// Cold glyph pixels of the current frame: (atlas x, y, w, h, RGBA).
+    /// A batch always starts on a fresh atlas row, so its bounding box never
+    /// covers a glyph uploaded by an earlier frame; the whole box can be
+    /// written with one `write_texture` instead of one per character.
+    pending: Vec<(u32, u32, u32, u32, Vec<u8>)>,
+    batch_active: bool,
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
+    /// True when this draw rasterised at least one cold glyph. The parsed-font
+    /// pool is released after this many draws without one.
+    font_cold: bool,
+    font_idle: u32,
     /// Last uploaded cover (pointer-compared) and its rect inside the atlas.
     bga: Option<(Arc<BgaImage>, (u32, u32, u32, u32))>,
     /// Song-list covers: pointer -> (uv rect, scaled w, scaled h).
@@ -150,13 +164,11 @@ pub struct Gfx {
 
 impl Gfx {
     pub fn new(window: &Window) -> Result<Self, String> {
-        // Windows-only build: there is no reason to enumerate Vulkan / GL /
-        // Metal backends at startup. WARP (D3D12 software adapter) is still
-        // reachable through force_fallback_adapter below.
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            ..Default::default()
-        });
+        // Let wgpu pick among the compiled-in backends. The D3D12 backend
+        // keeps large shader-visible descriptor heaps and gpu-allocator upload
+        // heaps alive for the whole run; on machines with a Vulkan driver the
+        // default gather order selects it instead.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         // wgpu 0.17 made surface creation fallible and unsafe (it consumes raw
         // window handles). The handle outlives the call because the window is
         // owned by the event loop closure for the whole run.
@@ -177,7 +189,7 @@ impl Gfx {
                 force_fallback_adapter: true,
             }))
         })
-        .ok_or_else(|| "no compatible GPU adapter (try a machine with D3D12)".to_string())?;
+        .ok_or_else(|| "no compatible GPU adapter".to_string())?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -414,9 +426,13 @@ impl Gfx {
             font_pool: Vec::new(),
             glyph_misses: HashSet::new(),
             glyph_full: false,
+            pending: Vec::new(),
+            batch_active: false,
             cursor_x: 2,
             cursor_y: 2,
             row_h: 0,
+            font_cold: false,
+            font_idle: 0,
             bga: None,
             thumbs: HashMap::new(),
             thumb_next: 0,
@@ -486,6 +502,18 @@ impl Gfx {
         if w == 0 || h == 0 {
             return None;
         }
+        // First cold glyph of a frame starts a fresh row. Everything written
+        // by this frame then lies in one contiguous band of atlas rows that no
+        // earlier frame touched, so the batch can be uploaded as one rectangle
+        // without erasing cached glyphs.
+        if !self.batch_active {
+            if self.cursor_x > 2 || self.row_h > 0 {
+                self.cursor_x = 2;
+                self.cursor_y += self.row_h + 2;
+                self.row_h = 0;
+            }
+            self.batch_active = true;
+        }
         if self.cursor_x + w + 2 > ATLAS_W {
             self.cursor_x = 2;
             self.cursor_y += self.row_h + 2;
@@ -509,6 +537,34 @@ impl Gfx {
         self.cursor_y = 2;
         self.row_h = 0;
         self.glyph_full = false;
+        self.pending.clear();
+        self.batch_active = false;
+    }
+
+    /// Blit this frame's cold glyphs into one RGBA band and upload it once.
+    fn flush_glyph_batch(&mut self) {
+        self.batch_active = false;
+        if self.pending.is_empty() {
+            return;
+        }
+        let y0 = self.pending.iter().map(|p| p.1).min().unwrap_or(0);
+        let y1 = self.pending.iter().map(|p| p.1 + p.3).max().unwrap_or(0);
+        let x1 = self.pending.iter().map(|p| p.0 + p.2).max().unwrap_or(0);
+        let (w, h) = (x1, y1 - y0);
+        if w == 0 || h == 0 {
+            self.pending.clear();
+            return;
+        }
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for (x, y, gw, gh, rgba) in self.pending.drain(..) {
+            for row in 0..gh {
+                let dst = (((y - y0 + row) * w + x) * 4) as usize;
+                let src = (row * gw * 4) as usize;
+                let n = (gw * 4) as usize;
+                pixels[dst..dst + n].copy_from_slice(&rgba[src..src + n]);
+            }
+        }
+        self.write_region(0, y0, w, h, &pixels);
     }
 
     fn ensure_glyph(&mut self, fonts: &[FontBytes], ch: char, px: u16) -> Option<Glyph> {
@@ -541,6 +597,7 @@ impl Gfx {
         px: u16,
         pool: &mut Vec<Option<fontdue::Font>>,
     ) -> Option<Glyph> {
+        self.font_cold = true;
         if pool.len() != fonts.len() {
             pool.clear();
             pool.resize_with(fonts.len(), || None);
@@ -593,7 +650,7 @@ impl Gfx {
         for &a in &coverage {
             rgba.extend_from_slice(&[255, 255, 255, a]);
         }
-        self.write_region(x, y, w, h, &rgba);
+        self.pending.push((x, y, w, h, rgba));
         let g = Glyph {
             uv: [
                 (x as f32 + 0.5) / ATLAS_W as f32,
@@ -1037,10 +1094,14 @@ impl Gfx {
             self.quads.clear();
             self.animating = false;
             clear = self.build_frame(frame, fonts, bga, covers, vp);
-            if !self.glyph_full || attempt == 1 {
-                break;
+            if self.glyph_full && attempt == 0 {
+                // Discard the partial batch: after the cache reset every UV
+                // is rebuilt from (2,2), so those pixels belong to no quad.
+                self.reset_glyph_cache();
+                continue;
             }
-            self.reset_glyph_cache();
+            self.flush_glyph_batch();
+            break;
         }
 
         self.ensure_instance_buffer();
@@ -1078,6 +1139,15 @@ impl Gfx {
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
+        if self.font_cold {
+            self.font_cold = false;
+            self.font_idle = 0;
+        } else {
+            self.font_idle = self.font_idle.saturating_add(1);
+            if self.font_idle >= FONT_POOL_IDLE_FRAMES {
+                self.font_pool.clear();
+            }
+        }
         Ok(self.animating)
     }
 }

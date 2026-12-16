@@ -17,51 +17,69 @@ use winit::window::WindowBuilder;
 
 const LANE_VK: [Vk; LANE_COUNT] = [Vk::S, Vk::D, Vk::F, Vk::Space, Vk::J, Vk::K, Vk::L];
 
-/// 任务栏按 AppUserModelID 分组并缓存图标。不显式设置时 shell 按 exe
-/// 路径缓存，反复替换同一路径的 exe 会一直沿用第一次缓存的默认图标。
-#[cfg(target_os = "windows")]
-fn set_app_user_model_id() {
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
-    }
-    use std::os::windows::ffi::OsStrExt;
-    let id: Vec<u16> = std::ffi::OsStr::new("o2mania-rs.app")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
-    }
-}
-
-/// build.rs 用 winresource::set_icon 把 ico 编成 ID=1 的 RT_GROUP_ICON。
-/// 万一资源编译器产物没进 exe，退回发布包里 exe 旁的 assets/o2mania-rs.ico。
+/// Build the window icon from the .ico embedded at compile time.
+///
+/// winit's `Icon::from_resource` depends on rc.exe's resource ID and takes only
+/// the 32px default size (LR_DEFAULTSIZE); `from_path` depends on an `assets/`
+/// folder sitting next to the exe. Both silently return None, which leaves the
+/// taskbar with the generic application icon. Decoding the largest 32bpp entry
+/// of the embedded .ico ourselves gives a 256px icon with no runtime path or
+/// resource-compiler dependency.
+///
+/// The .ico stores a bottom-up BGRA DIB; `Icon::from_rgba` wants top-down RGBA.
+/// Verified pixel-for-pixel against the OS decoder before landing this.
 #[cfg(target_os = "windows")]
 fn load_app_icon() -> Option<winit::window::Icon> {
-    use winit::platform::windows::IconExtWindows;
-    use winit::window::Icon;
-    Icon::from_resource(1, None).ok().or_else(|| {
-        let path = std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join("assets")
-            .join("o2mania-rs.ico");
-        Icon::from_path(path, None).ok()
-    })
+    let ico = include_bytes!("../assets/o2mania-rs.ico");
+    let u16le = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
+    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if ico.len() < 6 || u16le(&ico[2..4]) != 1 {
+        return None;
+    }
+    // Pick the largest 32bpp entry (256x256 in this build).
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    for i in 0..u16le(&ico[4..6]) {
+        let e = 6 + i * 16;
+        if e + 16 > ico.len() {
+            break;
+        }
+        let w = if ico[e] == 0 { 256 } else { ico[e] as usize };
+        let h = if ico[e + 1] == 0 { 256 } else { ico[e + 1] as usize };
+        let bpp = u16le(&ico[e + 6..e + 8]);
+        let size = u32le(&ico[e + 8..e + 12]);
+        let off = u32le(&ico[e + 12..e + 16]);
+        if bpp == 32
+            && off.checked_add(size).map_or(false, |end| end <= ico.len())
+            && size >= 40 + w * h * 4
+            && best.map_or(true, |(bw, bh, _, _)| w * h > bw * bh)
+        {
+            best = Some((w, h, size, off));
+        }
+    }
+    let (w, h, size, off) = best?;
+    let dib = &ico[off..off + size];
+    if u32le(&dib[0..4]) != 40 || u16le(&dib[14..16]) != 32 {
+        return None;
+    }
+    let xor = &dib[40..40 + w * h * 4];
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src = (h - 1 - y) * w * 4;
+        let dst = y * w * 4;
+        for x in 0..w {
+            let (s, t) = (src + x * 4, dst + x * 4);
+            rgba[t] = xor[s + 2];
+            rgba[t + 1] = xor[s + 1];
+            rgba[t + 2] = xor[s];
+            rgba[t + 3] = xor[s + 3];
+        }
+    }
+    winit::window::Icon::from_rgba(rgba, w as u32, h as u32).ok()
 }
 
-/// ICON_BIG 管任务栏 / Alt-Tab，ICON_SMALL 管标题栏。两者各自加载一份，
-/// 句柄由窗口持有到窗口销毁，不会被临时对象提前 DestroyIcon。
-#[cfg(target_os = "windows")]
-fn apply_window_icons(window: &winit::window::Window) {
-    use winit::platform::windows::WindowExtWindows;
-    if let Some(icon) = load_app_icon() {
-        window.set_taskbar_icon(Some(icon));
-    }
-    if let Some(icon) = load_app_icon() {
-        window.set_window_icon(Some(icon));
-    }
+#[cfg(not(target_os = "windows"))]
+fn load_app_icon() -> Option<winit::window::Icon> {
+    None
 }
 
 /// Merge one MainEventsCleared batch into the not-yet-consumed input.
@@ -95,28 +113,31 @@ fn accumulate(pending: &mut Input, batch: Input) {
 fn main() {
     // No command-line flags at all. Offset / volume / speed live in the GUI
     // settings, song folders in the library manager, auto-play on a button.
-    #[cfg(target_os = "windows")]
-    set_app_user_model_id();
     let config = Config::load();
 
     let event_loop = EventLoop::new();
-    let builder = WindowBuilder::new()
+    let icon = load_app_icon();
+    let mut builder = WindowBuilder::new()
         .with_title("o2mania-rs")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
         // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
         // / equivalent, so the play-field layout never gets a smaller viewport.
-        .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64));
+        .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
+        .with_window_icon(icon.clone());
+    // ICON_BIG is what the taskbar and Alt-Tab read. winit applies both during
+    // on_create, before the window is visible, so the shell's first icon lookup
+    // already sees ours. No explicit AppUserModelID: that pins the shell's icon
+    // cache to a fixed key, so even moving the exe to a new path keeps the old
+    // generic icon.
+    #[cfg(target_os = "windows")]
+    {
+        use winit::platform::windows::WindowBuilderExtWindows;
+        builder = builder.with_taskbar_icon(icon);
+    }
     let window = match builder.build(&event_loop) {
         Ok(w) => w,
         Err(_) => return,
     };
-    // winit 0.28 registers its window class with hIcon/hIconSm = 0, so the
-    // ICON resource build.rs embeds is NOT picked up automatically. Set both
-    // sizes AFTER the window exists: icons passed to WindowBuilder are dropped
-    // during window creation (WinIcon::drop destroys the HICON), leaving the
-    // taskbar with an invalid ICON_BIG and the default application icon.
-    #[cfg(target_os = "windows")]
-    apply_window_icons(&window);
     // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
     // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
     window.set_ime_allowed(true);

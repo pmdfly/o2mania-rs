@@ -1302,14 +1302,17 @@ impl Play {
             }
         }
 
-        // 持到尾：判定时刻取尾端谱面时间，而不是处理这一帧的 now。
-        // 原版在松开事件里判尾，持到尾等价于恰在 end 松开，故 dc=0。
+        // 尾判只由松开事件触发：一直按住不放不能白拿 COOL。超过尾端最外
+        // 窗口仍未松开时按「过晚松开」收掉，dc 取 chart_delta(now, end)，
+        // finish_hold 因超窗口记 MISS；传 true 消费掉长键，避免 holding
+        // 永久卡住该轨，也与 on_release 里 now >= end 的状态一致。
+        let tail_w = self.rule.outer_window() as f64;
         for lane in self.lane_first..self.lane_first + self.lane_count {
             if let Some(idx) = self.holding[lane] {
                 let end = self.notes[idx].note.end_ms();
-                if self.down[lane] && now >= end {
-                    self.finish_hold(lane, end, true);
-                    self.release_ms[lane] = end;
+                if self.chart.chart_delta(end, now) > tail_w {
+                    self.finish_hold(lane, now, true);
+                    self.release_ms[lane] = now;
                 }
             }
         }
