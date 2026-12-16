@@ -347,9 +347,20 @@ fn main() {
     };
     #[cfg(target_os = "windows")]
     {
-        use winit::platform::windows::WindowExtWindows;
+        use winit::platform::windows::{IconExtWindows, WindowExtWindows};
         if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
             winicon::apply(&window, s, b);
+        }
+        // ICON_BIG from the exe's own RT_GROUP_ICON (ID 1, written by build.rs).
+        // 256x256 so the taskbar only ever scales down; the same Icon instance
+        // goes to both slots. Falls back to the builder/winicon HICONs if the
+        // resource cannot be loaded.
+        if let Ok(ic) = winit::window::Icon::from_resource(
+            1,
+            Some(winit::dpi::PhysicalSize::new(256, 256)),
+        ) {
+            window.set_taskbar_icon(Some(ic.clone()));
+            window.set_window_icon(Some(ic));
         }
         shellprops::apply(window.hwnd() as isize, "Wanshuiyin.O2ManiaRs.Game");
     }
