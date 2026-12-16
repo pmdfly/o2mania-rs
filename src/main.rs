@@ -17,27 +17,19 @@ use winit::window::WindowBuilder;
 
 const LANE_VK: [Vk; LANE_COUNT] = [Vk::S, Vk::D, Vk::F, Vk::Space, Vk::J, Vk::K, Vk::L];
 
-/// Build the window icon from the .ico embedded at compile time.
-///
-/// winit's `Icon::from_resource` depends on rc.exe's resource ID and takes only
-/// the 32px default size (LR_DEFAULTSIZE); `from_path` depends on an `assets/`
-/// folder sitting next to the exe. Both silently return None, which leaves the
-/// taskbar with the generic application icon. Decoding the largest 32bpp entry
-/// of the embedded .ico ourselves gives a 256px icon with no runtime path or
-/// resource-compiler dependency.
-///
-/// The .ico stores a bottom-up BGRA DIB; `Icon::from_rgba` wants top-down RGBA.
-/// Verified pixel-for-pixel against the OS decoder before landing this.
 #[cfg(target_os = "windows")]
-fn load_app_icon() -> Option<winit::window::Icon> {
-    let ico = include_bytes!("../assets/o2mania-rs.ico");
+const APP_ICO: &[u8] = include_bytes!("../assets/o2mania-rs.ico");
+
+/// The DIB of one square ICO entry: BITMAPINFOHEADER with biHeight = 2*h,
+/// bottom-up BGRA XOR pixels, then the 1bpp AND mask. This is exactly the
+/// RT_ICON resource format, so the same bytes feed both winit and Win32.
+#[cfg(target_os = "windows")]
+fn ico_dib(ico: &'static [u8], want: u32) -> Option<&'static [u8]> {
     let u16le = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
     let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
     if ico.len() < 6 || u16le(&ico[2..4]) != 1 {
         return None;
     }
-    // Pick the largest 32bpp entry (256x256 in this build).
-    let mut best: Option<(usize, usize, usize, usize)> = None;
     for i in 0..u16le(&ico[4..6]) {
         let e = 6 + i * 16;
         if e + 16 > ico.len() {
@@ -48,38 +40,103 @@ fn load_app_icon() -> Option<winit::window::Icon> {
         let bpp = u16le(&ico[e + 6..e + 8]);
         let size = u32le(&ico[e + 8..e + 12]);
         let off = u32le(&ico[e + 12..e + 16]);
-        if bpp == 32
+        if w == want as usize
+            && h == want as usize
+            && bpp == 32
             && off.checked_add(size).map_or(false, |end| end <= ico.len())
             && size >= 40 + w * h * 4
-            && best.map_or(true, |(bw, bh, _, _)| w * h > bw * bh)
         {
-            best = Some((w, h, size, off));
+            return Some(&ico[off..off + size]);
         }
     }
-    let (w, h, size, off) = best?;
-    let dib = &ico[off..off + size];
-    if u32le(&dib[0..4]) != 40 || u16le(&dib[14..16]) != 32 {
-        return None;
-    }
-    let xor = &dib[40..40 + w * h * 4];
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h {
-        let src = (h - 1 - y) * w * 4;
-        let dst = y * w * 4;
-        for x in 0..w {
-            let (s, t) = (src + x * 4, dst + x * 4);
-            rgba[t] = xor[s + 2];
-            rgba[t + 1] = xor[s + 1];
-            rgba[t + 2] = xor[s];
-            rgba[t + 3] = xor[s + 3];
-        }
-    }
-    winit::window::Icon::from_rgba(rgba, w as u32, h as u32).ok()
+    None
 }
 
-#[cfg(not(target_os = "windows"))]
-fn load_app_icon() -> Option<winit::window::Icon> {
-    None
+/// winit's `Icon::from_rgba` wants top-down RGBA; the ICO XOR bitmap is
+/// bottom-up BGRA. Only the XOR part is used -- the AND mask is handled by
+/// CreateIcon / CreateIconFromResourceEx themselves.
+#[cfg(target_os = "windows")]
+fn winit_icon_from_dib(dib: &[u8], size: u32) -> Option<winit::window::Icon> {
+    let s = size as usize;
+    let u16le = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
+    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if dib.len() < 40 + s * s * 4 || u32le(&dib[0..4]) != 40 || u16le(&dib[14..16]) != 32 {
+        return None;
+    }
+    let xor = &dib[40..40 + s * s * 4];
+    let mut rgba = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let a = ((s - 1 - y) * s + x) * 4;
+            let b = (y * s + x) * 4;
+            rgba[b] = xor[a + 2];
+            rgba[b + 1] = xor[a + 1];
+            rgba[b + 2] = xor[a];
+            rgba[b + 3] = xor[a + 3];
+        }
+    }
+    winit::window::Icon::from_rgba(rgba, size, size).ok()
+}
+
+/// winit registers its window class with `hIcon = hIconSm = 0` and only sends
+/// WM_SETICON. Windows queries the class icon as well as WM_GETICON when it
+/// builds a taskbar button, and ICON_BIG / ICON_SMALL are documented as
+/// SM_CXICON (32) and SM_CXSMICON (16) -- not the 256px image a single
+/// from_rgba icon would give both. Set all four slots to the documented sizes.
+#[cfg(target_os = "windows")]
+mod winicon {
+    use winit::platform::windows::WindowExtWindows;
+    use winit::window::Window;
+
+    const WM_SETICON: u32 = 0x0080;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateIconFromResourceEx(
+            bits: *const u8,
+            size: u32,
+            icon: i32,
+            version: u32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> isize;
+        fn SetClassLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    fn hicon(dib: &[u8], size: u32) -> Option<isize> {
+        // The API requires a DWORD-aligned buffer; a fresh Vec guarantees it.
+        let buf = dib.to_vec();
+        let h = unsafe {
+            CreateIconFromResourceEx(
+                buf.as_ptr(),
+                buf.len() as u32,
+                1,
+                0x0003_0000,
+                size as i32,
+                size as i32,
+                0,
+            )
+        };
+        (h != 0).then_some(h)
+    }
+
+    pub fn apply(window: &Window, dib_small: &[u8], dib_big: &[u8]) {
+        let (small, big) = match (hicon(dib_small, 16), hicon(dib_big, 32)) {
+            (Some(s), Some(b)) => (s, b),
+            _ => return,
+        };
+        let hwnd = window.hwnd() as isize;
+        unsafe {
+            SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+            SetClassLongPtrW(hwnd, GCLP_HICON, big);
+            SendMessageW(hwnd, WM_SETICON, 0, small); // ICON_SMALL
+            SendMessageW(hwnd, WM_SETICON, 1, big); // ICON_BIG
+        }
+    }
 }
 
 /// Merge one MainEventsCleared batch into the not-yet-consumed input.
@@ -116,28 +173,34 @@ fn main() {
     let config = Config::load();
 
     let event_loop = EventLoop::new();
-    let icon = load_app_icon();
+    #[cfg(target_os = "windows")]
+    let icon_small = ico_dib(APP_ICO, 16).and_then(|d| winit_icon_from_dib(d, 16));
+    #[cfg(target_os = "windows")]
+    let icon_big = ico_dib(APP_ICO, 32).and_then(|d| winit_icon_from_dib(d, 32));
+    #[cfg(not(target_os = "windows"))]
+    let icon_small: Option<winit::window::Icon> = None;
     let mut builder = WindowBuilder::new()
         .with_title("o2mania-rs")
         .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
         // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
         // / equivalent, so the play-field layout never gets a smaller viewport.
         .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
-        .with_window_icon(icon.clone());
-    // ICON_BIG is what the taskbar and Alt-Tab read. winit applies both during
-    // on_create, before the window is visible, so the shell's first icon lookup
-    // already sees ours. No explicit AppUserModelID: that pins the shell's icon
-    // cache to a fixed key, so even moving the exe to a new path keeps the old
-    // generic icon.
+        .with_window_icon(icon_small);
     #[cfg(target_os = "windows")]
     {
         use winit::platform::windows::WindowBuilderExtWindows;
-        builder = builder.with_taskbar_icon(icon);
+        builder = builder.with_taskbar_icon(icon_big);
     }
     let window = match builder.build(&event_loop) {
         Ok(w) => w,
         Err(_) => return,
     };
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
+            winicon::apply(&window, s, b);
+        }
+    }
     // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
     // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
     window.set_ime_allowed(true);
