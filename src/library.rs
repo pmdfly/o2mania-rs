@@ -5,6 +5,7 @@
 //! the rest of the line verbatim for `path`) means song folders with spaces,
 //! Chinese characters, colons, `=` and `;` all survive unchanged.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,18 @@ pub fn is_abs_path(p: &Path) -> bool {
         && (b[2] == b'/' || b[2] == b'\\')
 }
 
+/// 相对路径按 settings.ini 所在目录（= exe 目录）解析，与 `load()` 拿到的
+/// 默认目录统一成同一种形态再比较。`default_songs_dir()` 在 cwd 恰好是 exe
+/// 目录时返回相对 `assets/songs`，而 parse 会把写回的相对路径读成绝对路径；
+/// 两者直接比会永远不等，于是默认曲库每次启动都被追加一遍。
+pub fn resolve(p: &Path) -> PathBuf {
+    if is_abs_path(p) {
+        p.to_path_buf()
+    } else {
+        exe_dir().join(p)
+    }
+}
+
 /// Only `[曲库.*]` sections are read: the same file also holds `[设置]`.
 pub fn parse(text: &str) -> Vec<Library> {
     let mut libs = Vec::new();
@@ -101,10 +114,9 @@ pub fn parse(text: &str) -> Vec<Library> {
                 match k {
                     "name" => l.name = v.to_string(),
                     "path" => {
-                        let p = PathBuf::from(v);
                         // 相对路径按 settings.ini 所在目录（= exe 目录）解析，
                         // 这样便携包整体挪动后曲库仍然可用。
-                        l.path = if is_abs_path(&p) { p } else { exe_dir().join(p) };
+                        l.path = resolve(&PathBuf::from(v));
                     }
                     "enabled" => l.enabled = v.trim() == "1",
                     _ => {}
@@ -120,16 +132,21 @@ pub fn parse(text: &str) -> Vec<Library> {
     libs
 }
 
-/// The bundled default folder is always one of the libraries, so a fresh
-/// install has a playable demo song before the player adds anything.
+/// The bundled default folder is in the library list on a fresh install, so
+/// the demo song is playable immediately. Once settings.ini exists the list is
+/// the user's: deleting the default folder (or every folder) must not bring it
+/// back on the next launch.
 pub fn load(default_dir: &Path) -> Vec<Library> {
+    let fresh = !config_path().is_file();
     let mut libs = crate::settings::load_bundle().1;
-    if libs.is_empty() {
-        libs.push(Library::new(default_dir.to_path_buf()));
-    }
-    let mut dirty = !config_path().is_file();
-    if !libs.iter().any(|l| l.path == default_dir) {
-        libs.push(Library::new(default_dir.to_path_buf()));
+    let default_path = resolve(default_dir);
+    // 清掉历史版本反复追加出来的同一目录，保留最早一条（名称/启用状态）。
+    let before = libs.len();
+    let mut seen = HashSet::new();
+    libs.retain(|l| seen.insert(resolve(&l.path)));
+    let mut dirty = fresh || libs.len() != before;
+    if fresh {
+        libs.push(Library::new(default_path));
         dirty = true;
     }
     if dirty {
@@ -174,15 +191,9 @@ pub fn browse(dir: &Path, drives_view: bool) -> Vec<BrowseItem> {
     items
 }
 
-#[cfg(target_os = "windows")]
 fn drives() -> Vec<PathBuf> {
     (b'A'..=b'Z')
         .map(|c| PathBuf::from(format!("{}:\\", c as char)))
         .filter(|p| p.is_dir())
         .collect()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn drives() -> Vec<PathBuf> {
-    Vec::new()
 }

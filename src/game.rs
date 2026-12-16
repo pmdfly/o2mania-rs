@@ -77,49 +77,22 @@ pub struct Input {
 /// a real glyph id per character and rasterises it on demand.
 pub fn load_cjk_font() -> Vec<FontBytes> {
     // One group per script; the first parseable file in each group wins.
-    let groups: Vec<Vec<PathBuf>> = {
-        #[cfg(target_os = "windows")]
-        {
-            let windir = std::env::var_os("WINDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-            let fonts = windir.join("Fonts");
-            // TTF only: TTC collections / CFF OTFs are not reliably handled.
-            vec![
-                vec!["msyh.ttf", "simhei.ttf", "msyhbd.ttf", "NotoSansCJK-Regular.ttf"],
-                vec!["meiryo.ttf", "msgothic.ttf", "YuGothM.ttf", "NotoSansJP-Regular.ttf"],
-                vec!["malgun.ttf", "malgunbd.ttf", "NotoSansKR-Regular.ttf"],
-                vec!["arialuni.ttf", "seguisym.ttf", "segoeui.ttf"],
-            ]
-            .iter()
-            .map(|g| g.iter().map(|n| fonts.join(n)).collect())
-            .collect()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            vec![
-                vec![
-                    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
-                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
-                    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-                    "/usr/share/fonts/truetype/misans/MiSans-Normal.ttf",
-                    "/Library/Fonts/NotoSansCJK-Regular.ttf",
-                ],
-                vec![
-                    "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
-                    "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-                ],
-                vec!["/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf"],
-                vec![
-                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                ],
-            ]
-            .iter()
-            .map(|g| g.iter().map(|n| PathBuf::from(*n)).collect())
-            .collect()
-        }
-    };
+    // Windows-only: system fonts come from %WINDIR%\Fonts, with the bundled
+    // offline fallbacks below for machines without CJK faces installed.
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts = windir.join("Fonts");
+    // TTF only: TTC collections / CFF OTFs are not reliably handled.
+    let groups: Vec<Vec<PathBuf>> = vec![
+        vec!["msyh.ttf", "simhei.ttf", "msyhbd.ttf", "NotoSansCJK-Regular.ttf"],
+        vec!["meiryo.ttf", "msgothic.ttf", "YuGothM.ttf", "NotoSansJP-Regular.ttf"],
+        vec!["malgun.ttf", "malgunbd.ttf", "NotoSansKR-Regular.ttf"],
+        vec!["arialuni.ttf", "seguisym.ttf", "segoeui.ttf"],
+    ]
+    .iter()
+    .map(|g| g.iter().map(|n| fonts.join(n)).collect())
+    .collect();
 
     // Bundled offline fallbacks. The first covers 简体中文 + 日文假名,
     // the second covers 11172 个韩文音节以及 ♥ / · 等界面符号；两者合起来
@@ -1807,7 +1780,7 @@ fn commit_edit(app: &mut App) {
             }
         },
     }
-    scroll_to_selection(app);
+    scroll_to_selection(app, false);
 }
 
 fn set_offset(app: &mut App, v: f64) {
@@ -2171,12 +2144,17 @@ fn sync_jump(app: &mut App, hits: &[Hit]) {
 }
 
 /// 切换排序 / 筛选后把列表滚到首个已选歌曲，不动已选集合。
-fn scroll_to_selection(app: &mut App) {
+/// `top_when_unselected` 为真时，当前列表里没有已选歌曲就回到列表顶部。
+fn scroll_to_selection(app: &mut App, top_when_unselected: bool) {
     let (v, _) = list_rows(app);
     if let Some(pos) = v.iter().position(|r| app.selected.contains(r)) {
         app.select.scroll = pos;
         app.select.cursor = pos;
     } else {
+        if top_when_unselected {
+            app.select.scroll = 0;
+            app.select.cursor = 0;
+        }
         sync_selection(app);
     }
 }
@@ -2482,7 +2460,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 app.sort = key;
                 app.sort_desc = key.default_desc();
             }
-            scroll_to_selection(app);
+            scroll_to_selection(app, true);
             // 新排序的分组完全不同，锚点栏回到第一个锚点。
             app.select.jump_scroll = 0;
             app.select.jump_open = None;
@@ -2524,7 +2502,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 }
             }
             app.selected = next;
-            scroll_to_selection(app);
+            scroll_to_selection(app, false);
             None
         }
         Action::QuickJump(g) => {
@@ -2577,7 +2555,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ToggleDifficulty(i) => {
             let i = (i as usize).min(2);
             app.filter.difficulties[i] = !app.filter.difficulties[i];
-            scroll_to_selection(app);
+            scroll_to_selection(app, true);
             None
         }
         Action::FocusLevelMin => {
@@ -2591,15 +2569,15 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ToggleGenre(i) => {
             let i = (i as usize).min(app.filter.genres.len().saturating_sub(1));
             app.filter.genres[i] = !app.filter.genres[i];
-            scroll_to_selection(app);
+            scroll_to_selection(app, true);
             None
         }
         Action::Search => {
             // 搜索词本来就是边打边筛的；按钮负责收起输入框（占位符恢复）
-            // 并把列表滚到已选歌曲，方便直接看结果。
+            // 并定位列表：有已选歌曲就滚到它，未选择则回到顶部看结果。
             commit_edit(app);
             app.context = None;
-            scroll_to_selection(app);
+            scroll_to_selection(app, true);
             None
         }
         Action::FocusSearch => {
@@ -2611,7 +2589,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ClearFilters => {
             app.filter.clear();
             app.edit = None;
-            scroll_to_selection(app);
+            scroll_to_selection(app, true);
             None
         }
         Action::EditConfirm => {

@@ -2,7 +2,7 @@
 //! and the on-disk format (Chinese names, spaces, colons, disabled entries).
 //! Libraries now share settings.ini with the `[设置]` section.
 
-use o2mania_rs::library::{folder_name, parse, serialize, Library};
+use o2mania_rs::library::{exe_dir, folder_name, is_abs_path, parse, resolve, serialize, Library};
 use o2mania_rs::settings::{parse as parse_settings, serialize as serialize_settings, Settings};
 use std::path::PathBuf;
 
@@ -56,6 +56,22 @@ fn settings_and_libraries_share_one_file_without_colliding() {
     assert_eq!(parse(&text), libs);
     assert_eq!(parse_settings(&serialize(&libs)), Settings::default());
     assert!(parse(&serialize_settings(&s)).is_empty());
+}
+
+#[test]
+fn resolve_matches_the_way_paths_are_read_back() {
+    // default_songs_dir() returns a relative `assets/songs` when the cwd is
+    // the exe directory, while parse() reads it back joined to exe_dir().
+    // load() compares the two through resolve() so the default library is not
+    // appended again on every launch.
+    let rel = PathBuf::from("assets/songs");
+    assert_eq!(resolve(&rel), exe_dir().join(&rel));
+    assert_eq!(parse("[曲库.1]\npath = assets/songs\n")[0].path, resolve(&rel));
+    // Idempotent on already-absolute and Windows drive paths.
+    let abs = PathBuf::from("D:/O2Jam/Music");
+    assert!(is_abs_path(&abs));
+    assert_eq!(resolve(&abs), abs);
+    assert_eq!(resolve(&exe_dir().join("music")), exe_dir().join("music"));
 }
 
 #[test]

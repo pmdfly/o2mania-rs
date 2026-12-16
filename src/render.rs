@@ -1496,20 +1496,22 @@ fn draw_play(
     const SCROLL_CONSTANT: f64 = 275.0;
     let speed_f64 = play.speed.max(0.01) as f64;
     let window_measures = SCROLL_CONSTANT / 240.0 / speed_f64;
-    let px_per_measure = (l.judge_y as f64 - l.top as f64) / window_measures;
+    let note_h = skin.note_height;
+    // 判定线中心 == 判定点：判定线矩形以 judge_line 为中心绘制，y_at(now)
+    // 也落在 judge_line。两者共用一个基准，改 judge_y_offset / note_height
+    // 时不会分叉；l.judge_y 只作为判定线下方键帽、血条等的布局基准。
+    let judge_line = l.judge_y - note_h;
+    let px_per_measure = (judge_line as f64 - l.top as f64) / window_measures;
     let pos_now = play.chart.chart_pos(now);
     let y_at = |t: f64| -> f32 {
-        (l.judge_y as f64 - play.chart.chart_delta(now, t) * px_per_measure) as f32
+        (judge_line as f64 - play.chart.chart_delta(now, t) * px_per_measure) as f32
     };
-    let note_h = skin.note_height;
     let track_h = l.judge_y - l.top;
     // 血条 / 连击条几何：分数明细区与它们的底端对齐，所以先算出来。
     let bar_h = track_h * 0.30;
     let bar_w = 20.0;
     let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
     let bar_y = bar_bottom - bar_h;
-    // 判定线与触发效果整体上移一个音符高度后的基准线。
-    let fx_line = l.judge_y - note_h;
     // 分数明细区（得分/准确率/最大连击/加成档位/各档位数量）：居左、居中
     // 时放在连击条右侧；居右时放在血条左侧。区域高度固定，底端与血条 /
     // 连击条底端对齐，所以只是整体上下平移。行距相对上一版放大 50%。
@@ -1549,8 +1551,8 @@ fn draw_play(
     let pos_end = pos_now + window_measures;
     let mut p = (pos_now * 4.0).ceil() / 4.0;
     while p <= pos_end {
-        let y = (l.judge_y as f64 - (p - pos_now) * px_per_measure) as f32;
-        if y >= l.top && y <= l.judge_y {
+        let y = (judge_line as f64 - (p - pos_now) * px_per_measure) as f32;
+        if y >= l.top && y <= judge_line {
             let strong = (p - p.round()).abs() < 1e-6;
             let c = if strong { skin.grid_strong } else { skin.grid_weak };
             line(out, l.x0, y, l.x0 + l.field_w, y, 1.0, c);
@@ -1582,7 +1584,7 @@ fn draw_play(
         let base_a = if pn.state == NoteState::Missed { 0.22 } else { 1.0 };
         let head_y = y_at(pn.note.time_ms);
         let tail_y = y_at(pn.note.end_ms());
-        if head_y < l.top - 60.0 || tail_y > l.judge_y + 40.0 {
+        if head_y < l.top - 60.0 || tail_y > judge_line + 40.0 {
             continue;
         }
         let x = l.x0 + (pn.note.lane - lane_first) as f32 * l.lane_w + 3.0;
@@ -1591,19 +1593,19 @@ fn draw_play(
         match pn.note.kind {
             NoteKind::Hold { .. } => {
                 let top = head_y.min(tail_y).max(l.top);
-                let bottom = head_y.max(tail_y).min(l.judge_y);
+                let bottom = head_y.max(tail_y).min(judge_line);
                 if bottom > top {
                     rect(out, x + w * 0.22, top, w * 0.56, bottom - top, c.with_alpha(0.4 * base_a));
                 }
-                if head_y >= l.top && head_y <= l.judge_y + 20.0 {
+                if head_y >= l.top && head_y <= judge_line + 20.0 {
                     rect(out, x, head_y - note_h * 0.5, w, note_h, c);
                 }
-                if tail_y >= l.top && tail_y <= l.judge_y + 20.0 {
+                if tail_y >= l.top && tail_y <= judge_line + 20.0 {
                     rect(out, x, tail_y - note_h * 0.4, w, note_h * 0.8, c);
                 }
             }
             NoteKind::Tap => {
-                if head_y >= l.top && head_y <= l.judge_y + 20.0 {
+                if head_y >= l.top && head_y <= judge_line + 20.0 {
                     rect(out, x, head_y - note_h * 0.5, w, note_h, c);
                     rect(out, x, head_y - note_h * 0.5, w, 3.0, skin.note_glint.with_alpha(base_a));
                 }
@@ -1611,11 +1613,12 @@ fn draw_play(
         }
     }
 
-    // 判定线与键帽。判定线高度与短音符相同，整体上移一个音符高度；
-    // 判定时刻仍由 y_at(now) 的时间基准决定。闪烁周期 1s、强度更大、更透。
+    // 判定线与键帽。判定线以 judge_line 为中心，即 y_at(now) 的落点；
+    // 判定时刻由 chart_delta 的时间基准决定，绘制不再另加偏移。
+    // 闪烁周期 1s、强度更大、更透。
     let blink = 0.25 + 0.70 * (0.5 + 0.5 * (now as f64 / 1000.0 * std::f64::consts::TAU).sin());
     rect(
-        out, l.x0 - 6.0, l.judge_y - note_h * 0.5 - note_h,
+        out, l.x0 - 6.0, judge_line - note_h * 0.5,
         l.field_w + 12.0, note_h,
         skin.accent.with_alpha(blink as f32),
     );
@@ -1660,7 +1663,7 @@ fn draw_play(
             // b=0 是光柱顶端（全透明），b=last 是判定线一侧（最亮）。
             let up = (b as f32 + 0.5) / PRESS_BANDS as f32;
             rect(
-                out, x + 2.0, fx_line - press_h + b as f32 * bh,
+                out, x + 2.0, judge_line - press_h + b as f32 * bh,
                 l.lane_w - 4.0, bh,
                 skin.accent.with_alpha(0.30 * a * up),
             );
@@ -1684,12 +1687,12 @@ fn draw_play(
         let c = skin.judge_color(play.rule.display_judgement(grade));
         let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
         let h = 4.0 + 46.0 * grow;
-        rect(out, x + 2.0, fx_line - h * 0.5, l.lane_w - 4.0, h,
+        rect(out, x + 2.0, judge_line - h * 0.5, l.lane_w - 4.0, h,
              c.with_alpha(0.55 * fade));
-        rect(out, x + 2.0, fx_line - 2.0, l.lane_w - 4.0, 4.0,
+        rect(out, x + 2.0, judge_line - 2.0, l.lane_w - 4.0, 4.0,
              c.with_alpha(0.95 * fade));
-        line(out, x + 2.0, fx_line - h * 0.5,
-             x + l.lane_w - 2.0, fx_line - h * 0.5,
+        line(out, x + 2.0, judge_line - h * 0.5,
+             x + l.lane_w - 2.0, judge_line - h * 0.5,
              2.0, c.with_alpha(0.80 * fade));
     }
 
@@ -1744,7 +1747,7 @@ fn draw_play(
         right_text(out, value, r, STATS_FS, color);
     };
     stat_row(out, 0, "得分", &play.score.score.to_string(), skin.text);
-    stat_row(out, 1, "准确率", &format!("{:.2}%", play.score.accuracy() * 100.0), skin.accent);
+    stat_row(out, 1, "准确率", &format!("{:.2}%", play.score.accuracy() * 100.0), skin.text);
     stat_row(out, 2, "最大连击", &play.score.max_combo.to_string(), skin.text);
     stat_row(out, 3, "加成档位", &bonus_text, skin.combo);
     // 各档位判定数量：Mania 参考多选结算表按 MAX100% / MAX90~50 /

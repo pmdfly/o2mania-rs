@@ -58,12 +58,12 @@ impl Default for Skin {
             accent: Color::new(0.22, 0.85, 0.95, 1.0),
             text: Color::new(1.0, 1.0, 1.0, 1.0),
             note_glint: Color::new(1.0, 1.0, 1.0, 1.0),
-            // 七轨颜色：#F4F3F7 / #42D6FC / #F4F3F7 / #FFCB52 /
-            // #F4F3F7 / #42D6FC / #F4F3F7。lane_color 把偶数轨取 lane_even、
+            // 七轨颜色：#F4F3F7 / #00BFFF / #F4F3F7 / #FFCB52 /
+            // #F4F3F7 / #00BFFF / #F4F3F7。lane_color 把偶数轨取 lane_even、
             // 1/5 轨取 lane_odd、中心轨取 lane_center。
             lane_center: Color::new(1.0, 203.0 / 255.0, 82.0 / 255.0, 1.0),
             lane_even: Color::new(244.0 / 255.0, 243.0 / 255.0, 247.0 / 255.0, 1.0),
-            lane_odd: Color::new(66.0 / 255.0, 214.0 / 255.0, 252.0 / 255.0, 1.0),
+            lane_odd: Color::new(0.0, 191.0 / 255.0, 1.0, 1.0),
             lane_down: Color::new(0.16, 0.30, 0.42, 0.55),
             key_cap: Color::new(0.14, 0.17, 0.26, 1.0),
             divider: Color::new(0.20, 0.24, 0.34, 1.0),

@@ -16,9 +16,10 @@ use winit::window::Window;
 
 /// Resident font source: just the file bytes. `fontdue::Font::from_bytes`
 /// eagerly expands every glyph outline in the font, so keeping a full CJK font
-/// alive costs tens of MB. Parsed fonts live in a pool that survives frames and
-/// is released after a quiet stretch; rasterised results stay in the bounded
-/// `glyphs` cache / atlas.
+/// alive costs tens of MB. Parsed fonts live in a pool that survives frames;
+/// rasterised glyph bitmaps also survive frames (one atlas slot per character
+/// and size). When the glyph half of the atlas fills up, `draw` resets the
+/// cache and replays the same frame's Draw list once from an empty cursor.
 pub struct FontBytes {
     pub bytes: Vec<u8>,
 }
@@ -33,10 +34,6 @@ const BGA_MAX: u32 = 1024;
 const THUMB_X0: u32 = 1024;
 const THUMB_Y0: u32 = BGA_Y;
 const THUMB_TILE: u32 = 160;
-/// Frames with no new glyph before dropping the parsed font outlines (~3s at
-/// 60fps). Long enough to cover the browse -> play transition, short enough
-/// that the outlines do not become a permanent second residency.
-const FONT_POOL_IDLE_FRAMES: u32 = 180;
 const THUMB_COLS: u32 = 6;
 // Matches `App::COVER_CACHE_MAX`: `thumbs` holds an Arc to each decoded image,
 // so it too must be bounded or evicted covers would stay resident anyway.
@@ -123,20 +120,19 @@ pub struct Gfx {
     instance_cap: usize,
     quads: Vec<Quad>,
     glyphs: HashMap<(char, u16), Glyph>,
-    /// Parsed `fontdue::Font`s, indexed like the font chain. Clearing this at
-    /// every frame boundary made each newly seen character re-parse a whole
-    /// CJK font: scrolling a 4000-song list and the first seconds of a song
-    /// both allocate/free 100+ MB repeatedly, which shows up as heap high-water
-    /// and sustained frame drops. Kept across frames, released after
-    /// FONT_POOL_IDLE_FRAMES frames with no new glyph.
+    /// Parsed `fontdue::Font`s, indexed like the font chain. Font outlines are
+    /// expensive to expand (tens of MB for a CJK face), so the pool is kept
+    /// across frames and across cache resets.
     font_pool: Vec<Option<fontdue::Font>>,
-    /// Consecutive frames without a cold glyph.
-    font_idle: u32,
-    /// Whether this frame rasterised a glyph through the cold path.
-    font_cold: bool,
-    /// Glyphs that could not be cached (atlas full / no covering font). Without
-    /// this, every frame would retry the expensive cold path for the same char.
+    /// Glyphs that no font covers. Without this, every frame would retry the
+    /// expensive cold path for the same char. Only "no font has this glyph"
+    /// lands here; atlas exhaustion is tracked separately (`glyph_full`) and
+    /// never blacklists a character.
     glyph_misses: HashSet<(char, u16)>,
+    /// Glyph half of the atlas ran out mid-frame: skip the rest of this frame's
+    /// cold rasterisations and trigger one replay of the Draw list. Cleared at
+    /// the start of every draw and by `reset_glyph_cache`.
+    glyph_full: bool,
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
@@ -154,7 +150,13 @@ pub struct Gfx {
 
 impl Gfx {
     pub fn new(window: &Window) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        // Windows-only build: there is no reason to enumerate Vulkan / GL /
+        // Metal backends at startup. WARP (D3D12 software adapter) is still
+        // reachable through force_fallback_adapter below.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..Default::default()
+        });
         // wgpu 0.17 made surface creation fallible and unsafe (it consumes raw
         // window handles). The handle outlives the call because the window is
         // owned by the event loop closure for the whole run.
@@ -175,7 +177,7 @@ impl Gfx {
                 force_fallback_adapter: true,
             }))
         })
-        .ok_or_else(|| "no compatible GPU adapter (try a machine with D3D12/Vulkan/Metal)".to_string())?;
+        .ok_or_else(|| "no compatible GPU adapter (try a machine with D3D12)".to_string())?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -410,9 +412,8 @@ impl Gfx {
             quads: Vec::with_capacity(instance_cap),
             glyphs: HashMap::new(),
             font_pool: Vec::new(),
-            font_idle: 0,
-            font_cold: false,
             glyph_misses: HashSet::new(),
+            glyph_full: false,
             cursor_x: 2,
             cursor_y: 2,
             row_h: 0,
@@ -499,21 +500,33 @@ impl Gfx {
         Some(pos)
     }
 
+    /// Drop the atlas glyph cache and start packing again from the top-left.
+    /// `font_pool` (parsed outlines) and `glyph_misses` (real no-coverage
+    /// characters) are deliberately kept: neither is a rasterised bitmap.
+    fn reset_glyph_cache(&mut self) {
+        self.glyphs.clear();
+        self.cursor_x = 2;
+        self.cursor_y = 2;
+        self.row_h = 0;
+        self.glyph_full = false;
+    }
+
     fn ensure_glyph(&mut self, fonts: &[FontBytes], ch: char, px: u16) -> Option<Glyph> {
         let key = (ch, px);
         if let Some(g) = self.glyphs.get(&key) {
             return Some(*g);
         }
-        if self.glyph_misses.contains(&key) {
+        // Atlas exhaustion is temporary: stop issuing cold calls for the rest
+        // of this frame, but do not blacklist the character permanently.
+        if self.glyph_misses.contains(&key) || self.glyph_full {
             return None;
         }
-        self.font_cold = true;
         // Take the pool out of `self` so the rest of the renderer (glyph cache,
         // atlas cursor, queue) can be borrowed freely below.
         let mut pool = std::mem::take(&mut self.font_pool);
         let out = self.rasterize_glyph(fonts, ch, px, &mut pool);
         self.font_pool = pool;
-        if out.is_none() {
+        if out.is_none() && !self.glyph_full {
             self.glyph_misses.insert(key);
         }
         out
@@ -568,7 +581,13 @@ impl Gfx {
             self.glyphs.insert((ch, px), g);
             return Some(g);
         }
-        let (x, y) = self.alloc(w, h)?;
+        let (x, y) = match self.alloc(w, h) {
+            Some(v) => v,
+            None => {
+                self.glyph_full = true;
+                return None;
+            }
+        };
         // White RGB + coverage in alpha: one shader path handles text and solids.
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for &a in &coverage {
@@ -878,22 +897,17 @@ impl Gfx {
         self.instance_cap = cap;
     }
 
-    /// Consume a frame, upload instances, and present. Returns a human-readable
-    /// error for a lost/outdated surface instead of panicking inside winit.
-    pub fn draw(
+    /// Turn one frame's Draw list into quads, rasterising any new glyphs into
+    /// the atlas as needed. Returns the clear colour.
+    fn build_frame(
         &mut self,
         frame: &[Draw],
         fonts: &[FontBytes],
         bga: Option<&Arc<BgaImage>>,
         covers: &[CoverState],
         vp: Viewport,
-    ) -> Result<bool, String> {
-        self.quads.clear();
-        self.animating = false;
-        self.font_cold = false;
-        self.phase = self.phase.wrapping_add(1);
+    ) -> wgpu::Color {
         let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-
         for cmd in frame {
             match cmd {
                 Draw::Clear(c) => {
@@ -998,9 +1012,37 @@ impl Gfx {
             }
         }
 
-        if self.quads.is_empty() {
-            // Still need to present a cleared frame.
+        clear
+    }
+
+    /// Consume a frame, upload instances, and present. Returns a human-readable
+    /// error for a lost/outdated surface instead of panicking inside winit.
+    pub fn draw(
+        &mut self,
+        frame: &[Draw],
+        fonts: &[FontBytes],
+        bga: Option<&Arc<BgaImage>>,
+        covers: &[CoverState],
+        vp: Viewport,
+    ) -> Result<bool, String> {
+        self.phase = self.phase.wrapping_add(1);
+        self.glyph_full = false;
+        let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+
+        // Glyph bitmaps are cached across frames. When the atlas half fills up,
+        // reset the cache and replay this same Draw list once, so no character
+        // is left blank. Quads must be rebuilt together with the cache: their
+        // UVs point into atlas positions that get overwritten on replay.
+        for attempt in 0..2 {
+            self.quads.clear();
+            self.animating = false;
+            clear = self.build_frame(frame, fonts, bga, covers, vp);
+            if !self.glyph_full || attempt == 1 {
+                break;
+            }
+            self.reset_glyph_cache();
         }
+
         self.ensure_instance_buffer();
         if !self.quads.is_empty() {
             self.queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.quads));
@@ -1036,16 +1078,6 @@ impl Gfx {
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-        // Release the outline sets only after a quiet stretch, so a run of new
-        // characters pays the parse cost once instead of once per frame.
-        if self.font_cold {
-            self.font_idle = 0;
-        } else {
-            self.font_idle = self.font_idle.saturating_add(1);
-            if self.font_idle >= FONT_POOL_IDLE_FRAMES {
-                self.font_pool.clear();
-            }
-        }
         Ok(self.animating)
     }
 }
