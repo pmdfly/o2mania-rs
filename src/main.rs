@@ -347,6 +347,7 @@ fn main() {
     };
     #[cfg(target_os = "windows")]
     {
+        use winit::platform::windows::WindowExtWindows;
         if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
             winicon::apply(&window, s, b);
         }
