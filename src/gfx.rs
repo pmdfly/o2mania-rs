@@ -168,7 +168,8 @@ impl Gfx {
         // keeps large shader-visible descriptor heaps and gpu-allocator upload
         // heaps alive for the whole run; on machines with a Vulkan driver the
         // default gather order selects it instead.
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         // wgpu 30 uses raw-window-handle 0.6 safe handles. The unsafe raw-handle
         // path keeps `Gfx` free of a lifetime parameter: the returned
         // `Surface<'static>` owns no window handle, so the caller must keep the
