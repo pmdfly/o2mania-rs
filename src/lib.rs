@@ -9,6 +9,7 @@
 //! ```
 
 pub mod binary;
+pub mod bms;
 pub mod chart;
 pub mod config;
 pub mod error;
@@ -36,7 +37,10 @@ pub mod gfx;
 pub mod render;
 #[cfg(feature = "game")]
 pub mod skin;
+#[cfg(all(feature = "game", windows))]
+pub mod video;
 
+pub use bms::BmsFile;
 pub use chart::{Chart, Note, NoteKind};
 pub use error::{Error, Result};
 pub use judge::{JudgeDifficulty, JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};

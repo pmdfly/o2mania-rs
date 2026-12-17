@@ -44,7 +44,7 @@ pub struct Skin {
     pub lane_w_ratio: f32,
     /// Height of a tap note / hold cap in pixels.
     pub note_height: f32,
-    /// Opacity of the OJN cover used as the play-field backdrop (BGA).
+    /// Opacity of the play-field backdrop (OJN cover or BMS BGA layers).
     pub bga_alpha: f32,
     pub show_bga: bool,
 }

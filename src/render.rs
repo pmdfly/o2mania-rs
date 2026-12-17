@@ -14,7 +14,7 @@ use crate::keys::{KeyBindings, LANES, SLOT_COUNT};
 use crate::library::BrowseItem;
 use crate::ojn::{Difficulty, OjnHeader};
 use crate::settings::FieldPosition;
-use crate::songdb::SongEntry;
+use crate::songdb::{SongEntry, FORMAT_IMPLEMENTED, FORMAT_NAMES};
 use crate::skin::Skin;
 
 type Hits = Vec<Hit>;
@@ -394,6 +394,23 @@ fn draw_select(
         Action::FocusLevelMax, skin,
     );
     fx += 50.0;
+    // 谱面格式复选紧接等级筛选右侧。DJMAX / VOS 还没有解析器，画成置灰且
+    // 不注册命中矩形，点击不会改变筛选状态。
+    for (i, name) in FORMAT_NAMES.iter().enumerate() {
+        let bw = name.chars().map(|c| if c.is_ascii() { 7.0 } else { 14.0 }).sum::<f32>() + 12.0;
+        let r = [fx, fy + 3.0, bw, 26.0];
+        if i < FORMAT_IMPLEMENTED {
+            toggle_button(
+                out, hits, name, r, 12.0, f.formats[i],
+                Action::ToggleFormat(i as u8), skin, mouse,
+            );
+        } else {
+            rect(out, r[0], r[1], r[2], r[3], skin.field);
+            center_in(out, name, r, 12.0, skin.dim.with_alpha(0.35));
+        }
+        fx += bw + 3.0;
+    }
+    fx += 5.0;
     // 曲库的启用 / 停用统一在曲库管理里处理，选曲筛选不再重复提供曲库下拉。
     let search_x = fx;
     // 搜索框按窗口剩余宽度自适应，但最多 180px；右侧留出搜索、重置和数量。
@@ -754,14 +771,23 @@ fn draw_select(
         out, hits, "生存模式", [surv_x, by, BB_W, BB_H], BB_FS, app.survival,
         Action::ToggleSurvival, skin, mouse,
     );
+    // 随机谱面开关紧贴在生存模式左侧：BMS 每次重摇分支，OJN 用混乱戒指
+    // 式的轨道随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
+    const RAND_W: f32 = 56.0;
+    let rand_x = surv_x - 8.0 - RAND_W;
+    toggle_button(
+        out, hits, "随机谱面", [rand_x, by, RAND_W, BB_H], 12.0,
+        app.random_chart, Action::ToggleRandomChart, skin, mouse,
+    );
     // 手动轨道数互斥单选，默认 7 键；3 / 5 键时只保留中间轨道。
-    // 按钮规格与下方这一排一致，紧贴在生存模式左侧。
-    let key_step = BB_W + 8.0;
-    let keys_x = surv_x - 3.0 * key_step;
+    // 规格略收窄，让新开关与键数组仍能挤进生存模式左侧的同一排。
+    const KEY_W: f32 = 60.0;
+    let key_step = KEY_W + 4.0;
+    let keys_x = rand_x - 8.0 - (3.0 * KEY_W + 2.0 * 4.0);
     for (i, n) in [3u8, 5, 7].iter().enumerate() {
         toggle_button(
             out, hits, &format!("{}键", n),
-            [keys_x + i as f32 * key_step, by, BB_W, BB_H], BB_FS,
+            [keys_x + i as f32 * key_step, by, KEY_W, BB_H], BB_FS,
             app.key_count == *n, Action::KeyCountSet(*n), skin, mouse,
         );
     }
@@ -1269,22 +1295,33 @@ fn draw_settings(
     }
 
     // 「重置为默认」的二次确认：背板吞掉背景点击，面板内有「同时恢复默认键位」
-    // 开关与确认 / 取消两个按钮。
+    // 开关与确认 / 取消两个按钮。文本统一左缘、控件按面板中轴对齐，
+    // 分隔线把说明与操作分开。
     if app.confirm_reset {
         backdrop(hits, vp);
+        const PAD: f32 = 30.0;
         let pw = 460.0;
+        let ph = 236.0;
         let px = (w - pw) * 0.5;
-        let py = h * 0.34;
-        rect(out, px - 20.0, py, pw + 40.0, 212.0, skin.key_cap);
-        label(out, "重置为默认值", px, py + 40.0, 24.0, skin.accent);
-        label(out, "将设置页选项恢复为默认值，并立即保存。", px, py + 74.0, 16.0, skin.dim);
-        label(out, "下落速度、封面尺寸与曲库列表不受影响。", px, py + 98.0, 16.0, skin.dim);
+        let py = ((h - ph) * 0.5).max(20.0);
+        let lx = px + PAD;
+        let iw = pw - 2.0 * PAD;
+        let cx = px + pw * 0.5;
+        rect(out, px, py, pw, ph, skin.key_cap);
+        label(out, "重置为默认值", lx, py + 46.0, 24.0, skin.accent);
+        label(out, "将设置页选项恢复为默认值，并立即保存。", lx, py + 78.0, 16.0, skin.dim);
+        label(out, "下落速度、封面尺寸与曲库列表不受影响。", lx, py + 102.0, 16.0, skin.dim);
+        line(out, lx, py + 120.0, lx + iw, py + 120.0, 1.0, skin.divider);
+        let toggle_w = 256.0;
         toggle_button(
-            out, hits, "同时恢复默认键位", [px, py + 126.0, 220.0, SET_H], 15.0,
+            out, hits, "同时恢复默认键位", [cx - toggle_w * 0.5, py + 136.0, toggle_w, SET_H], 15.0,
             app.reset_keybinds, Action::ToggleResetKeybinds, skin, mouse,
         );
-        button(out, hits, "确认重置", [px, py + 172.0, 120.0, SET_H], Action::ResetSettingsConfirm, skin, mouse);
-        button(out, hits, "取消", [px + 132.0, py + 172.0, 120.0, SET_H], Action::ResetSettingsCancel, skin, mouse);
+        let btn_w = 120.0;
+        let gap = 16.0;
+        let bx = cx - btn_w - gap * 0.5;
+        button(out, hits, "确认重置", [bx, py + 184.0, btn_w, SET_H], Action::ResetSettingsConfirm, skin, mouse);
+        button(out, hits, "取消", [bx + btn_w + gap, py + 184.0, btn_w, SET_H], Action::ResetSettingsCancel, skin, mouse);
     }
 
     if app.keybind_open {
@@ -1568,8 +1605,22 @@ fn draw_play(
     mouse: Mouse,
 ) {
     out.push(Draw::Clear(skin.bg));
-    if skin.show_bga && play.bga.is_some() {
-        out.push(Draw::Bga { alpha: skin.bga_alpha });
+    if skin.show_bga {
+        if let Some(track) = &play.bga_track {
+            // BASE / POOR / LAYER / LAYER2 in that order; each samples its own
+            // atlas quadrant. Video occupies the base layer.
+            for layer in 0..4 {
+                if let Some((image, opacity)) = track.layer(layer) {
+                    out.push(Draw::BgaFrame {
+                        image,
+                        layer,
+                        alpha: skin.bga_alpha * opacity,
+                    });
+                }
+            }
+        } else if play.bga.is_some() {
+            out.push(Draw::Bga { alpha: skin.bga_alpha });
+        }
     }
     let lane_first = play.lane_first;
     let lane_end = lane_first + play.lane_count;
@@ -1580,6 +1631,7 @@ fn draw_play(
     // 小节；speed 只改这个比例，不改 now_ms，音乐与判定恒按真实时间。
     // 跨变速点时用 Chart::chart_delta 逐段积分，而不是拿判定线所在那一
     // 段的 BPM 算出单一 px_per_ms 套给整屏（那样全屏音符会一起跳）。
+    // BMS SC/SP 再乘上视觉倍率：visual_delta 分段积分，判定仍用 chart_delta。
     const SCROLL_CONSTANT: f64 = 275.0;
     let speed_f64 = play.speed.max(0.01) as f64;
     let window_measures = SCROLL_CONSTANT / 240.0 / speed_f64;
@@ -1590,8 +1642,19 @@ fn draw_play(
     let judge_line = l.judge_y - note_h;
     let px_per_measure = (judge_line as f64 - l.top as f64) / window_measures;
     let pos_now = play.chart.chart_pos(now);
+    let visual_pos = |t: f64| play.chart.visual_delta(now, t);
     let y_at = |t: f64| -> f32 {
-        (judge_line as f64 - play.chart.chart_delta(now, t) * px_per_measure) as f32
+        (judge_line as f64 - visual_pos(t) * px_per_measure) as f32
+    };
+    // visual_delta 对 t1 单调，二分反解像素窗口对应的时间边界。
+    let time_for_visual = |v: f64| -> f64 {
+        let mut lo = now - play.chart.duration_ms - 10_000.0;
+        let mut hi = play.chart.duration_ms + 10_000.0;
+        for _ in 0..48 {
+            let mid = (lo + hi) * 0.5;
+            if visual_pos(mid) < v { lo = mid } else { hi = mid }
+        }
+        (lo + hi) * 0.5
     };
     let track_h = l.judge_y - l.top;
     // 血条 / 连击条几何：分数明细区与它们的底端对齐，所以先算出来。
@@ -1633,13 +1696,17 @@ fn draw_play(
         }
     }
 
-    // 节拍线按谱面坐标推进（每 0.25 小节一拍，整小节为强拍）。这样既与
-    // 音符同源，也不会在极高 BPM 下因毫秒步长过小被 guard 截断。
-    let pos_end = pos_now + window_measures;
+    // 节拍线按谱面坐标推进（每 0.25 小节一拍，整小节为强拍），再用
+    // time_at_measure 换算到时刻、用 visual_delta 落到像素。这样既与音符
+    // 同源，也不会在极高 BPM 下因毫秒步长过小被 guard 截断。
+    let pos_end = pos_now + window_measures * 20.0 + 4.0;
     let mut p = (pos_now * 4.0).ceil() / 4.0;
     while p <= pos_end {
-        let y = (judge_line as f64 - (p - pos_now) * px_per_measure) as f32;
-        if y >= l.top && y <= judge_line {
+        let y = y_at(play.chart.time_at_measure(p));
+        if y < l.top {
+            break;
+        }
+        if y <= judge_line {
             let strong = (p - p.round()).abs() < 1e-6;
             let c = if strong { skin.grid_strong } else { skin.grid_weak };
             line(out, l.x0, y, l.x0 + l.field_w, y, 1.0, c);
@@ -1653,10 +1720,10 @@ fn draw_play(
     // 反函数是浮点除法，恰好落在窗口边界的音符可能因舍入被排除；放宽一个
     // 音符高对应的坐标量，多出的候选仍会被下面的可见性判断剔除。
     let slack = note_h as f64 / px_per_measure;
-    let pos_lo = pos_now - 40.0 / px_per_measure - slack;
-    let pos_hi = pos_now + window_measures + 60.0 / px_per_measure + slack;
-    let lo_t = play.chart.time_at_measure(pos_lo) - play.chart.max_hold_ms;
-    let hi_t = play.chart.time_at_measure(pos_hi);
+    let pos_lo = -40.0 / px_per_measure - slack;
+    let pos_hi = window_measures + 60.0 / px_per_measure + slack;
+    let lo_t = time_for_visual(pos_lo) - play.chart.max_hold_ms;
+    let hi_t = time_for_visual(pos_hi);
     let lo = play.notes.partition_point(|pn| pn.note.time_ms < lo_t);
     let hi = play.notes.partition_point(|pn| pn.note.time_ms <= hi_t);
     for pn in &play.notes[lo..hi] {

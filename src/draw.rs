@@ -74,6 +74,14 @@ pub enum Draw {
     Bga {
         alpha: f32,
     },
+    /// Draw one BMS BGA layer (or the current video frame) full-screen.
+    /// `image` indexes the frame list supplied to `gfx::draw`; `layer` picks
+    /// its fixed atlas quadrant.
+    BgaFrame {
+        image: usize,
+        layer: usize,
+        alpha: f32,
+    },
     /// Draw song `song`'s cover into a `w x h` slot. The renderer letterboxes
     /// non-matching aspect ratios instead of stretching them.
     Cover {
@@ -120,6 +128,8 @@ pub enum Action {
     FocusLevelMin,
     FocusLevelMax,
     ToggleGenre(u8),
+    /// 等级筛选右侧的谱面格式复选（0 O2JAM / 1 BMS / 2 DJMAX / 3 VOS）。
+    ToggleFormat(u8),
     /// 搜索框右侧按钮：提交搜索词并把列表滚到已选歌曲。
     Search,
     FocusSearch,
@@ -150,6 +160,8 @@ pub enum Action {
     ToggleOrder,
     /// 生存模式：血量归零即终止播放进结算页。
     ToggleSurvival,
+    /// 随机谱面：BMS 每次开播重摇分支，OJN 用混乱戒指式的轨道置换。
+    ToggleRandomChart,
     /// 手动轨道数互斥单选：3 / 5 / 7，少于 7 时其余轨道自动演奏。
     KeyCountSet(u8),
     PlaySelected,

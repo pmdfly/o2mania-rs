@@ -1,8 +1,34 @@
-//! Song library scan. Reads only the 300-byte header of each OJN, so a large
-//! O2Jam `Music/` folder costs almost nothing.
+//! Song library scan. OJN files contribute the 300-byte header only, so a large
+//! O2Jam `Music/` folder costs almost nothing; BMS/BME/BML files are small text
+//! charts read in full at scan time.
 
+use crate::bms::BmsFile;
 use crate::ojn::{Difficulty, OjnFile};
 use std::path::{Path, PathBuf};
+
+/// Which parser produced this entry. `Play::new` dispatches on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SongFormat {
+    Ojn,
+    Bms,
+}
+
+/// Song-select format checkboxes, in display order. DJMAX / VOS have no
+/// parser yet, so their boxes are shown disabled.
+pub const FORMAT_COUNT: usize = 4;
+pub const FORMAT_NAMES: [&str; FORMAT_COUNT] = ["O2JAM", "BMS", "DJMAX", "VOS"];
+/// Index of the first format whose parser is not implemented.
+pub const FORMAT_IMPLEMENTED: usize = 2;
+
+impl SongFormat {
+    /// Index into `FORMAT_NAMES` / `SelectFilter::formats`.
+    pub fn index(self) -> usize {
+        match self {
+            SongFormat::Ojn => 0,
+            SongFormat::Bms => 1,
+        }
+    }
+}
 
 /// GB2312 一级汉字按拼音排序：这张边界表以 GBK 区位码 `(高位-0xA0)*100 +
 /// (低位-0xA0)` 给出每个声母的起点，最后一项是 Z 段终点（5590 起为二级
@@ -76,7 +102,10 @@ pub fn pinyin_sort_key(s: &str) -> Vec<u32> {
 #[derive(Debug, Clone)]
 pub struct SongEntry {
     pub path: PathBuf,
+    /// Empty for BMS: its keysounds are the `#WAVxx` files next to the chart,
+    /// not a single paired OJM container.
     pub ojm_path: PathBuf,
+    pub format: SongFormat,
     /// Name of the library this song came from (shown in the song list).
     pub library: String,
     pub title: String,
@@ -152,6 +181,7 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
     Some(SongEntry {
         path: path.to_path_buf(),
         ojm_path: resolve_ojm(path, &h.ojm_file),
+        format: SongFormat::Ojn,
         library: library.to_string(),
         title_sort,
         file_stem,
@@ -168,6 +198,45 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
     })
 }
 
+fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
+    let bms = BmsFile::load_fixed(path).ok()?;
+    if bms.events.is_empty() {
+        return None;
+    }
+    let file_stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = if bms.title.is_empty() {
+        file_stem.clone()
+    } else {
+        bms.title.clone()
+    };
+    let title_sort = pinyin_sort_key(&title).into_boxed_slice();
+    let file_sort = file_stem.chars().collect::<Vec<char>>().into_boxed_slice();
+    let duration_s = bms.estimate_duration_s();
+    Some(SongEntry {
+        path: path.to_path_buf(),
+        ojm_path: PathBuf::new(),
+        format: SongFormat::Bms,
+        library: library.to_string(),
+        title_sort,
+        file_stem,
+        file_sort,
+        title,
+        artist: bms.artist.clone(),
+        noter: String::new(),
+        genre: bms.genre.clone(),
+        bpm: bms.bpm,
+        // A BMS file is one chart: only the first difficulty slot exists.
+        // `#DEGREE` is O2Mania's own degree column; use it when PLAYLEVEL is 0.
+        levels: [if bms.level != 0 { bms.level } else { bms.degree.unwrap_or(0) }, 0, 0],
+        durations_s: [duration_s, 0, 0],
+        sections: [true, false, false],
+        encrypted: false,
+    })
+}
+
 fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
     if depth > 4 {
         return;
@@ -177,13 +246,25 @@ fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
         let p = entry.path();
         if p.is_dir() {
             walk(&p, depth + 1, library, out);
-        } else if p.extension().and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("ojn"))
-            .unwrap_or(false)
-        {
-            if let Some(song) = from_file(&p, library) {
-                out.push(song);
-            }
+            continue;
+        }
+        let song = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|e| {
+                if e.eq_ignore_ascii_case("ojn") {
+                    from_file(&p, library)
+                } else if e.eq_ignore_ascii_case("bms")
+                    || e.eq_ignore_ascii_case("bme")
+                    || e.eq_ignore_ascii_case("bml")
+                {
+                    from_bms_file(&p, library)
+                } else {
+                    None
+                }
+            });
+        if let Some(song) = song {
+            out.push(song);
         }
     }
 }

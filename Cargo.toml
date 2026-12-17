@@ -20,6 +20,7 @@ game = [
     "dep:rodio",
     "dep:ttf-parser",
     "dep:arboard",
+    "dep:windows",
 ]
 
 [dependencies]
@@ -34,6 +35,14 @@ image = { version = "0.25", optional = true, default-features = false, features 
 ttf-parser = { version = "0.25", optional = true }
 # Text clipboard for Ctrl+C / Ctrl+V in the path and search inputs (winit has none).
 arboard = { version = "3", optional = true, default-features = false }
+
+# Video BGA (`#VIDEOFILE` / @*.mpg) through Media Foundation. Windows-only
+# and gated behind `game`, so headless core tests need no Win32 bindings.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
 
 [dependencies.rodio]
 version = "0.23"

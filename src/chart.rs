@@ -10,6 +10,22 @@
 
 use crate::error::Result;
 use crate::ojn::{Difficulty, Event, OjnFile, Package};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A different seed per call, so opening the same chart twice may (and
+/// normally does) produce a different random arrangement. Time alone is not
+/// enough when two loads happen in the same nanosecond tick.
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub fn fresh_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ SEED_COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
 
 pub const LEAD_IN_MS: f64 = 1500.0;
 const BEATS_PER_MSEC: f64 = 4.0 * 60.0 * 1000.0;
@@ -63,6 +79,15 @@ pub struct TimingPoint {
     pub bpm: f32,
 }
 
+/// A visual scroll multiplier (`#SCROLLxx` / `#SPEEDxx` in BMS, channels SC/SP).
+/// It changes how far notes are drawn from the judgement line, not the musical
+/// timeline: `chart_delta` / judgement stay untouched.
+#[derive(Debug, Clone)]
+pub struct ScrollPoint {
+    pub time_ms: f64,
+    pub factor: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Chart {
     pub difficulty: Difficulty,
@@ -73,6 +98,9 @@ pub struct Chart {
     pub notes: Vec<Note>,
     pub auto: Vec<AutoSample>,
     pub timings: Vec<TimingPoint>,
+    /// BMS SC/SP 通道产生的视觉滚动倍率事件，按 time_ms 排好序。
+    /// OJN 谱面为空。只影响绘制坐标，不进入判定窗口。
+    pub scroll_events: Vec<ScrollPoint>,
     /// `timings[i]` 处的绝对谱面坐标（以首个 tempo 点为 0），由
     /// `Chart::build_timing_pos` 一次算出。`measure_at` 靠它二分定位段，
     /// 判定与绘制共用同一份坐标，不再逐段积分。
@@ -294,11 +322,37 @@ impl Chart {
             notes,
             auto,
             timings,
+            scroll_events: Vec::new(),
             timing_pos,
             max_hold_ms,
             duration_ms,
             total_judgement_points,
         })
+    }
+
+    /// O2Jam's Random / Chaos (混乱) ring: assign each of the seven columns
+    /// to another (possibly the same) column for the whole song -- 7! = 5040
+    /// permutations, original chart included. Keysounds travel with their
+    /// notes, so only `lane` changes; timing, judgement and auto samples are
+    /// untouched. Call with `fresh_seed()` so two openings can differ.
+    pub fn shuffle_lanes(&mut self, seed: u64) {
+        let mut perm = [0usize; LANE_COUNT];
+        for (i, p) in perm.iter_mut().enumerate() {
+            *p = i;
+        }
+        let mut s = seed | 1;
+        for i in (1..LANE_COUNT).rev() {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = ((s >> 33) as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        for n in &mut self.notes {
+            if n.lane < LANE_COUNT {
+                n.lane = perm[n.lane];
+            }
+        }
     }
 
     pub fn beat_ms_at(&self, time_ms: f64) -> f64 {
@@ -378,6 +432,37 @@ impl Chart {
     /// 结果为正表示 `t1` 在 `t0` 之后。
     pub fn chart_delta(&self, t0: f64, t1: f64) -> f64 {
         self.measure_at(t1) - self.measure_at(t0)
+    }
+
+    /// 当前生效的视觉滚动倍率（BMS SC/SP）；没有事件时恒为 1。
+    pub fn scroll_at(&self, time_ms: f64) -> f64 {
+        let i = self
+            .scroll_events
+            .partition_point(|e| e.time_ms <= time_ms)
+            .saturating_sub(1);
+        self.scroll_events.get(i).map_or(1.0, |e| e.factor)
+    }
+
+    /// 绘制用的坐标增量：把 `chart_delta` 按滚动事件分段积分，每段乘上
+    /// 该段起点的倍率。判定仍只用 `chart_delta`，所以变速不会动判定窗。
+    pub fn visual_delta(&self, t0: f64, t1: f64) -> f64 {
+        if self.scroll_events.is_empty() {
+            return self.chart_delta(t0, t1);
+        }
+        let (a, b, sign) = if t0 <= t1 { (t0, t1, 1.0) } else { (t1, t0, -1.0) };
+        let mut cuts = Vec::with_capacity(self.scroll_events.len() + 2);
+        cuts.push(a);
+        for e in &self.scroll_events {
+            if e.time_ms > a && e.time_ms < b {
+                cuts.push(e.time_ms);
+            }
+        }
+        cuts.push(b);
+        let mut total = 0.0;
+        for w in cuts.windows(2) {
+            total += self.chart_delta(w[0], w[1]) * self.scroll_at(w[0]);
+        }
+        sign * total
     }
 
     /// 以第一个 tempo 点（LEAD_IN_MS）为坐标 0 的绝对谱面坐标。

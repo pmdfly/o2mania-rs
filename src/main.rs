@@ -3,7 +3,7 @@
 
 use o2mania_rs::chart::LANE_COUNT;
 use o2mania_rs::config::Config;
-use o2mania_rs::draw::Viewport;
+use o2mania_rs::draw::{BgaImage, Viewport};
 use o2mania_rs::game::{self, App, Input, Screen};
 use o2mania_rs::gfx::Gfx;
 use std::collections::{HashSet, VecDeque};
@@ -477,13 +477,20 @@ impl ApplicationHandler for State {
                 // `cover_songs` is exactly the on-screen window of rows, so the
                 // cache decodes those songs only -- not every matching song.
                 let covers_changed = self.app.ensure_covers(&scene.cover_songs);
-                let bga = match &self.app.screen {
-                    Screen::Playing(p) => p.bga.as_ref(),
-                    // Song-select cover preview uses the BGA upload path.
-                    _ => self.app.cover_big.as_ref().map(|(_, img)| img),
-                };
+                let (bga, bga_frames): (Option<&Arc<BgaImage>>, &[Arc<BgaImage>]) =
+                    match &self.app.screen {
+                        Screen::Playing(p) => (
+                            p.bga.as_ref(),
+                            p.bga_track
+                                .as_ref()
+                                .map(|t| t.frame_images())
+                                .unwrap_or(&[]),
+                        ),
+                        // Song-select cover preview uses the BGA upload path.
+                        _ => (self.app.cover_big.as_ref().map(|(_, img)| img), &[]),
+                    };
                 if let Some(gfx) = self.gfx.as_mut() {
-                    match gfx.draw(&scene.draws, &self.app.font, bga, &self.app.covers, vp) {
+                    match gfx.draw(&scene.draws, &self.app.font, bga, bga_frames, &self.app.covers, vp) {
                         Ok(a) => self.animating = a,
                         Err(_) => self.animating = false,
                     }

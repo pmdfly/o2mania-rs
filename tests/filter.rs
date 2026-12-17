@@ -3,7 +3,7 @@
 
 use o2mania_rs::filter::{song_matches, SearchMode, SelectFilter};
 use o2mania_rs::ojn::Difficulty;
-use o2mania_rs::songdb::SongEntry;
+use o2mania_rs::songdb::{SongEntry, SongFormat};
 use std::path::PathBuf;
 
 fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongEntry {
@@ -15,6 +15,7 @@ fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongE
     SongEntry {
         path: PathBuf::from(path),
         ojm_path: PathBuf::from(path).with_extension("ojm"),
+        format: SongFormat::Ojn,
         library: "Music".into(),
         title: title.into(),
         title_sort: o2mania_rs::songdb::pinyin_sort_key(title).into_boxed_slice(),
@@ -164,4 +165,36 @@ fn genre_checkboxes_filter_the_chinese_genre_name() {
     assert!(!matches(&s, &f));
     f.genres[2] = false; // 不选流派即全部
     assert!(matches(&s, &f));
+}
+
+#[test]
+fn format_checkboxes_filter_by_parser() {
+    let mut s = song("D:/Music/a.ojn", "A", [5, 12, 25], [true; 3]);
+    let mut f = SelectFilter::default();
+    f.formats[0] = true; // O2JAM
+    assert!(matches(&s, &f));
+    f.formats[0] = false;
+    f.formats[1] = true; // BMS
+    assert!(!matches(&s, &f));
+    s.format = SongFormat::Bms;
+    assert!(matches(&s, &f));
+    // 多选：勾选 O2JAM 与 BMS 时两者都通过。
+    f.formats[0] = true;
+    assert!(matches(&s, &f));
+    // 尚未实现的 DJMAX / VOS 即使被勾选也不放行已有格式。
+    f.formats[0] = false;
+    f.formats[1] = false;
+    f.formats[2] = true;
+    assert!(!matches(&s, &f));
+    f.formats[2] = false;
+    f.formats[3] = true;
+    assert!(!matches(&s, &f));
+    // 全不选 = 不限制格式。
+    f.formats[3] = false;
+    assert!(matches(&s, &f));
+    assert!(f.is_default());
+    // clear() 复位格式复选。
+    f.formats[0] = true;
+    f.clear();
+    assert!(f.formats.iter().all(|&b| !b));
 }

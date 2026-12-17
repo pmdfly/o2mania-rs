@@ -3,7 +3,7 @@
 //! filtering behaviour without a window or an audio device.
 
 use crate::ojn::{Difficulty, OjnHeader, GENRE_COUNT};
-use crate::songdb::SongEntry;
+use crate::songdb::{SongEntry, FORMAT_COUNT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -43,6 +43,10 @@ pub struct SelectFilter {
     /// Inclusive level range; 0..99 with 99 meaning "no upper bound".
     pub level_min: u16,
     pub level_max: u16,
+    /// Checkbox per chart format, indexed by `songdb::FORMAT_NAMES`.
+    /// No checked format means "no format restriction"; checked ones are OR'ed.
+    /// DJMAX / VOS boxes are disabled in the UI until a parser exists.
+    pub formats: [bool; FORMAT_COUNT],
     /// Checkbox per genre, indexed by `OjnHeader::GENRES`.
     /// No checked genre means "no genre restriction"; checked genres are OR'ed.
     pub genres: [bool; GENRE_COUNT],
@@ -56,6 +60,7 @@ impl Default for SelectFilter {
             difficulties: [true, true, true],
             level_min: 0,
             level_max: 99,
+            formats: [false; FORMAT_COUNT],
             genres: [false; GENRE_COUNT],
             search: String::new(),
             mode: SearchMode::Both,
@@ -72,6 +77,7 @@ impl SelectFilter {
         self.difficulties.iter().all(|&b| b)
             && self.level_min == 0
             && self.level_max == 99
+            && self.formats.iter().all(|&b| !b)
             && self.genres.iter().all(|&b| !b)
             && self.search.is_empty()
     }
@@ -84,6 +90,9 @@ pub fn level_matches(v: u16, f: &SelectFilter) -> bool {
 /// `q` must already be trimmed and lower-cased by the caller. Disabled
 /// libraries are excluded earlier, when the song list is collected.
 pub fn song_matches(s: &SongEntry, f: &SelectFilter, q: &str) -> bool {
+    if f.formats.iter().any(|&b| b) && !f.formats[s.format.index()] {
+        return false;
+    }
     if f.genres.iter().any(|&b| b) {
         let idx = OjnHeader::GENRES.iter().position(|&g| g == s.genre.as_str());
         if !idx.map(|i| f.genres[i]).unwrap_or(false) {

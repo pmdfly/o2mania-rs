@@ -3,7 +3,8 @@
 //! Everything on screen is an instanced quad sampled from one RGBA8 atlas:
 //!   * a single white texel for solid rectangles,
 //!   * lazily rasterised glyphs (fontdue),
-//!   * the OJN cover (BGA) written into the lower half of the atlas.
+//!   * the OJN cover (BGA), or four 512px BMS BGA layer quadrants, in the
+//!     lower half of the atlas.
 //! That keeps the whole frame to ONE pipeline, ONE bind group and ONE draw
 //! call, with all blending done by the GPU in submission order.
 
@@ -28,9 +29,10 @@ const ATLAS_W: u32 = 2048;
 const ATLAS_H: u32 = 2048;
 const BGA_Y: u32 = 1024;
 const BGA_MAX: u32 = 1024;
-/// The full-screen BGA occupies x 0..1024 of the lower atlas half. The right
-/// half is a grid of 160px cover tiles; both can be live in the same frame
-/// without overwriting each other.
+/// The full-screen OJN cover occupies x 0..1024 of the lower atlas half; for
+/// BMS the same 1024x1024 area is split into four 512px BGA layer quadrants.
+/// The right half is a grid of 160px cover tiles; both can be live in the same
+/// frame without overwriting each other.
 const THUMB_X0: u32 = 1024;
 const THUMB_Y0: u32 = BGA_Y;
 const THUMB_TILE: u32 = 160;
@@ -152,6 +154,9 @@ pub struct Gfx {
     font_idle: u32,
     /// Last uploaded cover (pointer-compared) and its rect inside the atlas.
     bga: Option<(Arc<BgaImage>, (u32, u32, u32, u32))>,
+    /// BMS BGA layers: one fixed 512x512 quadrant of the left lower atlas
+    /// half each, so up to four different images coexist in one frame.
+    bga_layers: [Option<(Arc<BgaImage>, (u32, u32, u32, u32))>; 4],
     /// Song-list covers: pointer -> (uv rect, scaled w, scaled h).
     thumbs: HashMap<usize, (Arc<BgaImage>, [f32; 4], u32, u32)>,
     thumb_next: u32,
@@ -454,6 +459,7 @@ impl Gfx {
             font_cold: false,
             font_idle: 0,
             bga: None,
+            bga_layers: [None, None, None, None],
             thumbs: HashMap::new(),
             thumb_next: 0,
             phase: 0,
@@ -703,6 +709,32 @@ impl Gfx {
         self.write_region(0, BGA_Y, w, h, &scaled.into_raw());
         let rect = (0, BGA_Y, w, h);
         self.bga = Some((Arc::clone(img), rect));
+        Some(rect)
+    }
+
+    /// Upload one BGA layer image into its fixed 512x512 quadrant of the
+    /// left lower atlas half. Pointer-compared like `ensure_bga`.
+    fn ensure_bga_layer(&mut self, img: &Arc<BgaImage>, layer: usize) -> Option<(u32, u32, u32, u32)> {
+        if layer >= 4 {
+            return None;
+        }
+        if let Some((cached, rect)) = &self.bga_layers[layer] {
+            if Arc::ptr_eq(cached, img) {
+                return Some(*rect);
+            }
+        }
+        const TILE: u32 = 512;
+        let x = (layer as u32 % 2) * TILE;
+        let y = BGA_Y + (layer as u32 / 2) * TILE;
+        let src = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())
+            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+        let scaled = image::DynamicImage::ImageRgba8(src)
+            .resize(TILE, TILE, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        let (w, h) = (scaled.width(), scaled.height());
+        self.write_region(x, y, w, h, &scaled.into_raw());
+        let rect = (x, y, w, h);
+        self.bga_layers[layer] = Some((Arc::clone(img), rect));
         Some(rect)
     }
 
@@ -981,6 +1013,7 @@ impl Gfx {
         frame: &[Draw],
         fonts: &[FontBytes],
         bga: Option<&Arc<BgaImage>>,
+        bga_frames: &[Arc<BgaImage>],
         covers: &[CoverState],
         vp: Viewport,
     ) -> wgpu::Color {
@@ -1052,6 +1085,16 @@ impl Gfx {
                         }
                     }
                 }
+                Draw::BgaFrame { image, layer, alpha } => {
+                    // Each layer has its own atlas quadrant (ensure_bga_layer),
+                    // so all four can be sampled in the same frame.
+                    if let Some(img) = bga_frames.get(*image) {
+                        if let Some(rect) = self.ensure_bga_layer(img, *layer) {
+                            let uv = Gfx::bga_uv(rect, vp);
+                            self.push_quad(0.0, 0.0, vp.w, vp.h, uv, Color::new(1.0, 1.0, 1.0, *alpha));
+                        }
+                    }
+                }
                 Draw::CoverBig { x, y, w, h } => {
                     // 复用 BGA 的 <=1024px atlas 上传，而不是列表的 160px
                     // 瓦片；render.rs 已把 x/y/w/h letterbox 到图像比例。
@@ -1099,6 +1142,7 @@ impl Gfx {
         frame: &[Draw],
         fonts: &[FontBytes],
         bga: Option<&Arc<BgaImage>>,
+        bga_frames: &[Arc<BgaImage>],
         covers: &[CoverState],
         vp: Viewport,
     ) -> Result<bool, String> {
@@ -1113,7 +1157,7 @@ impl Gfx {
         for attempt in 0..2 {
             self.quads.clear();
             self.animating = false;
-            clear = self.build_frame(frame, fonts, bga, covers, vp);
+            clear = self.build_frame(frame, fonts, bga, bga_frames, covers, vp);
             if self.glyph_full && attempt == 0 {
                 // Discard the partial batch: after the cache reset every UV
                 // is rebuilt from (2,2), so those pixels belong to no quad.

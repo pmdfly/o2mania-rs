@@ -5,6 +5,7 @@
 //! calibrate a rhythm game without a device-latency API.
 
 use crate::audio::AudioEngine;
+use crate::bms::{BgaTimeline, BmsFile};
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
 use crate::draw::{hit_at, Action, CoverState, Hit};
@@ -18,7 +19,7 @@ use crate::draw::BgaImage;
 use crate::gfx::FontBytes;
 use crate::settings::{FPS_MAX, FPS_MIN, FPS_STEP, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
-use crate::songdb::{scan, SongEntry, PINYIN_BOUNDS, PINYIN_INITIALS};
+use crate::songdb::{scan, SongEntry, SongFormat, PINYIN_BOUNDS, PINYIN_INITIALS};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,6 +164,29 @@ pub fn decode_bga(bytes: &[u8]) -> Option<Arc<BgaImage>> {
         h: img.height(),
         rgba: img.into_raw(),
     }))
+}
+
+/// The song's cover: OJN's embedded JPEG/BMP, or BMS's `#STAGEFILE` /
+/// `#BANNER` image. Used by the list preview and the full-size viewer.
+pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaImage>> {
+    match song.format {
+        SongFormat::Ojn => {
+            let o = OjnFile::load(&song.path).ok()?;
+            // 40/80 slots fit the embedded 80x80 BMP; only 160x120 needs
+            // the full 800x600 JPEG. The other one is the fallback.
+            let (first, second) = if prefer_thumb {
+                (&o.thumbnail, &o.cover)
+            } else {
+                (&o.cover, &o.thumbnail)
+            };
+            decode_bga(first).or_else(|| decode_bga(second))
+        }
+        SongFormat::Bms => {
+            let f = BmsFile::load_fixed(&song.path).ok()?;
+            let p = f.stagefile_path()?;
+            decode_bga(&fs::read(&p).ok()?)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -588,6 +612,9 @@ pub struct App {
     pub set_results: Vec<Option<ResultState>>,
     /// 选曲页的生存模式开关；血量归零时终止播放进结算页。
     pub survival: bool,
+    /// 随机谱面：开启时 BMS 重摇 #RANDOM / #SWITCH 分支，OJN 用混乱戒指
+    /// 式的 7 轨随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
+    pub random_chart: bool,
     /// 手动演奏轨道数（3 / 5 / 7），默认 7。少于 7 时保留中间轨道，
     /// 其余轨道隐藏并由原版等价的逐通道 AUTO 演奏。
     pub key_count: u8,
@@ -736,6 +763,7 @@ impl App {
             set_total: 0,
             set_results: Vec::new(),
             survival: false,
+            random_chart: false,
             key_count: 7,
             set_life: life_max,
             set_entry_life: life_max,
@@ -826,7 +854,6 @@ impl App {
         }
         let mut changed = false;
         let mut decoded = 0;
-        let use_thumb = self.cover_size.use_thumbnail();
         for i in want {
             if decoded >= Self::COVER_DECODE_PER_FRAME {
                 break;
@@ -835,17 +862,9 @@ impl App {
                 continue;
             }
             decoded += 1;
-            let bytes = OjnFile::load(&self.songs[i].path).ok();
-            let img = bytes.as_ref().and_then(|o| {
-                // 40/80 slots fit the embedded 80x80 BMP; only 160x120 needs
-                // the full 800x600 JPEG. The other one is the fallback.
-                let (first, second) = if use_thumb {
-                    (&o.thumbnail, &o.cover)
-                } else {
-                    (&o.cover, &o.thumbnail)
-                };
-                decode_bga(first).or_else(|| decode_bga(second))
-            });
+            // OJN has two embedded sizes (the 40/80 slots prefer the 80x80
+            // BMP); BMS has a single external #STAGEFILE / #BANNER image.
+            let img = load_song_cover(&self.songs[i], self.cover_size.use_thumbnail());
             self.covers[i] = match img {
                 Some(img) => CoverState::Ready(img),
                 None => CoverState::Missing,
@@ -853,6 +872,147 @@ impl App {
             changed = true;
         }
         changed
+    }
+}
+
+/// One BGA switch / opacity event with the image already resolved to an
+/// index in `BgaTrack::frames`.
+struct TrackEvent {
+    time_ms: f64,
+    layer: usize,
+    image: Option<usize>,
+    opacity: Option<f32>,
+}
+
+/// Runtime state of the BMS BGA: the decoded `#BMPxx` images, the layer
+/// timeline, and (on Windows) a video frame pulled from Media Foundation.
+pub struct BgaTrack {
+    /// Decoded `#BMPxx` images plus one reserved slot for the current video
+    /// frame. Indexes used by `Draw::BgaFrame` stay stable across frames.
+    frames: Vec<Arc<BgaImage>>,
+    events: Vec<TrackEvent>,
+    cursor: usize,
+    active: [Option<usize>; 4],
+    opacity: [f32; 4],
+    #[cfg(windows)]
+    video: Option<crate::video::VideoReader>,
+    video_slot: Option<usize>,
+}
+
+/// Find a BMS resource file: charts often omit the extension or declare a
+/// different one than the file on disk.
+fn find_bms_resource(dir: &Path, name: &str) -> Option<PathBuf> {
+    let base = dir.join(name.replace('\\', "/"));
+    let mut candidates = vec![base.clone()];
+    for ext in ["bmp", "png", "jpg", "jpeg", "BMP", "PNG", "JPG"] {
+        candidates.push(base.with_extension(ext));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn decode_bms_image(path: &Path, crop: Option<[u32; 4]>) -> Option<Arc<BgaImage>> {
+    let img = decode_bga(&fs::read(path).ok()?)?;
+    let Some([x1, y1, x2, y2]) = crop else { return Some(img) };
+    let (x1, y1) = (x1.min(img.w), y1.min(img.h));
+    let (x2, y2) = (x2.min(img.w), y2.min(img.h));
+    if x2 <= x1 || y2 <= y1 {
+        return Some(img);
+    }
+    let (w, h) = (x2 - x1, y2 - y1);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let src = (((y1 + y) * img.w + x1) * 4) as usize;
+        let dst = (y * w * 4) as usize;
+        rgba[dst..dst + (w * 4) as usize].copy_from_slice(&img.rgba[src..src + (w * 4) as usize]);
+    }
+    Some(Arc::new(BgaImage { w, h, rgba }))
+}
+
+impl BgaTrack {
+    fn from_timeline(t: &BgaTimeline, dir: &Path) -> Self {
+        let mut ids: Vec<u16> = t.bmps.keys().copied().collect();
+        ids.sort_unstable();
+        let mut images = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for id in ids {
+            let def = &t.bmps[&id];
+            let (name, crop) = match (&def.file, def.bga) {
+                (Some(f), _) => (f.clone(), None),
+                (None, Some((src, c))) => match t.bmps.get(&src).and_then(|d| d.file.clone()) {
+                    Some(f) => (f, Some(c)),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let Some(path) = find_bms_resource(dir, &name) else { continue };
+            let Some(img) = decode_bms_image(&path, crop) else { continue };
+            index.insert(id, images.len());
+            images.push(img);
+        }
+        let events = t
+            .events
+            .iter()
+            .map(|e| TrackEvent {
+                time_ms: e.time_ms,
+                layer: e.layer.index(),
+                image: index.get(&e.bmp).copied(),
+                opacity: e.opacity,
+            })
+            .collect();
+        #[cfg(windows)]
+        let video = t.video.as_deref().and_then(crate::video::VideoReader::open);
+        // A 1x1 black placeholder keeps the video slot valid before the
+        // first frame is decoded; it is never drawn until advance() sets it.
+        #[cfg(windows)]
+        let video_slot = video.is_some().then(|| {
+            images.push(Arc::new(BgaImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255] }));
+            images.len() - 1
+        });
+        #[cfg(not(windows))]
+        let video_slot = None;
+        Self {
+            frames: images,
+            events,
+            cursor: 0,
+            active: [None; 4],
+            opacity: [1.0; 4],
+            #[cfg(windows)]
+            video,
+            video_slot,
+        }
+    }
+
+    /// Apply every event up to `now_ms`, then refresh the video frame.
+    pub fn advance(&mut self, now_ms: f64) {
+        while let Some(e) = self.events.get(self.cursor) {
+            if e.time_ms > now_ms {
+                break;
+            }
+            let l = e.layer.min(3);
+            if let Some(i) = e.image {
+                self.active[l] = Some(i);
+            }
+            if let Some(a) = e.opacity {
+                self.opacity[l] = a;
+            }
+            self.cursor += 1;
+        }
+        #[cfg(windows)]
+        if let (Some(v), Some(slot)) = (&mut self.video, self.video_slot) {
+            if let Some(img) = v.frame_at((now_ms - LEAD_IN_MS).max(0.0)) {
+                self.frames[slot] = img;
+                self.active[0] = Some(slot);
+            }
+        }
+    }
+
+    /// The list `Draw::BgaFrame` indexes into; no per-frame allocation.
+    pub fn frame_images(&self) -> &[Arc<BgaImage>] {
+        &self.frames
+    }
+
+    pub fn layer(&self, i: usize) -> Option<(usize, f32)> {
+        self.active.get(i).copied().flatten().map(|image| (image, self.opacity[i]))
     }
 }
 
@@ -910,6 +1070,8 @@ pub struct Play {
     pub autoplay: bool,
     /// OJN cover decoded once at song start, uploaded into the wgpu atlas.
     pub bga: Option<Arc<BgaImage>>,
+    /// BMS BGA layers + video timeline; None for OJN.
+    pub bga_track: Option<BgaTrack>,
 }
 
 impl Play {
@@ -924,70 +1086,95 @@ impl Play {
         life: i32,
         survival: bool,
         key_count: u8,
+        random_chart: bool,
     ) -> Result<Self> {
-        let ojn = OjnFile::load(&song.path)?;
         let mode = M30Mode::Auto;
-        let mut warning = None;
-        let mut bgm_ref = None;
-        let mut available = std::collections::HashSet::new();
-        match SampleBank::load_with(&song.ojm_path, mode) {
-            Ok(bank) => {
-                bgm_ref = bank.bgm_ref;
-                available = bank.samples.keys().copied().collect();
-                audio.load_bank(&bank, mode);
-            }
-            Err(e) => {
-                // 路径与错误详情只进诊断输出，界面用精简标签。
-                eprintln!("[ojm] OJM 不可用（{}）：{e}", song.ojm_path.display());
-                warning = Some("OJM 不可用".to_string());
-                audio.clear_bank();
-            }
-        }
-        let mut chart = Chart::build(&ojn, difficulty)?;
+        let (chart, bga, bga_track, warning, bgm_ref): (
+            Chart,
+            Option<Arc<BgaImage>>,
+            Option<BgaTrack>,
+            Option<String>,
+            Option<u32>,
+        ) = match song.format {
+            SongFormat::Ojn => {
+                let ojn = OjnFile::load(&song.path)?;
+                let mut warning = None;
+                let mut bgm_ref = None;
+                let mut available = std::collections::HashSet::new();
+                match SampleBank::load_with(&song.ojm_path, mode) {
+                    Ok(bank) => {
+                        bgm_ref = bank.bgm_ref;
+                        available = bank.samples.keys().copied().collect();
+                        audio.load_bank(&bank, mode);
+                    }
+                    Err(e) => {
+                        // 路径与错误详情只进诊断输出，界面用精简标签。
+                        eprintln!("[ojm] OJM 不可用（{}）：{e}", song.ojm_path.display());
+                        warning = Some("OJM 不可用".to_string());
+                        audio.clear_bank();
+                    }
+                }
+                let mut chart = Chart::build(&ojn, difficulty)?;
+                if random_chart {
+                    // 混乱戒指：整曲 7 轨随机置换，每次开播重新摇。
+                    chart.shuffle_lanes(crate::chart::fresh_seed());
+                }
 
-        // OJN cover is a full-size JPEG, thumbnail a small BMP. Decode once
-        // here (inside the running window) and keep the GPU texture for the
-        // whole song; a missing/broken image simply means no backdrop.
-        let bga = decode_bga(&ojn.cover).or_else(|| decode_bga(&ojn.thumbnail));
+                // OJN cover is a full-size JPEG, thumbnail a small BMP. Decode
+                // once here and keep the GPU texture for the whole song.
+                let bga = decode_bga(&ojn.cover).or_else(|| decode_bga(&ojn.thumbnail));
 
-        // O2Jam charts often reference keysound ids that are absent from the
-        // paired OJM (sparse M30 directories). Report them instead of silently
-        // dropping those notes' sound.
-        let missing: Vec<u32> = chart
-            .notes
-            .iter()
-            .map(|n| n.sample_ref)
-            .filter(|r| !available.contains(r))
-            .collect();
-        if !missing.is_empty() {
-            let mut uniq = missing.clone();
-            uniq.sort_unstable();
-            uniq.dedup();
-            let note = format!(
-                "OJM 缺少 {} 个按键音引用（{} 种）：{:?}",
-                missing.len(),
-                uniq.len(),
-                &uniq[..uniq.len().min(6)]
-            );
-            // 细节只进诊断输出，界面不提示。
-            eprintln!("[ojm] {note}");
-        }
+                // O2Jam charts often reference keysound ids that are absent
+                // from the paired OJM (sparse M30 directories).
+                let missing: Vec<u32> = chart
+                    .notes
+                    .iter()
+                    .map(|n| n.sample_ref)
+                    .filter(|r| !available.contains(r))
+                    .collect();
+                if !missing.is_empty() {
+                    let mut uniq = missing.clone();
+                    uniq.sort_unstable();
+                    uniq.dedup();
+                    eprintln!(
+                        "[ojm] OJM 缺少 {} 个按键音引用（{} 种）：{:?}",
+                        missing.len(),
+                        uniq.len(),
+                        &uniq[..uniq.len().min(6)]
+                    );
+                }
 
-        if let Some(r) = bgm_ref {
-            // Trigger the whole-song Ogg on the chart's own timeline, so the
-            // --offset calibration applies to the music exactly as it does to
-            // the notes. A BGM-only OJM has no W-bank keysounds to recover.
-            if !chart.auto.iter().any(|a| a.sample_ref == r) {
-                chart.auto.push(AutoSample {
-                    time_ms: LEAD_IN_MS,
-                    sample_ref: r,
-                    volume: 1.0,
-                    pan: 0.0,
-                });
-                chart.auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+                if let Some(r) = bgm_ref {
+                    // Trigger the whole-song Ogg on the chart's own timeline,
+                    // so the --offset calibration applies to the music too.
+                    if !chart.auto.iter().any(|a| a.sample_ref == r) {
+                        chart.auto.push(AutoSample {
+                            time_ms: LEAD_IN_MS,
+                            sample_ref: r,
+                            volume: 1.0,
+                            pan: 0.0,
+                        });
+                        chart.auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+                    }
+                }
+                (chart, bga, None, warning, bgm_ref)
             }
-            // 该文件没有按键音样本，击打音不可用；细节只进诊断输出。
-        }
+            SongFormat::Bms => {
+                // 随机谱面开启时用带种子的加载：#RANDOM / #SWITCH 每次
+                // 重摇；关闭时用固定加载，一律走 RANDOM 1 / CASE 1。
+                let bms = if random_chart {
+                    BmsFile::load(&song.path)?
+                } else {
+                    BmsFile::load_fixed(&song.path)?
+                };
+                // #WAVxx files are the keysound bank; the 01 channel is the
+                // backing track, so no whole-song BGM sample is needed.
+                audio.load_bank(&bms.sample_bank(), mode);
+                let (chart, timeline) = bms.build(difficulty)?;
+                let dir = song.path.parent().unwrap_or_else(|| Path::new("."));
+                (chart, None, Some(BgaTrack::from_timeline(&timeline, dir)), None, None)
+            }
+        };
         if chart.notes.is_empty() {
             return Err(Error::Parse("该难度没有可演奏的音符".into()));
         }
@@ -1076,6 +1263,7 @@ impl Play {
             bgm_ref,
             autoplay,
             bga,
+            bga_track,
         })
     }
 
@@ -2221,6 +2409,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         app.set_life,
         app.survival,
         app.key_count,
+        app.random_chart,
     ) {
         Ok(p) => {
             app.select.error = None;
@@ -2341,7 +2530,8 @@ fn row_from(song: usize, d: u8) -> Row {
     Row { song, difficulty: Difficulty::ALL[(d as usize).min(2)] }
 }
 
-/// 删除歌曲对应的 .ojn / .ojm 文件。只删这两个文件，不动其它同名字样样本。
+/// 删除歌曲文件：OJN 连同配对的 .ojm，BMS 只删谱面文件本身（`#WAVxx`
+/// 样本可能由多份谱面共用，一律不动）。
 fn delete_song_files(app: &mut App, song: usize) {
     let (ojn, ojm) = {
         let Some(s) = app.songs.get(song) else { return };
@@ -2367,7 +2557,7 @@ fn delete_song_files(app: &mut App, song: usize) {
     rescan(app);
 }
 
-/// 批量删除已选歌曲的文件；按歌曲去重，只删每首的 .ojn / .ojm。
+/// 批量删除已选歌曲的文件；按歌曲去重，规则与单曲删除相同。
 /// 与单曲删除共用同一套失败收集与收藏清理，但收藏列表只保存一次。
 fn delete_selected_files(app: &mut App, songs: &[usize]) {
     let mut failed = Vec::new();
@@ -2413,10 +2603,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ViewCover(s) => {
             // 列表缓存里小/中档是 80x80 缩略图，大图必须单独读 cover 段；
             // 只在点击那一刻解一次，之后由 cover_big 持有。
-            let img = app.songs.get(s).and_then(|song| {
-                let o = OjnFile::load(&song.path).ok()?;
-                decode_bga(&o.cover).or_else(|| decode_bga(&o.thumbnail))
-            });
+            let img = app.songs.get(s).and_then(|s| load_song_cover(s, false));
             match img {
                 Some(img) => app.cover_big = Some((s, img)),
                 None => app.notice = Some("该歌曲没有可用封面".to_string()),
@@ -2559,6 +2746,19 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::ToggleSurvival => {
             app.survival = !app.survival;
+            None
+        }
+        Action::ToggleRandomChart => {
+            app.random_chart = !app.random_chart;
+            None
+        }
+        Action::ToggleFormat(i) => {
+            // 置灰的 DJMAX / VOS 不注册命中矩形，这里再挡一次越界索引。
+            let i = i as usize;
+            if i < crate::songdb::FORMAT_IMPLEMENTED {
+                app.filter.formats[i] = !app.filter.formats[i];
+                scroll_to_selection(app, true);
+            }
             None
         }
         Action::KeyCountSet(n) => {
@@ -3183,6 +3383,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             // so no keysound or judgement fires on the way out.
             if !p.abort {
                 p.update(&app.audio, &app.config, &input);
+                if let Some(track) = &mut p.bga_track {
+                    track.advance(p.now_ms);
+                }
                 // 局内调速写回 config 并持久化：Play::new 每次都从
                 // config.scroll_speed 取初值，因此既对本组后续曲目生效，
                 // 也带回选曲界面。单曲与多选连播一致。

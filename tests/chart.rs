@@ -17,6 +17,7 @@ fn with_tempos(timings: Vec<TimingPoint>) -> Chart {
         auto: vec![],
         timing_pos: Chart::build_timing_pos(&timings),
         timings,
+        scroll_events: vec![],
         max_hold_ms: 0.0,
         duration_ms: 0.0,
         total_judgement_points: 0,
@@ -96,4 +97,57 @@ fn time_at_measure_inverts_measure_at_across_segments() {
         let back = c.time_at_measure(c.measure_at(t));
         assert!((back - t).abs() < 1e-6, "t={t} back={back}");
     }
+}
+
+#[test]
+fn chaos_ring_shuffle_is_a_lane_permutation() {
+    use o2mania_rs::chart::{fresh_seed, Note, NoteKind, LANE_COUNT};
+    let mut c = with_tempos(vec![TimingPoint { time_ms: LEAD_IN_MS, bpm: 180.0 }]);
+    c.notes = (0..LANE_COUNT)
+        .map(|lane| Note {
+            time_ms: LEAD_IN_MS + lane as f64 * 100.0,
+            lane,
+            kind: NoteKind::Hold { end_ms: LEAD_IN_MS + 900.0 },
+            sample_ref: 100 + lane as u32,
+            volume: 1.0,
+            pan: 0.0,
+        })
+        .collect();
+    let before: Vec<(f64, u32)> = c.notes.iter().map(|n| (n.time_ms, n.sample_ref)).collect();
+    let delta = c.chart_delta(LEAD_IN_MS, LEAD_IN_MS + 2000.0);
+    c.shuffle_lanes(fresh_seed());
+    // Exactly one note per lane, keysounds and times unchanged, timeline intact.
+    let mut lanes: Vec<usize> = c.notes.iter().map(|n| n.lane).collect();
+    lanes.sort_unstable();
+    assert_eq!(lanes, (0..LANE_COUNT).collect::<Vec<_>>());
+    let after: Vec<(f64, u32)> = c.notes.iter().map(|n| (n.time_ms, n.sample_ref)).collect();
+    assert_eq!(after, before);
+    assert_eq!(c.chart_delta(LEAD_IN_MS, LEAD_IN_MS + 2000.0), delta);
+    assert!(c.notes.iter().all(|n| matches!(n.kind, NoteKind::Hold { .. })));
+}
+
+#[test]
+fn chaos_ring_can_produce_different_arrangements() {
+    use o2mania_rs::chart::{Note, NoteKind, LANE_COUNT};
+    let mut seen = std::collections::HashSet::new();
+    for seed in 0..64u64 {
+        let mut c = with_tempos(vec![TimingPoint { time_ms: LEAD_IN_MS, bpm: 180.0 }]);
+        c.notes = (0..LANE_COUNT)
+            .map(|lane| Note {
+                time_ms: LEAD_IN_MS,
+                lane,
+                kind: NoteKind::Tap,
+                sample_ref: lane as u32,
+                volume: 1.0,
+                pan: 0.0,
+            })
+            .collect();
+        c.shuffle_lanes(seed);
+        let mut by_sample: Vec<usize> = vec![0; LANE_COUNT];
+        for n in &c.notes {
+            by_sample[n.sample_ref as usize] = n.lane;
+        }
+        seen.insert(by_sample);
+    }
+    assert!(seen.len() > 1, "different seeds must be able to give different rings");
 }

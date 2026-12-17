@@ -1,0 +1,964 @@
+//! BMS / BME / BML (Be-Music Source) support.
+//!
+//! A BMS chart is a small text file of `#` commands plus `#PPPCC:...` message
+//! lines. It is a keysounded format like O2Jam: playable lanes and the 01
+//! channel both trigger `#WAVxx` files on hit, so the resulting `Chart` and
+//! `SampleBank` feed exactly the same playback path as OJN.
+//!
+//! Scope: the BM98 core, the extensions O2Mania 1.4.2 carries (`#DEGREE`,
+//! `#LNTYPE` 1/2, 51..59, `#BMPxx` / `#BGAxx` / `#STAGEFILE` / `#VIDEOFILE`,
+//! 04/06/07/0A BGA layers), plus what this rebuild adds on top: runtime
+//! branch blocks (`#RANDOM` / `#SWITCH` families), SC/SP scroll events,
+//! 0B..0E layer opacity and `.bme` / `.bml`. Channels 01/02/03/08/09,
+//! 11..17, 31..39, 51..59 are read into one absolute-time timeline. BGA
+//! images and video are decoded by the `game` layer.
+
+use crate::chart::{
+    AutoSample, Chart, Note, NoteKind, ScrollPoint, TimingPoint, LANE_COUNT, LEAD_IN_MS,
+};
+use crate::error::{Error, Result};
+use crate::ojm::{OjmFormat, Sample, SampleBank};
+use crate::ojn::Difficulty;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// 4 beats per measure, 60000 ms per minute: `4 * 60000 / bpm`.
+const MS_PER_MEASURE_NUM: f64 = 240_000.0;
+/// `"SC"` / `"SP"` as base-36 channel numbers.
+pub const CH_SCROLL: u16 = 1020;
+pub const CH_SPEED: u16 = 1033;
+const BGA_CHANNELS: [&str; 8] = ["04", "06", "07", "0A", "0B", "0C", "0D", "0E"];
+const OPACITY_CHANNELS: [&str; 4] = ["0B", "0C", "0D", "0E"];
+
+/// BMS object ids and definition ids are base-36 (0..9, A..Z).
+pub fn base36(s: &str) -> Option<u16> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for c in s.bytes() {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'A'..=b'Z' => c - b'A' + 10,
+            b'a'..=b'z' => c - b'a' + 10,
+            _ => return None,
+        };
+        v = v.checked_mul(36)?.checked_add(d as u32)?;
+        if v > u16::MAX as u32 {
+            return None;
+        }
+    }
+    Some(v as u16)
+}
+
+/// BMS text is usually Shift_JIS, sometimes UTF-8 or another CJK code page.
+/// Try UTF-8 first, then the decoders whose mappings never leave unmappable
+/// bytes; fall back to Shift_JIS with replacement characters.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.trim_start_matches('\u{FEFF}').to_string();
+    }
+    for enc in [
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::GBK,
+        encoding_rs::EUC_KR,
+        encoding_rs::BIG5,
+    ] {
+        let (s, _, unmappable) = enc.decode(bytes);
+        if !unmappable {
+            return s.trim_start_matches('\u{FEFF}').to_string();
+        }
+    }
+    encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned()
+}
+
+/// One object in a `#PPPCC:` message line. `position = index / count` inside
+/// its measure; `text` keeps the raw token for the 02/03 channels, which are
+/// not base-36 object ids. `channel_text` disambiguates decimal-looking
+/// channels (`11`) from base-36 ones (`0B`).
+#[derive(Debug, Clone)]
+pub struct BmsEvent {
+    pub measure: u32,
+    pub channel: u16,
+    pub channel_text: String,
+    pub index: usize,
+    pub count: usize,
+    pub value: u16,
+    pub text: String,
+}
+
+/// A `#BMPxx` file, or a `#BGAxx` cropped view of another definition.
+/// The crop is `(x1, y1, x2, y2)` in the source image; the draw rectangle
+/// from `#BGAxx` is not used (frames are letterboxed full-screen).
+#[derive(Debug, Clone)]
+pub struct BmpDef {
+    pub file: Option<String>,
+    pub bga: Option<(u16, [u32; 4])>,
+}
+
+/// BGA layers: 04 BASE, 06 POOR, 07 LAYER, 0A LAYER2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgaLayer {
+    Base,
+    Poor,
+    Layer,
+    Layer2,
+}
+
+impl BgaLayer {
+    pub fn index(self) -> usize {
+        match self {
+            BgaLayer::Base => 0,
+            BgaLayer::Poor => 1,
+            BgaLayer::Layer => 2,
+            BgaLayer::Layer2 => 3,
+        }
+    }
+    fn from_channel(ch: &str) -> Option<Self> {
+        match ch {
+            "04" | "0B" => Some(BgaLayer::Base),
+            "06" | "0E" => Some(BgaLayer::Poor),
+            "07" | "0C" => Some(BgaLayer::Layer),
+            "0A" | "0D" => Some(BgaLayer::Layer2),
+            _ => None,
+        }
+    }
+}
+
+/// A BGA switch or opacity change on the chart's absolute time axis.
+#[derive(Debug, Clone)]
+pub struct BgaEvent {
+    pub time_ms: f64,
+    pub layer: BgaLayer,
+    /// `#BMPxx` / `#BGAxx` definition id, or 0 for an opacity-only event.
+    pub bmp: u16,
+    /// 0..1 from a 0B..0E channel (`00` = fully transparent).
+    pub opacity: Option<f32>,
+}
+
+/// Everything the `game` layer needs to animate the BGA.
+#[derive(Debug, Clone)]
+pub struct BgaTimeline {
+    pub events: Vec<BgaEvent>,
+    pub bmps: HashMap<u16, BmpDef>,
+    pub video: Option<PathBuf>,
+    /// `#STAGEFILE` / `#BANNER`, used as the song-list cover.
+    pub stagefile: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BmsFile {
+    pub title: String,
+    pub artist: String,
+    pub genre: String,
+    /// BM98's default is 130 BPM when `#BPM` is absent.
+    pub bpm: f32,
+    pub level: u16,
+    /// `#DEGREE` (O2Mania's "degree" column), if present.
+    pub degree: Option<u16>,
+    pub wavs: HashMap<u16, String>,
+    pub bpm_defs: HashMap<u16, f32>,
+    /// `#STOPxx` values, in 1/192 of a measure.
+    pub stop_defs: HashMap<u16, f64>,
+    /// `#SCROLLxx` / `#SPEEDxx` visual multipliers.
+    pub scroll_defs: HashMap<u16, f32>,
+    pub speed_defs: HashMap<u16, f32>,
+    /// Object id that marks the end of a long note in a lane channel.
+    pub ln_obj: Option<u16>,
+    /// 1 = RDM (paired 51..59), 2 = MGQ (continuous non-00 objects).
+    pub ln_type: u8,
+    pub bmps: HashMap<u16, BmpDef>,
+    pub video: Option<String>,
+    pub stagefile: Option<String>,
+    pub banner: Option<String>,
+    pub events: Vec<BmsEvent>,
+    pub dir: PathBuf,
+}
+
+/// Control-flow stack for `#RANDOM` and `#SWITCH` blocks. Directives are
+/// processed even inside a skipped branch so nesting stays balanced.
+struct Frame {
+    is_switch: bool,
+    value: u16,
+    parent_active: bool,
+    current: bool,
+    matched: bool,
+    skip: bool,
+}
+
+impl Frame {
+    fn active(&self) -> bool {
+        self.parent_active && self.current && !self.skip
+    }
+}
+
+struct Flow {
+    stack: Vec<Frame>,
+    rng: u64,
+    /// `None` = always take branch 1 (deterministic, used by `parse`).
+    seeded: bool,
+}
+
+impl Flow {
+    fn deterministic() -> Self {
+        Self { stack: Vec::new(), rng: 0, seeded: false }
+    }
+    fn seeded(seed: u64) -> Self {
+        Self { stack: Vec::new(), rng: seed | 1, seeded: true }
+    }
+    fn active(&self) -> bool {
+        self.stack.last().map_or(true, Frame::active)
+    }
+    fn roll(&mut self, n: u16) -> u16 {
+        if !self.seeded || n == 0 {
+            return 1;
+        }
+        self.rng = self
+            .rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        1 + (self.rng >> 33) as u16 % n
+    }
+    fn push(&mut self, is_switch: bool, value: u16) {
+        let parent_active = self.active();
+        self.stack.push(Frame {
+            is_switch,
+            value,
+            parent_active,
+            current: false,
+            matched: false,
+            skip: false,
+        });
+    }
+    fn num(rest: &str) -> Option<u16> {
+        rest.trim().parse::<u16>().ok()
+    }
+    /// Returns true when the line was a control-flow directive.
+    fn directive(&mut self, upper: &str) -> bool {
+        if let Some(v) = upper.strip_prefix("RANDOM").or_else(|| upper.strip_prefix("RONDAM")) {
+            let n = Self::num(v).unwrap_or(1);
+            let r = self.roll(n);
+            self.push(false, r);
+            return true;
+        }
+        if let Some(v) = upper.strip_prefix("SETRANDOM") {
+            self.push(false, Self::num(v).unwrap_or(1));
+            return true;
+        }
+        if upper.starts_with("ENDRANDOM") {
+            self.stack.pop();
+            return true;
+        }
+        if let Some(v) = upper.strip_prefix("SWITCH") {
+            let n = Self::num(v).unwrap_or(1);
+            let r = self.roll(n);
+            self.push(true, r);
+            return true;
+        }
+        if let Some(v) = upper.strip_prefix("SETSWITCH") {
+            self.push(true, Self::num(v).unwrap_or(1));
+            return true;
+        }
+        if upper.starts_with("ENDSW") {
+            self.stack.pop();
+            return true;
+        }
+        // Branch markers belong to the innermost block and must be tracked
+        // even when an outer block suppressed the line.
+        let Some(f) = self.stack.last_mut() else { return false };
+        // `parent_active` was captured at push time from the enclosing frames;
+        // using `self.active()` here would include this frame's own `current`
+        // flag, which is false between branches.
+        let outer = f.parent_active;
+        if upper.starts_with("ENDIF") || upper == "END" || upper == "END IF" || upper == "IFEND" {
+            if !f.is_switch {
+                f.current = false;
+            }
+            return true;
+        }
+        if upper.starts_with("SKIP") {
+            // Only a SKIP inside the matching branch escapes the switch;
+            // one in a skipped branch is just skipped text.
+            if f.is_switch && outer && f.current {
+                f.current = false;
+                f.skip = true;
+            }
+            return true;
+        }
+        if f.is_switch {
+            if let Some(v) = upper.strip_prefix("CASE") {
+                let k = Self::num(v).unwrap_or(0);
+                // Without #SKIP the previous matching case falls through.
+                let fall = f.current;
+                let hit = outer && k == f.value && !f.skip && !f.matched;
+                f.matched |= hit;
+                f.current = fall || hit;
+                return true;
+            }
+            // Exact match: `#DEFEXRANK` is a judgement-width header, not a
+            // switch default branch.
+            if upper == "DEF" {
+                let fall = f.current;
+                f.current = outer && (!f.matched || fall) && !f.skip;
+                f.matched = true;
+                return true;
+            }
+            return false;
+        }
+        if let Some(v) = upper.strip_prefix("ELSEIF") {
+            let k = Self::num(v).unwrap_or(0);
+            let hit = outer && k == f.value && !f.matched;
+            f.matched |= hit;
+            f.current = hit;
+            return true;
+        }
+        if upper.starts_with("ELSE") {
+            f.current = outer && !f.matched;
+            f.matched = true;
+            return true;
+        }
+        if let Some(v) = upper.strip_prefix("IF") {
+            let k = Self::num(v).unwrap_or(0);
+            let hit = outer && k == f.value && !f.matched;
+            f.matched |= hit;
+            f.current = hit;
+            return true;
+        }
+        false
+    }
+}
+
+impl BmsFile {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        // Playing a chart rolls its branches on each load, as BMS players do.
+        // The song-list scan uses `load_fixed` (branch 1) so metadata is stable.
+        let path_hash = path
+            .to_string_lossy()
+            .as_bytes()
+            .iter()
+            .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
+        let seed = crate::chart::fresh_seed() ^ path_hash;
+        Ok(Self::parse_seeded(&decode_text(&bytes), dir, Some(seed)))
+    }
+
+    /// Same as `load` but branch blocks always take branch 1. Used by the
+    /// song-list scan so metadata (title, level, duration) never flickers.
+    pub fn load_fixed(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        Ok(Self::parse(&decode_text(&bytes), dir))
+    }
+
+    /// Deterministic parse: branch blocks always take branch 1.
+    pub fn parse(text: &str, dir: PathBuf) -> Self {
+        Self::parse_seeded(text, dir, None)
+    }
+
+    pub fn parse_random(text: &str, dir: PathBuf, seed: u64) -> Self {
+        Self::parse_seeded(text, dir, Some(seed))
+    }
+
+    fn parse_seeded(text: &str, dir: PathBuf, seed: Option<u64>) -> Self {
+        let mut f = BmsFile {
+            title: String::new(),
+            artist: String::new(),
+            genre: String::new(),
+            bpm: 130.0,
+            level: 0,
+            degree: None,
+            wavs: HashMap::new(),
+            bpm_defs: HashMap::new(),
+            stop_defs: HashMap::new(),
+            scroll_defs: HashMap::new(),
+            speed_defs: HashMap::new(),
+            ln_obj: None,
+            ln_type: 1,
+            bmps: HashMap::new(),
+            video: None,
+            stagefile: None,
+            banner: None,
+            events: Vec::new(),
+            dir,
+        };
+        let mut flow = match seed {
+            Some(s) => Flow::seeded(s),
+            None => Flow::deterministic(),
+        };
+
+        for line in text.lines() {
+            let line = line.trim().trim_start_matches('\u{FEFF}');
+            if !line.starts_with('#') {
+                continue;
+            }
+            let body = &line[1..];
+            let upper = body.to_ascii_uppercase();
+            if flow.directive(&upper) {
+                continue;
+            }
+            if !flow.active() {
+                continue;
+            }
+
+            // Message line: #PPPCC:ZZZZ...
+            if let Some(colon) = body.find(':') {
+                let head = &body[..colon];
+                if head.len() >= 5 {
+                    let ct = head[3..5].trim().to_ascii_uppercase();
+                    if let Ok(measure) = head[..3].trim().parse::<u32>() {
+                        let channel = ct.parse::<u16>().ok().or_else(|| base36(&ct));
+                        if let Some(channel) = channel {
+                            f.push_message(measure, channel, &ct, body[colon + 1..].trim());
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let (key, value) = split_command(body);
+            let k = key.to_ascii_uppercase();
+            if let Some(id) = k.strip_prefix("WAV").and_then(base36) {
+                if !value.is_empty() {
+                    f.wavs.insert(id, value.to_string());
+                }
+                continue;
+            }
+            if let Some(id) = k.strip_prefix("BPM").and_then(base36) {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v > 0.0 {
+                        f.bpm_defs.insert(id, v);
+                    }
+                }
+                continue;
+            }
+            if let Some(id) = k.strip_prefix("STOP").and_then(base36) {
+                if let Ok(v) = value.parse::<f64>() {
+                    if v >= 0.0 {
+                        f.stop_defs.insert(id, v);
+                    }
+                }
+                continue;
+            }
+            if let Some(id) = k.strip_prefix("SCROLL").and_then(base36) {
+                if let Ok(v) = value.parse::<f32>() {
+                    f.scroll_defs.insert(id, v);
+                }
+                continue;
+            }
+            if let Some(id) = k.strip_prefix("SPEED").and_then(base36) {
+                if let Ok(v) = value.parse::<f32>() {
+                    f.speed_defs.insert(id, v);
+                }
+                continue;
+            }
+            if let Some(id) = k.strip_prefix("BMP").and_then(base36) {
+                if !value.is_empty() {
+                    f.bmps.insert(id, BmpDef { file: Some(value.to_string()), bga: None });
+                }
+                continue;
+            }
+            if let Some(id) = k.strip_prefix("BGA").and_then(base36) {
+                // #BGAxx src sx1 sy1 sx2 sy2 dx1 dy1 (cropped image definition)
+                let mut it = value.split_whitespace();
+                let src = it.next().and_then(base36);
+                let nums: Vec<u32> = it.filter_map(|s| s.parse::<u32>().ok()).collect();
+                if let (Some(src), true) = (src, nums.len() >= 4) {
+                    f.bmps.insert(
+                        id,
+                        BmpDef {
+                            file: None,
+                            bga: Some((src, [nums[0], nums[1], nums[2], nums[3]])),
+                        },
+                    );
+                }
+                continue;
+            }
+            match k.as_str() {
+                "TITLE" => f.title = value.to_string(),
+                "ARTIST" => f.artist = value.to_string(),
+                "GENRE" => f.genre = value.to_string(),
+                "BPM" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v > 0.0 {
+                            f.bpm = v;
+                        }
+                    }
+                }
+                "PLAYLEVEL" => f.level = value.parse::<u16>().unwrap_or(0),
+                "DEGREE" => f.degree = value.parse::<u16>().ok(),
+                "LNOBJ" => f.ln_obj = base36(value),
+                "LNTYPE" => f.ln_type = value.parse::<u8>().unwrap_or(1),
+                "VIDEOFILE" => f.video = non_empty(value),
+                "STAGEFILE" => f.stagefile = non_empty(value),
+                "BANNER" => f.banner = non_empty(value),
+                // RANK, TOTAL, VOLWAV, DIFFICULTY, MIDIFILE, EXRANK, ARGB and
+                // the rest are metadata/visual extensions without a consumer
+                // in the O2Mania judgement kernel; the format lets us skip them.
+                _ => {}
+            }
+        }
+        f
+    }
+
+    fn push_message(&mut self, measure: u32, channel: u16, ct: &str, values: &str) {
+        // Channels 02 (measure length) and 03 (hex BPM) carry one literal
+        // token; every other channel is a stream of 2-char base-36 objects.
+        let raw: Vec<String> = if channel == 2 || channel == 3 {
+            vec![values.to_string()]
+        } else {
+            values
+                .as_bytes()
+                .chunks(2)
+                .map(|c| String::from_utf8_lossy(c).into_owned())
+                .collect()
+        };
+        let count = raw.len();
+        // 0B..0E carry a hex 01-FF opacity, not a base-36 object id.
+        let opacity_ch = OPACITY_CHANNELS.contains(&ct);
+        let allow_zero = opacity_ch;
+        for (index, text) in raw.into_iter().enumerate() {
+            let value = if opacity_ch {
+                u16::from_str_radix(text.trim(), 16).unwrap_or(0)
+            } else {
+                base36(&text).unwrap_or(0)
+            };
+            if channel != 2 && channel != 3 && value == 0 && !allow_zero {
+                continue; // "00" = no object
+            }
+            self.events.push(BmsEvent {
+                measure,
+                channel,
+                channel_text: ct.to_string(),
+                index,
+                count,
+                value,
+                text,
+            });
+        }
+    }
+
+    /// Upper bound on the song length, for the song-list duration column.
+    /// Tempo changes and stops are not folded in here (the real `Chart` is).
+    pub fn estimate_duration_s(&self) -> u32 {
+        let last = self.events.iter().map(|e| e.measure).max().unwrap_or(0);
+        ((last as f64 + 1.0) * MS_PER_MEASURE_NUM / self.bpm.max(1.0) as f64 / 1000.0).ceil()
+            as u32
+    }
+
+    /// Resolve a resource path against the chart's directory. BMS files often
+    /// omit the extension or declare .wav for what is actually an .ogg.
+    fn resolve(&self, name: &str, exts: &[&str]) -> Option<PathBuf> {
+        let name = name.replace('\\', "/");
+        let base = self.dir.join(&name);
+        let mut candidates = vec![base.clone()];
+        for ext in exts {
+            candidates.push(base.with_extension(ext));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn resolve_wav(&self, name: &str) -> Option<PathBuf> {
+        self.resolve(name, &["wav", "ogg", "WAV", "OGG", "mp3", "flac"])
+    }
+
+    fn resolve_visual(&self, name: &str) -> Option<PathBuf> {
+        self.resolve(name, &["bmp", "png", "jpg", "jpeg", "BMP", "PNG", "JPG", "mpg", "wmv", "avi", "mp4"])
+    }
+
+    /// `#VIDEOFILE`, or O2Mania's `@*.mpg / *.wmv / *.avi` folder glob.
+    pub fn video_path(&self) -> Option<PathBuf> {
+        if let Some(v) = &self.video {
+            if let Some(p) = self.resolve_visual(v) {
+                return Some(p);
+            }
+        }
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| ["mpg", "wmv", "avi", "mp4", "webm"].contains(&e.to_ascii_lowercase().as_str()))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
+    /// `#STAGEFILE` / `#BANNER` fallbacks for the song-list cover.
+    pub fn stagefile_path(&self) -> Option<PathBuf> {
+        for s in [&self.stagefile, &self.banner] {
+            if let Some(name) = s {
+                if let Some(p) = self.resolve_visual(name) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// A `SampleBank` of the `#WAVxx` files, keyed by the same base-36 id the
+    /// chart events carry. `AudioEngine::load_bank` decodes each one.
+    pub fn sample_bank(&self) -> SampleBank {
+        let mut bank = SampleBank {
+            format: OjmFormat::M30,
+            encryption_flag: 0,
+            samples: HashMap::new(),
+            warnings: Vec::new(),
+            bgm_ref: None,
+        };
+        let mut ids: Vec<u16> = self.wavs.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let name = &self.wavs[&id];
+            let Some(path) = self.resolve_wav(name) else {
+                bank.warnings.push(format!("[bms] #WAV{} 未找到：{}", id36(id), name));
+                continue;
+            };
+            match std::fs::read(&path) {
+                Ok(data) => {
+                    bank.samples.insert(
+                        id as u32,
+                        Sample {
+                            ref_id: id as u32,
+                            name: path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| format!("WAV{}", id36(id))),
+                            data,
+                            codec_code: 0,
+                        },
+                    );
+                }
+                Err(e) => bank.warnings.push(format!("[bms] {} 读取失败：{e}", path.display())),
+            }
+        }
+        bank
+    }
+
+    pub fn build_chart(&self, difficulty: Difficulty) -> Result<Chart> {
+        self.build(difficulty).map(|(c, _)| c)
+    }
+
+    /// Build the playable chart and its BGA timeline in one pass, so both see
+    /// exactly the same tempo/stop progression.
+    pub fn build(&self, difficulty: Difficulty) -> Result<(Chart, BgaTimeline)> {
+        let mut flat: Vec<(u32, f64, u16, &BmsEvent)> = self
+            .events
+            .iter()
+            .map(|e| {
+                let pos = if e.count == 0 {
+                    0.0
+                } else {
+                    e.index as f64 / e.count as f64
+                };
+                (e.measure, pos, e.channel, e)
+            })
+            .collect();
+        flat.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.2.cmp(&b.2))
+        });
+
+        let mut timer = LEAD_IN_MS;
+        let mut bpm = self.bpm.max(1.0) as f64;
+        let mut cur_measure = 0u32;
+        let mut measure_pos = 0.0f64;
+        let mut measure_len = 1.0f64;
+        let mut timings = vec![TimingPoint { time_ms: timer, bpm: self.bpm.max(1.0) }];
+        let mut scroll_events: Vec<ScrollPoint> = Vec::new();
+        let mut bga_events: Vec<BgaEvent> = Vec::new();
+        let mut notes: Vec<Note> = Vec::new();
+        let mut auto: Vec<AutoSample> = Vec::new();
+        let mut pending: [Option<Pending>; LANE_COUNT] = [None; LANE_COUNT];
+        // MGQ (#LNTYPE 2): a run of consecutive non-00 objects in a lane
+        // channel is one long note from the first to the last of the run.
+        let mut mgq: [Option<MgqPending>; LANE_COUNT] = [None; LANE_COUNT];
+        let mut mgq_step: [Option<(u32, usize)>; LANE_COUNT] = [None; LANE_COUNT];
+
+        for (measure, pos, channel, ev) in flat {
+            while measure > cur_measure {
+                timer += MS_PER_MEASURE_NUM / bpm * measure_len * (1.0 - measure_pos).max(0.0);
+                cur_measure += 1;
+                measure_pos = 0.0;
+                measure_len = 1.0;
+                // MGQ runs never cross measure boundaries.
+                flush_mgq(&mut mgq, &mut notes);
+            }
+            if pos > measure_pos {
+                timer += MS_PER_MEASURE_NUM / bpm * measure_len * (pos - measure_pos);
+                measure_pos = pos;
+            }
+            let t = timer;
+            let ct = ev.channel_text.as_str();
+            if BGA_CHANNELS.contains(&ct) {
+                let Some(layer) = BgaLayer::from_channel(ct) else { continue };
+                if OPACITY_CHANNELS.contains(&ct) {
+                    bga_events.push(BgaEvent {
+                        time_ms: t,
+                        layer,
+                        bmp: 0,
+                        opacity: Some(ev.value as f32 / 255.0),
+                    });
+                } else {
+                    bga_events.push(BgaEvent { time_ms: t, layer, bmp: ev.value, opacity: None });
+                }
+                continue;
+            }
+            match channel {
+                2 => measure_len = ev.text.parse::<f64>().unwrap_or(1.0).clamp(0.01, 16.0),
+                3 => {
+                    if let Ok(v) = u16::from_str_radix(ev.text.trim(), 16) {
+                        bpm = (v as f64).max(1.0);
+                        timings.push(TimingPoint { time_ms: t, bpm: bpm as f32 });
+                    }
+                }
+                8 => {
+                    if let Some(&v) = self.bpm_defs.get(&ev.value) {
+                        bpm = (v as f64).max(1.0);
+                        timings.push(TimingPoint { time_ms: t, bpm: v });
+                    }
+                }
+                9 => {
+                    if let Some(&v) = self.stop_defs.get(&ev.value) {
+                        // #STOPxx is in 1/192 of a measure at the current BPM.
+                        timer += MS_PER_MEASURE_NUM / bpm * (v / 192.0);
+                    }
+                }
+                CH_SCROLL | CH_SPEED => {
+                    let defs = if channel == CH_SCROLL { &self.scroll_defs } else { &self.speed_defs };
+                    if let Some(&v) = defs.get(&ev.value) {
+                        scroll_events.push(ScrollPoint {
+                            time_ms: t,
+                            factor: (v as f64).clamp(0.05, 16.0),
+                        });
+                    }
+                }
+                1 => auto.push(AutoSample {
+                    time_ms: t,
+                    sample_ref: ev.value as u32,
+                    volume: 1.0,
+                    pan: 0.0,
+                }),
+                // 31..39 (1P invisible keys) have no lane in a 7-key layout;
+                // play their keysounds on the auto timeline instead.
+                31..=39 => auto.push(AutoSample {
+                    time_ms: t,
+                    sample_ref: ev.value as u32,
+                    volume: 1.0,
+                    pan: 0.0,
+                }),
+                11..=17 => {
+                    let lane = (channel - 11) as usize;
+                    if self.ln_type == 2 {
+                        let step = (measure, ev.index);
+                        if mgq_step[lane].is_some_and(|(m, i)| m != measure || i + 1 != ev.index) {
+                            flush_mgq_lane(&mut mgq, &mut notes, lane);
+                        }
+                        mgq_step[lane] = Some(step);
+                        mgq_event(&mut mgq, lane, t, ev.value);
+                    } else {
+                        lane_event(&mut pending, &mut notes, lane, t, ev.value, false, self.ln_obj);
+                    }
+                }
+                // 51..59 are the nine 1P long-note channels; the last two have
+                // no counterpart in a 7-lane layout and lane_event drops them.
+                51..=59 => {
+                    flush_mgq(&mut mgq, &mut notes);
+                    lane_event(
+                        &mut pending,
+                        &mut notes,
+                        (channel - 51) as usize,
+                        t,
+                        ev.value,
+                        true,
+                        self.ln_obj,
+                    );
+                }
+                _ => {}
+            }
+        }
+        flush_mgq(&mut mgq, &mut notes);
+        for (lane, p) in pending.into_iter().enumerate() {
+            if let Some(p) = p {
+                notes.push(Note {
+                    time_ms: p.time_ms,
+                    lane,
+                    kind: NoteKind::Tap,
+                    sample_ref: p.sample_ref,
+                    volume: 1.0,
+                    pan: 0.0,
+                });
+            }
+        }
+        if notes.is_empty() {
+            return Err(Error::Parse("BMS 谱面里没有可演奏的音符".into()));
+        }
+
+        notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+        auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+        scroll_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+        bga_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+        let last = notes
+            .iter()
+            .map(|n| n.end_ms())
+            .chain(auto.iter().map(|a| a.time_ms))
+            .fold(LEAD_IN_MS, f64::max);
+        let duration_ms = last + 2000.0;
+        let total_judgement_points = notes.iter().map(|n| n.judgement_points()).sum();
+        let timing_pos = Chart::build_timing_pos(&timings);
+        let max_hold_ms = notes
+            .iter()
+            .map(|n| n.end_ms() - n.time_ms)
+            .fold(0.0, f64::max);
+
+        let chart = Chart {
+            difficulty,
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            level: self.level,
+            base_bpm: self.bpm.max(1.0),
+            notes,
+            auto,
+            timings,
+            scroll_events,
+            timing_pos,
+            max_hold_ms,
+            duration_ms,
+            total_judgement_points,
+        };
+        let timeline = BgaTimeline {
+            events: bga_events,
+            bmps: self.bmps.clone(),
+            video: self.video_path(),
+            stagefile: self.stagefile_path(),
+        };
+        Ok((chart, timeline))
+    }
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() { None } else { Some(s.to_string()) }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    time_ms: f64,
+    sample_ref: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MgqPending {
+    head_ms: f64,
+    tail_ms: f64,
+    sample_ref: u32,
+}
+
+/// MGQ (#LNTYPE 2): chain consecutive objects in a lane into one hold.
+fn mgq_event(pending: &mut [Option<MgqPending>; LANE_COUNT], lane: usize, t: f64, value: u16) {
+    if lane >= LANE_COUNT {
+        return;
+    }
+    match &mut pending[lane] {
+        Some(p) => p.tail_ms = t, // latest object becomes the tail
+        slot @ None => *slot = Some(MgqPending { head_ms: t, tail_ms: t, sample_ref: value as u32 }),
+    }
+}
+
+fn flush_mgq_lane(pending: &mut [Option<MgqPending>; LANE_COUNT], notes: &mut Vec<Note>, lane: usize) {
+    if lane >= LANE_COUNT {
+        return;
+    }
+    if let Some(p) = pending[lane].take() {
+        notes.push(Note {
+            time_ms: p.head_ms,
+            lane,
+            kind: if p.tail_ms > p.head_ms {
+                NoteKind::Hold { end_ms: p.tail_ms }
+            } else {
+                NoteKind::Tap
+            },
+            sample_ref: p.sample_ref,
+            volume: 1.0,
+            pan: 0.0,
+        });
+    }
+}
+
+/// MGQ runs end at a gap (a dropped `00` object), another channel or a
+/// measure boundary.
+fn flush_mgq(pending: &mut [Option<MgqPending>; LANE_COUNT], notes: &mut Vec<Note>) {
+    for lane in 0..LANE_COUNT {
+        flush_mgq_lane(pending, notes, lane);
+    }
+}
+
+/// Long notes in a lane channel: `#LNOBJ` marks the tail with a dedicated
+/// object id; channels 51..59 instead come in (head, tail) pairs. In both
+/// cases a normal object first waits in `pending` so a following tail can
+/// upgrade it into a hold.
+fn lane_event(
+    pending: &mut [Option<Pending>; LANE_COUNT],
+    notes: &mut Vec<Note>,
+    lane: usize,
+    t: f64,
+    value: u16,
+    pair_channel: bool,
+    ln_obj: Option<u16>,
+) {
+    if lane >= LANE_COUNT {
+        return;
+    }
+    // A bare #LNOBJ object with no preceding note is a virtual marker, not a
+    // playable note: drop it instead of sending a phantom keysound.
+    if !pair_channel && ln_obj == Some(value) && pending[lane].is_none() {
+        return;
+    }
+    let is_tail = if pair_channel {
+        pending[lane].is_some()
+    } else {
+        ln_obj == Some(value)
+    };
+    if is_tail {
+        if let Some(p) = pending[lane].take() {
+            notes.push(Note {
+                time_ms: p.time_ms,
+                lane,
+                kind: NoteKind::Hold { end_ms: t.max(p.time_ms) },
+                sample_ref: p.sample_ref,
+                volume: 1.0,
+                pan: 0.0,
+            });
+        }
+        return;
+    }
+    if let Some(p) = pending[lane].take() {
+        notes.push(Note {
+            time_ms: p.time_ms,
+            lane,
+            kind: NoteKind::Tap,
+            sample_ref: p.sample_ref,
+            volume: 1.0,
+            pan: 0.0,
+        });
+    }
+    pending[lane] = Some(Pending { time_ms: t, sample_ref: value as u32 });
+}
+
+fn split_command(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    let i = s.find(char::is_whitespace).unwrap_or(s.len());
+    (&s[..i], s[i..].trim())
+}
+
+/// Two-char base-36 rendering, for warning messages only.
+fn id36(id: u16) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let v = id as usize;
+    format!("{}{}", DIGITS[(v / 36) % 36] as char, DIGITS[v % 36] as char)
+}
