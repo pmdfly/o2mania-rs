@@ -52,25 +52,94 @@ pub fn base36(s: &str) -> Option<u16> {
     Some(v as u16)
 }
 
-/// BMS text is usually Shift_JIS, sometimes UTF-8 or another CJK code page.
-/// Try UTF-8 first, then the decoders whose mappings never leave unmappable
-/// bytes; fall back to Shift_JIS with replacement characters.
+/// BMS files carry no encoding declaration: the author's editor decides
+/// between Shift_JIS, UTF-8, GBK, EUC-KR and BIG5. Score the strict decodings
+/// of the whole file with the same script scorer used for OJN headers, but put
+/// Shift_JIS first: BMS libraries are Japanese-majority, and a plain
+/// "first decoder without unmappable bytes" always picked SHIFT_JIS and turned
+/// Chinese/Korean titles into Japanese mojibake.
 fn decode_text(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
+    use crate::binary::{decode_with, score, utf8_sane, TextEncoding};
+    // Some editors write a UTF-8 BOM; strip it before deciding (BMS has no
+    // encoding declaration, so the BOM is the only explicit hint there is).
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    // Legacy byte strings can accidentally be valid UTF-8 ("Ψһ" for GBK
+    // "唯一"), so validity alone is not proof of a UTF-8 chart.
+    if let Some(s) = utf8_reading(bytes) {
         return s.trim_start_matches('\u{FEFF}').to_string();
     }
-    for enc in [
-        encoding_rs::SHIFT_JIS,
-        encoding_rs::GBK,
-        encoding_rs::EUC_KR,
-        encoding_rs::BIG5,
-    ] {
-        let (s, _, unmappable) = enc.decode(bytes);
-        if !unmappable {
-            return s.trim_start_matches('\u{FEFF}').to_string();
+    // Score only the metadata values. Including the ASCII command lines would
+    // swamp the script evidence, and their spaces would falsely satisfy the
+    // Korean "has a word space" heuristic for every file.
+    let fields = metadata_fields(bytes);
+    // Shift_JIS first: a tie (曲名 vs GBK 嬋柤) then keeps Japanese text.
+    let candidates = [
+        (TextEncoding::ShiftJis, encoding_rs::SHIFT_JIS),
+        (TextEncoding::Gbk, encoding_rs::GBK),
+        (TextEncoding::EucKr, encoding_rs::EUC_KR),
+        (TextEncoding::Big5, encoding_rs::BIG5),
+    ];
+    let mut best: Option<(i32, TextEncoding, &'static encoding_rs::Encoding)> = None;
+    for (e, enc) in candidates {
+        let mut total = 0i32;
+        let mut ok = true;
+        for raw in &fields {
+            match decode_with(enc, raw) {
+                Some(s) => total += score(&s, e),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && best.as_ref().map_or(true, |(b, _, _)| total > *b) {
+            best = Some((total, e, enc));
         }
     }
-    encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned()
+    let Some((_, _, enc)) = best else {
+        return encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned();
+    };
+    decode_with(enc, bytes)
+        .unwrap_or_else(|| enc.decode(bytes).0.into_owned())
+        .trim_start_matches('\u{FEFF}')
+        .to_string()
+}
+
+/// A valid UTF-8 reading whose characters belong to scripts BMS charts use.
+/// OJN's `utf8_sane` allowlist is CJK-only; BMS titles also use Latin accents
+/// (Café, Éclat), so scrub those to ASCII before reusing it. Greek/Cyrillic
+/// readings of legacy CJK bytes still fail, as they must.
+fn utf8_reading(bytes: &[u8]) -> Option<&str> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    if utf8_sane(bytes) {
+        return Some(s);
+    }
+    let scrubbed: String = s
+        .chars()
+        .map(|c| {
+            if (0x00a0..=0x024f).contains(&(c as u32)) {
+                'a'
+            } else {
+                c
+            }
+        })
+        .collect();
+    utf8_sane(scrubbed.as_bytes()).then_some(s)
+}
+
+/// Non-ASCII command values (`#TITLE`, `#ARTIST`, `#GENRE`, resource paths),
+/// without the command keyword. These are the only lines whose encoding can
+/// be guessed; message lines are pure ASCII base-36 data.
+fn metadata_fields(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|l| if l.last() == Some(&b'\r') { &l[..l.len() - 1] } else { l })
+        .filter(|l| !l.is_ascii())
+        .map(|l| match l.iter().position(|&b| b == b' ' || b == b'\t') {
+            Some(i) => &l[i + 1..],
+            None => l,
+        })
+        .collect()
 }
 
 /// One object in a `#PPPCC:` message line. `position = index / count` inside
@@ -560,7 +629,16 @@ impl BmsFile {
     }
 
     fn resolve_wav(&self, name: &str) -> Option<PathBuf> {
-        self.resolve(name, &["wav", "ogg", "WAV", "OGG", "mp3", "flac"])
+        // Charts routinely declare `foo.wav` when the file is `foo.ogg` (or
+        // reverse), omit the extension, or use an upper-case one. Every
+        // listed format is also enabled on rodio's Decoder in Cargo.toml.
+        self.resolve(
+            name,
+            &[
+                "wav", "ogg", "oga", "mp3", "flac", "m4a", "mp4", "aac",
+                "WAV", "OGG", "OGA", "MP3", "FLAC", "M4A", "MP4", "AAC",
+            ],
+        )
     }
 
     fn resolve_visual(&self, name: &str) -> Option<PathBuf> {
@@ -615,7 +693,7 @@ impl BmsFile {
         for id in ids {
             let name = &self.wavs[&id];
             let Some(path) = self.resolve_wav(name) else {
-                bank.warnings.push(format!("[bms] #WAV{} 未找到：{}", id36(id), name));
+                bank.warnings.push(format!("#WAV{} 未找到：{}", id36(id), name));
                 continue;
             };
             match std::fs::read(&path) {
@@ -633,7 +711,7 @@ impl BmsFile {
                         },
                     );
                 }
-                Err(e) => bank.warnings.push(format!("[bms] {} 读取失败：{e}", path.display())),
+                Err(e) => bank.warnings.push(format!("{} 读取失败：{e}", path.display())),
             }
         }
         bank

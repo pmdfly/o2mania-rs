@@ -14,7 +14,7 @@ use crate::keys::{KeyBindings, LANES, SLOT_COUNT};
 use crate::library::BrowseItem;
 use crate::ojn::{Difficulty, OjnHeader};
 use crate::settings::FieldPosition;
-use crate::songdb::{SongEntry, FORMAT_IMPLEMENTED, FORMAT_NAMES};
+use crate::songdb::{SongEntry, SongFormat, FORMAT_IMPLEMENTED, FORMAT_NAMES};
 use crate::skin::Skin;
 
 type Hits = Vec<Hit>;
@@ -258,15 +258,18 @@ fn fmt_duration(sec: u32) -> String {
     format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
-/// 三个难度的等级，用中文标签，缺该难度段时显示「—」。
-fn level_text(s: &SongEntry) -> String {
+/// OJN 显示三个难度段的等级；BMS 一个文件就是一张谱面，只有一个等级。
+fn level_text(s: &SongEntry, d: Difficulty) -> String {
+    if s.format == SongFormat::Bms {
+        return format!("等级 {:02}", s.level(d));
+    }
     Difficulty::ALL
         .iter()
-        .map(|&d| {
-            if s.has(d) {
-                format!("{} {:02}", d.short(), s.level(d))
+        .map(|&x| {
+            if s.has(x) {
+                format!("{} {:02}", x.short(), s.level(x))
             } else {
-                format!("{} —", d.short())
+                format!("{} —", x.short())
             }
         })
         .collect::<Vec<_>>()
@@ -316,6 +319,18 @@ fn edit_text(app: &App, field: EditField) -> Option<&str> {
     }
 }
 
+/// 筛选行统一字号，与 `edit_box` 的占位符「搜索歌曲」一致（15.0）。
+const FILTER_FS: f32 = 15.0;
+
+/// 按 15px 估筛选按钮宽：CJK 全角≈字号，ASCII≈半个字号，左右各留 5px。
+/// 流派与格式复选共用一份，避免两处估宽系数漂移。
+fn filter_w(name: &str) -> f32 {
+    name.chars()
+        .map(|c| if c.is_ascii() { 8.0 } else { 15.0 })
+        .sum::<f32>()
+        + 10.0
+}
+
 fn draw_select(
     out: &mut Frame,
     hits: &mut Hits,
@@ -350,25 +365,22 @@ fn draw_select(
     let fy = 84.0;
     let fh = 32.0;
     let f = &app.filter;
-    // 流派按钮按文字宽度定宽，只留很小的左右空白，让 11 个流派排在同一行。
-    label(out, "流派", 24.0, fy + 22.0, 14.0, skin.dim);
+    // 流派按钮按 15px 文字宽度定宽，与输入框同 y 同高；只留很小的左右空白，
+    // 让 11 个流派排在同一行。整行字号统一为 FILTER_FS。
+    label(out, "流派", 24.0, fy + 22.0, FILTER_FS, skin.dim);
     let mut fx = 58.0;
     for (i, name) in OjnHeader::GENRES.iter().enumerate() {
-        let bw = name
-            .chars()
-            .map(|c| if c.is_ascii() { 7.5 } else { 14.0 })
-            .sum::<f32>()
-            + 10.0;
+        let bw = filter_w(name);
         toggle_button(
             out, hits, name,
-            [fx, fy + 3.0, bw, 26.0],
-            13.0, f.genres.get(i).copied().unwrap_or(false),
+            [fx, fy, bw, fh],
+            FILTER_FS, f.genres.get(i).copied().unwrap_or(false),
             Action::ToggleGenre(i as u8), skin, mouse,
         );
         fx += bw + 3.0;
     }
     // 难度筛选仍在表头「等级」排序按钮右侧，只在按等级排序时出现。
-    label(out, "等级", fx + 4.0, fy + 22.0, 14.0, skin.dim);
+    label(out, "等级", fx + 4.0, fy + 22.0, FILTER_FS, skin.dim);
     fx += 34.0;
     let min_ph = f.level_min.to_string();
     edit_box(
@@ -379,7 +391,7 @@ fn draw_select(
         Action::FocusLevelMin, skin,
     );
     fx += 40.0;
-    label(out, "~", fx + 4.0, fy + 22.0, 14.0, skin.dim);
+    label(out, "~", fx + 4.0, fy + 22.0, FILTER_FS, skin.dim);
     fx += 16.0;
     let max_ph = if f.level_max >= 99 {
         "不限".to_string()
@@ -397,16 +409,16 @@ fn draw_select(
     // 谱面格式复选紧接等级筛选右侧。DJMAX / VOS 还没有解析器，画成置灰且
     // 不注册命中矩形，点击不会改变筛选状态。
     for (i, name) in FORMAT_NAMES.iter().enumerate() {
-        let bw = name.chars().map(|c| if c.is_ascii() { 7.0 } else { 14.0 }).sum::<f32>() + 12.0;
-        let r = [fx, fy + 3.0, bw, 26.0];
+        let bw = filter_w(name);
+        let r = [fx, fy, bw, fh];
         if i < FORMAT_IMPLEMENTED {
             toggle_button(
-                out, hits, name, r, 12.0, f.formats[i],
+                out, hits, name, r, FILTER_FS, f.formats[i],
                 Action::ToggleFormat(i as u8), skin, mouse,
             );
         } else {
             rect(out, r[0], r[1], r[2], r[3], skin.field);
-            center_in(out, name, r, 12.0, skin.dim.with_alpha(0.35));
+            center_in(out, name, r, FILTER_FS, skin.dim.with_alpha(0.35));
         }
         fx += bw + 3.0;
     }
@@ -426,20 +438,20 @@ fn draw_select(
         search_focused,
         Action::FocusSearch, skin,
     );
-    button(
+    button_sized(
         out, hits, "搜索",
         [search_x + search_w + 8.0, fy, 60.0, fh],
-        Action::Search, skin, mouse,
+        FILTER_FS, Action::Search, skin, mouse,
     );
     let reset_x = search_x + search_w + 8.0 + 60.0 + 8.0;
-    button(
+    button_sized(
         out, hits, "重置",
         [reset_x, fy, 60.0, fh],
-        Action::ClearFilters, skin, mouse,
+        FILTER_FS, Action::ClearFilters, skin, mouse,
     );
 
     let vis = &cache.rows;
-    let extra_start = cache.extra_start;
+    let pinned_len = cache.pinned_len;
     // 按等级排序时列表把每个难度段各算一首，总数也用同样的口径。
     let total = if app.sort == SortKey::Level {
         app.songs
@@ -451,8 +463,8 @@ fn draw_select(
     };
     label(
         out,
-        &format!("共 {} / {} 首", extra_start, total),
-        (w - 142.0).max(reset_x + 72.0), fy + 22.0, 14.0, skin.accent,
+        &format!("共 {} / {} 首", vis.len() - pinned_len, total),
+        (w - 142.0).max(reset_x + 72.0), fy + 22.0, FILTER_FS, skin.accent,
     );
     line(out, 24.0, fy + fh + 6.0, w - 24.0, fy + fh + 6.0, 1.0, skin.divider);
 
@@ -538,8 +550,8 @@ fn draw_select(
             // 也当选中外观，开程序时 cursor=0 会让最顶端那首凭空高亮成
             // 「已选中」；只有真正勾选的行才有选中外观。多选态保留光标指示。
             let active = checked || (app.multi_select && focused);
-            // 筛选不包含的已选歌曲追加在列表末尾，用警示色小条标出。
-            let extra = pos >= extra_start;
+            // 筛选不包含的已选歌曲置顶在列表顶端，用警示色小条标出。
+            let extra = pos < pinned_len;
             let y = list_top + (pos - start) as f32 * row_h;
             let r = [jx + jw, y, sb_x - (jx + jw), row_h];
             if active {
@@ -574,9 +586,10 @@ fn draw_select(
                 label(out, "♥", cx + 3.0, cy + 17.0, 16.0, Color::new(1.0, 0.28, 0.38, 1.0));
             }
 
-            // 按等级排序时每行已是一个难度段，去掉行内难度按钮；其余排序
-            // 仍靠按钮切换这首歌的谱面难度，文字区给它们让出位置。
-            let show_diff_buttons = app.sort != SortKey::Level;
+            // 按等级排序时每行已是一个难度段，去掉行内难度按钮；BMS 一个
+            // 文件只有一张谱面，也不显示。其余排序靠按钮切换 OJN 谱面难度，
+            // 文字区给它们让出位置。
+            let show_diff_buttons = app.sort != SortKey::Level && song.format != SongFormat::Bms;
             let dbw = 52.0;
             let dbx = sb_x - 8.0 - 3.0 * (dbw + 4.0);
             let tx = cx + cw + 12.0;
@@ -588,8 +601,8 @@ fn draw_select(
             } else {
                 if checked { ">" } else { " " }
             };
-            // 按等级排序时一行就是一个难度段，歌名右侧标出是哪一段。
-            let title = if app.sort == SortKey::Level {
+            // 按等级排序时一行就是一个难度段，OJN 歌名右侧标出是哪一段。
+            let title = if app.sort == SortKey::Level && song.format != SongFormat::Bms {
                 format!("{} [{}]", song.title, d.label())
             } else {
                 song.title.clone()
@@ -601,7 +614,7 @@ fn draw_select(
             };
             let stem = song.file_stem().to_string();
             let dur = fmt_duration(song.duration_s(d));
-            let lv = level_text(song);
+            let lv = level_text(song, d);
             let bpm = format!("BPM {:.1}", song.bpm);
             let fields = [
                 format!("{} {}", mark, title),
@@ -773,10 +786,10 @@ fn draw_select(
     );
     // 随机谱面开关紧贴在生存模式左侧：BMS 每次重摇分支，OJN 用混乱戒指
     // 式的轨道随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
-    const RAND_W: f32 = 56.0;
-    let rand_x = surv_x - 8.0 - RAND_W;
+    // 宽度与字号与「取消选择」同规格（BB_W / BB_FS），不再单独收窄。
+    let rand_x = surv_x - 8.0 - BB_W;
     toggle_button(
-        out, hits, "随机谱面", [rand_x, by, RAND_W, BB_H], 12.0,
+        out, hits, "随机谱面", [rand_x, by, BB_W, BB_H], BB_FS,
         app.random_chart, Action::ToggleRandomChart, skin, mouse,
     );
     // 手动轨道数互斥单选，默认 7 键；3 / 5 键时只保留中间轨道。
@@ -834,9 +847,15 @@ fn draw_select(
     } else if let Some(&r) = vis.iter().find(|r| app.selected.contains(r)) {
         // 单选态只显示真正选中的那首；未选择时留空，不再默认报出顶端行。
         let s = &app.songs[r.song];
+        // BMS 没有 EX/NM/HD 三段，单选信息里不再标「简单 / 普通 / 困难」。
+        let head = if s.format == SongFormat::Bms {
+            s.title.clone()
+        } else {
+            format!("{} | {}", s.title, r.difficulty.label())
+        };
         format!(
-            "{} | {} | 等级 {} | {}",
-            s.title, r.difficulty.label(), s.level(r.difficulty),
+            "{} | 等级 {} | {}",
+            head, s.level(r.difficulty),
             fmt_duration(s.duration_s(r.difficulty)),
         )
     } else {
@@ -1606,7 +1625,10 @@ fn draw_play(
 ) {
     out.push(Draw::Clear(skin.bg));
     if skin.show_bga {
-        if let Some(track) = &play.bga_track {
+        // An empty BMS track (no #BMPxx / video events) falls back to the
+        // cover in `play.bga`, exactly like an OJN chart without BGA layers.
+        let track = play.bga_track.as_ref().filter(|t| !t.is_empty());
+        if let Some(track) = track {
             // BASE / POOR / LAYER / LAYER2 in that order; each samples its own
             // atlas quadrant. Video occupies the base layer.
             for layer in 0..4 {
@@ -1859,10 +1881,15 @@ fn draw_play(
     let right_hud = field_pos == FieldPosition::Left;
     let rh_w = 460.0;
     let rh_x = vp.w - 16.0 - rh_w;
-    let dim_text = format!(
-        "{}  等级 {}  BPM {:.1}",
-        play.chart.difficulty.label(), play.chart.level, play.chart.base_bpm
-    );
+    // BMS 一张谱面一个等级，不套 OJN 的 EX/NM/HD 名称。
+    let dim_text = if play.song.format == SongFormat::Bms {
+        format!("等级 {}  BPM {:.1}", play.chart.level, play.chart.base_bpm)
+    } else {
+        format!(
+            "{}  等级 {}  BPM {:.1}",
+            play.chart.difficulty.label(), play.chart.level, play.chart.base_bpm
+        )
+    };
     if right_hud {
         right_text(out, &dim_text, [rh_x, btn_y + btn_h + 10.0, rh_w, 28.0], 19.0, skin.dim);
     } else {
@@ -1884,7 +1911,7 @@ fn draw_play(
         );
     }
     // 警告跟在判定规则下一行，左端同为 24；居左时排到右上三行最下。
-    // 警告固定显示：只有 OJM 不可用这一类，细节走诊断输出。
+    // 警告固定显示：OJM 不可用，或 BMS 按键音未找到 / 解码失败；细节走诊断输出。
     if let Some(w) = &play.warning {
         if right_hud {
             right_text(out, w, [rh_x, btn_y + btn_h + 70.0, rh_w, 28.0], 18.0, skin.warn);
@@ -2133,7 +2160,11 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
         label(out, &format!("{}", i + 1), cols[0], y, 14.0, col);
         row_line(
             out,
-            &format!("{} [{}]", title, row.difficulty.label()),
+            &if song.is_some_and(|s| s.format == SongFormat::Bms) {
+                title.to_string()
+            } else {
+                format!("{} [{}]", title, row.difficulty.label())
+            },
             cols[1], y, name_w - 8.0, 14.0, col, false,
         );
         let mut vals: Vec<String> = vec![
@@ -2182,7 +2213,11 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
     center(out, &r.title, 124.0, 26.0, skin.text);
     center(
         out,
-        &format!("谱面 {}   等级 {}", r.difficulty.label(), r.level),
+        &if r.format == SongFormat::Bms {
+            format!("等级 {}", r.level)
+        } else {
+            format!("谱面 {}   等级 {}", r.difficulty.label(), r.level)
+        },
         152.0, 18.0, skin.dim,
     );
     center(

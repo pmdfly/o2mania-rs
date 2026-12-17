@@ -191,7 +191,7 @@ fn korean_structure(s: &str) -> bool {
 /// it shows spaces or a common particle. This recovers Korean originals in
 /// mixed CN/KR libraries without ever touching a plain ambiguous tie like
 /// "卡农" / "엥크".
-fn score(s: &str, enc: TextEncoding) -> i32 {
+pub fn score(s: &str, enc: TextEncoding) -> i32 {
     let (mut han, mut hangul, mut kana, mut ascii, mut other) = (0, 0, 0, 0, 0);
     for c in s.chars() {
         if (' '..='~').contains(&c) {
@@ -262,7 +262,7 @@ fn score(s: &str, enc: TextEncoding) -> i32 {
 /// Scripts that can legitimately appear in an OJN string field. Anything else
 /// (Greek, Cyrillic, ...) means "valid UTF-8 bytes" is a false positive for
 /// some legacy multi-byte encoding, not a real UTF-8 title.
-fn utf8_sane(raw: &[u8]) -> bool {
+pub fn utf8_sane(raw: &[u8]) -> bool {
     let s = match std::str::from_utf8(raw) {
         Ok(s) => s,
         Err(_) => return false,
@@ -290,7 +290,7 @@ fn latin1(raw: &[u8]) -> String {
     raw.iter().map(|&b| char::from(b)).collect::<String>().trim().to_string()
 }
 
-fn decode_with(enc: &'static encoding_rs::Encoding, raw: &[u8]) -> Option<String> {
+pub fn decode_with(enc: &'static encoding_rs::Encoding, raw: &[u8]) -> Option<String> {
     let (text, _, had_errors) = enc.decode(raw);
     if had_errors {
         return None;

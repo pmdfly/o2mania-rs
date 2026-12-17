@@ -48,8 +48,9 @@ windows = { version = "0.62", optional = true, features = [
 version = "0.23"
 optional = true
 default-features = false
-# 0.23 gates cpal behind `playback`; vorbis/wav now map to Symphonia demuxers.
-features = ["playback", "vorbis", "wav"]
+# 0.23 gates cpal behind `playback`; format features map to Symphonia
+# demuxers/codecs. BMS keysounds are commonly mp3 / m4a / flac, not just ogg.
+features = ["playback", "vorbis", "wav", "mp3", "mp4", "flac"]
 
 # build.rs uses the Windows SDK rc.exe to embed assets/o2mania-rs.ico.
 [build-dependencies]

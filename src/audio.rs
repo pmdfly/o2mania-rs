@@ -265,16 +265,39 @@ impl AudioEngine {
         self.bgm_ref = bank.bgm_ref;
         let mut ids: Vec<u32> = bank.samples.keys().copied().collect();
         ids.sort_unstable();
-        for id in ids {
-            let s = &bank.samples[&id];
-            match decode(&s.data, &s.name) {
-                Ok(d) => {
+        // Independent files: decode them on a bounded set of worker threads so
+        // a large bank does not stall the song-start frame on one core. Workers
+        // only write disjoint result slots; the bank and misses stay on this
+        // thread (AudioEngine has RefCell/Cell and is not Send), and the id
+        // order -- hence the diagnostics -- is unchanged.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let chunk = ((ids.len() + workers - 1) / workers).max(1);
+        let mut decoded: Vec<Option<Result<DecodedSample>>> =
+            (0..ids.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            for (ids_part, out_part) in ids.chunks(chunk).zip(decoded.chunks_mut(chunk)) {
+                let samples = &bank.samples;
+                scope.spawn(move || {
+                    for (i, &id) in ids_part.iter().enumerate() {
+                        let s = &samples[&id];
+                        out_part[i] = Some(decode(&s.data, &s.name));
+                    }
+                });
+            }
+        });
+        for (&id, r) in ids.iter().zip(decoded) {
+            match r {
+                Some(Ok(d)) => {
                     self.bank.insert(id, d);
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     eprintln!("[audio] {e}");
                     self.misses.push(id);
                 }
+                None => {} // every slot is written by a worker
             }
         }
         let bgm_seconds = match self.bgm_ref.and_then(|r| self.bank.get(&r)) {
@@ -286,7 +309,7 @@ impl AudioEngine {
         };
         self.bgm_seconds = bgm_seconds;
         for w in &bank.warnings {
-            eprintln!("[ojm] {w}");
+            eprintln!("[audio] {w}");
         }
         eprintln!(
             "[audio] {} samples decoded, {} failed, BGM {:.1}s",
@@ -308,6 +331,12 @@ impl AudioEngine {
 
     pub fn len(&self) -> usize {
         self.bank.len()
+    }
+
+    /// Sample ids whose decoder failed on `load_bank`; used to surface a
+    /// visible warning instead of only an `eprintln!` (no console on Windows).
+    pub fn decode_failures(&self) -> usize {
+        self.misses.len()
     }
 
     pub fn bgm_seconds(&self) -> f64 {

@@ -190,6 +190,89 @@ fn load_resolves_wav_paths_relative_to_the_chart() {
 }
 
 #[test]
+fn gbk_title_is_not_read_as_japanese_mojibake() {
+    // Chinese BMS charts are often saved as GBK; the old "first decoder without
+    // unmappable bytes" always picked SHIFT_JIS and produced Japanese kanji.
+    let mut bytes = b"#TITLE ".to_vec();
+    bytes.extend_from_slice(&[0xB6, 0xAB, 0xB7, 0xBD, 0xD6, 0xAE, 0xD6, 0xE9]);
+    bytes.extend_from_slice(b"\n#BPM 120\n#00011:01");
+    let path = std::env::temp_dir().join(format!("o2mania_bms_gbk_{}.bms", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let f = BmsFile::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(f.title, "东方之珠");
+    assert_eq!(f.events.len(), 1);
+}
+
+#[test]
+fn utf8_latin_title_is_not_read_as_mojibake() {
+    let path = std::env::temp_dir().join(format!("o2mania_bms_latin_{}.bms", std::process::id()));
+    std::fs::write(&path, "#TITLE Café\n#BPM 120\n#00011:01").unwrap();
+    let f = BmsFile::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(f.title, "Café");
+}
+
+#[test]
+fn gbk_bytes_that_look_like_utf8_are_not_short_circuited() {
+    // GBK "唯一" is valid UTF-8 for "Ψһ"; the short-circuit must not take it.
+    let mut bytes = b"#TITLE ".to_vec();
+    bytes.extend_from_slice(&[0xCE, 0xA8, 0xD2, 0xBB]);
+    bytes.extend_from_slice(b"\n#BPM 120\n#00011:01");
+    let path = std::env::temp_dir().join(format!("o2mania_bms_fakeutf8_{}.bms", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let f = BmsFile::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(f.title, "唯一");
+}
+
+#[test]
+fn utf8_bom_title_is_decoded() {
+    let mut bytes = b"\xEF\xBB\xBF#TITLE ".to_vec();
+    bytes.extend_from_slice("歌曲名称".as_bytes());
+    bytes.extend_from_slice(b"\n#BPM 120\n#00011:01");
+    let path = std::env::temp_dir().join(format!("o2mania_bms_bom_{}.bms", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let f = BmsFile::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(f.title, "歌曲名称");
+    assert_eq!(f.events.len(), 1);
+}
+
+#[test]
+fn sample_bank_finds_common_keysound_formats() {
+    // Modern BMS charts ship keysounds as mp3 / m4a / flac / ogg, often
+    // declaring .wav (or no extension) for the actual file.
+    let dir = std::env::temp_dir().join(format!("o2mania_bms_formats_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, data) in [
+        ("a.mp3", b"ID3dummy".as_slice()),
+        ("b.m4a", b"ftypdummy".as_slice()),
+        ("c.flac", b"fLaCdummy".as_slice()),
+        ("d.OGG", b"OggSdummy".as_slice()),
+        ("e.wav", b"RIFFdummy".as_slice()),
+    ] {
+        std::fs::write(dir.join(name), data).unwrap();
+    }
+    let f = BmsFile::parse(
+        "#BPM 120\n#WAV01 a\n#WAV02 b.wav\n#WAV03 c.mp3\n#WAV04 d\n#WAV05 e\n\
+         #00011:0102030405",
+        dir.clone(),
+    );
+    let bank = f.sample_bank();
+    assert!(bank.warnings.is_empty(), "{:?}", bank.warnings);
+    assert_eq!(bank.samples.len(), 5);
+    assert_eq!(bank.samples[&1].data, b"ID3dummy".to_vec());
+    assert_eq!(bank.samples[&2].data, b"ftypdummy".to_vec());
+    assert_eq!(bank.samples[&3].data, b"fLaCdummy".to_vec());
+    assert_eq!(bank.samples[&4].data, b"OggSdummy".to_vec());
+    assert_eq!(bank.samples[&5].data, b"RIFFdummy".to_vec());
+    let c = f.build_chart(Difficulty::Easy).unwrap();
+    assert_eq!(c.notes.len(), 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sample_bank_reports_missing_files_without_panicking() {
     let f = BmsFile::parse("#WAV01 missing_file_xyz.wav", PathBuf::from("/nonexistent"));
     let bank = f.sample_bank();

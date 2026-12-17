@@ -447,6 +447,8 @@ pub struct SelectState {
 #[derive(Debug, Clone)]
 pub struct ResultState {
     pub title: String,
+    /// Parser that produced the chart; BMS has no EX / NM / HD sections.
+    pub format: SongFormat,
     /// The chart's own EX / NM / HD difficulty (song difficulty).
     pub difficulty: Difficulty,
     pub level: u16,
@@ -582,7 +584,7 @@ pub struct App {
     /// 非等级排序下每首歌代表行的谱面难度，按 `songs` 索引；
     /// 由设置里的谱面难度推出，遇到缺该段的歌自动挑一个存在的段。
     pub song_difficulty: Vec<Difficulty>,
-    /// 勾选的行。筛选后自动剔除不可见行。
+    /// 勾选的行。筛选外的行仍留在集合里，由 `list_rows` 置顶显示。
     pub selected: HashSet<Row>,
     /// 收藏歌曲的 .ojn 路径（持久化到 favorites.cfg）。
     pub favorites: HashSet<PathBuf>,
@@ -932,8 +934,11 @@ impl BgaTrack {
     fn from_timeline(t: &BgaTimeline, dir: &Path) -> Self {
         let mut ids: Vec<u16> = t.bmps.keys().copied().collect();
         ids.sort_unstable();
-        let mut images = Vec::new();
-        let mut index = std::collections::HashMap::new();
+        // Resolve every definition's file name here: a #BMPxx crop may point
+        // at another definition, so this step is order-dependent. The actual
+        // file lookup + decode is independent and runs on bounded workers,
+        // sharing the song-start frame with the keysound decode in audio.rs.
+        let mut jobs: Vec<(u16, String, Option<[u32; 4]>)> = Vec::new();
         for id in ids {
             let def = &t.bmps[&id];
             let (name, crop) = match (&def.file, def.bga) {
@@ -944,9 +949,31 @@ impl BgaTrack {
                 },
                 _ => continue,
             };
-            let Some(path) = find_bms_resource(dir, &name) else { continue };
-            let Some(img) = decode_bms_image(&path, crop) else { continue };
-            index.insert(id, images.len());
+            jobs.push((id, name, crop));
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let chunk = ((jobs.len() + workers - 1) / workers).max(1);
+        let mut frames: Vec<Option<Arc<BgaImage>>> = (0..jobs.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            for (jobs_part, out_part) in jobs.chunks(chunk).zip(frames.chunks_mut(chunk)) {
+                scope.spawn(move || {
+                    for (i, (_, name, crop)) in jobs_part.iter().enumerate() {
+                        let Some(path) = find_bms_resource(dir, name) else { continue };
+                        out_part[i] = decode_bms_image(&path, *crop);
+                    }
+                });
+            }
+        });
+        // Indices must stay stable: TrackEvent.image and frame_images() both
+        // index into `images`, so assign them on this thread in job order.
+        let mut images = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for ((id, _, _), img) in jobs.iter().zip(frames) {
+            let Some(img) = img else { continue };
+            index.insert(*id, images.len());
             images.push(img);
         }
         let events = t
@@ -980,6 +1007,17 @@ impl BgaTrack {
             video,
             video_slot,
         }
+    }
+
+    /// True when no event ever lights a BGA frame and there is no video.
+    /// Pure opacity/0B-0E events do not count: they only modulate a layer.
+    /// Used to fall back to the song cover as the playing background.
+    pub fn is_empty(&self) -> bool {
+        #[cfg(windows)]
+        if self.video.is_some() {
+            return false;
+        }
+        self.events.iter().all(|e| e.image.is_none())
     }
 
     /// Apply every event up to `now_ms`, then refresh the video frame.
@@ -1169,10 +1207,36 @@ impl Play {
                 };
                 // #WAVxx files are the keysound bank; the 01 channel is the
                 // backing track, so no whole-song BGM sample is needed.
-                audio.load_bank(&bms.sample_bank(), mode);
+                let bank = bms.sample_bank();
+                let missing_files = bank.warnings.len();
+                audio.load_bank(&bank, mode);
+                let failed = audio.decode_failures();
+                let warning = if missing_files + failed > 0 {
+                    let mut parts = Vec::new();
+                    if missing_files > 0 {
+                        parts.push(format!("{missing_files} 个按键音未找到"));
+                    }
+                    if failed > 0 {
+                        parts.push(format!("{failed} 个解码失败"));
+                    }
+                    Some(format!("BMS 按键音：{}（详情见诊断输出）", parts.join("、")))
+                } else {
+                    None
+                };
                 let (chart, timeline) = bms.build(difficulty)?;
                 let dir = song.path.parent().unwrap_or_else(|| Path::new("."));
-                (chart, None, Some(BgaTrack::from_timeline(&timeline, dir)), None, None)
+                let track = BgaTrack::from_timeline(&timeline, dir);
+                // Without any BGA/video event, use the same #STAGEFILE /
+                // #BANNER image the song list shows. Reuse the already-parsed
+                // chart instead of re-reading the .bms text.
+                let bga = if track.is_empty() {
+                    bms.stagefile_path()
+                        .and_then(|p| fs::read(p).ok())
+                        .and_then(|bytes| decode_bga(&bytes))
+                } else {
+                    None
+                };
+                (chart, bga, Some(track), warning, None)
             }
         };
         if chart.notes.is_empty() {
@@ -1559,6 +1623,7 @@ impl Play {
     pub fn to_result(&self) -> ResultState {
         ResultState {
             title: self.chart.title.clone(),
+            format: self.song.format,
             difficulty: self.chart.difficulty,
             level: self.chart.level,
             score: self.score.score,
@@ -2036,23 +2101,25 @@ fn set_bg_volume(app: &mut App, v: f32) {
     app.volume_dirty = true;
 }
 
-/// 筛选 / 排序变化后，把勾选集合与光标限制在可见行内。
-/// 列表实际显示的行 = 筛选结果 + 已选但不在筛选结果里的行。
-/// 返回 (行, 追加段起点)，渲染据此给追加行加标记。切换排序/筛选不再清空已选。
-pub fn list_rows(app: &App) -> (Vec<Row>, usize) {
-    let rows = visible(app);
-    let base = rows.len();
+/// 已选但不在筛选结果里的行按 (song, difficulty) 稳定排序，置顶显示；
+/// 返回 (全部行, 置顶段长度)。渲染据此给置顶行加标记，并单独统计筛选结果数。
+fn merge_pinned(rows: Vec<Row>, selected: &HashSet<Row>) -> (Vec<Row>, usize) {
     let in_rows: HashSet<Row> = rows.iter().copied().collect();
-    let mut extra: Vec<Row> = app
-        .selected
+    let mut pinned: Vec<Row> = selected
         .iter()
         .copied()
         .filter(|r| !in_rows.contains(r))
         .collect();
-    extra.sort_by_key(|r| (r.song, r.difficulty.index()));
-    let mut all = rows;
-    all.extend(extra);
-    (all, base)
+    pinned.sort_by_key(|r| (r.song, r.difficulty.index()));
+    let pinned_len = pinned.len();
+    pinned.extend(rows);
+    (pinned, pinned_len)
+}
+
+/// 列表实际显示的行 = 已选但不在筛选结果里的行（置顶）+ 筛选结果。
+/// 返回 (行, 置顶段长度)。切换排序/筛选不清空已选；光标由 `sync_selection` 限制。
+pub fn list_rows(app: &App) -> (Vec<Row>, usize) {
+    merge_pinned(visible(app), &app.selected)
 }
 
 fn pinyin_initial(c: char) -> Option<char> {
@@ -2243,14 +2310,15 @@ pub fn jump_items(app: &App, groups: &[JumpGroup]) -> Vec<JumpItem> {
 pub struct ListCache {
     rev: u64,
     pub rows: Vec<Row>,
-    pub extra_start: usize,
+    /// 顶端「已选但不在筛选结果里」那一段的长度；其后是筛选结果。
+    pub pinned_len: usize,
     pub groups: Vec<JumpGroup>,
 }
 
 impl Default for ListCache {
     fn default() -> Self {
         // u64::MAX 保证首帧一定重算；layout_rev 从 0 起。
-        Self { rev: u64::MAX, rows: Vec::new(), extra_start: 0, groups: Vec::new() }
+        Self { rev: u64::MAX, rows: Vec::new(), pinned_len: 0, groups: Vec::new() }
     }
 }
 
@@ -2260,15 +2328,15 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     if cache.rev == app.layout_rev {
         return;
     }
-    let (rows, extra_start) = list_rows(app);
+    let (rows, pinned_len) = list_rows(app);
     let groups = jump_groups(app, &rows);
     cache.rows = rows;
-    cache.extra_start = extra_start;
+    cache.pinned_len = pinned_len;
     cache.groups = groups;
     cache.rev = app.layout_rev;
 }
 
-/// `visible()` 的全部输入。帧初/帧末比较它来决定是否让缓存失效，
+/// 列表布局（`list_rows`）的全部输入。帧初/帧末比较它来决定是否让缓存失效，
 /// 比在每个 Action 分支里手工标记更不容易漏。
 #[derive(PartialEq)]
 struct LayoutFingerprint {
@@ -2278,7 +2346,8 @@ struct LayoutFingerprint {
     songs_len: usize,
     song_difficulty: Vec<Difficulty>,
     favorites_len: usize,
-    selected_len: usize,
+    /// 完整集合而非长度：单选换歌时长度仍是 1，但置顶段内容已变。
+    selected: HashSet<Row>,
     select_difficulty: Difficulty,
 }
 
@@ -2290,7 +2359,7 @@ fn layout_fingerprint(app: &App) -> LayoutFingerprint {
         songs_len: app.songs.len(),
         song_difficulty: app.song_difficulty.clone(),
         favorites_len: app.favorites.len(),
-        selected_len: app.selected.len(),
+        selected: app.selected.clone(),
         select_difficulty: app.select.difficulty,
     }
 }
@@ -3464,5 +3533,100 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     // 滚动列表 / 换排序后自动展开到所属锚点并高亮它。
     if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
         sync_jump(app, hits);
+    }
+}
+
+#[cfg(test)]
+mod bga_track_tests {
+    use super::{BgaTrack, TrackEvent};
+
+    fn event(image: Option<usize>, opacity: Option<f32>) -> TrackEvent {
+        TrackEvent { time_ms: 0.0, layer: 0, image, opacity }
+    }
+
+    fn track(events: Vec<TrackEvent>) -> BgaTrack {
+        BgaTrack {
+            frames: Vec::new(),
+            events,
+            cursor: 0,
+            active: [None; 4],
+            opacity: [1.0; 4],
+            #[cfg(windows)]
+            video: None,
+            video_slot: None,
+        }
+    }
+
+    #[test]
+    fn no_events_or_opacity_only_events_are_empty() {
+        assert!(track(vec![]).is_empty());
+        assert!(track(vec![event(None, Some(0.5))]).is_empty());
+    }
+
+    #[test]
+    fn an_image_event_makes_the_track_non_empty() {
+        assert!(!track(vec![event(Some(0), None)]).is_empty());
+        // An image event wins even when mixed with opacity-only events.
+        assert!(!track(vec![event(None, Some(1.0)), event(Some(0), None)]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::{merge_pinned, Row};
+    use crate::ojn::Difficulty;
+    use std::collections::HashSet;
+
+    fn row(song: usize, d: Difficulty) -> Row {
+        Row { song, difficulty: d }
+    }
+
+    #[test]
+    fn selected_outside_filter_goes_on_top_in_stable_order() {
+        let d = Difficulty::Hard;
+        let filtered = vec![row(1, d), row(3, d)];
+        // 9 and 7 are outside the filter; 1 is already in it and must not be
+        // duplicated. HashSet iteration is unordered, so 9 comes before 7
+        // here only to prove the result is sorted, not by insertion order.
+        let selected: HashSet<Row> = [row(9, d), row(1, d), row(7, d)].into_iter().collect();
+        let (all, pinned_len) = merge_pinned(filtered.clone(), &selected);
+        assert_eq!(pinned_len, 2);
+        assert_eq!(all, vec![row(7, d), row(9, d), row(1, d), row(3, d)]);
+        // The count shown in the UI is the filtered part only.
+        assert_eq!(all.len() - pinned_len, filtered.len());
+        assert!(all[..pinned_len].iter().all(|r| !filtered.contains(r)));
+        assert_eq!(&all[pinned_len..], &filtered[..]);
+    }
+
+    #[test]
+    fn difficulty_is_the_tie_breaker_and_no_pins_keeps_the_list_untouched() {
+        let filtered = vec![
+            row(2, Difficulty::Easy),
+            row(2, Difficulty::Normal),
+            row(4, Difficulty::Hard),
+        ];
+        let none: HashSet<Row> = HashSet::new();
+        let (all, pinned_len) = merge_pinned(filtered.clone(), &none);
+        assert_eq!(pinned_len, 0);
+        assert_eq!(all, filtered);
+
+        let selected: HashSet<Row> = [
+            row(2, Difficulty::Hard),
+            row(2, Difficulty::Easy),
+            row(5, Difficulty::Normal),
+        ]
+        .into_iter()
+        .collect();
+        let (all, pinned_len) = merge_pinned(vec![row(4, Difficulty::Hard)], &selected);
+        assert_eq!(pinned_len, 3);
+        assert_eq!(
+            all,
+            vec![
+                row(2, Difficulty::Easy),
+                row(2, Difficulty::Hard),
+                row(5, Difficulty::Normal),
+                row(4, Difficulty::Hard),
+            ]
+        );
     }
 }

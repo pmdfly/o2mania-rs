@@ -3,8 +3,48 @@
 //! charts read in full at scan time.
 
 use crate::bms::BmsFile;
-use crate::ojn::{Difficulty, OjnFile};
+use crate::ojn::{Difficulty, OjnFile, OjnHeader, GENRE_COUNT};
 use std::path::{Path, PathBuf};
+
+/// BMS 的 `#GENRE` 是自由文本，流派复选却按 `OjnHeader::GENRES` 精确匹配。
+/// 这张表与 `GENRES` 同序（定长由 `GENRE_COUNT` 在编译期钉死），给出每类
+/// 中文名对应的常见英文写法，供入库时归一化，不做运行时别名查询。
+const BMS_GENRE_ALIASES: [&[&str]; GENRE_COUNT] = [
+    &["ballad"],                                            // 抒情
+    &["rock"],                                              // 摇滚
+    &["dance"],                                             // 舞曲
+    &[                                                      // 电子
+        "electronic", "electro", "techno", "trance", "house", "edm",
+        "hardcore", "dnb", "drum and bass", "drum&bass", "dubstep",
+        "breakbeat", "ambient", "synthwave", "gabber",
+    ],
+    &["hiphop", "hip-hop", "hip hop", "rap"],               // 嘻哈
+    &["soul", "r&b", "rnb", "rhythm and blues"],            // 灵魂/R&B
+    &["jazz"],                                              // 爵士
+    &["funk"],                                              // 放克
+    &["classical", "classic", "orchestral", "symphonic", "baroque"], // 古典
+    &["ethnic", "folk", "world", "traditional"],            // 民族
+    &[],                                                    // 其他：仅兜底
+];
+
+/// 把 BMS 流派文本归一到 `GENRES` 的 11 类：先与中文名精确相等（去首尾空白），
+/// 否则小写后按 `GENRES` 顺序查英文别名子串、取第一个命中，其余归「其他」。
+/// 返回值恒为 `GENRES` 内的字符串，与 OJN 的 `genre_name()` 同形，这样
+/// `song_matches` 的精确匹配与列表显示都不必为 BMS 分叉。
+pub fn bms_genre(raw: &str) -> &'static str {
+    let text = raw.trim();
+    if let Some(i) = OjnHeader::GENRES.iter().position(|&g| g == text) {
+        return OjnHeader::GENRES[i];
+    }
+    let lower = text.to_lowercase();
+    for (i, aliases) in BMS_GENRE_ALIASES.iter().enumerate() {
+        if aliases.iter().any(|a| lower.contains(a)) {
+            return OjnHeader::GENRES[i];
+        }
+    }
+    OjnHeader::GENRES[GENRE_COUNT - 1] // 其他
+}
+
 
 /// Which parser produced this entry. `Play::new` dispatches on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +266,7 @@ fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
         title,
         artist: bms.artist.clone(),
         noter: String::new(),
-        genre: bms.genre.clone(),
+        genre: bms_genre(&bms.genre).to_string(),
         bpm: bms.bpm,
         // A BMS file is one chart: only the first difficulty slot exists.
         // `#DEGREE` is O2Mania's own degree column; use it when PLAYLEVEL is 0.

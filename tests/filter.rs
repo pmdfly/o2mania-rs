@@ -3,7 +3,7 @@
 
 use o2mania_rs::filter::{song_matches, SearchMode, SelectFilter};
 use o2mania_rs::ojn::Difficulty;
-use o2mania_rs::songdb::{SongEntry, SongFormat};
+use o2mania_rs::songdb::{bms_genre, SongEntry, SongFormat};
 use std::path::PathBuf;
 
 fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongEntry {
@@ -197,4 +197,51 @@ fn format_checkboxes_filter_by_parser() {
     f.formats[0] = true;
     f.clear();
     assert!(f.formats.iter().all(|&b| !b));
+}
+
+#[test]
+fn bms_genre_maps_chinese_and_english_names() {
+    // 中文名精确相等（去首尾空白）；不做中文子串匹配。
+    assert_eq!(bms_genre(" 抒情 "), "抒情");
+    assert_eq!(bms_genre("灵魂/R&B"), "灵魂/R&B");
+    assert_eq!(bms_genre("电子舞曲"), "其他");
+    // 英文别名：大小写不敏感、按子串包含。
+    for (raw, want) in [
+        ("Trance", "电子"),
+        ("HARDCORE TECHNO", "电子"),
+        ("Eurobeat / Drum And Bass", "电子"),
+        ("J-POP ROCK", "摇滚"),
+        ("Hip-Hop", "嘻哈"),
+        ("R&B", "灵魂/R&B"),
+        ("Soulful", "灵魂/R&B"),
+        ("JAZZ", "爵士"),
+        ("Funkot", "放克"),
+        ("Symphonic", "古典"),
+        ("Folk", "民族"),
+    ] {
+        assert_eq!(bms_genre(raw), want, "{raw}");
+    }
+    // 多个命中按 GENRES 顺序取第一个。
+    assert_eq!(bms_genre("Soulful House"), "电子");
+}
+
+#[test]
+fn bms_genre_falls_back_to_other_and_closes_the_filter_loop() {
+    for raw in ["", "J-POP", "VOCALOID", "発狂BMS", "Ren'ai"] {
+        assert_eq!(bms_genre(raw), "其他", "{raw}");
+    }
+    // 归一化后的字符串必须能被流派复选精确命中。
+    let mut s = song("D:/Music/a.bms", "A", [5, 12, 25], [true; 3]);
+    s.format = SongFormat::Bms;
+    s.genre = bms_genre("Trance").to_string();
+    let mut f = SelectFilter::default();
+    f.formats[1] = true;
+    f.genres[3] = true; // 电子
+    assert!(matches(&s, &f));
+    f.genres[3] = false;
+    f.genres[10] = true; // 其他
+    assert!(!matches(&s, &f));
+    s.genre = bms_genre("VOCALOID").to_string();
+    assert_eq!(s.genre, "其他");
+    assert!(matches(&s, &f));
 }

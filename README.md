@@ -27,7 +27,7 @@ Linux 编译需 `libx11-dev libxi-dev libasound2-dev`，运行需 Vulkan loader 
 
 - 只有整曲 BGM、没有按键音样本的 OJM，按键音物理上不存在，无法恢复。
 - M30 目录的样本引用常是稀疏的，缺失位置会静音并在启动时提示。
-- BMS 系列仍是七轨布局：18/19、2P 侧与 PMS 九键通道没有对应轨；`#RANK` / `#TOTAL` 等玩法参数沿用 O2Mania 判定内核，不换成 BMS 自己的判定与血量。视频格式取决于系统已装的 Media Foundation 解码器，叠加层按 alpha 混合而非「纯黑透明」。
+- BMS 系列仍是七轨布局：18/19、2P 侧与 PMS 九键通道没有对应轨；`#RANK` / `#TOTAL` 等玩法参数沿用 O2Mania 判定内核，不换成 BMS 自己的判定与血量。`#WAVxx` 支持 WAV / Ogg Vorbis / MP3 / M4A-AAC / FLAC，找不到或解不开的样本会在播放页显示数量、细节走诊断输出。视频格式取决于系统已装的 Media Foundation 解码器，叠加层按 alpha 混合而非「纯黑透明」。
 - 未实现：DJMAX / VOS 谱面、换肤素材包、道具 / 联机 / 回放、设备延迟自动测量、非 Vorbis 的 Ogg 与极老加密变体。
 
 ---
