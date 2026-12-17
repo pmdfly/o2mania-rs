@@ -2,7 +2,7 @@
 name = "o2mania-rs"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.100.1"
 description = "A Rust reimplementation of the O2Jam / O2Mania 7-key rhythm game (playable MVP)"
 license = "MIT OR Apache-2.0"
 
@@ -29,17 +29,18 @@ wgpu = { version = "0.17", optional = true }
 fontdue = { version = "0.9", optional = true }
 pollster = { version = "0.3", optional = true }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
-image = { version = "0.24", optional = true, default-features = false, features = ["jpeg", "bmp", "png"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "bmp", "png"] }
 # Same version fontdue 0.9 uses internally; no extra crate in the build.
 ttf-parser = { version = "0.25", optional = true }
 # Text clipboard for Ctrl+C / Ctrl+V in the path and search inputs (winit 0.28 has none).
 arboard = { version = "3", optional = true, default-features = false }
 
 [dependencies.rodio]
-version = "=0.17.3"
+version = "0.23"
 optional = true
 default-features = false
-features = ["vorbis", "wav"]
+# 0.23 gates cpal behind `playback`; vorbis/wav now map to Symphonia demuxers.
+features = ["playback", "vorbis", "wav"]
 
 # build.rs uses the Windows SDK rc.exe to embed assets/o2mania-rs.ico.
 [build-dependencies]

@@ -1,7 +1,7 @@
 //! Audio engine.
 //!
 //! Every keysound is decoded once into PCM and cached. On trigger we share that
-//! buffer through an `Arc`-backed `Source` and create a `Sink`; rodio's output
+//! buffer through an `Arc`-backed `Source` and create a `Player`; rodio's output
 //! stream uses a dynamic mixer, so overlapping sinks sum naturally. Every sink
 //! stays owned by this engine so leaving a song can stop all of them -- a
 //! detached sink cannot be reached by `stop()` and would play to its end.
@@ -23,23 +23,26 @@
 
 use crate::error::{Error, Result};
 use crate::ojm::{M30Mode, SampleBank};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{Decoder, DeviceSinkBuilder, Mixer, MixerDeviceSink, Player, Sample, Source};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::num::NonZero;
 use std::sync::Arc;
 use std::time::Duration;
 
 struct DecodedSample {
-    pcm: Arc<Vec<i16>>,
+    pcm: Arc<Vec<Sample>>,
     channels: u16,
     rate: u32,
     name: String,
 }
 
 pub struct AudioEngine {
-    _stream: Option<OutputStream>,
-    handle: Option<OutputStreamHandle>,
+    _stream: Option<MixerDeviceSink>,
+    /// Clone of `_stream.mixer()`; `Mixer` is an `Arc` handle, so it can be
+    /// held separately from the stream that owns the playback sink.
+    handle: Option<Mixer>,
     bank: HashMap<u32, DecodedSample>,
     master_volume: f32,
     /// `KeySnd` group volume (playable keysounds, FMOD channels 0..47).
@@ -47,7 +50,7 @@ pub struct AudioEngine {
     /// `BGSnd` group volume (auto-play / BGM, FMOD channels 48..255).
     bg_volume: f32,
     /// Three rotating voice slots per playable lane (0..6).
-    lane_slots: RefCell<[Vec<Option<Sink>>; 7]>,
+    lane_slots: RefCell<[Vec<Option<Player>>; 7]>,
     lane_next: RefCell<[usize; 7]>,
     /// Volume of the currently running BGM sink, kept for live volume edits.
     bgm_volume: Cell<f32>,
@@ -57,20 +60,23 @@ pub struct AudioEngine {
     /// Decoded length of the BGM sample, in seconds (0 when there is none).
     bgm_seconds: f64,
     /// Kept (not detached) so returning to the song list can stop the music.
-    bgm: RefCell<Option<Sink>>,
-    /// Auto-play / accompaniment sinks. They stack without cutting each other,
+    bgm: RefCell<Option<Player>>,
+    /// Auto-play / accompaniment players. They stack without cutting each other,
     /// but must stay owned: `clear_bank()` stops them all on EXIT / song end.
     /// Pruned by `empty()` on each trigger so the pool does not grow forever.
-    auto_sinks: RefCell<Vec<Sink>>,
+    auto_sinks: RefCell<Vec<Player>>,
 }
 
 fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
     let cursor = Cursor::new(data.to_vec());
     let decoder = Decoder::new(cursor)
         .map_err(|e| Error::Audio(format!("{name}: decoder init failed: {e:?}")))?;
-    let channels = decoder.channels().max(1);
-    let rate = decoder.sample_rate().max(1);
-    let pcm: Vec<i16> = decoder.collect();
+    let channels = decoder.channels().get();
+    let rate = decoder.sample_rate().get();
+    // 0.23 decodes to `Sample` (f32 by default, [-1, 1]); cache that
+    // directly, with no i16 round-trip or per-sample conversion on the
+    // audio thread. Costs 4 bytes/sample instead of 2 in the bank.
+    let pcm: Vec<Sample> = decoder.collect();
     if pcm.is_empty() {
         return Err(Error::Audio(format!("{name}: decoded to zero samples")));
     }
@@ -83,27 +89,25 @@ fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
 }
 
 /// A keysound source that borrows the decoded PCM instead of owning a copy.
-/// `SamplesBuffer::new` only accepts `Into<Vec<i16>>`, which used to clone the
-/// whole buffer on every trigger (a 1.2 s stereo sample is ~200 KB, and real
-/// charts fire thousands of them). rodio's `Sink::append` takes any `Source`,
-/// so sharing the `Arc` removes that copy without touching playback semantics.
+/// `Player::append` takes any `Source`, so sharing the `Arc` avoids copying
+/// the buffer on every trigger (real charts fire thousands of them).
 struct SharedSamples {
-    pcm: Arc<Vec<i16>>,
+    pcm: Arc<Vec<Sample>>,
     pos: usize,
     channels: u16,
     rate: u32,
 }
 
 impl SharedSamples {
-    fn new(pcm: Arc<Vec<i16>>, channels: u16, rate: u32) -> Self {
+    fn new(pcm: Arc<Vec<Sample>>, channels: u16, rate: u32) -> Self {
         Self { pcm, pos: 0, channels, rate }
     }
 }
 
 impl Iterator for SharedSamples {
-    type Item = i16;
+    type Item = Sample;
 
-    fn next(&mut self) -> Option<i16> {
+    fn next(&mut self) -> Option<Sample> {
         let v = self.pcm.get(self.pos).copied()?;
         self.pos += 1;
         Some(v)
@@ -116,16 +120,16 @@ impl Iterator for SharedSamples {
 }
 
 impl Source for SharedSamples {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         None
     }
 
-    fn channels(&self) -> u16 {
-        self.channels
+    fn channels(&self) -> NonZero<u16> {
+        NonZero::new(self.channels).unwrap_or(NonZero::<u16>::MIN)
     }
 
-    fn sample_rate(&self) -> u32 {
-        self.rate
+    fn sample_rate(&self) -> NonZero<u32> {
+        NonZero::new(self.rate).unwrap_or(NonZero::<u32>::MIN)
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -136,16 +140,16 @@ impl Source for SharedSamples {
 
 /// pan in [-1, 1]: negative = left, positive = right. A centred sample keeps
 /// sharing the cached buffer; only a panned one needs its own allocation.
-fn apply_pan(pcm: &Arc<Vec<i16>>, channels: u16, pan: f32) -> (Arc<Vec<i16>>, u16) {
+fn apply_pan(pcm: &Arc<Vec<Sample>>, channels: u16, pan: f32) -> (Arc<Vec<Sample>>, u16) {
     if pan.abs() < 1e-3 || channels > 2 {
         return (Arc::clone(pcm), channels);
     }
-    let p = pan.clamp(-1.0, 1.0);
+    let p = pan.clamp(-1.0, 1.0) as Sample;
     let lg = (1.0 - p.max(0.0)).clamp(0.0, 1.0);
     let rg = (1.0 + p.min(0.0)).clamp(0.0, 1.0);
-    let scale = |v: i16, g: f32| -> i16 {
-        ((v as f32 * g) as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-    };
+    // Gains are in [0, 1] and decoded samples in [-1, 1], so the product
+    // stays in range; no i16 clamp is needed any more.
+    let scale = |v: Sample, g: Sample| -> Sample { v * g };
     let out = if channels == 1 {
         let mut out = Vec::with_capacity(pcm.len() * 2);
         for &v in pcm.iter() {
@@ -166,8 +170,11 @@ fn apply_pan(pcm: &Arc<Vec<i16>>, channels: u16, pan: f32) -> (Arc<Vec<i16>>, u1
 
 impl AudioEngine {
     pub fn new(master_volume: f32) -> Self {
-        let (stream, handle) = match OutputStream::try_default() {
-            Ok((s, h)) => (Some(s), Some(h)),
+        let (stream, handle) = match DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => {
+                let mixer = sink.mixer().clone();
+                (Some(sink), Some(mixer))
+            }
             Err(e) => {
                 eprintln!("[audio] no output device ({e:?}); running silently");
                 (None, None)
@@ -315,24 +322,20 @@ impl AudioEngine {
     /// A whole-song Ogg is triggered exactly like a keysound (by an autoplay
     /// event on the chart's timeline), but it must not be detached: we keep the
     /// Sink so `clear_bank` can stop it when the player leaves the song.
-    fn play_bgm(&self, handle: &OutputStreamHandle, ref_id: u32, volume: f32) {
+    fn play_bgm(&self, handle: &Mixer, ref_id: u32, volume: f32) {
         let Some(sample) = self.bank.get(&ref_id) else { return };
         self.stop_bgm();
-        match Sink::try_new(handle) {
-            Ok(sink) => {
-                self.bgm_volume.set(volume);
-                sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
-                // 整曲 BGM 只播一遍：音频先于谱面结束时后面保持静音，
-                // 不再把同一段 Ogg 循环排进 Sink。
-                sink.append(SharedSamples::new(
-                    Arc::clone(&sample.pcm),
-                    sample.channels,
-                    sample.rate,
-                ));
-                *self.bgm.borrow_mut() = Some(sink);
-            }
-            Err(e) => eprintln!("[audio] cannot start BGM ref {ref_id}: {e:?}"),
-        }
+        let player = Player::connect_new(handle);
+        self.bgm_volume.set(volume);
+        player.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
+        // 整曲 BGM 只播一遍：音频先于谱面结束时后面保持静音，
+        // 不再把同一段 Ogg 循环排进 Player。
+        player.append(SharedSamples::new(
+            Arc::clone(&sample.pcm),
+            sample.channels,
+            sample.rate,
+        ));
+        *self.bgm.borrow_mut() = Some(player);
     }
 
     /// A playable keysound: OJN channels 2..8, i.e. `lane = channel - 2`.
@@ -343,13 +346,7 @@ impl AudioEngine {
         let Some(handle) = self.handle.as_ref() else { return };
         let Some(sample) = self.bank.get(&ref_id) else { return };
         let (pcm, channels) = apply_pan(&sample.pcm, sample.channels, pan);
-        let sink = match Sink::try_new(handle) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[audio] cannot play key ref {ref_id}: {e:?}");
-                return;
-            }
-        };
+        let sink = Player::connect_new(handle);
         sink.set_volume((volume * self.master_volume * self.key_volume).clamp(0.0, 1.0));
         sink.append(SharedSamples::new(pcm, channels, sample.rate));
 
@@ -383,15 +380,11 @@ impl AudioEngine {
         }
         let Some(sample) = self.bank.get(&ref_id) else { return };
         let (pcm, channels) = apply_pan(&sample.pcm, sample.channels, pan);
-        match Sink::try_new(handle) {
-            Ok(sink) => {
-                sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
-                sink.append(SharedSamples::new(pcm, channels, sample.rate));
-                let mut pool = self.auto_sinks.borrow_mut();
-                pool.retain(|s| !s.empty()); // drop sinks whose sound finished
-                pool.push(sink);
-            }
-            Err(e) => eprintln!("[audio] cannot play auto ref {ref_id}: {e:?}"),
-        }
+        let sink = Player::connect_new(handle);
+        sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
+        sink.append(SharedSamples::new(pcm, channels, sample.rate));
+        let mut pool = self.auto_sinks.borrow_mut();
+        pool.retain(|s| !s.empty()); // drop players whose sound finished
+        pool.push(sink);
     }
 }
