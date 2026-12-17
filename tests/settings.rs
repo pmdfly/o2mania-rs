@@ -154,8 +154,14 @@ fn custom_keybinds_survive_a_restart() {
     assert_eq!(s.keybinds.lanes[6], "KeyS");
     let text = serialize(&s);
     assert!(text.contains("key_lane_0 = KeyL\n"));
-    assert!(text.contains("key_short_10 = Equal\n"));
+    assert!(text.contains("key_faster = Equal\n"));
     assert_eq!(parse(&text), s);
+    // Old numbered shortcut lines are ignored, so a saved binding from the
+    // previous slot layout cannot land on a different action.
+    assert_eq!(
+        parse("[设置]\nkey_short_4 = Enter\n").keybinds,
+        KeyBindings::default()
+    );
     assert_eq!(
         parse("[设置]\nkey_lane_0 = NoSuchKey\n").keybinds,
         KeyBindings::default()

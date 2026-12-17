@@ -106,7 +106,8 @@ impl OjnHeader {
 /// `title[64] artist[32]` at 108, while the File Formats Wiki describes
 /// `title[58] artist[64]` at 82. All *structural* fields (bpm, counts,
 /// offsets at 284) agree; only the string block differs. Score both readings
-/// by printable characters and keep the better one.
+/// by the non-NUL byte count before each field's terminator and keep the
+/// better one.
 fn read_strings(raw: &[u8], file_name: Option<&str>) -> (String, String, String, String) {
     // Pick the layout from RAW bytes. Decoded mojibake is just as printable as
     // real text, so the old "count non-control characters" test could pick the
@@ -352,6 +353,32 @@ impl OjnFile {
         })?;
         let name = path.as_ref().file_name().and_then(|n| n.to_str());
         Self::from_bytes_named(bytes, name)
+    }
+
+    /// Scan-time entry point: a plain OJN needs only its 300-byte header.
+    /// Encrypted `new` containers still have to be read whole and decrypted
+    /// backwards. Callers needing packages or covers must use `load` instead.
+    pub fn load_header(path: impl AsRef<Path>) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = path.as_ref();
+        let name = path.file_name().and_then(|n| n.to_str());
+        let io_err = |e: std::io::Error| Error::Parse(format!("{}: {e}", path.display()));
+        let mut f = std::fs::File::open(path).map_err(io_err)?;
+        let mut prefix = [0u8; 8];
+        f.read_exact(&mut prefix).map_err(io_err)?;
+        let (raw, encrypted) = if &prefix[4..8] == MAGIC.as_slice() {
+            f.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            let mut head = vec![0u8; HEADER_SIZE];
+            f.read_exact(&mut head).map_err(io_err)?;
+            (head, false)
+        } else {
+            f.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).map_err(io_err)?;
+            (decode_container(&bytes)?, true)
+        };
+        let header = parse_header(&raw, name)?;
+        Ok(Self { raw, header, cover: Vec::new(), thumbnail: Vec::new(), encrypted })
     }
 
     /// Read the note section delimited by consecutive offsets. We iterate over

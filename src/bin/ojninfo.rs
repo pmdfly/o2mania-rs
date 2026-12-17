@@ -1,8 +1,11 @@
 //! Headless inspection tool. Useful for validating a real O2Jam song folder
 //! before trying to play it, and for recovering samples from an OJM.
 //!
-//!   ojninfo song.ojn [--difficulty hard] [--extract DIR] [--m30-32-plain]
-//!   ojninfo song.ojm [--extract DIR] [--m30-32-plain]
+//!   ojninfo song.ojn [--difficulty <D>] [--extract DIR] [--encoding <E>]
+//!                     [--m30-32-plain]
+//!   ojninfo song.ojm [--extract DIR] [--encoding <E>] [--m30-32-plain]
+//!
+//! Full option list is in USAGE below.
 
 use o2mania_rs::binary::{set_text_encoding, TextEncoding};
 use o2mania_rs::chart::Chart;

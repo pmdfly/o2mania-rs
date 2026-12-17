@@ -154,7 +154,7 @@ fn toggle_button(
 }
 
 /// 文本输入框。`focused` 时高亮并画光标；点击后由 `game.rs` 打开对应
-/// `EditField`，普通字符经 `ReceivedCharacter` 进入，输入法提交经
+/// `EditField`，普通字符经 `KeyEvent::text` 进入，输入法提交经
 /// `Ime::Commit` 进入。
 fn edit_box(
     out: &mut Frame,
@@ -1268,18 +1268,23 @@ fn draw_settings(
         center(out, err, h - 78.0, 16.0, skin.error);
     }
 
-    // 「重置为默认」的二次确认：背板吞掉背景点击，面板内只有确认 / 取消。
+    // 「重置为默认」的二次确认：背板吞掉背景点击，面板内有「同时恢复默认键位」
+    // 开关与确认 / 取消两个按钮。
     if app.confirm_reset {
         backdrop(hits, vp);
         let pw = 460.0;
         let px = (w - pw) * 0.5;
         let py = h * 0.34;
-        rect(out, px - 20.0, py, pw + 40.0, 176.0, skin.key_cap);
+        rect(out, px - 20.0, py, pw + 40.0, 212.0, skin.key_cap);
         label(out, "重置为默认值", px, py + 40.0, 24.0, skin.accent);
-        label(out, "将设置页所有选项恢复为默认值，并立即保存。", px, py + 74.0, 16.0, skin.dim);
+        label(out, "将设置页选项恢复为默认值，并立即保存。", px, py + 74.0, 16.0, skin.dim);
         label(out, "下落速度、封面尺寸与曲库列表不受影响。", px, py + 98.0, 16.0, skin.dim);
-        button(out, hits, "确认重置", [px, py + 126.0, 120.0, SET_H], Action::ResetSettingsConfirm, skin, mouse);
-        button(out, hits, "取消", [px + 132.0, py + 126.0, 120.0, SET_H], Action::ResetSettingsCancel, skin, mouse);
+        toggle_button(
+            out, hits, "同时恢复默认键位", [px, py + 126.0, 220.0, SET_H], 15.0,
+            app.reset_keybinds, Action::ToggleResetKeybinds, skin, mouse,
+        );
+        button(out, hits, "确认重置", [px, py + 172.0, 120.0, SET_H], Action::ResetSettingsConfirm, skin, mouse);
+        button(out, hits, "取消", [px + 132.0, py + 172.0, 120.0, SET_H], Action::ResetSettingsCancel, skin, mouse);
     }
 
     if app.keybind_open {
@@ -1328,7 +1333,7 @@ fn draw_keybinds(
     if app.keybind_capture.is_some() {
         label(out, "请按下要绑定的键，按 Esc 取消", px + 220.0, by + 23.0, 16.0, skin.accent);
     } else {
-        label(out, "改动立即保存，播放界面禁用输入法。", px + 220.0, by + 23.0, 15.0, skin.dim);
+        label(out, "改动立即保存。", px + 220.0, by + 23.0, 15.0, skin.dim);
     }
     button(out, hits, "恢复默认键位", [px + 30.0, by, 160.0, SET_H], Action::KeybindReset, skin, mouse);
     button(out, hits, "关闭", [px + pw - 150.0, by, 120.0, SET_H], Action::CloseKeybinds, skin, mouse);

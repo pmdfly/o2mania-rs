@@ -132,7 +132,7 @@ fn resolve_ojm(ojn_path: &Path, declared: &str) -> PathBuf {
 }
 
 fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
-    let ojn = OjnFile::load(path).ok()?;
+    let ojn = OjnFile::load_header(path).ok()?;
     let h = &ojn.header;
     let mut sections = [false; 3];
     for d in Difficulty::ALL {
@@ -191,6 +191,5 @@ fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
 pub fn scan(dir: &Path, library: &str) -> Vec<SongEntry> {
     let mut songs = Vec::new();
     walk(dir, 0, library, &mut songs);
-    songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     songs
 }

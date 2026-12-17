@@ -292,7 +292,7 @@ impl JudgeRule {
 
     /// Life capacity, `+0xc` of the scoring system (`0x4422a0` / `0x43ce80`).
     /// O2Jam scales it by judgement difficulty (0x105548: 500 / 750 / 1000);
-    /// Mania always starts at 1000.
+    /// Mania's capacity is always 1000.
     pub fn life_max(self) -> i32 {
         match self.mode {
             JudgeMode::O2Jam => match self.difficulty {

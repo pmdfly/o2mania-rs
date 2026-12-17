@@ -4,7 +4,7 @@
 //! an `[设置]` section and `[曲库.N]` sections.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
-use crate::keys::{KeyBindings, LANES, SHORTCUTS};
+use crate::keys::{KeyBindings, LANES, SHORTCUTS, SHORTCUT_KEYS};
 use crate::library;
 use std::fs;
 use std::io;
@@ -68,7 +68,7 @@ pub struct Settings {
     pub key_volume: f32,
     /// `BGSnd` channel group volume (auto-play / BGM samples).
     pub bg_volume: f32,
-    /// 选曲列表封面尺寸档位：0 = 40px / 1 = 80px / 2 = 150px。
+    /// 选曲列表封面尺寸档位：0 = 40x40 / 1 = 80x80 / 2 = 160x120。
     pub cover_size: u8,
     /// 播放界面目标帧率，60..300，步幅 30。垂直同步开启时不生效。
     pub fps_limit: u32,
@@ -78,7 +78,7 @@ pub struct Settings {
     pub show_fps: bool,
     /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
     pub field_position: FieldPosition,
-    /// 7 个轨道键与 11 个界面快捷键的自定义绑定。
+    /// 7 个轨道键与 7 个界面快捷键的自定义绑定。
     pub keybinds: KeyBindings,
 }
 
@@ -143,12 +143,13 @@ fn flag(s: &str, default: bool) -> bool {
     }
 }
 
-/// The `[设置]` section, with Chinese comments. Volumes and BGA alpha are
-/// percentages; everything else is a plain number / index / flag.
+/// The `[设置]` section, with Chinese comments. The three volumes are
+/// percentages; everything else is a plain number / index / flag. BGA alpha
+/// is not here -- it lives in `assets/skin.ini` as `bga_alpha` (0..1).
 pub fn serialize(s: &Settings) -> String {
     let mut text = format!(
         "; o2mania-rs 设置与曲库\n\
-         ; 修改后重启游戏生效；音量与不透明度用百分比，开关用 1/0。\n\
+         ; 修改后重启游戏生效；音量用百分比，开关用 1/0；BGA 不透明度见 skin.ini。\n\
          [设置]\n\
          ; 音画 / 判定偏移，单位毫秒（-500 ~ 500）\n\
          offset_ms = {:.2}\n\
@@ -192,7 +193,7 @@ pub fn serialize(s: &Settings) -> String {
         text.push_str(&format!("key_lane_{i} = {}\n", s.keybinds.lanes[i]));
     }
     for i in 0..SHORTCUTS {
-        text.push_str(&format!("key_short_{i} = {}\n", s.keybinds.shortcuts[i]));
+        text.push_str(&format!("{} = {}\n", SHORTCUT_KEYS[i], s.keybinds.shortcuts[i]));
     }
     text
 }
@@ -263,15 +264,10 @@ pub fn parse(text: &str) -> Settings {
                     }
                 }
             }
-            k if k.starts_with("key_short_") => {
-                if let Some(i) = k
-                    .strip_prefix("key_short_")
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .filter(|&i| i < SHORTCUTS)
-                {
-                    if KeyBindings::is_valid(v) {
-                        binds.push(((LANES + i) as u8, v.to_string()));
-                    }
+            k if SHORTCUT_KEYS.contains(&k) => {
+                let i = SHORTCUT_KEYS.iter().position(|&n| n == k).unwrap();
+                if KeyBindings::is_valid(v) {
+                    binds.push(((LANES + i) as u8, v.to_string()));
                 }
             }
             _ => {}

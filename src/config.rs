@@ -1,6 +1,7 @@
-//! Program configuration. There are no command-line flags any more: the
+//! Program configuration. The game binary takes no command-line flags: the
 //! Windows build hides the console, and every value is changed with the mouse
-//! in the GUI and persisted by `settings.rs` / `library.rs`.
+//! in the GUI and persisted by `settings.rs` / `library.rs`. The `ojninfo`
+//! diagnostic binary is the only one with an argument parser.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
 use crate::keys::KeyBindings;
@@ -8,8 +9,9 @@ use crate::ojn::Difficulty;
 use crate::settings::{self, FieldPosition, Settings};
 use std::path::PathBuf;
 
-/// The bundled songs folder is the first library in the in-game manager. It is
-/// located relative to the exe so double-clicking from Explorer still works.
+/// The bundled songs folder. `library::load` adds it as the first library only
+/// on a fresh install (no settings.ini yet); once the file exists the list is
+/// the user's. Relative to the exe so double-clicking from Explorer still works.
 pub fn default_songs_dir() -> PathBuf {
     let relative = PathBuf::from("assets/songs");
     if relative.is_dir() {
@@ -52,7 +54,7 @@ pub struct Config {
     pub show_fps: bool,
     /// 播放界面弹奏区的水平位置（居左 / 居中 / 居右）。
     pub field_position: FieldPosition,
-    /// 7 个轨道键与 11 个界面快捷键；由设置页「按键设置」修改。
+    /// 7 个轨道键与 7 个界面快捷键；由设置页「按键设置」修改。
     pub keybinds: KeyBindings,
 }
 

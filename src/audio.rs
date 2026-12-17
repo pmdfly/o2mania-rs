@@ -322,7 +322,7 @@ impl AudioEngine {
 
     /// A whole-song Ogg is triggered exactly like a keysound (by an autoplay
     /// event on the chart's timeline), but it must not be detached: we keep the
-    /// Sink so `clear_bank` can stop it when the player leaves the song.
+    /// Player so `clear_bank` can stop it when the player leaves the song.
     fn play_bgm(&self, handle: &Mixer, ref_id: u32, volume: f32) {
         let Some(sample) = self.bank.get(&ref_id) else { return };
         self.stop_bgm();

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Windowing-neutral input snapshot. winit edge events are folded into this by
-/// `main.rs`; the game state machine never sees a `VirtualKeyCode`.
+/// `main.rs`; the game state machine never sees a `PhysicalKey` or `KeyCode`.
 #[derive(Debug, Clone, Default)]
 pub struct Input {
     /// Held snapshot, read every frame. Alone it loses a press that goes down
@@ -38,20 +38,15 @@ pub struct Input {
     pub lane_events: Vec<(u8, bool, f64)>,
     pub up: bool,
     pub down_key: bool,
-    pub left: bool,
-    pub right: bool,
     pub enter: bool,
     pub escape: bool,
-    /// Library manager. Only read while `Screen::Libraries` is active, so these
-    /// keys stay inert during play.
-    pub tab: bool,
-    pub delete: bool,
     pub backspace: bool,
     /// 游玩界面 `-` / `=` 调整音符下落倍率（每次按下一步，不动时间轴）。
     pub slower: bool,
     pub faster: bool,
-    /// Committed characters (control chars are filtered in main.rs). Used by
-    /// the rename / custom-speed text fields.
+    /// Committed characters (control chars are filtered in main.rs). Consumed
+    /// by every text field: the `EditField` set on Select, the library rename
+    /// box and the folder picker's path input.
     pub typed: Vec<char>,
     /// Physical key names pressed since the last frame, in arrival order. Only
     /// used while the key-binding panel is capturing a key; empty otherwise.
@@ -267,7 +262,8 @@ impl SortKey {
     }
 }
 
-/// 当前获得键盘输入的文本框。搜索框支持输入法提交的 CJK 字符。
+/// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度 / 判定偏移）。
+/// 搜索框支持输入法提交的 CJK 字符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditField {
     Search,
@@ -603,12 +599,14 @@ pub struct App {
     pub results_scroll: usize,
     pub libraries: Vec<Library>,
     pub lib_ui: LibUi,
-    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度）。
+    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度 / 判定偏移）。
     pub edit: Option<(EditField, String)>,
     /// Short status / error line shared by the select and settings screens.
     pub notice: Option<String>,
     /// 设置页「重置为默认」的二次确认窗体。
     pub confirm_reset: bool,
+    /// 重置确认窗体里的「同时恢复默认键位」是否勾选。
+    pub reset_keybinds: bool,
     /// 设置页「按键设置」面板是否展开。
     pub keybind_open: bool,
     /// 正在等待用户按下某个键的槽位（0..SLOT_COUNT-1）；Some 时吞掉其它输入。
@@ -747,6 +745,7 @@ impl App {
             edit: None,
             notice: None,
             confirm_reset: false,
+            reset_keybinds: false,
             keybind_open: false,
             keybind_capture: None,
             volume_dirty: false,
@@ -1092,10 +1091,11 @@ impl Play {
         }
     }
 
-    /// Hold tails: the tail is graded by the chart-coordinate distance from
-    /// the moment the key is released to the tail (zero when held to the end).
-    /// After that judgement, a hold whose tail has not arrived yet fades and
-    /// keeps falling; a hold that reached its tail is consumed.
+    /// Hold tails: graded by the chart-coordinate distance between `now` and
+    /// the tail. `on_release` supplies the release time; a hold kept down past
+    /// the outer window is instead closed here with `now` well beyond the tail,
+    /// so it scores MISS rather than being handed COOL for free. `held_to_end`
+    /// only decides the note's final state (Done vs Missed).
     fn finish_hold(&mut self, lane: usize, now: f64, held_to_end: bool) {
         if let Some(idx) = self.holding[lane].take() {
             let end = self.notes[idx].note.end_ms();
@@ -1663,7 +1663,7 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
             c.ui.browse = Some(b);
             return false;
         }
-        if input.tab || input.escape {
+        if input.escape {
             return false;
         }
         if input.up {
@@ -1686,7 +1686,7 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
     }
 
     // Library list.
-    if input.tab || input.escape {
+    if input.escape {
         return true;
     }
     if !c.libs.is_empty() {
@@ -1700,8 +1700,6 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
     if input.enter && !c.libs.is_empty() {
         let k = c.ui.cursor;
         c.ui.rename = Some((k, c.libs[k].name.clone()));
-    } else if input.delete && !c.libs.is_empty() {
-        delete_lib(c, c.ui.cursor);
     }
     false
 }
@@ -1750,7 +1748,7 @@ fn open_edit(app: &mut App, field: EditField) {
 }
 
 /// 提交当前编辑框。搜索框在输入时已实时同步到 filter，这里只收尾；
-/// 等级上下限与自定义速度在回车 / 失焦时解析生效。
+/// 等级上下限、自定义速度与判定偏移在回车 / 失焦时解析生效。
 fn commit_edit(app: &mut App) {
     let Some((field, text)) = app.edit.take() else { return };
     match field {
@@ -1800,8 +1798,9 @@ fn set_offset(app: &mut App, v: f64) {
     save_cfg(app);
 }
 
-/// 把设置页选项（含自定义按键）复位为默认值，并立即应用到音频与设置文件。
-/// 下落速度、封面尺寸、谱面难度与曲库列表不在设置页内，保持不变。
+/// 把设置页选项复位为默认值，并立即应用到音频与设置文件。自定义按键只在
+/// 确认面板勾选「同时恢复默认键位」时才复位。下落速度、封面尺寸、谱面难度
+/// 与曲库列表不在设置页内，保持不变。
 fn reset_settings(app: &mut App) {
     let d = crate::settings::Settings::default();
     app.config.master_volume = d.master_volume;
@@ -1814,7 +1813,12 @@ fn reset_settings(app: &mut App) {
     app.config.vsync = d.vsync;
     app.config.show_fps = d.show_fps;
     app.config.field_position = d.field_position;
-    app.config.keybinds = d.keybinds.clone();
+    // Default off: the confirmation panel's 「同时恢复默认键位」 toggle is
+    // unchecked, so resetting the settings page leaves custom bindings alone.
+    if app.reset_keybinds {
+        app.config.keybinds = d.keybinds.clone();
+    }
+    app.reset_keybinds = false;
     app.keybind_capture = None;
     app.audio.set_master_volume(d.master_volume);
     app.audio.set_key_volume(d.key_volume);
@@ -2741,6 +2745,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 None
             } else {
                 app.confirm_reset = false;
+                app.reset_keybinds = false;
                 app.keybind_open = false;
                 app.keybind_capture = None;
                 Some(Screen::Select)
@@ -2791,10 +2796,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::ResetSettings => {
             app.confirm_reset = true;
+            app.reset_keybinds = false;
             None
         }
         Action::ResetSettingsCancel => {
             app.confirm_reset = false;
+            app.reset_keybinds = false;
+            None
+        }
+        Action::ToggleResetKeybinds => {
+            app.reset_keybinds = !app.reset_keybinds;
             None
         }
         Action::ResetSettingsConfirm => {
@@ -3093,8 +3104,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     match &mut app.screen {
         Screen::Select => {
             if let Some((field, mut text)) = app.edit.take() {
-                // ReceivedCharacter / Ime::Commit 把输入法提交的中文、日文、
-                // 韩文字符原样送进来；编辑框激活时 Tab 等快捷键不生效。
+                // KeyEvent::text / Ime::Commit 把输入法提交的中文、日文、
+                // 韩文字符原样送进来；编辑框激活时快捷键分派不生效。
                 for &ch in &input.typed {
                     text.push(ch);
                 }
@@ -3117,8 +3128,6 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     app.edit = Some((field, text));
                     need_clamp = true;
                 }
-            } else if input.tab {
-                next = Some(Screen::Libraries);
             } else {
                 if vis_len > 0 {
                     // 滚动与选择解耦：方向键只移动列表，不改选中行。
@@ -3163,6 +3172,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     app.keybind_open = false;
                 } else if app.confirm_reset {
                     app.confirm_reset = false;
+                    app.reset_keybinds = false;
                 } else {
                     next = Some(Screen::Select);
                 }

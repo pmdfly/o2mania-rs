@@ -116,8 +116,9 @@ fn parse_f32(s: &str) -> Option<f32> {
 
 impl Skin {
     /// Load `assets/skin.ini` next to the exe (or from the working directory).
-    /// Absent or partially broken files yield the built-in skin. INI sections
-    /// are purely cosmetic grouping; keys are unique across the file.
+    /// An absent file yields the built-in skin; a partially broken one keeps
+    /// the built-in value for each bad line and applies the valid overrides.
+    /// INI sections are purely cosmetic grouping; keys are unique across the file.
     pub fn load() -> Self {
         let mut paths = vec![PathBuf::from("assets/skin.ini")];
         if let Ok(exe) = std::env::current_exe() {

@@ -25,30 +25,32 @@ pub const KEY_NAMES: &[&str] = &[
     "Numpad7", "Numpad8", "Numpad9", "NumpadEnter",];
 
 pub const LANES: usize = 7;
-pub const SHORTCUTS: usize = 11;
+pub const SHORTCUTS: usize = 7;
 pub const SLOT_COUNT: usize = LANES + SHORTCUTS;
 
 /// Indices into the shortcuts half of `KeyBindings`.
 pub const SH_UP: usize = 0;
 pub const SH_DOWN: usize = 1;
-pub const SH_LEFT: usize = 2;
-pub const SH_RIGHT: usize = 3;
-pub const SH_ENTER: usize = 4;
-pub const SH_ESCAPE: usize = 5;
-pub const SH_TAB: usize = 6;
-pub const SH_DELETE: usize = 7;
-pub const SH_BACKSPACE: usize = 8;
-pub const SH_SLOWER: usize = 9;
-pub const SH_FASTER: usize = 10;
+pub const SH_ENTER: usize = 2;
+pub const SH_ESCAPE: usize = 3;
+pub const SH_BACKSPACE: usize = 4;
+pub const SH_SLOWER: usize = 5;
+pub const SH_FASTER: usize = 6;
 
 pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
-    "上", "下", "左", "右", "确认", "返回", "曲库管理", "删除", "退格", "减速", "加速",
+    "上", "下", "确认", "返回", "退格", "减速", "加速",
+];
+
+/// INI keys, aligned with the shortcut indices. Named by meaning rather than
+/// index so that removing a shortcut cannot shift a saved binding onto a
+/// different action.
+pub const SHORTCUT_KEYS: [&str; SHORTCUTS] = [
+    "key_up", "key_down", "key_confirm", "key_back", "key_backspace", "key_slower", "key_faster",
 ];
 
 pub const DEFAULT_LANES: [&str; LANES] = ["KeyS", "KeyD", "KeyF", "Space", "KeyJ", "KeyK", "KeyL"];
 pub const DEFAULT_SHORTCUTS: [&str; SHORTCUTS] = [
-    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Tab", "Delete",
-    "Backspace", "Minus", "Equal",
+    "ArrowUp", "ArrowDown", "Enter", "Escape", "Backspace", "Minus", "Equal",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

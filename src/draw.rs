@@ -111,7 +111,7 @@ pub enum Action {
     PlayRow(usize, u8),
     /// 行内难度按钮：非等级排序下选择这首歌用哪个谱面难度。
     SetSongDifficulty(usize, u8),
-    /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 BPM / 4 收藏。
+    /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 BPM / 4 时长 / 5 收藏。
     SortBy(u8),
     /// 表头行切换封面尺寸（写入 settings.ini）。
     CycleCoverSize,
@@ -124,7 +124,7 @@ pub enum Action {
     Search,
     FocusSearch,
     ClearFilters,
-    /// 通用文本输入框的确认 / 取消（搜索、等级上下限、自定义速度共用）。
+    /// 通用文本输入框的确认 / 取消（搜索、等级上下限、自定义速度、判定偏移共用）。
     EditConfirm,
     EditCancel,
     /// 列表下方。
@@ -198,6 +198,8 @@ pub enum Action {
     ResetSettings,
     ResetSettingsConfirm,
     ResetSettingsCancel,
+    /// 重置确认面板里的「同时恢复默认键位」开关。
+    ToggleResetKeybinds,
     /// 设置页「按键设置」面板；点某一槽后等待按键，Esc 或取消按钮退出录制。
     OpenKeybinds,
     CloseKeybinds,

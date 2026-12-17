@@ -18,7 +18,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use o2mania_rs::keys::{self, KeyBindings};
 
 #[cfg(target_os = "windows")]
-use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows, WindowExtWindows};
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 
 /// Index-aligned with `keys::KEY_NAMES`: a binding's numeric id indexes this
 /// table to get the winit key. Kept here so the core crate stays winit-free.
@@ -60,284 +60,20 @@ fn key_code(name: &str) -> Option<KeyCode> {
     KEY_CODES.get(id).copied()
 }
 
-/// winit 0.30 exposes the HWND only through raw-window-handle 0.6.
+/// The exe's `RT_GROUP_ICON` with ordinal 1, written by build.rs. winit 0.30
+/// loads it through `LoadImageW`; `None` asks Windows for the default icon size
+/// (SM_CXICON) and lets it pick the closest frame from the .ico's seven sizes.
 #[cfg(target_os = "windows")]
-fn hwnd_of(window: &Window) -> isize {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match window.window_handle() {
-        Ok(h) => match h.as_raw() {
-            RawWindowHandle::Win32(w) => w.hwnd.get() as isize,
-            _ => 0,
-        },
-        Err(_) => 0,
-    }
+fn app_icon() -> Option<winit::window::Icon> {
+    winit::window::Icon::from_resource(1, None).ok()
 }
 
-#[cfg(target_os = "windows")]
-const APP_ICO: &[u8] = include_bytes!("../assets/o2mania-rs.ico");
-
-/// The DIB of one square ICO entry: BITMAPINFOHEADER with biHeight = 2*h,
-/// bottom-up BGRA XOR pixels, then the 1bpp AND mask. This is exactly the
-/// RT_ICON resource format, so the same bytes feed both winit and Win32.
-#[cfg(target_os = "windows")]
-fn ico_dib(ico: &'static [u8], want: u32) -> Option<&'static [u8]> {
-    let u16le = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
-    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-    if ico.len() < 6 || u16le(&ico[2..4]) != 1 {
-        return None;
-    }
-    for i in 0..u16le(&ico[4..6]) {
-        let e = 6 + i * 16;
-        if e + 16 > ico.len() {
-            break;
-        }
-        let w = if ico[e] == 0 { 256 } else { ico[e] as usize };
-        let h = if ico[e + 1] == 0 { 256 } else { ico[e + 1] as usize };
-        let bpp = u16le(&ico[e + 6..e + 8]);
-        let size = u32le(&ico[e + 8..e + 12]);
-        let off = u32le(&ico[e + 12..e + 16]);
-        if w == want as usize
-            && h == want as usize
-            && bpp == 32
-            && off.checked_add(size).map_or(false, |end| end <= ico.len())
-            && size >= 40 + w * h * 4
-        {
-            return Some(&ico[off..off + size]);
-        }
-    }
+#[cfg(not(target_os = "windows"))]
+fn app_icon() -> Option<winit::window::Icon> {
     None
 }
 
-/// winit's `Icon::from_rgba` wants top-down RGBA; the ICO XOR bitmap is
-/// bottom-up BGRA. Only the XOR part is used -- the AND mask is handled by
-/// CreateIcon / CreateIconFromResourceEx themselves.
-#[cfg(target_os = "windows")]
-fn winit_icon_from_dib(dib: &[u8], size: u32) -> Option<winit::window::Icon> {
-    let s = size as usize;
-    let u16le = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
-    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-    if dib.len() < 40 + s * s * 4 || u32le(&dib[0..4]) != 40 || u16le(&dib[14..16]) != 32 {
-        return None;
-    }
-    let xor = &dib[40..40 + s * s * 4];
-    let mut rgba = vec![0u8; s * s * 4];
-    for y in 0..s {
-        for x in 0..s {
-            let a = ((s - 1 - y) * s + x) * 4;
-            let b = (y * s + x) * 4;
-            rgba[b] = xor[a + 2];
-            rgba[b + 1] = xor[a + 1];
-            rgba[b + 2] = xor[a];
-            rgba[b + 3] = xor[a + 3];
-        }
-    }
-    winit::window::Icon::from_rgba(rgba, size, size).ok()
-}
 
-/// winit registers its window class with `hIcon = hIconSm = 0` and only sends
-/// WM_SETICON. Windows queries the class icon as well as WM_GETICON when it
-/// builds a taskbar button, and ICON_BIG / ICON_SMALL are documented as
-/// SM_CXICON (32) and SM_CXSMICON (16) -- not the 256px image a single
-/// from_rgba icon would give both. Set all four slots to the documented sizes.
-/// Taskbar buttons are keyed by AppUserModelID. With no explicit ID the
-/// shell derives one from the exe path and caches the button icon under it;
-/// that cache entry still holds the generic icon from an earlier build even
-/// though the exe's RT_GROUP_ICON is now valid. A distinct explicit ID gets a
-/// fresh key, and with no shortcut carrying that ID the shell falls back to
-/// the process's backing executable -- the same icon the file icon uses.
-#[cfg(target_os = "windows")]
-mod appid {
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
-    }
-
-    /// Must run before any window exists. Pascal-cased, no spaces, not a path,
-    /// and deliberately different from the ID tried by an earlier build.
-    pub fn set() {
-        let id: Vec<u16> = "Wanshuiyin.O2ManiaRs.Game\0".encode_utf16().collect();
-        unsafe {
-            SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
-        }
-    }
-}
-
-/// Win11 builds the button from the window's Shell property store, not from
-/// WM_SETICON: an explicit AppUserModelID with no relaunch properties makes the
-/// shell look for a Start Menu shortcut carrying that ID, and fall back to a
-/// generic icon when there is none. Declare the icon resource on the window
-/// itself so the taskbar group resolves to the exe's own icon.
-#[cfg(target_os = "windows")]
-mod shellprops {
-    use std::ffi::c_void;
-
-    // {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, in GUID memory layout.
-    const FMTID_APPUSERMODEL: [u8; 16] = [
-        0x55, 0x28, 0x4c, 0x9f, 0x79, 0x9f, 0x39, 0x4b,
-        0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3,
-    ];
-    // {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
-    const IID_IPROPERTYSTORE: [u8; 16] = [
-        0xeb, 0x8e, 0x6d, 0x88, 0xf2, 0x8c, 0x46, 0x44,
-        0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99,
-    ];
-    const PID_RELAUNCH_COMMAND: u32 = 2;
-    const PID_RELAUNCH_ICON: u32 = 3;
-    const PID_RELAUNCH_NAME: u32 = 4;
-    const PID_ID: u32 = 5;
-    const VT_LPWSTR: u16 = 31;
-    const COINIT_APARTMENTTHREADED: u32 = 2;
-
-    #[repr(C)]
-    struct PropertyKey {
-        fmtid: [u8; 16],
-        pid: u32,
-    }
-
-    /// 24 bytes on x86_64: vt + 3 reserved words + 16-byte union.
-    #[repr(C)]
-    struct PropVariant {
-        vt: u16,
-        r1: u16,
-        r2: u16,
-        r3: u16,
-        ptr: *const u16,
-        pad: usize,
-    }
-
-    impl PropVariant {
-        fn str_value(s: &[u16]) -> Self {
-            Self {
-                vt: VT_LPWSTR,
-                r1: 0,
-                r2: 0,
-                r3: 0,
-                ptr: s.as_ptr(),
-                pad: 0,
-            }
-        }
-    }
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHGetPropertyStoreForWindow(
-            hwnd: isize,
-            riid: *const [u8; 16],
-            ppv: *mut *mut c_void,
-        ) -> i32;
-    }
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
-    }
-
-    type SetValueFn = unsafe extern "system" fn(
-        *mut c_void,
-        *const PropertyKey,
-        *const PropVariant,
-    ) -> i32;
-    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-
-    fn wide(s: &str) -> Vec<u16> {
-        let mut v: Vec<u16> = s.encode_utf16().collect();
-        v.push(0);
-        v
-    }
-
-    /// Must be called after the HWND exists. Relaunch properties go first;
-    /// setting the ID triggers the taskbar refresh that reads them.
-    pub fn apply(hwnd: isize, app_id: &str) {
-        let exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        // Standard resource format: a leading '-' means a resource ID, not an
-        // icon index. build.rs writes this group icon as ID 1, which is also
-        // the one Explorer shows as the file icon.
-        let icon_resource = format!("{},-1", exe.to_string_lossy());
-        let command = wide(&exe.to_string_lossy());
-        let name = wide("o2mania-rs");
-        let icon = wide(&icon_resource);
-        let id = wide(app_id);
-
-        unsafe {
-            CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
-            let mut store: *mut c_void = std::ptr::null_mut();
-            if SHGetPropertyStoreForWindow(hwnd, &IID_IPROPERTYSTORE, &mut store) != 0
-                || store.is_null()
-            {
-                return;
-            }
-            let vtbl = *(store as *const *const usize);
-            let set_value: SetValueFn = std::mem::transmute(*vtbl.add(6));
-            let set = |pid: u32, value: &[u16]| {
-                let key = PropertyKey {
-                    fmtid: FMTID_APPUSERMODEL,
-                    pid,
-                };
-                set_value(store, &key, &PropVariant::str_value(value));
-            };
-            set(PID_RELAUNCH_COMMAND, &command);
-            set(PID_RELAUNCH_NAME, &name);
-            set(PID_RELAUNCH_ICON, &icon);
-            set(PID_ID, &id);
-            let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
-            release(store);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod winicon {
-    const WM_SETICON: u32 = 0x0080;
-    const GCLP_HICON: i32 = -14;
-    const GCLP_HICONSM: i32 = -34;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn CreateIconFromResourceEx(
-            bits: *const u8,
-            size: u32,
-            icon: i32,
-            version: u32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> isize;
-        fn SetClassLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
-        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
-    }
-
-    fn hicon(dib: &[u8], size: u32) -> Option<isize> {
-        // The API requires a DWORD-aligned buffer; a fresh Vec guarantees it.
-        let buf = dib.to_vec();
-        let h = unsafe {
-            CreateIconFromResourceEx(
-                buf.as_ptr(),
-                buf.len() as u32,
-                1,
-                0x0003_0000,
-                size as i32,
-                size as i32,
-                0,
-            )
-        };
-        (h != 0).then_some(h)
-    }
-
-    pub fn apply(hwnd: isize, dib_small: &[u8], dib_big: &[u8]) {
-        let (small, big) = match (hicon(dib_small, 16), hicon(dib_big, 32)) {
-            (Some(s), Some(b)) => (s, b),
-            _ => return,
-        };
-        unsafe {
-            SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
-            SetClassLongPtrW(hwnd, GCLP_HICON, big);
-            SendMessageW(hwnd, WM_SETICON, 0, small); // ICON_SMALL
-            SendMessageW(hwnd, WM_SETICON, 1, big); // ICON_BIG
-        }
-    }
-}
 
 /// Merge one about_to_wait batch into the not-yet-consumed input.
 /// Key edges and clicks are kept until a RedrawRequested consumes them; held
@@ -349,12 +85,8 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.lane_events.extend(batch.lane_events);
     pending.up |= batch.up;
     pending.down_key |= batch.down_key;
-    pending.left |= batch.left;
-    pending.right |= batch.right;
     pending.enter |= batch.enter;
     pending.escape |= batch.escape;
-    pending.tab |= batch.tab;
-    pending.delete |= batch.delete;
     pending.backspace |= batch.backspace;
     pending.slower |= batch.slower;
     pending.faster |= batch.faster;
@@ -509,22 +241,20 @@ impl ApplicationHandler for State {
         if self.window.is_some() {
             return;
         }
-        #[cfg(target_os = "windows")]
-        let icon_small = ico_dib(APP_ICO, 16).and_then(|d| winit_icon_from_dib(d, 16));
-        #[cfg(target_os = "windows")]
-        let icon_big = ico_dib(APP_ICO, 32).and_then(|d| winit_icon_from_dib(d, 32));
-        #[cfg(not(target_os = "windows"))]
-        let icon_small: Option<winit::window::Icon> = None;
+        // One `Icon` shared by both slots: it is an Arc-backed HICON, so
+        // cloning does not duplicate the resource. winit applies them while
+        // creating the window, before it becomes visible.
+        let icon = app_icon();
         let mut attrs = WindowAttributes::default()
             .with_title("o2mania-rs")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
             // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
             // / equivalent, so the play-field layout never gets a smaller viewport.
             .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
-            .with_window_icon(icon_small);
+            .with_window_icon(icon.clone());
         #[cfg(target_os = "windows")]
         {
-            attrs = attrs.with_taskbar_icon(icon_big);
+            attrs = attrs.with_taskbar_icon(icon);
         }
         let window = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -533,25 +263,6 @@ impl ApplicationHandler for State {
                 return;
             }
         };
-        #[cfg(target_os = "windows")]
-        {
-            let hwnd = hwnd_of(&window);
-            if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
-                winicon::apply(hwnd, s, b);
-            }
-            // ICON_BIG from the exe's own RT_GROUP_ICON (ID 1, written by build.rs).
-            // 256x256 so the taskbar only ever scales down; the same Icon instance
-            // goes to both slots. Falls back to the builder/winicon HICONs if the
-            // resource cannot be loaded.
-            if let Ok(ic) = winit::window::Icon::from_resource(
-                1,
-                Some(winit::dpi::PhysicalSize::new(256, 256)),
-            ) {
-                window.set_taskbar_icon(Some(ic.clone()));
-                window.set_window_icon(Some(ic));
-            }
-            shellprops::apply(hwnd, "Wanshuiyin.O2ManiaRs.Game");
-        }
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
         // only leave ASCII keys and committed text never reaches the input box.
         window.set_ime_allowed(true);
@@ -866,11 +577,7 @@ impl ApplicationHandler for State {
             match name {
                 n if n == kb.shortcuts[keys::SH_UP].as_str() => input.up = true,
                 n if n == kb.shortcuts[keys::SH_DOWN].as_str() => input.down_key = true,
-                n if n == kb.shortcuts[keys::SH_LEFT].as_str() => input.left = true,
-                n if n == kb.shortcuts[keys::SH_RIGHT].as_str() => input.right = true,
                 n if n == kb.shortcuts[keys::SH_ENTER].as_str() || n == "NumpadEnter" => input.enter = true,
-                n if n == kb.shortcuts[keys::SH_TAB].as_str() => input.tab = true,
-                n if n == kb.shortcuts[keys::SH_DELETE].as_str() => input.delete = true,
                 n if n == kb.shortcuts[keys::SH_BACKSPACE].as_str() => input.backspace = true,
                 n if n == kb.shortcuts[keys::SH_ESCAPE].as_str() => input.escape = true,
                 // Play screen note-fall multiplier, one step per press.
@@ -916,10 +623,9 @@ impl ApplicationHandler for State {
 }
 
 fn main() {
-    #[cfg(target_os = "windows")]
-    appid::set();
-    // No command-line flags. Offset / volume / speed live in the GUI settings,
-    // song folders in the library manager, auto-play on a button.
+    // The game binary takes no command-line flags. Offset / volume / speed
+    // live in the GUI settings, song folders in the library manager, auto-play
+    // on a button. The `ojninfo` diagnostic binary does take flags.
     let config = Config::load();
     let event_loop = match EventLoop::new() {
         Ok(e) => e,
