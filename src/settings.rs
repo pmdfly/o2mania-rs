@@ -4,6 +4,7 @@
 //! an `[设置]` section and `[曲库.N]` sections.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
+use crate::keys::{KeyBindings, LANES, SHORTCUTS, SLOT_COUNT};
 use crate::library;
 use std::fs;
 use std::io;
@@ -75,6 +76,8 @@ pub struct Settings {
     pub show_fps: bool,
     /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
     pub field_position: FieldPosition,
+    /// 7 个轨道键与 11 个界面快捷键的自定义绑定。
+    pub keybinds: KeyBindings,
 }
 
 impl Default for Settings {
@@ -92,6 +95,7 @@ impl Default for Settings {
             vsync: false,
             show_fps: false,
             field_position: FieldPosition::Center,
+            keybinds: KeyBindings::default(),
         }
     }
 }
@@ -140,7 +144,7 @@ fn flag(s: &str, default: bool) -> bool {
 /// The `[设置]` section, with Chinese comments. Volumes and BGA alpha are
 /// percentages; everything else is a plain number / index / flag.
 pub fn serialize(s: &Settings) -> String {
-    format!(
+    let mut text = format!(
         "; o2mania-rs 设置与曲库\n\
          ; 修改后重启游戏生效；音量与不透明度用百分比，开关用 1/0。\n\
          [设置]\n\
@@ -180,7 +184,15 @@ pub fn serialize(s: &Settings) -> String {
         if s.vsync { 1 } else { 0 },
         if s.show_fps { 1 } else { 0 },
         s.field_position.index(),
-    )
+    );
+    text.push_str("; 自定义按键：键名见设置页「按键设置」\n");
+    for i in 0..LANES {
+        text.push_str(&format!("key_lane_{i} = {}\n", s.keybinds.lanes[i]));
+    }
+    for i in 0..SHORTCUTS {
+        text.push_str(&format!("key_short_{i} = {}\n", s.keybinds.shortcuts[i]));
+    }
+    text
 }
 
 /// Only the known `[设置]` keys are read, so `[曲库.N]` rows cannot collide.
@@ -234,10 +246,39 @@ pub fn parse(text: &str) -> Settings {
                     s.field_position = FieldPosition::from_index(x);
                 }
             }
+            k if k.starts_with("key_lane_") => {
+                if let Some(i) = k
+                    .strip_prefix("key_lane_")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|&i| i < LANES)
+                {
+                    if KeyBindings::is_valid(v) && !binding_taken(&s.keybinds, v, i as u8) {
+                        s.keybinds.lanes[i] = v.to_string();
+                    }
+                }
+            }
+            k if k.starts_with("key_short_") => {
+                if let Some(i) = k
+                    .strip_prefix("key_short_")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|&i| i < SHORTCUTS)
+                {
+                    let slot = LANES + i;
+                    if KeyBindings::is_valid(v) && !binding_taken(&s.keybinds, v, slot as u8) {
+                        s.keybinds.shortcuts[i] = v.to_string();
+                    }
+                }
+            }
             _ => {}
         }
     }
     s
+}
+
+/// A key may own only one slot; a damaged ini file must not bind one key to
+/// two actions.
+fn binding_taken(kb: &KeyBindings, name: &str, slot: u8) -> bool {
+    (0..SLOT_COUNT).any(|s| s != slot as usize && kb.name_at(s as u8) == name)
 }
 
 pub fn file_text() -> String {

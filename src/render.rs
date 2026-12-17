@@ -10,6 +10,7 @@ use crate::game::{
     LANE_LABELS,
 };
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
+use crate::keys::{KeyBindings, LANES, SLOT_COUNT};
 use crate::library::BrowseItem;
 use crate::ojn::{Difficulty, OjnHeader};
 use crate::settings::FieldPosition;
@@ -1128,6 +1129,11 @@ fn draw_settings(
         [w - 140.0 - 12.0 - 160.0, 98.0, 160.0, SET_H],
         Action::ResetSettings, skin, mouse,
     );
+    button(
+        out, hits, "按键设置",
+        [w - 140.0 - 12.0 - 160.0 - 12.0 - 120.0, 98.0, 120.0, SET_H],
+        Action::OpenKeybinds, skin, mouse,
+    );
 
     let x = 40.0;
     // 音量行的整体右端与下方判定方式/难度、帧率/垂直同步各行对齐：
@@ -1275,6 +1281,82 @@ fn draw_settings(
         button(out, hits, "确认重置", [px, py + 126.0, 120.0, SET_H], Action::ResetSettingsConfirm, skin, mouse);
         button(out, hits, "取消", [px + 132.0, py + 126.0, 120.0, SET_H], Action::ResetSettingsCancel, skin, mouse);
     }
+
+    if app.keybind_open {
+        draw_keybinds(out, hits, app, skin, vp, mouse);
+    }
+}
+
+/// Two-column binding panel. Clicking a slot arms capture; the next physical
+/// key is consumed by `game::update` (with IME disabled), so even keys an IME
+/// would normally swallow can be bound.
+fn draw_keybinds(
+    out: &mut Frame,
+    hits: &mut Hits,
+    app: &App,
+    skin: &Skin,
+    vp: Viewport,
+    mouse: Mouse,
+) {
+    backdrop(hits, vp);
+    let pw = 780.0;
+    let ph = 590.0;
+    let px = (vp.w - pw) * 0.5;
+    let py = ((vp.h - ph) * 0.5).max(20.0);
+    rect(out, px, py, pw, ph, skin.key_cap);
+    label(out, "按键设置", px + 30.0, py + 42.0, 26.0, skin.accent);
+    label(
+        out, "点选一项后按下新键；若该键已绑定其它功能，两者自动交换。",
+        px + 30.0, py + 72.0, 15.0, skin.dim,
+    );
+    line(out, px + 30.0, py + 88.0, px + pw - 30.0, py + 88.0, 1.0, skin.divider);
+    label(out, "轨道按键", px + 30.0, py + 100.0, 15.0, skin.dim);
+    label(out, "快捷键", px + 410.0, py + 100.0, 15.0, skin.dim);
+
+    let y0 = py + 124.0;
+    for i in 0..LANES {
+        keybind_row(out, hits, app, skin, mouse, i as u8, px + 30.0, y0 + i as f32 * 38.0);
+    }
+    for i in LANES..SLOT_COUNT {
+        keybind_row(
+            out, hits, app, skin, mouse, i as u8, px + 410.0,
+            y0 + (i - LANES) as f32 * 38.0,
+        );
+    }
+
+    let by = py + ph - 56.0;
+    if app.keybind_capture.is_some() {
+        label(out, "请按下要绑定的键，按 Esc 取消", px + 220.0, by + 23.0, 16.0, skin.accent);
+    } else {
+        label(out, "改动立即保存，播放界面禁用输入法。", px + 220.0, by + 23.0, 15.0, skin.dim);
+    }
+    button(out, hits, "恢复默认键位", [px + 30.0, by, 160.0, SET_H], Action::KeybindReset, skin, mouse);
+    button(out, hits, "关闭", [px + pw - 150.0, by, 120.0, SET_H], Action::CloseKeybinds, skin, mouse);
+}
+
+fn keybind_row(
+    out: &mut Frame,
+    hits: &mut Hits,
+    app: &App,
+    skin: &Skin,
+    mouse: Mouse,
+    slot: u8,
+    x: f32,
+    y: f32,
+) {
+    let capturing = app.keybind_capture == Some(slot);
+    let name = if capturing {
+        "请按键…".to_string()
+    } else {
+        KeyBindings::display(app.config.keybinds.name_at(slot))
+    };
+    label(out, &KeyBindings::slot_label(slot), x, y + 21.0, 16.0, skin.text);
+    let action = if capturing {
+        Action::KeybindCaptureCancel
+    } else {
+        Action::KeybindSlot(slot)
+    };
+    button(out, hits, &name, [x + 130.0, y, 150.0, 32.0], action, skin, mouse);
 }
 
 fn volume_row(

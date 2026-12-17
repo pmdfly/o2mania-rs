@@ -15,18 +15,50 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use o2mania_rs::keys::{self, KeyBindings};
+
 #[cfg(target_os = "windows")]
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows, WindowExtWindows};
 
-const LANE_KEY: [KeyCode; LANE_COUNT] = [
-    KeyCode::KeyS,
-    KeyCode::KeyD,
-    KeyCode::KeyF,
-    KeyCode::Space,
-    KeyCode::KeyJ,
-    KeyCode::KeyK,
-    KeyCode::KeyL,
-];
+/// Index-aligned with `keys::KEY_NAMES`: a binding's numeric id indexes this
+/// table to get the winit key. Kept here so the core crate stays winit-free.
+const KEY_CODES: &[KeyCode] = &[
+    KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF,
+    KeyCode::KeyG, KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL,
+    KeyCode::KeyM, KeyCode::KeyN, KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR,
+    KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU, KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX,
+    KeyCode::KeyY, KeyCode::KeyZ, KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3,
+    KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,
+    KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6,
+    KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
+    KeyCode::Backquote, KeyCode::Backslash, KeyCode::BracketLeft, KeyCode::BracketRight, KeyCode::Comma, KeyCode::Minus,
+    KeyCode::Period, KeyCode::Equal, KeyCode::Quote, KeyCode::Semicolon, KeyCode::Slash, KeyCode::Space,
+    KeyCode::Enter, KeyCode::Escape, KeyCode::Tab, KeyCode::Backspace, KeyCode::Delete, KeyCode::ShiftLeft,
+    KeyCode::ShiftRight, KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft,
+    KeyCode::SuperRight, KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::ArrowLeft, KeyCode::ArrowRight, KeyCode::Numpad0,
+    KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3, KeyCode::Numpad4, KeyCode::Numpad5, KeyCode::Numpad6,
+    KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9, KeyCode::NumpadEnter,];
+const _: () = assert!(KEY_CODES.len() == keys::KEY_NAMES.len());
+
+fn key_name(pk: PhysicalKey) -> Option<&'static str> {
+    let id = match pk {
+        PhysicalKey::Code(code) => KEY_CODES.iter().position(|&c| c == code)?,
+        // Layout-independent fallback for `-` / `=` on Windows Set 1.
+        PhysicalKey::Unidentified(NativeKeyCode::Windows(12)) => {
+            keys::KeyBindings::id_of("Minus")? as usize
+        }
+        PhysicalKey::Unidentified(NativeKeyCode::Windows(13)) => {
+            keys::KeyBindings::id_of("Equal")? as usize
+        }
+        _ => return None,
+    };
+    KeyBindings::name_of(id as u16)
+}
+
+fn key_code(name: &str) -> Option<KeyCode> {
+    let id = KeyBindings::id_of(name)? as usize;
+    KEY_CODES.get(id).copied()
+}
 
 /// winit 0.30 exposes the HWND only through raw-window-handle 0.6.
 #[cfg(target_os = "windows")]
@@ -327,6 +359,7 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.slower |= batch.slower;
     pending.faster |= batch.faster;
     pending.typed.extend(batch.typed);
+    pending.key_presses.extend(batch.key_presses);
     pending.mouse = batch.mouse;
     pending.mouse_held = batch.mouse_held;
     pending.click = pending.click.or(batch.click);
@@ -347,6 +380,9 @@ struct State {
     just: Vec<PhysicalKey>,
     lane_events: Vec<(u8, bool, f64)>,
     typed: Vec<char>,
+    /// Physical key names collected while a binding slot is being captured.
+    raw_keys: Vec<String>,
+    ime_enabled: bool,
     ime_active: bool,
     ime_skip: VecDeque<char>,
     ime_skip_until: Option<Instant>,
@@ -381,6 +417,8 @@ impl State {
             just: Vec::new(),
             lane_events: Vec::new(),
             typed: Vec::new(),
+            raw_keys: Vec::new(),
+            ime_enabled: false,
             ime_active: false,
             ime_skip: VecDeque::new(),
             ime_skip_until: None,
@@ -427,6 +465,29 @@ impl State {
                 }
             } else {
                 self.typed.push(c);
+            }
+        }
+    }
+
+    /// Play uses raw keyboard input: no IME may intercept or compose the lane
+    /// keys. Capture mode needs the same treatment so any key can be bound.
+    fn direct_keys(&self) -> bool {
+        matches!(self.app.screen, Screen::Playing(_)) || self.app.keybind_capture.is_some()
+    }
+
+    fn sync_ime(&mut self, window: &Window) {
+        let want = !self.direct_keys();
+        if want != self.ime_enabled {
+            self.ime_enabled = want;
+            window.set_ime_allowed(want);
+            if !want {
+                // A pending IME composition or typed batch belongs to the text
+                // field we just left; it must not surface on the next screen.
+                self.ime_active = false;
+                self.ime_skip.clear();
+                self.ime_skip_until = None;
+                self.typed.clear();
+                self.pending_input.typed.clear();
             }
         }
     }
@@ -494,6 +555,7 @@ impl ApplicationHandler for State {
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
         // only leave ASCII keys and committed text never reaches the input box.
         window.set_ime_allowed(true);
+        self.ime_enabled = true;
 
         let mut gfx = match Gfx::new(&window) {
             Ok(g) => g,
@@ -531,6 +593,11 @@ impl ApplicationHandler for State {
             WindowEvent::RedrawRequested => {}
             _ => self.dirty = true,
         }
+        // Play and key capture read the keyboard directly; IME preedit/commit
+        // events belong to text fields on the other screens only.
+        if self.direct_keys() && matches!(event, WindowEvent::Ime(_)) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
@@ -555,8 +622,13 @@ impl ApplicationHandler for State {
                 // next frame's Clock::tick(): the original Judge uses message
                 // timestamps.
                 if edge {
-                    if let PhysicalKey::Code(code) = pk {
-                        if let Some(lane) = LANE_KEY.iter().position(|&k| k == code) {
+                    if let Some(name) = key_name(pk) {
+                        if self.app.keybind_capture.is_some() {
+                            // Capture needs the untyped physical key, not text.
+                            self.raw_keys.push(name.to_string());
+                        } else if let Some(lane) = (0..LANE_COUNT)
+                            .find(|&i| self.app.config.keybinds.lanes[i].as_str() == name)
+                        {
                             // Ignore keys pressed on non-play screens; otherwise
                             // leftovers would enter play with invalid timestamps.
                             if let Some(t) =
@@ -569,10 +641,13 @@ impl ApplicationHandler for State {
                     }
                 }
                 // winit 0.30 removed ReceivedCharacter: `KeyEvent::text` is
-                // the WM_CHAR-like text for this key event.
-                if let Some(text) = &key.text {
-                    for c in text.chars() {
-                        self.push_char(c);
+                // the WM_CHAR-like text for this key event. In play/capture the
+                // keyboard is read directly and text is never committed.
+                if !self.direct_keys() {
+                    if let Some(text) = &key.text {
+                        for c in text.chars() {
+                            self.push_char(c);
+                        }
                     }
                 }
             }
@@ -679,6 +754,7 @@ impl ApplicationHandler for State {
                 );
                 let input = std::mem::take(&mut self.pending_input);
                 game::update(&mut self.app, &input, &scene.hits);
+                self.sync_ime(&window);
                 // A click may change filters/sort: only recompute on a version bump.
                 o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
                 let scene = o2mania_rs::render::build(
@@ -735,6 +811,10 @@ impl ApplicationHandler for State {
         if self.gfx.is_none() || self.window.is_none() {
             return;
         }
+        let window = self.window.as_ref().map(Arc::clone);
+        if let Some(w) = &window {
+            self.sync_ime(w);
+        }
         if self.ime_skip_until.map_or(false, |t| Instant::now() >= t) {
             self.ime_skip.clear();
             self.ime_skip_until = None;
@@ -749,52 +829,53 @@ impl ApplicationHandler for State {
         // Coordinates go to game.rs as-is: song rows open the context menu,
         // every other screen turns them into "back".
         input.right_click = self.right_click.take();
-        for (lane, key) in LANE_KEY.iter().enumerate() {
-            input.lane_down[lane] = self.held.contains(&PhysicalKey::Code(*key));
+        for (lane, name) in self.app.config.keybinds.lanes.iter().enumerate() {
+            if let Some(code) = key_code(name) {
+                input.lane_down[lane] = self.held.contains(&PhysicalKey::Code(code));
+            }
         }
         input.lane_events = std::mem::take(&mut self.lane_events);
+        input.key_presses = std::mem::take(&mut self.raw_keys);
         // Ctrl/Command combos are only used for text copy/paste.
         let ctrl = self.held.contains(&PhysicalKey::Code(KeyCode::ControlLeft))
             || self.held.contains(&PhysicalKey::Code(KeyCode::ControlRight))
             || self.held.contains(&PhysicalKey::Code(KeyCode::SuperLeft))
             || self.held.contains(&PhysicalKey::Code(KeyCode::SuperRight));
-        for pk in self.just.drain(..) {
-            match pk {
-                // Windows Set 1 scancodes for `-` / `=`; PhysicalKey keeps
-                // layout-independent identity when virtual_keycode is absent.
-                PhysicalKey::Unidentified(NativeKeyCode::Windows(12)) => input.slower = true,
-                PhysicalKey::Unidentified(NativeKeyCode::Windows(13)) => input.faster = true,
-                PhysicalKey::Code(code) => match code {
-                    KeyCode::ArrowUp => input.up = true,
-                    KeyCode::ArrowDown => input.down_key = true,
-                    KeyCode::ArrowLeft => input.left = true,
-                    KeyCode::ArrowRight => input.right = true,
-                    KeyCode::Enter | KeyCode::NumpadEnter => input.enter = true,
-                    KeyCode::Tab => input.tab = true,
-                    KeyCode::KeyC if ctrl => {
-                        if let (Some(cb), Some(text)) = (
-                            self.clipboard.as_mut(),
-                            o2mania_rs::game::text_for_clipboard(&self.app),
-                        ) {
-                            let _ = cb.set_text(text);
-                        }
+        let kb = self.app.config.keybinds.clone();
+        let just = std::mem::take(&mut self.just);
+        for pk in just {
+            let Some(name) = key_name(pk) else { continue };
+            // Ctrl+C / Ctrl+V stay standard system shortcuts, not bindable.
+            if ctrl && name == "KeyC" {
+                if let (Some(cb), Some(text)) = (
+                    self.clipboard.as_mut(),
+                    o2mania_rs::game::text_for_clipboard(&self.app),
+                ) {
+                    let _ = cb.set_text(text);
+                }
+                continue;
+            }
+            if ctrl && name == "KeyV" {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    if let Ok(text) = cb.get_text() {
+                        input.typed.extend(text.chars().filter(|c| !c.is_control()));
                     }
-                    // Paste goes through input.typed, shared by every text box.
-                    KeyCode::KeyV if ctrl => {
-                        if let Some(cb) = self.clipboard.as_mut() {
-                            if let Ok(text) = cb.get_text() {
-                                input.typed.extend(text.chars().filter(|c| !c.is_control()));
-                            }
-                        }
-                    }
-                    KeyCode::Delete => input.delete = true,
-                    KeyCode::Backspace => input.backspace = true,
-                    KeyCode::Escape => input.escape = true,
-                    // Play screen note-fall multiplier, one step per press.
-                    KeyCode::Minus => input.slower = true,
-                    KeyCode::Equal => input.faster = true,
-                    _ => {}
-                },
+                }
+                continue;
+            }
+            match name {
+                n if n == kb.shortcuts[keys::SH_UP].as_str() => input.up = true,
+                n if n == kb.shortcuts[keys::SH_DOWN].as_str() => input.down_key = true,
+                n if n == kb.shortcuts[keys::SH_LEFT].as_str() => input.left = true,
+                n if n == kb.shortcuts[keys::SH_RIGHT].as_str() => input.right = true,
+                n if n == kb.shortcuts[keys::SH_ENTER].as_str() || n == "NumpadEnter" => input.enter = true,
+                n if n == kb.shortcuts[keys::SH_TAB].as_str() => input.tab = true,
+                n if n == kb.shortcuts[keys::SH_DELETE].as_str() => input.delete = true,
+                n if n == kb.shortcuts[keys::SH_BACKSPACE].as_str() => input.backspace = true,
+                n if n == kb.shortcuts[keys::SH_ESCAPE].as_str() => input.escape = true,
+                // Play screen note-fall multiplier, one step per press.
+                n if n == kb.shortcuts[keys::SH_SLOWER].as_str() => input.slower = true,
+                n if n == kb.shortcuts[keys::SH_FASTER].as_str() => input.faster = true,
                 _ => {}
             }
         }

@@ -198,6 +198,12 @@ pub enum Action {
     ResetSettings,
     ResetSettingsConfirm,
     ResetSettingsCancel,
+    /// 设置页「按键设置」面板；点某一槽后等待按键，Esc 或取消按钮退出录制。
+    OpenKeybinds,
+    CloseKeybinds,
+    KeybindSlot(u8),
+    KeybindCaptureCancel,
+    KeybindReset,
     /// Leave the song immediately and return to the song list. Also used by
     /// the results screen's 返回 button.
     BackToSelect,

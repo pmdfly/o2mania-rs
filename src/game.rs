@@ -50,9 +50,12 @@ pub struct Input {
     /// 游玩界面 `-` / `=` 调整音符下落倍率（每次按下一步，不动时间轴）。
     pub slower: bool,
     pub faster: bool,
-    /// Committed characters from winit's ReceivedCharacter (control chars are
-    /// filtered in main.rs). Used by the rename / custom-speed text fields.
+    /// Committed characters (control chars are filtered in main.rs). Used by
+    /// the rename / custom-speed text fields.
     pub typed: Vec<char>,
+    /// Physical key names pressed since the last frame, in arrival order. Only
+    /// used while the key-binding panel is capturing a key; empty otherwise.
+    pub key_presses: Vec<String>,
     /// Pointer position in viewport pixels (same space as `Draw::Rect`).
     pub mouse: (f32, f32),
     /// Left button currently held: volume sliders follow the pointer while set.
@@ -606,6 +609,10 @@ pub struct App {
     pub notice: Option<String>,
     /// 设置页「重置为默认」的二次确认窗体。
     pub confirm_reset: bool,
+    /// 设置页「按键设置」面板是否展开。
+    pub keybind_open: bool,
+    /// 正在等待用户按下某个键的槽位（0..SLOT_COUNT-1）；Some 时吞掉其它输入。
+    pub keybind_capture: Option<u8>,
     /// 音量拖动中只改内存/音频，松手后统一写一次 settings.ini，避免每个
     /// 1% 步长都做一次同步读盘+写盘。
     pub volume_dirty: bool,
@@ -740,6 +747,8 @@ impl App {
             edit: None,
             notice: None,
             confirm_reset: false,
+            keybind_open: false,
+            keybind_capture: None,
             volume_dirty: false,
             volume_drag: None,
             filter: SelectFilter::default(),
@@ -1791,7 +1800,7 @@ fn set_offset(app: &mut App, v: f64) {
     save_cfg(app);
 }
 
-/// 把设置页的十项选项复位为默认值，并立即应用到音频与设置文件。
+/// 把设置页选项（含自定义按键）复位为默认值，并立即应用到音频与设置文件。
 /// 下落速度、封面尺寸、谱面难度与曲库列表不在设置页内，保持不变。
 fn reset_settings(app: &mut App) {
     let d = crate::settings::Settings::default();
@@ -1805,6 +1814,8 @@ fn reset_settings(app: &mut App) {
     app.config.vsync = d.vsync;
     app.config.show_fps = d.show_fps;
     app.config.field_position = d.field_position;
+    app.config.keybinds = d.keybinds;
+    app.keybind_capture = None;
     app.audio.set_master_volume(d.master_volume);
     app.audio.set_key_volume(d.key_volume);
     app.audio.set_bg_volume(d.bg_volume);
@@ -2730,6 +2741,8 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 None
             } else {
                 app.confirm_reset = false;
+                app.keybind_open = false;
+                app.keybind_capture = None;
                 Some(Screen::Select)
             }
         }
@@ -2787,6 +2800,31 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ResetSettingsConfirm => {
             app.confirm_reset = false;
             reset_settings(app);
+            None
+        }
+        Action::OpenKeybinds => {
+            app.keybind_open = true;
+            None
+        }
+        Action::CloseKeybinds => {
+            app.keybind_open = false;
+            app.keybind_capture = None;
+            None
+        }
+        Action::KeybindSlot(slot) => {
+            if (slot as usize) < crate::keys::SLOT_COUNT {
+                app.keybind_capture = Some(slot);
+            }
+            None
+        }
+        Action::KeybindCaptureCancel => {
+            app.keybind_capture = None;
+            None
+        }
+        Action::KeybindReset => {
+            app.keybind_capture = None;
+            app.config.keybinds = crate::keys::KeyBindings::default();
+            save_cfg(app);
             None
         }
         // Everything below belongs to the library screen.
@@ -2871,6 +2909,21 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 .map_or(false, |a| matches!(a, Action::CloseCover));
         if close {
             app.cover_big = None;
+        }
+        return;
+    }
+    // Capturing a binding is modal: the next physical key belongs to that slot,
+    // nothing else in this frame may act on it (or on the click/escape that
+    // opened the capture).
+    if let Some(slot) = app.keybind_capture {
+        if let Some(name) = input.key_presses.first().map(|s| s.as_str()) {
+            if name == "Escape" {
+                app.keybind_capture = None;
+            } else if crate::keys::KeyBindings::is_valid(name) {
+                app.config.keybinds.assign(slot, name);
+                app.keybind_capture = None;
+                save_cfg(app);
+            }
         }
         return;
     }
@@ -3106,7 +3159,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         Screen::Settings => {
             if input.escape {
-                if app.confirm_reset {
+                if app.keybind_open {
+                    app.keybind_open = false;
+                } else if app.confirm_reset {
                     app.confirm_reset = false;
                 } else {
                     next = Some(Screen::Select);

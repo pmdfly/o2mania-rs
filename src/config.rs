@@ -3,6 +3,7 @@
 //! in the GUI and persisted by `settings.rs` / `library.rs`.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
+use crate::keys::KeyBindings;
 use crate::ojn::Difficulty;
 use crate::settings::{self, FieldPosition, Settings};
 use std::path::PathBuf;
@@ -51,6 +52,8 @@ pub struct Config {
     pub show_fps: bool,
     /// 播放界面弹奏区的水平位置（居左 / 居中 / 居右）。
     pub field_position: FieldPosition,
+    /// 7 个轨道键与 11 个界面快捷键；由设置页「按键设置」修改。
+    pub keybinds: KeyBindings,
 }
 
 impl Default for Config {
@@ -77,6 +80,7 @@ impl Config {
             vsync: s.vsync,
             show_fps: s.show_fps,
             field_position: s.field_position,
+            keybinds: s.keybinds,
         }
     }
 
@@ -94,6 +98,7 @@ impl Config {
             vsync: self.vsync,
             show_fps: self.show_fps,
             field_position: self.field_position,
+            keybinds: self.keybinds.clone(),
         })
     }
 }

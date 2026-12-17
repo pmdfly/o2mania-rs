@@ -1,0 +1,177 @@
+//! User-configurable key bindings.
+//!
+//! The core crate does not depend on winit, so bindings are stored as stable
+//! `KeyCode`-shaped names (e.g. `KeyS`, `Space`, `NumpadEnter`). `main.rs`
+//! maps them to `winit::keyboard::KeyCode` with an index-aligned table; the
+//! index of a name in `KEY_NAMES` is its numeric id.
+
+/// Every bindable physical key. Order is part of the on-disk format: main.rs
+/// keeps a `KEY_CODES` array aligned with this one.
+pub const KEY_NAMES: &[&str] = &[
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF",
+    "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL",
+    "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR",
+    "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+    "KeyY", "KeyZ", "Digit0", "Digit1", "Digit2", "Digit3",
+    "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9",
+    "F1", "F2", "F3", "F4", "F5", "F6",
+    "F7", "F8", "F9", "F10", "F11", "F12",
+    "Backquote", "Backslash", "BracketLeft", "BracketRight", "Comma", "Minus",
+    "Period", "Equal", "Quote", "Semicolon", "Slash", "Space",
+    "Enter", "Escape", "Tab", "Backspace", "Delete", "ShiftLeft",
+    "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "SuperLeft",
+    "SuperRight", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Numpad0",
+    "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6",
+    "Numpad7", "Numpad8", "Numpad9", "NumpadEnter",];
+
+pub const LANES: usize = 7;
+pub const SHORTCUTS: usize = 11;
+pub const SLOT_COUNT: usize = LANES + SHORTCUTS;
+
+/// Indices into the shortcuts half of `KeyBindings`.
+pub const SH_UP: usize = 0;
+pub const SH_DOWN: usize = 1;
+pub const SH_LEFT: usize = 2;
+pub const SH_RIGHT: usize = 3;
+pub const SH_ENTER: usize = 4;
+pub const SH_ESCAPE: usize = 5;
+pub const SH_TAB: usize = 6;
+pub const SH_DELETE: usize = 7;
+pub const SH_BACKSPACE: usize = 8;
+pub const SH_SLOWER: usize = 9;
+pub const SH_FASTER: usize = 10;
+
+pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
+    "上", "下", "左", "右", "确认", "返回", "曲库管理", "删除", "退格", "减速", "加速",
+];
+
+pub const DEFAULT_LANES: [&str; LANES] = ["KeyS", "KeyD", "KeyF", "Space", "KeyJ", "KeyK", "KeyL"];
+pub const DEFAULT_SHORTCUTS: [&str; SHORTCUTS] = [
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Tab", "Delete",
+    "Backspace", "Minus", "Equal",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyBindings {
+    pub lanes: [String; LANES],
+    pub shortcuts: [String; SHORTCUTS],
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            lanes: DEFAULT_LANES.map(str::to_string),
+            shortcuts: DEFAULT_SHORTCUTS.map(str::to_string),
+        }
+    }
+}
+
+impl KeyBindings {
+    pub fn id_of(name: &str) -> Option<u16> {
+        KEY_NAMES.iter().position(|&n| n == name).map(|i| i as u16)
+    }
+
+    pub fn name_of(id: u16) -> Option<&'static str> {
+        KEY_NAMES.get(id as usize).copied()
+    }
+
+    pub fn is_valid(name: &str) -> bool {
+        Self::id_of(name).is_some()
+    }
+
+    /// Short text shown in the settings panel.
+    pub fn display(name: &str) -> String {
+        let short = match name {
+            "Space" => "空格",
+            "Enter" | "NumpadEnter" => "Enter",
+            "Escape" => "Esc",
+            "Tab" => "Tab",
+            "Backspace" => "退格",
+            "Delete" => "Delete",
+            "ArrowUp" => "↑",
+            "ArrowDown" => "↓",
+            "ArrowLeft" => "←",
+            "ArrowRight" => "→",
+            "Minus" => "-",
+            "Equal" => "=",
+            "BracketLeft" => "[",
+            "BracketRight" => "]",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            "Backslash" => "\\",
+            "Backquote" => "`",
+            "ShiftLeft" => "左 Shift",
+            "ShiftRight" => "右 Shift",
+            "ControlLeft" => "左 Ctrl",
+            "ControlRight" => "右 Ctrl",
+            "AltLeft" => "左 Alt",
+            "AltRight" => "右 Alt",
+            "SuperLeft" => "左 Win",
+            "SuperRight" => "右 Win",
+            _ => "",
+        };
+        if !short.is_empty() {
+            return short.to_string();
+        }
+        if let Some(c) = name.strip_prefix("Key") {
+            return c.to_string();
+        }
+        if let Some(n) = name.strip_prefix("Digit") {
+            return n.to_string();
+        }
+        if let Some(n) = name.strip_prefix("Numpad") {
+            return format!("小键盘 {n}");
+        }
+        name.to_string()
+    }
+
+    pub fn slot_label(slot: u8) -> String {
+        let s = slot as usize;
+        if s < LANES {
+            format!("轨道 {}", s + 1)
+        } else if s < SLOT_COUNT {
+            SHORTCUT_LABELS[s - LANES].to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn name_at(&self, slot: u8) -> &str {
+        let s = slot as usize;
+        if s < LANES {
+            &self.lanes[s]
+        } else if s < SLOT_COUNT {
+            &self.shortcuts[s - LANES]
+        } else {
+            ""
+        }
+    }
+
+    /// Assign a key to a slot. If another slot already owns it, the two slots
+    /// swap, so no binding is lost and no key can trigger two actions.
+    pub fn assign(&mut self, slot: u8, name: &str) {
+        if slot as usize >= SLOT_COUNT || !Self::is_valid(name) {
+            return;
+        }
+        let old = self.name_at(slot).to_string();
+        for other in 0..SLOT_COUNT {
+            if other != slot as usize && self.name_at(other as u8) == name {
+                self.set(other as u8, &old);
+                break;
+            }
+        }
+        self.set(slot, name);
+    }
+
+    fn set(&mut self, slot: u8, name: &str) {
+        let s = slot as usize;
+        if s < LANES {
+            self.lanes[s] = name.to_string();
+        } else if s < SLOT_COUNT {
+            self.shortcuts[s - LANES] = name.to_string();
+        }
+    }
+}
