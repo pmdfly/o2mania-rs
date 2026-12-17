@@ -87,7 +87,9 @@ fn bpm_change_and_timing_points() {
 
 #[test]
 fn hex_bpm_channel() {
-    let c = chart("#BPM 120\n#00003:FF");
+    // 03 通道是十六进制 BPM（FF = 255）。还得带一个可演奏音符，否则
+    // build_chart 按约定报「没有可演奏的音符」（见 empty_chart_is_an_error）。
+    let c = chart("#BPM 120\n#00003:FF\n#00011:01");
     assert_eq!(c.timings.last().unwrap().bpm, 255.0);
 }
 
@@ -146,9 +148,10 @@ fn random_branch_is_deterministic() {
 
 #[test]
 fn shift_jis_text_is_decoded() {
-    // "曲名" in Shift_JIS; load() is the byte-level entry that picks a decoder.
+    // "曲名" in Shift_JIS is 8B C8 96 BC (8B C9 would be "極名");
+    // load() is the byte-level entry that picks a decoder.
     let mut bytes = b"#TITLE ".to_vec();
-    bytes.extend_from_slice(&[0x8B, 0xC9, 0x96, 0xBC]);
+    bytes.extend_from_slice(&[0x8B, 0xC8, 0x96, 0xBC]);
     bytes.extend_from_slice(b"\n#BPM 120\n#00011:01");
     let path = std::env::temp_dir().join(format!("o2mania_bms_sjis_{}.bms", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
