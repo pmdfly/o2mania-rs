@@ -49,7 +49,7 @@ const WHITE_UV: [f32; 4] = {
 };
 
 const SHADER: &str = r#"
-struct Uniforms { screen: vec2<f32> };
+struct Uniforms { screen: vec2<f32>, };
 
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
@@ -112,7 +112,7 @@ struct Glyph {
 }
 
 pub struct Gfx {
-    surface: wgpu::Surface,
+    surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -168,37 +168,51 @@ impl Gfx {
         // keeps large shader-visible descriptor heaps and gpu-allocator upload
         // heaps alive for the whole run; on machines with a Vulkan driver the
         // default gather order selects it instead.
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-        // wgpu 0.17 made surface creation fallible and unsafe (it consumes raw
-        // window handles). The handle outlives the call because the window is
-        // owned by the event loop closure for the whole run.
-        let surface = unsafe { instance.create_surface(window) }
-            .map_err(|e| format!("create_surface failed: {e:?}"))?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::from_env_or_default());
+        // wgpu 30 uses raw-window-handle 0.6 safe handles. The unsafe raw-handle
+        // path keeps `Gfx` free of a lifetime parameter: the returned
+        // `Surface<'static>` owns no window handle, so the caller must keep the
+        // window alive until `Gfx` is dropped. `State` declares `gfx` before
+        // `window`, which makes the surface drop first.
+        let raw_display = winit::raw_window_handle::HasDisplayHandle::display_handle(window)
+            .ok()
+            .map(|h| h.as_raw());
+        let raw_window = winit::raw_window_handle::HasWindowHandle::window_handle(window)
+            .ok()
+            .map(|h| h.as_raw())
+            .ok_or_else(|| "no window handle".to_string())?;
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: raw_display,
+                raw_window_handle: raw_window,
+            })
+        }
+        .map_err(|e| format!("create_surface failed: {e:?}"))?;
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
-        .or_else(|| {
+        .or_else(|_| {
             // Virtual machines / RDP sessions often expose no hardware adapter
             // but do provide a software one (WARP / lavapipe).
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: true,
+                apply_limit_buckets: false,
             }))
         })
-        .ok_or_else(|| "no compatible GPU adapter".to_string())?;
+        .map_err(|e| format!("no compatible GPU adapter: {e:?}"))?;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                features: wgpu::Features::empty(),
-                limits: wgpu::Limits::default(),
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
         .map_err(|e| format!("request_device failed: {e:?}"))?;
 
         let caps = surface.get_capabilities(&adapter);
@@ -222,6 +236,8 @@ impl Gfx {
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            desired_maximum_frame_latency: 2,
             view_formats: vec![],
         };
         surface.configure(&device, &config);
@@ -287,14 +303,14 @@ impl Gfx {
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let clear = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &atlas,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &clear,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(ATLAS_W * 4),
                 rows_per_image: Some(ATLAS_H),
@@ -307,14 +323,14 @@ impl Gfx {
         );
         // Texel (0,0) is the solid-colour source.
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &atlas,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &[255u8, 255, 255, 255],
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4),
                 rows_per_image: Some(1),
@@ -353,16 +369,17 @@ impl Gfx {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&bind_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quad pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs_main",
-                buffers: &[wgpu::VertexBufferLayout {
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Quad>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
@@ -382,11 +399,12 @@ impl Gfx {
                             format: wgpu::VertexFormat::Float32x4,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -399,7 +417,8 @@ impl Gfx {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
 
         let instance_cap = 4096usize;
@@ -478,14 +497,14 @@ impl Gfx {
             return;
         }
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas,
                 mip_level: 0,
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             rgba,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(w * 4),
                 rows_per_image: Some(h),
@@ -1109,10 +1128,10 @@ impl Gfx {
             self.queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.quads));
         }
 
-        let output = self
-            .surface
-            .get_current_texture()
-            .map_err(|e| format!("get_current_texture: {e:?}"))?;
+        let output = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            other => return Err(format!("get_current_texture: {other:?}")),
+        };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -1122,13 +1141,17 @@ impl Gfx {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear),
-                        store: true,
+                        store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
@@ -1138,7 +1161,7 @@ impl Gfx {
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        output.present();
+        self.queue.present(output);
         if self.font_cold {
             self.font_cold = false;
             self.font_idle = 0;

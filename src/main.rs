@@ -7,15 +7,39 @@ use o2mania_rs::draw::Viewport;
 use o2mania_rs::game::{self, App, Input, Screen};
 use o2mania_rs::gfx::Gfx;
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use winit::event::{
-    ElementState, Event, Ime, KeyboardInput, MouseButton, MouseScrollDelta, VirtualKeyCode as Vk,
-    WindowEvent,
-};
-use winit::event_loop::{ControlFlow, EventLoop};
-use winit::window::WindowBuilder;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
+use winit::window::{Window, WindowAttributes, WindowId};
 
-const LANE_VK: [Vk; LANE_COUNT] = [Vk::S, Vk::D, Vk::F, Vk::Space, Vk::J, Vk::K, Vk::L];
+#[cfg(target_os = "windows")]
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows, WindowExtWindows};
+
+const LANE_KEY: [KeyCode; LANE_COUNT] = [
+    KeyCode::KeyS,
+    KeyCode::KeyD,
+    KeyCode::KeyF,
+    KeyCode::Space,
+    KeyCode::KeyJ,
+    KeyCode::KeyK,
+    KeyCode::KeyL,
+];
+
+/// winit 0.30 exposes the HWND only through raw-window-handle 0.6.
+#[cfg(target_os = "windows")]
+fn hwnd_of(window: &Window) -> isize {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle() {
+        Ok(h) => match h.as_raw() {
+            RawWindowHandle::Win32(w) => w.hwnd.get() as isize,
+            _ => 0,
+        },
+        Err(_) => 0,
+    }
+}
 
 #[cfg(target_os = "windows")]
 const APP_ICO: &[u8] = include_bytes!("../assets/o2mania-rs.ico");
@@ -233,9 +257,6 @@ mod shellprops {
 
 #[cfg(target_os = "windows")]
 mod winicon {
-    use winit::platform::windows::WindowExtWindows;
-    use winit::window::Window;
-
     const WM_SETICON: u32 = 0x0080;
     const GCLP_HICON: i32 = -14;
     const GCLP_HICONSM: i32 = -34;
@@ -272,12 +293,11 @@ mod winicon {
         (h != 0).then_some(h)
     }
 
-    pub fn apply(window: &Window, dib_small: &[u8], dib_big: &[u8]) {
+    pub fn apply(hwnd: isize, dib_small: &[u8], dib_big: &[u8]) {
         let (small, big) = match (hicon(dib_small, 16), hicon(dib_big, 32)) {
             (Some(s), Some(b)) => (s, b),
             _ => return,
         };
-        let hwnd = window.hwnd() as isize;
         unsafe {
             SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
             SetClassLongPtrW(hwnd, GCLP_HICON, big);
@@ -287,7 +307,7 @@ mod winicon {
     }
 }
 
-/// Merge one MainEventsCleared batch into the not-yet-consumed input.
+/// Merge one about_to_wait batch into the not-yet-consumed input.
 /// Key edges and clicks are kept until a RedrawRequested consumes them; held
 /// state and the pointer are snapshots, so the newest batch wins there.
 fn accumulate(pending: &mut Input, batch: Input) {
@@ -315,435 +335,333 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.right_click = pending.right_click.or(batch.right_click);
 }
 
-fn main() {
-    #[cfg(target_os = "windows")]
-    appid::set();
-    // No command-line flags at all. Offset / volume / speed live in the GUI
-    // settings, song folders in the library manager, auto-play on a button.
-    let config = Config::load();
 
-    let event_loop = EventLoop::new();
-    #[cfg(target_os = "windows")]
-    let icon_small = ico_dib(APP_ICO, 16).and_then(|d| winit_icon_from_dib(d, 16));
-    #[cfg(target_os = "windows")]
-    let icon_big = ico_dib(APP_ICO, 32).and_then(|d| winit_icon_from_dib(d, 32));
-    #[cfg(not(target_os = "windows"))]
-    let icon_small: Option<winit::window::Icon> = None;
-    let mut builder = WindowBuilder::new()
-        .with_title("o2mania-rs")
-        .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
-        // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
-        // / equivalent, so the play-field layout never gets a smaller viewport.
-        .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
-        .with_window_icon(icon_small);
-    #[cfg(target_os = "windows")]
-    {
-        use winit::platform::windows::WindowBuilderExtWindows;
-        builder = builder.with_taskbar_icon(icon_big);
-    }
-    let window = match builder.build(&event_loop) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-    #[cfg(target_os = "windows")]
-    {
-        use winit::platform::windows::{IconExtWindows, WindowExtWindows};
-        if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
-            winicon::apply(&window, s, b);
+/// Everything the old event-loop closure owned, plus the window created in
+/// `resumed`. `gfx` is declared before `window` so the surface (created from
+/// an unsafe raw handle) is dropped before the HWND it refers to.
+struct State {
+    gfx: Option<Gfx>,
+    window: Option<Arc<Window>>,
+    app: App,
+    held: HashSet<PhysicalKey>,
+    just: Vec<PhysicalKey>,
+    lane_events: Vec<(u8, bool, f64)>,
+    typed: Vec<char>,
+    ime_active: bool,
+    ime_skip: VecDeque<char>,
+    ime_skip_until: Option<Instant>,
+    mouse: (f32, f32),
+    clicks: Vec<(f32, f32)>,
+    double_clicks: Vec<(f32, f32)>,
+    wheel: i32,
+    right_click: Option<(f32, f32)>,
+    last_click: Option<(Instant, f32, f32)>,
+    left_held: bool,
+    applied_vsync: bool,
+    last_frame: Instant,
+    next_frame: Instant,
+    pending_input: Input,
+    dirty: bool,
+    animating: bool,
+    focused: bool,
+    pending_size: Option<(u32, u32)>,
+    list_cache: o2mania_rs::game::ListCache,
+    clipboard: Option<arboard::Clipboard>,
+}
+
+impl State {
+    fn new(config: Config) -> Self {
+        let app = App::new(config);
+        Self {
+            gfx: None,
+            window: None,
+            applied_vsync: app.config.vsync,
+            app,
+            held: HashSet::new(),
+            just: Vec::new(),
+            lane_events: Vec::new(),
+            typed: Vec::new(),
+            ime_active: false,
+            ime_skip: VecDeque::new(),
+            ime_skip_until: None,
+            mouse: (0.0, 0.0),
+            clicks: Vec::new(),
+            double_clicks: Vec::new(),
+            wheel: 0,
+            right_click: None,
+            last_click: None,
+            left_held: false,
+            last_frame: Instant::now(),
+            next_frame: Instant::now(),
+            pending_input: Input::default(),
+            dirty: true,
+            animating: false,
+            focused: true,
+            pending_size: None,
+            list_cache: o2mania_rs::game::ListCache::default(),
+            clipboard: arboard::Clipboard::new().ok(),
         }
-        // ICON_BIG from the exe's own RT_GROUP_ICON (ID 1, written by build.rs).
-        // 256x256 so the taskbar only ever scales down; the same Icon instance
-        // goes to both slots. Falls back to the builder/winicon HICONs if the
-        // resource cannot be loaded.
-        if let Ok(ic) = winit::window::Icon::from_resource(
-            1,
-            Some(winit::dpi::PhysicalSize::new(256, 256)),
-        ) {
-            window.set_taskbar_icon(Some(ic.clone()));
-            window.set_window_icon(Some(ic));
-        }
-        shellprops::apply(window.hwnd() as isize, "Wanshuiyin.O2ManiaRs.Game");
     }
-    // winit 0.28 的 IME 需要在窗口上显式允许；否则中文/日文/韩文候选
-    // 只会留下拼音/假名等 ASCII 按键，提交后的字符进不了输入框。
-    window.set_ime_allowed(true);
 
-    let mut gfx = match Gfx::new(&window) {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-
-    // Gfx::new 固定用 AutoVsync；启动时先按 settings.ini 纠正一次，否则
-    // 存了「垂直同步关」的机器会一直跑在 AutoVsync 上。
-    let startup_vsync = config.vsync;
-    gfx.set_vsync(startup_vsync);
-
-    let mut app = App::new(config);
-    let mut held: HashSet<Vk> = HashSet::new();
-    let mut just: Vec<Vk> = Vec::new();
-    // 每条轨道键的按下/松开事件，按到达顺序带谱面时刻戳。
-    let mut lane_events: Vec<(u8, bool, f64)> = Vec::new();
-    // `-` / `=` 这类 OEM 键在部分布局或 IME 开启时 winit 会给
-    // `virtual_keycode: None`，整个 KeyboardInput 模式就匹配不上。物理
-    // scancode 与布局无关，用它兜住调速键的边沿（press 一次只走一步）。
-    let mut held_sc: HashSet<u32> = HashSet::new();
-    let mut just_sc: Vec<u32> = Vec::new();
-    let mut typed: Vec<char> = Vec::new();
-    // IME 提交走 Ime::Commit；部分平台还会为同一批字符补发
-    // ReceivedCharacter，用短时队列吞掉重复，避免中文被打两遍。
-    let mut ime_active = false;
-    let mut ime_skip: VecDeque<char> = VecDeque::new();
-    let mut ime_skip_until: Option<Instant> = None;
-    let mut mouse: (f32, f32) = (0.0, 0.0);
-    let mut clicks: Vec<(f32, f32)> = Vec::new();
-    let mut double_clicks: Vec<(f32, f32)> = Vec::new();
-    let mut wheel = 0i32;
-    let mut right_click: Option<(f32, f32)> = None;
-    let mut last_click: Option<(Instant, f32, f32)> = None;
-    let mut left_held = false;
-    let mut applied_vsync = app.config.vsync;
-    let mut last_frame = Instant::now();
-    // 连续帧的绝对截止时刻。鼠标移动等事件会不断唤醒事件循环；若每轮
-    // MainEventsCleared 都重设「now + 帧间隔」，redraw 就会跟着鼠标事件
-    // 走，绕过 fps_limit。锁住下一次允许绘制的时刻才真正限流。
-    let mut next_frame = Instant::now();
-    // Events are collected every MainEventsCleared, but game::update only runs
-    // in RedrawRequested. On a continuous (WaitUntil) loop those are not 1:1,
-    // so edges must accumulate until a redraw actually consumes them --
-    // otherwise a `-` / `=` press is overwritten by the next empty iteration.
-    let mut pending_input = Input::default();
-    // Redraw only when something changed or something is actually moving.
-    // A static song-select screen parked in the background must not keep
-    // rebuilding the scene and submitting identical frames 60 times a second.
-    let mut dirty = true;
-    let mut animating = false;
-    let mut focused = true;
-    // Dragging a window edge fires WM_SIZE far faster than we can draw. Keep
-    // only the newest size and reconfigure the surface once per actual frame.
-    let mut pending_size: Option<(u32, u32)> = None;
-    // 选曲列表布局在 hits 与 draws 两次 build 之间复用。
-    let mut list_cache = o2mania_rs::game::ListCache::default();
-    // winit 0.28 没有剪贴板接口；文本复制/粘贴只在 GUI 进程里需要。
-    let mut clipboard = arboard::Clipboard::new().ok();
-
-    event_loop.run(move |event, _, control_flow| {
-        if let Event::WindowEvent { event: we, .. } = &event {
-            if let WindowEvent::Focused(f) = we {
-                focused = *f;
-                // Key releases are not delivered while unfocused; without this
-                // the stale entries in `held` suppress the next real edge.
-                if !focused {
-                    held.clear();
-                    held_sc.clear();
-                    left_held = false;
-                    pending_input.mouse_held = false;
-                    for lane in 0..LANE_COUNT {
-                        pending_input.lane_down[lane] = false;
-                    }
+    /// winit 0.30 removed `ReceivedCharacter`; key events carry the text.
+    /// The short de-dup queue still absorbs the WM_CHAR-like text that can
+    /// accompany an IME commit, so CJK input is not entered twice.
+    fn push_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
+        if let Some(t) = self.ime_skip_until {
+            if Instant::now() >= t {
+                self.ime_skip.clear();
+                self.ime_skip_until = None;
+            }
+        }
+        if !self.ime_active {
+            if let Some(&front) = self.ime_skip.front() {
+                if front == c {
+                    self.ime_skip.pop_front();
+                } else {
+                    self.ime_skip.clear();
+                    self.ime_skip_until = None;
+                    self.typed.push(c);
                 }
             } else {
-                dirty = true;
+                self.typed.push(c);
             }
         }
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                control_flow.set_exit();
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        if self.app.config.vsync {
+            None
+        } else {
+            Some(Duration::from_micros(
+                (1_000_000.0 / self.app.config.fps_limit.max(1) as f64) as u64,
+            ))
+        }
+    }
+
+}
+
+impl ApplicationHandler for State {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let icon_small = ico_dib(APP_ICO, 16).and_then(|d| winit_icon_from_dib(d, 16));
+        #[cfg(target_os = "windows")]
+        let icon_big = ico_dib(APP_ICO, 32).and_then(|d| winit_icon_from_dib(d, 32));
+        #[cfg(not(target_os = "windows"))]
+        let icon_small: Option<winit::window::Icon> = None;
+        let mut attrs = WindowAttributes::default()
+            .with_title("o2mania-rs")
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
+            // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
+            // / equivalent, so the play-field layout never gets a smaller viewport.
+            .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
+            .with_window_icon(icon_small);
+        #[cfg(target_os = "windows")]
+        {
+            attrs = attrs.with_taskbar_icon(icon_big);
+        }
+        let window = match el.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(_) => {
+                el.exit();
+                return;
             }
-            Event::WindowEvent {
-                event: WindowEvent::Resized(size),
-                ..
-            } => {
+        };
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = hwnd_of(&window);
+            if let (Some(s), Some(b)) = (ico_dib(APP_ICO, 16), ico_dib(APP_ICO, 32)) {
+                winicon::apply(hwnd, s, b);
+            }
+            // ICON_BIG from the exe's own RT_GROUP_ICON (ID 1, written by build.rs).
+            // 256x256 so the taskbar only ever scales down; the same Icon instance
+            // goes to both slots. Falls back to the builder/winicon HICONs if the
+            // resource cannot be loaded.
+            if let Ok(ic) = winit::window::Icon::from_resource(
+                1,
+                Some(winit::dpi::PhysicalSize::new(256, 256)),
+            ) {
+                window.set_taskbar_icon(Some(ic.clone()));
+                window.set_window_icon(Some(ic));
+            }
+            shellprops::apply(hwnd, "Wanshuiyin.O2ManiaRs.Game");
+        }
+        // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
+        // only leave ASCII keys and committed text never reaches the input box.
+        window.set_ime_allowed(true);
+
+        let mut gfx = match Gfx::new(&window) {
+            Ok(g) => g,
+            Err(_) => {
+                el.exit();
+                return;
+            }
+        };
+        // Gfx::new starts on AutoVsync; correct it once from settings.ini.
+        gfx.set_vsync(self.app.config.vsync);
+        self.gfx = Some(gfx);
+        self.window = Some(window);
+        self.dirty = true;
+        el.set_control_flow(ControlFlow::Poll);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match &event {
+            WindowEvent::Focused(f) => {
+                self.focused = *f;
+                // Key releases are not delivered while unfocused; without this
+                // the stale entries in `held` suppress the next real edge.
+                if !self.focused {
+                    self.held.clear();
+                    self.left_held = false;
+                    self.pending_input.mouse_held = false;
+                    for lane in 0..LANE_COUNT {
+                        self.pending_input.lane_down[lane] = false;
+                    }
+                }
+            }
+            // In winit 0.30 RedrawRequested is a WindowEvent, unlike 0.28's
+            // top-level Event. Marking it dirty would request another frame
+            // after every draw and defeat the on-demand frame gate.
+            WindowEvent::RedrawRequested => {}
+            _ => self.dirty = true,
+        }
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
                 // `surface.configure` rebuilds swapchain resources; doing it
                 // for every WM_SIZE during an edge drag stalls the UI thread.
-                pending_size = Some((size.width.max(1), size.height.max(1)));
+                self.pending_size = Some((size.width.max(1), size.height.max(1)));
             }
-            Event::WindowEvent {
-                event:
-                    WindowEvent::KeyboardInput {
-                        input: KeyboardInput { state, scancode, virtual_keycode, .. },
-                        ..
-                    },
-                ..
-            } => {
-                // 只有 `held` 真正发生增删才是按键边沿。Windows 按住键会
-                // 以 ~30Hz 补发 Pressed（自动重复），若把它们都记进
-                // lane_events，长键按住期间就会不断 on_press：反复取下一个
-                // keysound、重建 Sink、复制 PCM，长音被一次次重触发且明显卡顿。
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                // Only a real insert/remove in `held` is an edge. Auto-repeat
+                // (~30Hz on Windows) must not re-trigger long notes.
+                let pk = key.physical_key;
                 let mut edge = false;
-                if state == ElementState::Pressed {
-                    // `held_sc` 去重让按住自动重复不会连发调速。
-                    if held_sc.insert(scancode) {
-                        just_sc.push(scancode);
-                    }
-                    if let Some(vk) = virtual_keycode {
-                        if held.insert(vk) {
-                            just.push(vk);
-                            edge = true;
-                        }
+                if key.state == ElementState::Pressed {
+                    if self.held.insert(pk) {
+                        self.just.push(pk);
+                        edge = true;
                     }
                 } else {
-                    held_sc.remove(&scancode);
-                    if let Some(vk) = virtual_keycode {
-                        edge = held.remove(&vk);
-                    }
+                    edge = self.held.remove(&pk);
                 }
-                // 事件到达的瞬间就换算成谱面毫秒，而不是等下一帧用
-                // Clock::tick() 的 now：原版 Judge 用的是消息时戳。
+                // Convert to chart milliseconds at arrival time, not at the
+                // next frame's Clock::tick(): the original Judge uses message
+                // timestamps.
                 if edge {
-                    if let Some(lane) = virtual_keycode
-                        .and_then(|vk| LANE_VK.iter().position(|&k| k == vk))
-                    {
-                        // 非播放界面不记录：否则切进游玩后，选曲页残留的按键
-                        // 会以无效时戳被当成一次真实判定。
-                        if let Some(t) = o2mania_rs::game::chart_time_at(&app, Instant::now()) {
-                            lane_events.push((lane as u8, state == ElementState::Pressed, t));
+                    if let PhysicalKey::Code(code) = pk {
+                        if let Some(lane) = LANE_KEY.iter().position(|&k| k == code) {
+                            // Ignore keys pressed on non-play screens; otherwise
+                            // leftovers would enter play with invalid timestamps.
+                            if let Some(t) =
+                                o2mania_rs::game::chart_time_at(&self.app, Instant::now())
+                            {
+                                self.lane_events
+                                    .push((lane as u8, key.state == ElementState::Pressed, t));
+                            }
                         }
                     }
                 }
+                // winit 0.30 removed ReceivedCharacter: `KeyEvent::text` is
+                // the WM_CHAR-like text for this key event.
+                if let Some(text) = &key.text {
+                    for c in text.chars() {
+                        self.push_char(c);
+                    }
+                }
             }
-            Event::WindowEvent {
-                event: WindowEvent::CursorMoved { position, .. },
-                ..
-            } => {
-                // CursorMoved and inner_size() are both in physical pixels on
-                // winit 0.28, so these coordinates match the render viewport.
-                mouse = (position.x as f32, position.y as f32);
+            WindowEvent::CursorMoved { position, .. } => {
+                // CursorMoved and inner_size() are both physical pixels on
+                // winit 0.30, matching the render viewport.
+                self.mouse = (position.x as f32, position.y as f32);
             }
-            Event::WindowEvent {
-                event: WindowEvent::MouseInput { state, button, .. },
-                ..
-            } => match button {
+            WindowEvent::MouseInput { state, button, .. } => match button {
                 MouseButton::Left => {
                     if state == ElementState::Pressed {
-                        left_held = true;
+                        self.left_held = true;
                         let now = Instant::now();
-                        let is_double = last_click.map_or(false, |(t, x, y)| {
+                        let is_double = self.last_click.map_or(false, |(t, x, y)| {
                             now.duration_since(t) < Duration::from_millis(350)
-                                && (mouse.0 - x).abs() < 8.0
-                                && (mouse.1 - y).abs() < 8.0
+                                && (self.mouse.0 - x).abs() < 8.0
+                                && (self.mouse.1 - y).abs() < 8.0
                         });
                         if is_double {
-                            double_clicks.push(mouse);
-                            last_click = None;
+                            self.double_clicks.push(self.mouse);
+                            self.last_click = None;
                         } else {
-                            clicks.push(mouse);
-                            last_click = Some((now, mouse.0, mouse.1));
+                            self.clicks.push(self.mouse);
+                            self.last_click = Some((now, self.mouse.0, self.mouse.1));
                         }
                     } else {
-                        left_held = false;
+                        self.left_held = false;
                     }
                 }
                 MouseButton::Right => {
                     if state == ElementState::Pressed {
-                        right_click = Some(mouse);
+                        self.right_click = Some(self.mouse);
                     }
                 }
                 _ => {}
             },
-            Event::WindowEvent {
-                event: WindowEvent::MouseWheel { delta, .. },
-                ..
-            } => {
+            WindowEvent::MouseWheel { delta, .. } => {
                 // Wheels report LineDelta, touchpads PixelDelta; both occur in
                 // practice and must move the list. Positive = scroll up.
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                wheel += if d > 0.0 { -1 } else if d < 0.0 { 1 } else { 0 };
+                self.wheel += if d > 0.0 { -1 } else if d < 0.0 { 1 } else { 0 };
             }
-            Event::WindowEvent {
-                event: WindowEvent::ReceivedCharacter(c),
-                ..
-            } => {
-                // Enter / Backspace / Tab also emit a control character; those
-                // are handled as key edges. Direct Unicode characters reach
-                // here; IME committed text is handled by Ime::Commit below.
-                if !c.is_control() {
-                    if let Some(t) = ime_skip_until {
-                        if Instant::now() >= t {
-                            ime_skip.clear();
-                            ime_skip_until = None;
-                        }
-                    }
-                    if !ime_active {
-                        if let Some(&front) = ime_skip.front() {
-                            if front == c {
-                                ime_skip.pop_front();
-                            } else {
-                                ime_skip.clear();
-                                ime_skip_until = None;
-                                typed.push(c);
-                            }
-                        } else {
-                            typed.push(c);
-                        }
-                    }
-                }
+            WindowEvent::Ime(Ime::Enabled) => {
+                self.ime_active = true;
+                self.ime_skip.clear();
+                self.ime_skip_until = None;
             }
-            Event::WindowEvent {
-                event: WindowEvent::Ime(Ime::Enabled),
-                ..
-            } => {
-                ime_active = true;
-                ime_skip.clear();
-                ime_skip_until = None;
+            WindowEvent::Ime(Ime::Preedit(_, _)) => {
+                self.ime_active = true;
             }
-            Event::WindowEvent {
-                event: WindowEvent::Ime(Ime::Preedit(_, _)),
-                ..
-            } => {
-                ime_active = true;
-            }
-            Event::WindowEvent {
-                event: WindowEvent::Ime(Ime::Commit(s)),
-                ..
-            } => {
-                ime_skip.clear();
+            WindowEvent::Ime(Ime::Commit(s)) => {
+                self.ime_skip.clear();
                 for ch in s.chars() {
                     if !ch.is_control() {
-                        typed.push(ch);
-                        ime_skip.push_back(ch);
+                        self.typed.push(ch);
+                        self.ime_skip.push_back(ch);
                     }
                 }
-                ime_skip_until = Some(Instant::now() + Duration::from_millis(120));
+                self.ime_skip_until = Some(Instant::now() + Duration::from_millis(120));
             }
-            Event::WindowEvent {
-                event: WindowEvent::Ime(Ime::Disabled),
-                ..
-            } => {
-                ime_active = false;
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.ime_active = false;
             }
-            Event::MainEventsCleared => {
-                if ime_skip_until.map_or(false, |t| Instant::now() >= t) {
-                    ime_skip.clear();
-                    ime_skip_until = None;
-                }
-                let mut input = Input::default();
-                input.typed = std::mem::take(&mut typed);
-                input.mouse = mouse;
-                input.mouse_held = left_held;
-                input.click = clicks.drain(..).next();
-                input.double_click = double_clicks.drain(..).next();
-                input.wheel = std::mem::take(&mut wheel);
-                // 坐标原样交给 game.rs：选曲界面落在歌曲行上弹右键菜单，
-                // 其余界面由 game.rs 转成「返回」。
-                input.right_click = right_click.take();
-                for (lane, key) in LANE_VK.iter().enumerate() {
-                    input.lane_down[lane] = held.contains(key);
-                }
-                input.lane_events = std::mem::take(&mut lane_events);
-                // Ctrl/Command 组合键只用于文本复制粘贴。
-                let ctrl = held.contains(&Vk::LControl)
-                    || held.contains(&Vk::RControl)
-                    || held.contains(&Vk::LWin)
-                    || held.contains(&Vk::RWin);
-                for vk in just.drain(..) {
-                    match vk {
-                        Vk::Up => input.up = true,
-                        Vk::Down => input.down_key = true,
-                        Vk::Left => input.left = true,
-                        Vk::Right => input.right = true,
-                        Vk::Return | Vk::NumpadEnter => input.enter = true,
-                        Vk::Tab => input.tab = true,
-                        Vk::C if ctrl => {
-                            if let (Some(cb), Some(text)) =
-                                (clipboard.as_mut(), o2mania_rs::game::text_for_clipboard(&app))
-                            {
-                                let _ = cb.set_text(text);
-                            }
-                        }
-                        // 粘贴走 input.typed，所有文本输入框（含路径框、
-                        // 搜索框、重命名框）共用同一条字符输入链。
-                        Vk::V if ctrl => {
-                            if let Some(cb) = clipboard.as_mut() {
-                                if let Ok(text) = cb.get_text() {
-                                    input.typed.extend(text.chars().filter(|c| !c.is_control()));
-                                }
-                            }
-                        }
-                        Vk::Delete => input.delete = true,
-                        Vk::Back => input.backspace = true,
-                        Vk::Escape => input.escape = true,
-                        // 游玩界面调整音符下落倍率，每次按下走一步。
-                        Vk::Minus => input.slower = true,
-                        Vk::Equals => input.faster = true,
-                        _ => {}
-                    }
-                }
-                for sc in just_sc.drain(..) {
-                    // Windows Set 1 / Linux evdev 都把 `-` 记为 12、`=` 记为
-                    // 13。virtual_keycode 为 Some 时这里与上面的 vk 分支落在
-                    // 同一帧的同一个 Input 里，只走一步，不会重复调速。
-                    match sc {
-                        12 => input.slower = true,
-                        13 => input.faster = true,
-                        _ => {}
-                    }
-                }
-                accumulate(&mut pending_input, input);
-                // Play needs a steady clock (notes, judgement, keysounds, FPS).
-                // Select only needs frames while a clipped line is scrolling.
-                // request_redraw() belongs here: winit emits RedrawRequested
-                // right after MainEventsCleared for a requested redraw, and
-                // aggregates duplicate requests. Asking from inside the redraw
-                // handler can be swallowed by that same aggregation, which
-                // leaves the play screen frozen while the loop keeps waking.
-                let playing = matches!(app.screen, Screen::Playing(_));
-                let animate = playing || (animating && focused);
-                // 垂直同步开启时帧率由显示器决定：Fifo 的 get_current_texture
-                // 阻塞本身就是节拍源，事件循环不再用 fps_limit 限流。关闭时
-                // 才按目标帧率唤醒。
-                let frame = if app.config.vsync {
-                    None
-                } else {
-                    Some(Duration::from_micros(
-                        (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
-                    ))
-                };
-                // 未到闸门就不请求新帧；dirty 保留到闸门到达的那一轮，输入
-                // 仍由上面的 accumulate 无损累积。静止界面也要过闸门：拖窗口
-                // 时 Moved/CursorMoved 会高频置 dirty，若无节流就每个事件都
-                // 重画整帧（build 两次 + present），在模态移动循环里明显卡。
-                let gated = frame.is_some() && Instant::now() < next_frame;
-                if (dirty || animate) && !gated {
-                    let on_demand = !animate;
-                    dirty = false;
-                    // 按需帧没有 RedrawRequested 里的动画锚定，自己锁一次截止
-                    // 时刻，否则下一轮 MainEventsCleared 又会立刻通过闸门。
-                    if on_demand {
-                        if let Some(f) = frame {
-                            next_frame = Instant::now() + f;
-                        }
-                    }
-                    window.request_redraw();
-                }
-                *control_flow = match (animate, frame) {
-                    (true, Some(_)) => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
-                    (true, None) => ControlFlow::Poll,
-                    // 闸门拦住了脏帧：安排一次唤醒，否则 Wait 不会再醒来。
-                    (false, Some(_)) if dirty => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
-                    (false, _) => ControlFlow::Wait,
-                };
-            }
-            Event::RedrawRequested(_) => {
+            WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                let dt = now.duration_since(last_frame).as_secs_f64();
-                last_frame = now;
+                let dt = now.duration_since(self.last_frame).as_secs_f64();
+                self.last_frame = now;
                 if dt > 0.0 && dt < 1.0 {
-                    // 指数平滑，避免窗口拖动 / 掉帧时数字跳得没法看。
-                    app.fps = app.fps * 0.9 + (1.0 / dt) * 0.1;
+                    // Exponential smoothing so drag/drop-frame numbers stay readable.
+                    self.app.fps = self.app.fps * 0.9 + (1.0 / dt) * 0.1;
                 }
-                if app.config.vsync != applied_vsync {
-                    applied_vsync = app.config.vsync;
-                    gfx.set_vsync(applied_vsync);
+                if self.app.config.vsync != self.applied_vsync {
+                    self.applied_vsync = self.app.config.vsync;
+                    if let Some(gfx) = self.gfx.as_mut() {
+                        gfx.set_vsync(self.applied_vsync);
+                    }
                 }
-                if let Some((w, h)) = pending_size.take() {
-                    gfx.resize(w, h);
+                if let Some((w, h)) = self.pending_size.take() {
+                    if let Some(gfx) = self.gfx.as_mut() {
+                        gfx.resize(w, h);
+                    }
                 }
+                let window = match &self.window {
+                    Some(w) => Arc::clone(w),
+                    None => return,
+                };
                 let size = window.inner_size();
                 let vp = Viewport {
                     w: size.width.max(1) as f32,
@@ -752,59 +670,180 @@ fn main() {
                 // Hits come from the SAME layout pass that draws the scene.
                 // A click can switch screen, so rebuild afterwards to keep the
                 // displayed frame and the next frame's hit regions in sync.
-                o2mania_rs::game::ensure_list_cache(&app, &mut list_cache);
-                let scene = o2mania_rs::render::build(&app, vp, mouse, &list_cache);
-                let input = std::mem::take(&mut pending_input);
-                game::update(&mut app, &input, &scene.hits);
-                // 一次点击可能改筛选/排序：版本变化时才重算这一份布局。
-                o2mania_rs::game::ensure_list_cache(&app, &mut list_cache);
-                let scene = o2mania_rs::render::build(&app, vp, mouse, &list_cache);
+                o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                let scene = o2mania_rs::render::build(
+                    &self.app,
+                    vp,
+                    self.mouse,
+                    &self.list_cache,
+                );
+                let input = std::mem::take(&mut self.pending_input);
+                game::update(&mut self.app, &input, &scene.hits);
+                // A click may change filters/sort: only recompute on a version bump.
+                o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                let scene = o2mania_rs::render::build(
+                    &self.app,
+                    vp,
+                    self.mouse,
+                    &self.list_cache,
+                );
                 // `cover_songs` is exactly the on-screen window of rows, so the
                 // cache decodes those songs only -- not every matching song.
-                let covers_changed = app.ensure_covers(&scene.cover_songs);
-                let bga = match &app.screen {
+                let covers_changed = self.app.ensure_covers(&scene.cover_songs);
+                let bga = match &self.app.screen {
                     Screen::Playing(p) => p.bga.as_ref(),
-                    // 选曲页查看封面大图时，把大封面交给 gfx 的 BGA 上传路径。
-                    _ => app.cover_big.as_ref().map(|(_, img)| img),
+                    // Song-select cover preview uses the BGA upload path.
+                    _ => self.app.cover_big.as_ref().map(|(_, img)| img),
                 };
-                match gfx.draw(&scene.draws, &app.font, bga, &app.covers, vp) {
-                    Ok(a) => animating = a,
-                    Err(_) => animating = false,
+                if let Some(gfx) = self.gfx.as_mut() {
+                    match gfx.draw(&scene.draws, &self.app.font, bga, &self.app.covers, vp) {
+                        Ok(a) => self.animating = a,
+                        Err(_) => self.animating = false,
+                    }
                 }
                 // `update` may just have switched to Play, and `animating` is
                 // only known after the draw. The next actual redraw is queued by
-                // MainEventsCleared, so here we only decide how long to wait
-                // and whether one extra frame is owed (cover decode).
+                // about_to_wait; here only decide how long to wait and whether
+                // one extra frame is owed (cover decode).
                 if covers_changed {
-                    dirty = true;
+                    self.dirty = true;
                 }
-                let frame = if app.config.vsync {
-                    None
-                } else {
-                    Some(Duration::from_micros(
-                        (1_000_000.0 / app.config.fps_limit.max(1) as f64) as u64,
-                    ))
-                };
+                let frame = self.frame_interval();
                 let animating_now = covers_changed
-                    || matches!(app.screen, Screen::Playing(_))
-                    || (animating && focused);
-                // 每次真正绘制后重新锚定闸门，避免用相对延时把截止时刻
-                // 一轮轮往后推。垂直同步开启时没有闸门，由 Fifo 决定节拍。
+                    || matches!(self.app.screen, Screen::Playing(_))
+                    || (self.animating && self.focused);
+                // Re-anchor the gate after every real draw; vsync has no gate.
                 if let Some(f) = frame {
                     if animating_now {
-                        next_frame = Instant::now() + f;
+                        self.next_frame = Instant::now() + f;
                     }
                 }
                 if animating_now {
-                    *control_flow = match frame {
-                        Some(_) => ControlFlow::WaitUntil(next_frame.max(Instant::now())),
+                    el.set_control_flow(match frame {
+                        Some(_) => ControlFlow::WaitUntil(self.next_frame.max(Instant::now())),
                         None => ControlFlow::Poll,
-                    };
+                    });
                 } else {
-                    *control_flow = ControlFlow::Wait;
+                    el.set_control_flow(ControlFlow::Wait);
                 }
             }
             _ => {}
         }
-    });
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.gfx.is_none() || self.window.is_none() {
+            return;
+        }
+        if self.ime_skip_until.map_or(false, |t| Instant::now() >= t) {
+            self.ime_skip.clear();
+            self.ime_skip_until = None;
+        }
+        let mut input = Input::default();
+        input.typed = std::mem::take(&mut self.typed);
+        input.mouse = self.mouse;
+        input.mouse_held = self.left_held;
+        input.click = self.clicks.drain(..).next();
+        input.double_click = self.double_clicks.drain(..).next();
+        input.wheel = std::mem::take(&mut self.wheel);
+        // Coordinates go to game.rs as-is: song rows open the context menu,
+        // every other screen turns them into "back".
+        input.right_click = self.right_click.take();
+        for (lane, key) in LANE_KEY.iter().enumerate() {
+            input.lane_down[lane] = self.held.contains(&PhysicalKey::Code(*key));
+        }
+        input.lane_events = std::mem::take(&mut self.lane_events);
+        // Ctrl/Command combos are only used for text copy/paste.
+        let ctrl = self.held.contains(&PhysicalKey::Code(KeyCode::ControlLeft))
+            || self.held.contains(&PhysicalKey::Code(KeyCode::ControlRight))
+            || self.held.contains(&PhysicalKey::Code(KeyCode::SuperLeft))
+            || self.held.contains(&PhysicalKey::Code(KeyCode::SuperRight));
+        for pk in self.just.drain(..) {
+            match pk {
+                // Windows Set 1 scancodes for `-` / `=`; PhysicalKey keeps
+                // layout-independent identity when virtual_keycode is absent.
+                PhysicalKey::Unidentified(NativeKeyCode::Windows(12)) => input.slower = true,
+                PhysicalKey::Unidentified(NativeKeyCode::Windows(13)) => input.faster = true,
+                PhysicalKey::Code(code) => match code {
+                    KeyCode::ArrowUp => input.up = true,
+                    KeyCode::ArrowDown => input.down_key = true,
+                    KeyCode::ArrowLeft => input.left = true,
+                    KeyCode::ArrowRight => input.right = true,
+                    KeyCode::Enter | KeyCode::NumpadEnter => input.enter = true,
+                    KeyCode::Tab => input.tab = true,
+                    KeyCode::KeyC if ctrl => {
+                        if let (Some(cb), Some(text)) = (
+                            self.clipboard.as_mut(),
+                            o2mania_rs::game::text_for_clipboard(&self.app),
+                        ) {
+                            let _ = cb.set_text(text);
+                        }
+                    }
+                    // Paste goes through input.typed, shared by every text box.
+                    KeyCode::KeyV if ctrl => {
+                        if let Some(cb) = self.clipboard.as_mut() {
+                            if let Ok(text) = cb.get_text() {
+                                input.typed.extend(text.chars().filter(|c| !c.is_control()));
+                            }
+                        }
+                    }
+                    KeyCode::Delete => input.delete = true,
+                    KeyCode::Backspace => input.backspace = true,
+                    KeyCode::Escape => input.escape = true,
+                    // Play screen note-fall multiplier, one step per press.
+                    KeyCode::Minus => input.slower = true,
+                    KeyCode::Equal => input.faster = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        accumulate(&mut self.pending_input, input);
+        // Play needs a steady clock; Select only needs frames while a clipped
+        // line is scrolling. request_redraw belongs here: winit emits
+        // RedrawRequested right after the event batch for a requested redraw.
+        let playing = matches!(self.app.screen, Screen::Playing(_));
+        let animate = playing || (self.animating && self.focused);
+        let frame = self.frame_interval();
+        // Hold the dirty frame until the gate opens; input still accumulates
+        // losslessly. Static screens need the gate too: window drags emit
+        // Moved/CursorMoved at high frequency.
+        let gated = frame.is_some() && Instant::now() < self.next_frame;
+        if (self.dirty || animate) && !gated {
+            let on_demand = !animate;
+            self.dirty = false;
+            // On-demand frames have no RedrawRequested anchor, lock one.
+            if on_demand {
+                if let Some(f) = frame {
+                    self.next_frame = Instant::now() + f;
+                }
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        el.set_control_flow(match (animate, frame) {
+            (true, Some(_)) => ControlFlow::WaitUntil(self.next_frame.max(Instant::now())),
+            (true, None) => ControlFlow::Poll,
+            // Gate blocked a dirty frame: schedule a wake-up or Wait never fires.
+            (false, Some(_)) if self.dirty => {
+                ControlFlow::WaitUntil(self.next_frame.max(Instant::now()))
+            }
+            (false, _) => ControlFlow::Wait,
+        });
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "windows")]
+    appid::set();
+    // No command-line flags. Offset / volume / speed live in the GUI settings,
+    // song folders in the library manager, auto-play on a button.
+    let config = Config::load();
+    let event_loop = match EventLoop::new() {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut state = State::new(config);
+    let _ = event_loop.run_app(&mut state);
 }
