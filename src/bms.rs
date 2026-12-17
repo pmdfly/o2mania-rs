@@ -13,6 +13,7 @@
 //! 11..17, 31..39, 51..59 are read into one absolute-time timeline. BGA
 //! images and video are decoded by the `game` layer.
 
+use crate::binary::{decode_with, score, utf8_sane, TextEncoding};
 use crate::chart::{
     AutoSample, Chart, Note, NoteKind, ScrollPoint, TimingPoint, LANE_COUNT, LEAD_IN_MS,
 };
@@ -59,7 +60,6 @@ pub fn base36(s: &str) -> Option<u16> {
 /// "first decoder without unmappable bytes" always picked SHIFT_JIS and turned
 /// Chinese/Korean titles into Japanese mojibake.
 fn decode_text(bytes: &[u8]) -> String {
-    use crate::binary::{decode_with, score, utf8_sane, TextEncoding};
     // Some editors write a UTF-8 BOM; strip it before deciding (BMS has no
     // encoding declaration, so the BOM is the only explicit hint there is).
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
