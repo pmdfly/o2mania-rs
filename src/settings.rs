@@ -4,7 +4,7 @@
 //! an `[设置]` section and `[曲库.N]` sections.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
-use crate::keys::{KeyBindings, LANES, SHORTCUTS, SLOT_COUNT};
+use crate::keys::{KeyBindings, LANES, SHORTCUTS};
 use crate::library;
 use std::fs;
 use std::io;
@@ -50,7 +50,9 @@ impl FieldPosition {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Not `Copy`: `keybinds` owns heap-allocated key names. Callers take it by
+/// reference or use `..Settings::default()`, neither of which needs `Copy`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// Audio/visual offset in milliseconds.
     pub offset_ms: f64,
@@ -198,6 +200,10 @@ pub fn serialize(s: &Settings) -> String {
 /// Only the known `[设置]` keys are read, so `[曲库.N]` rows cannot collide.
 pub fn parse(text: &str) -> Settings {
     let mut s = Settings::default();
+    // Binding lines are applied after the whole file is read: checking a key
+    // against the half-built state would reject a legitimate swap whose other
+    // half appears later in the file.
+    let mut binds: Vec<(u8, String)> = Vec::new();
     for line in text.lines() {
         let Some((k, v)) = key_value(line) else { continue };
         match k {
@@ -252,8 +258,8 @@ pub fn parse(text: &str) -> Settings {
                     .and_then(|n| n.parse::<usize>().ok())
                     .filter(|&i| i < LANES)
                 {
-                    if KeyBindings::is_valid(v) && !binding_taken(&s.keybinds, v, i as u8) {
-                        s.keybinds.lanes[i] = v.to_string();
+                    if KeyBindings::is_valid(v) {
+                        binds.push((i as u8, v.to_string()));
                     }
                 }
             }
@@ -263,22 +269,20 @@ pub fn parse(text: &str) -> Settings {
                     .and_then(|n| n.parse::<usize>().ok())
                     .filter(|&i| i < SHORTCUTS)
                 {
-                    let slot = LANES + i;
-                    if KeyBindings::is_valid(v) && !binding_taken(&s.keybinds, v, slot as u8) {
-                        s.keybinds.shortcuts[i] = v.to_string();
+                    if KeyBindings::is_valid(v) {
+                        binds.push(((LANES + i) as u8, v.to_string()));
                     }
                 }
             }
             _ => {}
         }
     }
+    for (slot, name) in binds {
+        // `assign` swaps with any slot that already owns the key, so a damaged
+        // file can never leave one key driving two actions.
+        s.keybinds.assign(slot, &name);
+    }
     s
-}
-
-/// A key may own only one slot; a damaged ini file must not bind one key to
-/// two actions.
-fn binding_taken(kb: &KeyBindings, name: &str, slot: u8) -> bool {
-    (0..SLOT_COUNT).any(|s| s != slot as usize && kb.name_at(s as u8) == name)
 }
 
 pub fn file_text() -> String {

@@ -1814,7 +1814,7 @@ fn reset_settings(app: &mut App) {
     app.config.vsync = d.vsync;
     app.config.show_fps = d.show_fps;
     app.config.field_position = d.field_position;
-    app.config.keybinds = d.keybinds;
+    app.config.keybinds = d.keybinds.clone();
     app.keybind_capture = None;
     app.audio.set_master_volume(d.master_volume);
     app.audio.set_key_volume(d.key_volume);

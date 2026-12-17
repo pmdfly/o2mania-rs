@@ -6,6 +6,7 @@
 //! EX/NM/HD note section of an OJN.
 
 use o2mania_rs::judge::{JudgeDifficulty, JudgeMode};
+use o2mania_rs::keys::{KeyBindings, SLOT_COUNT};
 use o2mania_rs::settings::{
     parse, serialize, FieldPosition, MAX_SPEED, MIN_SPEED, SPEED_STEP, Settings,
 };
@@ -140,6 +141,37 @@ fn out_of_range_values_are_clamped_on_load() {
     assert_eq!(s.offset_ms, -500.0);
     assert_eq!(s.master_volume, 0.0);
     assert_eq!(s.scroll_speed, MIN_SPEED);
+}
+
+#[test]
+fn custom_keybinds_survive_a_restart() {
+    let mut s = Settings::default();
+    // Binding a key that is the default of a LATER slot produces a swap whose
+    // other half is written further down the file; parsing must not reject the
+    // first half just because the stale default is still in the way.
+    s.keybinds.assign(0, "KeyL");
+    assert_eq!(s.keybinds.lanes[0], "KeyL");
+    assert_eq!(s.keybinds.lanes[6], "KeyS");
+    let text = serialize(&s);
+    assert!(text.contains("key_lane_0 = KeyL\n"));
+    assert!(text.contains("key_short_10 = Equal\n"));
+    assert_eq!(parse(&text), s);
+    assert_eq!(
+        parse("[设置]\nkey_lane_0 = NoSuchKey\n").keybinds,
+        KeyBindings::default()
+    );
+}
+
+#[test]
+fn duplicate_bindings_never_drive_two_actions() {
+    let kb = parse("[设置]\nkey_lane_0 = KeyA\nkey_lane_1 = KeyA\n").keybinds;
+    let mut names: Vec<String> = (0..SLOT_COUNT)
+        .map(|s| kb.name_at(s as u8).to_string())
+        .collect();
+    names.sort();
+    let count = names.len();
+    names.dedup();
+    assert_eq!(names.len(), count);
 }
 
 #[test]
