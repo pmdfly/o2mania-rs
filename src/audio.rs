@@ -23,7 +23,8 @@
 
 use crate::error::{Error, Result};
 use crate::ojm::{M30Mode, SampleBank};
-use rodio::{Decoder, DeviceSinkBuilder, Mixer, MixerDeviceSink, Player, Sample, Source};
+use rodio::mixer::Mixer;
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, Source};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
