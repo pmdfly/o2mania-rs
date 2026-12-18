@@ -452,22 +452,21 @@ impl Chart {
         self.measure_at(t1) - self.measure_at(t0)
     }
 
-    /// 当前生效的 SC 滚动倍率；没有事件时恒为 1。同类事件后者覆盖前者。
+    /// 当前生效的 SC 滚动倍率；没有事件或还在首个事件之前时恒为 1。
+    /// 同类事件后者覆盖前者。
     pub fn scroll_at(&self, time_ms: f64) -> f64 {
-        let i = self
-            .scroll_events
-            .partition_point(|e| e.time_ms <= time_ms)
-            .saturating_sub(1);
-        self.scroll_events.get(i).map_or(1.0, |e| e.factor)
+        let n = self.scroll_events.partition_point(|e| e.time_ms <= time_ms);
+        n.checked_sub(1)
+            .and_then(|i| self.scroll_events.get(i))
+            .map_or(1.0, |e| e.factor)
     }
 
     /// 当前生效的 SP 间距倍率；独立轨，与 SC 不互相覆盖。
     pub fn spacing_at(&self, time_ms: f64) -> f64 {
-        let i = self
-            .spacing_events
-            .partition_point(|e| e.time_ms <= time_ms)
-            .saturating_sub(1);
-        self.spacing_events.get(i).map_or(1.0, |e| e.factor)
+        let n = self.spacing_events.partition_point(|e| e.time_ms <= time_ms);
+        n.checked_sub(1)
+            .and_then(|i| self.spacing_events.get(i))
+            .map_or(1.0, |e| e.factor)
     }
 
     /// 绘制用的坐标增量：把 `chart_delta` 按两类视觉事件分段积分，每段乘上
