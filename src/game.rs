@@ -300,9 +300,11 @@ fn common_name(names: &[String]) -> String {
         return first.clone();
     }
     let threshold = names.len() / 2 + 1;
-    let trim = |s: &str| {
+    // 用局部 fn 而非闭包：返回 &str 的闭包无法表达「输出与输入同寿」，
+    // rustc 会把返回引用的生命周期钉在捕获环境上而报 E0521 类错误。
+    fn trim(s: &str) -> &str {
         s.trim_matches(|c: char| c.is_whitespace() || "[]()（）-_~:：".contains(c))
-    };
+    }
     // 每个名称的子串先局部去重，再累计出现在多少个名称里。
     let mut counts: HashMap<String, usize> = HashMap::new();
     for name in names {
