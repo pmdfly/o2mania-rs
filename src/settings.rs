@@ -76,6 +76,8 @@ pub struct Settings {
     pub vsync: bool,
     /// 播放界面是否显示实测帧率（警告信息固定显示）。
     pub show_fps: bool,
+    /// 播放界面是否播放 BGA（含视频背景）；设置页开关，立即生效。
+    pub play_bga: bool,
     /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
     pub field_position: FieldPosition,
     /// 7 个轨道键与 7 个界面快捷键的自定义绑定。
@@ -97,6 +99,7 @@ impl Default for Settings {
             fps_limit: FPS_MIN,
             vsync: false,
             show_fps: false,
+            play_bga: true,
             field_position: FieldPosition::Center,
             keybinds: KeyBindings::default(),
         }
@@ -146,7 +149,8 @@ fn flag(s: &str, default: bool) -> bool {
 
 /// The `[设置]` section, with Chinese comments. The three volumes are
 /// percentages; everything else is a plain number / index / flag. BGA alpha
-/// is not here -- it lives in `assets/skin.ini` as `bga_alpha` (0..1).
+/// is not here -- it lives in `assets/skin.ini` as `bga_alpha` (0..1); the
+/// on/off switch itself is `play_bga` here so it can be changed in the GUI.
 pub fn serialize(s: &Settings) -> String {
     let mut text = format!(
         "; o2mania-rs 设置与曲库\n\
@@ -174,6 +178,8 @@ pub fn serialize(s: &Settings) -> String {
          vsync = {}\n\
          ; 播放界面帧率显示开关\n\
          show_fps = {}\n\
+         ; 是否播放 BGA（含视频背景）\n\
+         play_bga = {}\n\
          ; 弹奏区位置：0 居左 / 1 居中 / 2 居右\n\
          field_position = {}\n",
         s.offset_ms,
@@ -187,6 +193,7 @@ pub fn serialize(s: &Settings) -> String {
         s.fps_limit,
         if s.vsync { 1 } else { 0 },
         if s.show_fps { 1 } else { 0 },
+        if s.play_bga { 1 } else { 0 },
         s.field_position.index(),
     );
     text.push_str("; 自定义按键：键名见设置页「按键设置」\n");
@@ -249,6 +256,7 @@ pub fn parse(text: &str) -> Settings {
             }
             "vsync" => s.vsync = flag(v, s.vsync),
             "show_fps" => s.show_fps = flag(v, s.show_fps),
+            "play_bga" => s.play_bga = flag(v, s.play_bga),
             "field_position" => {
                 if let Ok(x) = v.parse::<usize>() {
                     s.field_position = FieldPosition::from_index(x);

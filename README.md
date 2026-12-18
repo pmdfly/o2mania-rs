@@ -4,16 +4,11 @@
 
 判定与计分对齐 O2Mania 1.4.2，可选 O2Jam / Mania 两套判定方式与三档判定难度；判定难度与歌曲难度相互独立。开启生存模式后，血量归零即终止播放。
 
+支持播放速度调节、下落特效、3 / 5 / 7 键切换、分段练习、收藏、暂停与连播；轨道与功能键均可在设置中改绑。
+
 ## 运行
 
-Windows 下 CI 会自动构建并发布 Release，产物开箱即用，无需 Rust 或 VC++ 运行库。源码构建与测试：
-
-```bash
-cargo run --release
-cargo test --no-default-features
-```
-
-Linux 编译需 `libx11-dev libxi-dev libasound2-dev`，运行需 Vulkan loader 或等价后端；无硬件适配器时回退软件后端。曲库目录默认为 `assets/songs`，也可在程序内添加任意多个文件夹。配色与布局通过 `assets/skin.ini` 调整。
+Windows 下 CI 会自动构建并发布 Release，产物开箱即用；也可按 Rust 项目常规方式从源码构建与测试。Linux 下需相应的系统依赖与图形后端。曲库目录默认为 `assets/songs`，也可在程序内添加任意多个文件夹。配色与布局通过 `assets/skin.ini` 调整；播放页的 BGA / 视频背景可在设置中开关。
 
 ## 边界
 

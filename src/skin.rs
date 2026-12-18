@@ -46,6 +46,7 @@ pub struct Skin {
     pub note_height: f32,
     /// Opacity of the play-field backdrop (OJN cover or BMS BGA layers).
     pub bga_alpha: f32,
+    /// Skin-level master switch; the GUI-level toggle is `Config::play_bga`.
     pub show_bga: bool,
 }
 

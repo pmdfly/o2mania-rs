@@ -47,6 +47,19 @@ pub struct Input {
     /// 游玩界面 `-` / `=` 调整音符下落倍率（每次按下一步，不动时间轴）。
     pub slower: bool,
     pub faster: bool,
+    /// 播放→速度：方向键左 / 右 / 下（减速 / 加速 / 正常）。
+    pub rate_down: bool,
+    pub rate_up: bool,
+    pub rate_normal: bool,
+    /// F5 自动播放 / F6 播放 / F7 暂停 / F8 加入收藏。
+    pub auto_play: bool,
+    pub play_start: bool,
+    pub pause: bool,
+    pub favorite: bool,
+    /// 分段练习：播放中按 1 / 2 / 3。
+    pub seg_start: bool,
+    pub seg_end: bool,
+    pub seg_clear: bool,
     /// Committed characters (control chars are filtered in main.rs). Consumed
     /// by every text field: the `EditField` set on Select, the library rename
     /// box and the folder picker's path input.
@@ -199,14 +212,40 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
 #[derive(Debug, Clone)]
 pub struct Clock {
     last: Instant,
-    /// Accumulated chart time in milliseconds, in real time (never scaled).
+    /// Accumulated chart time in milliseconds; real time scaled by `rate`.
     elapsed_ms: f64,
     offset_ms: f64,
+    /// 音乐速度倍率：谱面时间按真实时间 x rate 推进，与音符下落倍率无关。
+    rate: f32,
 }
 
 impl Clock {
-    pub fn new(offset_ms: f64) -> Self {
-        Self { last: Instant::now(), elapsed_ms: 0.0, offset_ms }
+    pub fn new(offset_ms: f64, rate: f32) -> Self {
+        Self { last: Instant::now(), elapsed_ms: 0.0, offset_ms, rate }
+    }
+
+    pub fn set_rate(&mut self, rate: f32) {
+        self.rate = rate;
+    }
+
+    /// Freeze the clock without losing real time (pause / countdown): return
+    /// the real milliseconds since the last tick, then move the anchor.
+    pub fn hold(&mut self) -> f64 {
+        let t = Instant::now();
+        let dt = t.duration_since(self.last).as_secs_f64() * 1000.0;
+        self.last = t;
+        dt
+    }
+
+    /// Current chart time without advancing.
+    pub fn peek(&self) -> f64 {
+        self.elapsed_ms + self.offset_ms
+    }
+
+    /// Jump the chart-time axis (segment practice loops / seeks).
+    pub fn seek(&mut self, chart_ms: f64) {
+        self.elapsed_ms = chart_ms - self.offset_ms;
+        self.last = Instant::now();
     }
 
     /// Advance by this frame's real elapsed time. `now_ms` stays on the
@@ -214,7 +253,7 @@ impl Clock {
     /// duration all advance at 1x regardless of the scroll-speed setting.
     pub fn tick(&mut self) -> f64 {
         let t = Instant::now();
-        self.elapsed_ms += t.duration_since(self.last).as_secs_f64() * 1000.0;
+        self.elapsed_ms += t.duration_since(self.last).as_secs_f64() * 1000.0 * self.rate as f64;
         self.last = t;
         self.elapsed_ms + self.offset_ms
     }
@@ -225,7 +264,7 @@ impl Clock {
     /// frame boundaries. Used to stamp keyboard events as they arrive.
     pub fn at(&self, t: Instant) -> f64 {
         self.elapsed_ms
-            + t.saturating_duration_since(self.last).as_secs_f64() * 1000.0
+            + t.saturating_duration_since(self.last).as_secs_f64() * 1000.0 * self.rate as f64
             + self.offset_ms
     }
 }
@@ -822,6 +861,11 @@ pub struct App {
     /// 随机谱面：开启时 BMS 重摇 #RANDOM / #SWITCH 分支，OJN 用混乱戒指
     /// 式的 7 轨随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
     pub random_chart: bool,
+    /// 选曲页三态特效：0 正常下落 / 1 4D Notes / 2 Speed Bat。
+    pub note_fx: u8,
+    /// 播放→速度档位（1..20 对应 0.2x..4.0x，5 = 正常 1.0x）。纯会话
+    /// 状态：多选连播跨曲目保留，不写 settings.ini。
+    pub music_gear: u8,
     /// 手动演奏轨道数（3 / 5 / 7），默认 7。少于 7 时保留中间轨道，
     /// 其余轨道隐藏并由原版等价的逐通道 AUTO 演奏。
     pub key_count: u8,
@@ -908,6 +952,23 @@ fn save_favorites(set: &HashSet<PathBuf>) -> std::io::Result<()> {
     fs::write(favorites_path(), text)
 }
 
+/// 播放→速度：原版 `0xa0368` 是 0.2 步进的全局 float，0.3 下限保护、
+/// 4.0 上限，正常档 1.0。用整数档位（1..20）表达，避免浮点累积漂移。
+pub fn music_rate(gear: u8) -> f32 {
+    0.2 * gear.clamp(1, 20) as f32
+}
+
+/// 正常速度对应的档位（1.0x）。
+pub const MUSIC_GEAR_NORMAL: u8 = 5;
+
+pub fn note_fx_label(fx: u8) -> &'static str {
+    match fx {
+        1 => "4D Notes",
+        2 => "Speed Bat",
+        _ => "正常下落",
+    }
+}
+
 /// Chart-millisecond timestamp for an input event arriving at `t`. `None`
 /// when no song is running; those events never reach `Play::update`.
 pub fn chart_time_at(app: &App, t: Instant) -> Option<f64> {
@@ -975,6 +1036,8 @@ impl App {
             set_results: Vec::new(),
             survival: false,
             random_chart: false,
+            note_fx: 0,
+            music_gear: 5,
             key_count: 7,
             set_life: life_max,
             set_entry_life: life_max,
@@ -1325,6 +1388,24 @@ pub struct Play {
     pub bga: Option<Arc<BgaImage>>,
     /// BMS BGA layers + video timeline; None for OJN.
     pub bga_track: Option<BgaTrack>,
+    /// 播放→速度的档位（1..20）。Clock 与音频倍率都由它派生。
+    pub music_gear: u8,
+    /// 选曲页特效：0 正常 / 1 4D Notes / 2 Speed Bat。
+    pub note_fx: u8,
+    /// 4D Notes：7 条轨各自的随机下落倍率（0.5..1.5），开局定死。
+    pub fx_lane_factor: [f32; LANE_COUNT],
+    /// Speed Bat：每帧摆动的第二乘数（1.0..0.1）与方向。
+    pub bat_factor: f32,
+    pub bat_dir: f32,
+    /// 分段练习：谱面时刻（毫秒）的起点 / 终点。
+    pub seg_start: Option<f64>,
+    pub seg_end: Option<f64>,
+    /// F5 / F6 触发的选区单次播放：播完暂停而不是循环。
+    pub sel_once: bool,
+    /// F7 暂停。
+    pub paused: bool,
+    /// 玩家演奏 / 选区播放前的倒计时（秒，真实时间）；自动播放不倒计时。
+    pub countdown_s: f32,
 }
 
 impl Play {
@@ -1340,8 +1421,26 @@ impl Play {
         survival: bool,
         key_count: u8,
         random_chart: bool,
+        music_gear: u8,
+        note_fx: u8,
     ) -> Result<Self> {
         let mode = M30Mode::Auto;
+        // 与原版 `0x455670 -> 0x45d880` 一样，倍率在开局就作用于音频对象；
+        // 已在响的声道也通过共享的 rate_bits 立即跟上。
+        audio.set_music_rate(music_rate(music_gear));
+        audio.set_muted(false);
+        // 4D Notes：载入时给 7 条轨各摇一个 0.5..1.5 的固定倍率，整曲不变。
+        let mut seed = crate::chart::fresh_seed();
+        let mut fx_lane_factor = [1.0f32; LANE_COUNT];
+        if note_fx == 1 {
+            for f in &mut fx_lane_factor {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed |= 1;
+                *f = 0.5 + (seed % 32768) as f32 / 32767.0;
+            }
+        }
         let (chart, bga, bga_track, warning, bgm_ref): (
             Chart,
             Option<Arc<BgaImage>>,
@@ -1551,7 +1650,7 @@ impl Play {
         Ok(Play {
             song,
             chart,
-            clock: Clock::new(config.offset_ms),
+            clock: Clock::new(config.offset_ms, music_rate(music_gear)),
             notes,
             lane_index,
             lane_cursor: [0; LANE_COUNT],
@@ -1587,6 +1686,17 @@ impl Play {
             autoplay,
             bga,
             bga_track,
+            music_gear,
+            note_fx,
+            fx_lane_factor,
+            bat_factor: 1.0,
+            bat_dir: -1.0,
+            seg_start: None,
+            seg_end: None,
+            sel_once: false,
+            paused: false,
+            // 自动演奏不倒计时；玩家演奏（含选区播放）先给 3 秒准备。
+            countdown_s: if autoplay { 0.0 } else { 3.0 },
         })
     }
 
@@ -1750,6 +1860,139 @@ impl Play {
         }
     }
 
+    /// 播放→速度切档：谱面时间轴与所有在响的音频同时缩放。
+    pub fn set_music_gear(&mut self, gear: u8, audio: &AudioEngine) {
+        self.music_gear = gear.clamp(1, 20);
+        let rate = music_rate(self.music_gear);
+        self.clock.set_rate(rate);
+        audio.set_music_rate(rate);
+    }
+
+    /// 当前有效的练习选区（起点 < 终点）。
+    pub fn segment(&self) -> Option<(f64, f64)> {
+        match (self.seg_start, self.seg_end) {
+            (Some(a), Some(b)) if b > a => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    /// 播放中按 1：把当前谱面时刻设为起点，并保持原选区长度整段平移。
+    pub fn set_segment_start(&mut self, t: f64) {
+        let len = self.segment().map(|(a, b)| b - a);
+        let t = t.clamp(0.0, self.chart.duration_ms);
+        self.seg_start = Some(t);
+        if let Some(len) = len {
+            self.seg_end = Some((t + len).min(self.chart.duration_ms));
+        }
+        self.sel_once = false;
+    }
+
+    /// 播放中按 2：只在晚于起点（至少 1 秒）时设为终点。
+    pub fn set_segment_end(&mut self, t: f64) {
+        if let Some(a) = self.seg_start {
+            if t > a + 1000.0 {
+                self.seg_end = Some(t.min(self.chart.duration_ms));
+                self.sel_once = false;
+            }
+        }
+    }
+
+    /// 播放中按 3：取消设置。
+    pub fn clear_segment(&mut self) {
+        self.seg_start = None;
+        self.seg_end = None;
+        self.sel_once = false;
+    }
+
+    /// 重建自动演奏队列；切换玩家 / 自动演奏时需要它。
+    fn rebuild_auto_events(&mut self) {
+        let mut auto_lanes = [false; LANE_COUNT];
+        for lane in 0..LANE_COUNT {
+            auto_lanes[lane] = !self.autoplay
+                && (lane < self.lane_first || lane >= self.lane_first + self.lane_count);
+        }
+        let mut events: Vec<(f64, usize, bool, bool)> = Vec::new();
+        for (i, pn) in self.notes.iter().enumerate() {
+            let lane = pn.note.lane;
+            if lane >= LANE_COUNT || !(self.autoplay || auto_lanes[lane]) {
+                continue;
+            }
+            let sentinel = auto_lanes[lane];
+            let t = pn.note.time_ms;
+            let release = match pn.note.kind {
+                NoteKind::Tap => t + 66.0,
+                NoteKind::Hold { .. } => pn.note.end_ms(),
+            };
+            events.push((t, i, true, sentinel));
+            events.push((release, i, false, sentinel));
+        }
+        events.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap()
+                .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
+        });
+        self.auto_events = events;
+        self.auto_event_cursor = 0;
+        self.auto_holding = [None; LANE_COUNT];
+    }
+
+    /// 静音重放到 `t`：把 t 之前的音符 / 自动音 / 隐藏音游标标成已消费，
+    /// 分数与判定状态清零，再把时间轴直接设到 t。原版 0x456560 做的是
+    /// 同一件事（遍历 19 类事件槽静默重放），这里不重新解码音频。
+    pub fn seek(&mut self, t: f64, audio: &AudioEngine) {
+        let t = t.clamp(0.0, self.chart.duration_ms);
+        audio.resync(t);
+        self.clock.seek(t);
+        self.now_ms = t;
+        self.auto_cursor = self.chart.auto.partition_point(|a| a.time_ms < t);
+        for pn in self.notes.iter_mut() {
+            pn.state = if pn.note.end_ms() < t { NoteState::Done } else { NoteState::Pending };
+        }
+        self.invisible_done.fill(false);
+        for i in 0..self.chart.invisible.len() {
+            if self.chart.invisible[i].time_ms < t {
+                self.invisible_done[i] = true;
+            }
+        }
+        for lane in 0..LANE_COUNT {
+            let c = self.lane_index[lane]
+                .partition_point(|&i| self.notes[i].note.time_ms < t);
+            self.lane_cursor[lane] = c;
+            let c = self.invisible_index[lane]
+                .partition_point(|&i| self.chart.invisible[i].time_ms < t);
+            self.invisible_cursor[lane] = c;
+            self.holding[lane] = None;
+            self.auto_holding[lane] = None;
+            self.down[lane] = false;
+            self.press_ms[lane] = -10_000.0;
+            self.release_ms[lane] = -10_000.0;
+            self.hit_fx[lane] = (-10_000.0, 0);
+        }
+        self.auto_event_cursor = self.auto_events.partition_point(|e| e.0 < t);
+        self.last_judge = None;
+        self.last_judge_ms = -10_000.0;
+        let rule = self.rule;
+        let total = self.chart.total_judgement_points;
+        let life = self.score.life;
+        self.score = ScoreBoard::with_rule(rule);
+        self.score.total_points = total;
+        self.score.life = life;
+        self.done = false;
+        self.failed = false;
+    }
+
+    /// F5 / F6：有选区时从起点重放一次选区，播完暂停。
+    pub fn start_selection(&mut self, autoplay: bool, audio: &AudioEngine) -> bool {
+        let Some((start, _)) = self.segment() else { return false };
+        self.autoplay = autoplay;
+        self.rebuild_auto_events();
+        self.seek(start, audio);
+        self.sel_once = true;
+        self.paused = false;
+        self.countdown_s = if autoplay { 0.0 } else { 3.0 };
+        true
+    }
+
     pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
         // `-` / `=` 每按一次走一步，范围与选曲页的速度设置一致。
         // speed 只是音符下落倍率：改的是渲染层的提前可见时间，不改 now_ms。
@@ -1758,8 +2001,34 @@ impl Play {
             let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
             self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
         }
+        // F7 暂停 / 3 秒倒计时期间谱面时间不推进；已在响的样本由
+        // AudioEngine 的共享静音标志冻结，恢复后接着播放。
+        if self.paused || self.countdown_s > 0.0 {
+            let dt = self.clock.hold();
+            audio.set_muted(true);
+            if !self.paused {
+                self.countdown_s = (self.countdown_s - dt as f32 / 1000.0).max(0.0);
+            }
+            self.now_ms = self.clock.peek();
+            return;
+        }
+        audio.set_muted(false);
+        let before = self.now_ms;
         let now = self.clock.tick();
         self.now_ms = now;
+
+        // Speed Bat：原版 `0x455570` 每帧把速度对象 +0x90 的第二乘数在
+        // 1.0 与 0.1 之间按 ±0.7·Δt 摆动；这里按真实帧时间做同样的事。
+        if self.note_fx == 2 {
+            let dt_s = ((now - before) / music_rate(self.music_gear) as f64 / 1000.0) as f32;
+            self.bat_factor = (self.bat_factor + self.bat_dir * 0.7 * dt_s * self.bat_factor)
+                .clamp(0.1, 1.0);
+            if self.bat_factor <= 0.1 {
+                self.bat_dir = 1.0;
+            } else if self.bat_factor >= 1.0 {
+                self.bat_dir = -1.0;
+            }
+        }
 
         // 自动音轨（OJN channel >= 9 的伴奏 / 整曲 BGM）：由谱面时间触发。
         // 可击打轨道 (channel 2..8) 的 keysound 不在这里，PLAY 下只由按键触发。
@@ -1911,6 +2180,21 @@ impl Play {
                 }
             }
             self.lane_cursor[lane] = c;
+        }
+
+        // 选区处理优先于整曲结束：F5 / F6 的单次选区播完即暂停，普通
+        // 分段练习则回到起点无限循环。
+        if let Some((_, end)) = self.segment() {
+            if now >= end {
+                if self.sel_once {
+                    self.sel_once = false;
+                    self.paused = true;
+                } else {
+                    let start = self.seg_start.unwrap();
+                    self.seek(start, audio);
+                }
+                return;
+            }
         }
 
         if self.survival && self.score.life <= 0 {
@@ -2354,6 +2638,7 @@ fn reset_settings(app: &mut App) {
     app.config.fps_limit = d.fps_limit;
     app.config.vsync = d.vsync;
     app.config.show_fps = d.show_fps;
+    app.config.play_bga = d.play_bga;
     app.config.field_position = d.field_position;
     // Default off: the confirmation panel's 「同时恢复默认键位」 toggle is
     // unchecked, so resetting the settings page leaves custom bindings alone.
@@ -2856,6 +3141,8 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         app.survival,
         app.key_count,
         app.random_chart,
+        app.music_gear,
+        app.note_fx,
     ) {
         Ok(p) => {
             app.select.error = None;
@@ -3098,6 +3385,28 @@ fn delete_selected_files(app: &mut App, songs: &[usize]) {
     rescan(app);
 }
 
+/// 收藏开关：播放页 F8 / 右键菜单共用。
+fn toggle_favorite_path(app: &mut App, path: &Path) {
+    if !app.favorites.remove(path) {
+        app.favorites.insert(path.to_path_buf());
+    }
+    if let Err(e) = save_favorites(&app.favorites) {
+        app.notice = Some(format!("收藏列表保存失败：{e}"));
+    }
+}
+
+/// F5 / F6 在播放页且没有选区时：沿用当前连播槽位，只改演奏方式重开。
+fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
+    let idx = app.set_index.max(1);
+    let (row, auto) = {
+        let Some(entry) = app.set_list.get_mut(idx - 1) else { return None };
+        entry.1 = autoplay;
+        *entry
+    };
+    app.set_life = app.set_entry_life;
+    start_song(app, row, auto)
+}
+
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     match a {
@@ -3286,6 +3595,26 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             // 互斥单选，只影响下一首开播时的可见轨道与自动演奏轨道。
             if matches!(n, 3 | 5 | 7) {
                 app.key_count = n;
+            }
+            None
+        }
+        Action::CycleNoteFx => {
+            app.note_fx = (app.note_fx + 1) % 3;
+            None
+        }
+        Action::TogglePause => {
+            if let Screen::Playing(p) = &mut app.screen {
+                p.paused = !p.paused;
+            }
+            None
+        }
+        Action::TogglePlayFavorite => {
+            let path = match &app.screen {
+                Screen::Playing(p) => Some(p.song.path.clone()),
+                _ => None,
+            };
+            if let Some(path) = path {
+                toggle_favorite_path(app, &path);
             }
             None
         }
@@ -3518,6 +3847,11 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::ToggleShowFps => {
             app.config.show_fps = !app.config.show_fps;
+            save_cfg(app);
+            None
+        }
+        Action::TogglePlayBga => {
+            app.config.play_bga = !app.config.play_bga;
             save_cfg(app);
             None
         }
@@ -3832,6 +4166,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut need_save_speed = false;
     let mut recorded: Option<ResultState> = None;
     let mut advance = false;
+    // 需要 &mut App 的动作不能在 `match &mut app.screen` 里直接调用，
+    // 先记下来，等借用结束后统一执行。
+    let mut select_play: Option<bool> = None;
+    let mut restart_auto: Option<bool> = None;
+    let mut favorite_path: Option<PathBuf> = None;
 
     match &mut app.screen {
         Screen::Select => {
@@ -3873,6 +4212,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                         app.select.scroll = (app.select.scroll + page).min(vis_len - 1);
                     }
                 }
+                // F5 自动播放 / F6 播放：等价于按下界面上那两个主按钮。
+                if input.auto_play {
+                    select_play = Some(true);
+                } else if input.play_start {
+                    select_play = Some(false);
+                }
             }
         }
         Screen::Libraries => {
@@ -3902,9 +4247,52 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             // An EXIT click already set `abort` this frame: skip the update
             // so no keysound or judgement fires on the way out.
             if !p.abort {
+                // 播放→速度：档位放在 App 上，多选连播跨曲目保留，不写设置。
+                if input.rate_down || input.rate_up || input.rate_normal {
+                    let g = if input.rate_normal {
+                        MUSIC_GEAR_NORMAL
+                    } else if input.rate_up {
+                        (app.music_gear + 1).min(20)
+                    } else {
+                        app.music_gear.saturating_sub(1).max(1)
+                    };
+                    app.music_gear = g;
+                    p.set_music_gear(g, &app.audio);
+                }
+                // F7 暂停 / 继续。
+                if input.pause {
+                    p.paused = !p.paused;
+                }
+                // 分段练习：1 起点 / 2 终点 / 3 取消，取当前谱面时刻。
+                let t = p.now_ms;
+                if input.seg_start {
+                    p.set_segment_start(t);
+                }
+                if input.seg_end {
+                    p.set_segment_end(t);
+                }
+                if input.seg_clear {
+                    p.clear_segment();
+                }
+                // F5 / F6：有选区就从起点单次播放选区，播完暂停；没有选区
+                // 则按新演奏方式重开当前曲，播完照常下一曲 / 结算。
+                if input.auto_play || input.play_start {
+                    let auto = input.auto_play;
+                    if !p.start_selection(auto, &app.audio) {
+                        restart_auto = Some(auto);
+                    }
+                }
+                // F8 加入收藏。
+                if input.favorite {
+                    favorite_path = Some(p.song.path.clone());
+                }
                 p.update(&app.audio, &app.config, &input);
-                if let Some(track) = &mut p.bga_track {
-                    track.advance(p.now_ms);
+                // BGA 关掉时连视频帧都不再解码：advance() 里的
+                // frame_at 才是视频路径的主要 CPU 开销。
+                if app.config.play_bga {
+                    if let Some(track) = &mut p.bga_track {
+                        track.advance(p.now_ms);
+                    }
                 }
                 // 局内调速写回 config 并持久化：Play::new 每次都从
                 // config.scroll_speed 取初值，因此既对本组后续曲目生效，
@@ -3972,7 +4360,17 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     if need_rescan {
         rescan(app);
     }
-    if advance {
+    if let Some(path) = favorite_path {
+        toggle_favorite_path(app, &path);
+    }
+    if let Some(auto) = select_play {
+        let targets = playback_targets(app);
+        next = start_playback(app, targets, auto);
+    }
+    if let Some(auto) = restart_auto {
+        next = restart_with_autoplay(app, auto);
+    }
+    if advance && restart_auto.is_none() && select_play.is_none() {
         let idx = app.set_index + 1;
         next = start_at(app, idx);
     }

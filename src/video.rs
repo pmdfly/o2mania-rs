@@ -194,7 +194,12 @@ impl VideoReader {
         if self.ended {
             return self.last.clone();
         }
-        while self.next_ms <= target_ms {
+        // A slow render frame used to make this loop decode every frame it
+        // missed in one go: one huge hitch, then idle frames. Cap the catch-up
+        // so the work is spread over the following frames instead.
+        let mut budget = 2;
+        while self.next_ms <= target_ms && budget > 0 {
+            budget -= 1;
             if !self.read_one() {
                 self.ended = true;
                 break;
@@ -238,10 +243,15 @@ impl VideoReader {
                         let need = self.format.buffer_len(w, h);
                         if !ptr.is_null() && len as usize >= need {
                             let src = std::slice::from_raw_parts(ptr, need);
-                            let rgba = to_rgba(self.format, w, h, src);
+                            let full = to_rgba(self.format, w, h, src);
+                            // Hand the BGA layer exactly its atlas quadrant
+                            // size: gfx can then memcpy it straight to the
+                            // texture instead of running a Triangle resize on
+                            // every video frame (the old per-frame hotspot).
+                            let rgba = resize_nearest(&full, w, h, VIDEO_TILE as usize, VIDEO_TILE as usize);
                             self.last = Some(Arc::new(BgaImage {
-                                w: self.width,
-                                h: self.height,
+                                w: VIDEO_TILE,
+                                h: VIDEO_TILE,
                                 rgba,
                             }));
                         }
@@ -271,6 +281,30 @@ fn yuv_pixel(y: u8, u: u8, v: u8) -> [u8; 3] {
         g.clamp(0.0, 255.0) as u8,
         b.clamp(0.0, 255.0) as u8,
     ]
+}
+
+/// BGA layer quadrant size in gfx's atlas; video frames are produced at
+/// exactly this size so no per-frame resampling is needed at upload time.
+const VIDEO_TILE: u32 = 512;
+
+/// Cheap nearest-neighbour RGBA rescale. Used once per decoded video frame,
+/// replacing the much costlier Triangle resize that used to run on the render
+/// thread for every frame.
+fn resize_nearest(src: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if w == 0 || h == 0 || dw == 0 || dh == 0 || src.len() < w * h * 4 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = (y * h / dh).min(h - 1);
+        for x in 0..dw {
+            let sx = (x * w / dw).min(w - 1);
+            let d = (y * dw + x) * 4;
+            let s = (sy * w + sx) * 4;
+            out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    out
 }
 
 /// A plain helper instead of a closure: capturing `&mut rgba` in a closure

@@ -52,6 +52,8 @@ pub struct Config {
     pub vsync: bool,
     /// 播放界面实测帧率是否显示（警告信息固定显示）。
     pub show_fps: bool,
+    /// 播放界面是否播放 BGA（含视频解码与绘制）。
+    pub play_bga: bool,
     /// 播放界面弹奏区的水平位置（居左 / 居中 / 居右）。
     pub field_position: FieldPosition,
     /// 7 个轨道键与 7 个界面快捷键；由设置页「按键设置」修改。
@@ -81,6 +83,7 @@ impl Config {
             fps_limit: s.fps_limit,
             vsync: s.vsync,
             show_fps: s.show_fps,
+            play_bga: s.play_bga,
             field_position: s.field_position,
             keybinds: s.keybinds,
         }
@@ -99,6 +102,7 @@ impl Config {
             fps_limit: self.fps_limit,
             vsync: self.vsync,
             show_fps: self.show_fps,
+            play_bga: self.play_bga,
             field_position: self.field_position,
             keybinds: self.keybinds.clone(),
         })

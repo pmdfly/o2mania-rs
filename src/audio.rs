@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::num::NonZero;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +42,14 @@ struct DecodedSample {
     start: usize,
     end: usize,
 }
+
+/// Music-rate multiplier shared with every sounding voice (f32 bits).
+/// The original applies `setFrequency = default_freq x rate` to all 256
+/// channels, including ones already sounding; our `Source` resamples itself
+/// so a mid-song rate change reaches old and new voices alike.
+type RateBits = Arc<AtomicU32>;
+/// 暂停 / 倒计时：所有在响的声道输出静音帧且不推进读指针，恢复后接着走。
+type SilentFlag = Arc<AtomicBool>;
 
 /// Per-trigger state shared with the audio thread. `Relaxed` is enough: these
 /// are independent flags, no data is published through them.
@@ -76,6 +84,9 @@ pub struct AudioEngine {
     /// Three rotating voice slots per playable lane (0..6).
     lane_slots: RefCell<[Vec<Option<Arc<Voice>>>; 7]>,
     lane_next: RefCell<[usize; 7]>,
+    /// 播放→速度的倍率，按 f32 位模式共享给所有在响的 Source。
+    rate_bits: RateBits,
+    silent: SilentFlag,
     /// Volume of the currently running BGM sink, kept for live volume edits.
     bgm_volume: Cell<f32>,
     misses: Vec<u32>,
@@ -191,6 +202,9 @@ fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<DecodedSample>
 struct SharedSamples {
     pcm: Arc<Vec<Sample>>,
     pos: usize,
+    /// Fractional read position, so a live rate change resamples without a
+    /// discontinuity; `pos` is always `frac as usize`.
+    frac: f64,
     end: usize,
     src_channels: u16,
     out_channels: u16,
@@ -202,10 +216,20 @@ struct SharedSamples {
     dup: bool,
     pending: Option<Sample>,
     voice: Arc<Voice>,
+    rate_bits: RateBits,
+    silent: SilentFlag,
 }
 
 impl SharedSamples {
-    fn new(s: &DecodedSample, voice: Arc<Voice>, gain: f32, pan: f32) -> Self {
+    fn new(
+        s: &DecodedSample,
+        voice: Arc<Voice>,
+        gain: f32,
+        pan: f32,
+        rate_bits: RateBits,
+        silent: SilentFlag,
+        offset_ms: f64,
+    ) -> Self {
         let panned = pan.abs() >= 1e-3 && s.channels <= 2;
         let (pan_l, pan_r) = if panned {
             let p = pan.clamp(-1.0, 1.0) as Sample;
@@ -214,9 +238,16 @@ impl SharedSamples {
             (1.0, 1.0)
         };
         let dup = panned && s.channels == 1;
-        Self {
+        let mut out = Self {
             pcm: Arc::clone(&s.pcm),
-            pos: s.start.min(s.end),
+            pos: {
+                // bmson 切片按 (start..end) 的样本索引；整曲 BGM 重同步时
+                // 从这里再偏移谱面时间对应的样本数。
+                let start = s.start.min(s.end) as f64;
+                let per_ms = s.rate.max(1) as f64 * s.channels.max(1) as f64 / 1000.0;
+                ((start + offset_ms.max(0.0) * per_ms) as usize).min(s.end.min(s.pcm.len()))
+            },
+            frac: 0.0, // set from pos below
             end: s.end.min(s.pcm.len()),
             src_channels: s.channels.max(1),
             out_channels: if dup { 2 } else { s.channels.max(1) },
@@ -227,12 +258,21 @@ impl SharedSamples {
             dup,
             pending: None,
             voice,
-        }
+            rate_bits,
+            silent,
+        };
+        out.frac = out.pos as f64;
+        out
+    }
+
+    fn rate_scale(&self) -> f64 {
+        f32::from_bits(self.rate_bits.load(Ordering::Relaxed)).clamp(0.05, 8.0) as f64
     }
 
     fn output_left(&self) -> usize {
         let mult = if self.dup { 2 } else { 1 };
-        (self.end.saturating_sub(self.pos)) * mult + if self.pending.is_some() { 1 } else { 0 }
+        let left = ((self.end as f64 - self.frac) / self.rate_scale()).max(0.0) as usize;
+        left * mult + if self.pending.is_some() { 1 } else { 0 }
     }
 }
 
@@ -240,6 +280,11 @@ impl Iterator for SharedSamples {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
+        if self.silent.load(Ordering::Relaxed) {
+            // Output a silent frame but keep the source alive and its read
+            // position frozen: unpausing resumes exactly where it stopped.
+            return Some(0.0);
+        }
         if self.voice.stop.load(Ordering::Relaxed) || self.pos >= self.end {
             self.voice.done.store(true, Ordering::Relaxed);
             return None;
@@ -247,9 +292,16 @@ impl Iterator for SharedSamples {
         if let Some(v) = self.pending.take() {
             return Some(v);
         }
-        let v = self.pcm.get(self.pos).copied()?;
+        // Linear resampling against the live rate. `end` is a flat sample
+        // index (channels interleaved); interpolating across a channel
+        // boundary is harmless at these short window sizes.
+        let a = self.pcm.get(self.pos).copied()?;
+        let b = self.pcm.get((self.pos + 1).min(self.end.saturating_sub(1))).copied().unwrap_or(a);
+        let t = (self.frac - self.pos as f64).clamp(0.0, 1.0);
+        let v = a + (b - a) * t;
         let ch = self.pos % self.src_channels as usize;
-        self.pos += 1;
+        self.frac += self.rate_scale();
+        self.pos = (self.frac as usize).min(self.end);
         if self.dup {
             self.pending = Some(v * self.gain * self.pan_r);
             return Some(v * self.gain * self.pan_l);
@@ -310,6 +362,8 @@ impl AudioEngine {
             bg_volume: 1.0,
             lane_slots: RefCell::new(std::array::from_fn(|_| Vec::with_capacity(3))),
             lane_next: RefCell::new([0usize; 7]),
+            rate_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            silent: Arc::new(AtomicBool::new(false)),
             bgm_volume: Cell::new(1.0),
             misses: Vec::new(),
             bgm_ref: None,
@@ -321,6 +375,53 @@ impl AudioEngine {
 
     pub fn is_silent(&self) -> bool {
         self.handle.is_none()
+    }
+
+    /// 播放→速度：与原版 `setFrequency = default_freq x rate` 等价。倍率
+    /// 立即作用于所有已在响的 keysound / 自动音 / 整曲 BGM，且伴随变调。
+    pub fn set_music_rate(&self, rate: f32) {
+        self.rate_bits.store(rate.clamp(0.05, 8.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn rate(&self) -> RateBits {
+        Arc::clone(&self.rate_bits)
+    }
+
+    fn silent_flag(&self) -> SilentFlag {
+        Arc::clone(&self.silent)
+    }
+
+    /// 暂停 / 倒计时期间冻结音频；恢复用 `set_muted(false)`。
+    pub fn set_muted(&self, muted: bool) {
+        self.silent.store(muted, Ordering::Relaxed);
+    }
+
+    /// 分段练习循环：把所有伴奏声部静音重放到谱面时刻 `chart_ms`。
+    /// 整曲 BGM 只在 LEAD_IN_MS 触发一次，所以要从该时刻起的偏移重新挂上；
+    /// 其余短音在静音重放里过期，直接丢掉。
+    pub fn resync(&self, chart_ms: f64) {
+        self.clear_auto();
+        self.clear_lane_slots();
+        let Some(r) = self.bgm_ref else { return };
+        let Some(sample) = self.bank.get(&r) else { return };
+        let Some(handle) = self.handle.as_ref() else { return };
+        let offset_ms = (chart_ms - crate::chart::LEAD_IN_MS).max(0.0);
+        let seconds = (sample.end - sample.start) as f64
+            / sample.channels.max(1) as f64 / sample.rate.max(1) as f64;
+        if offset_ms / 1000.0 >= seconds {
+            return;
+        }
+        // 沿用当前 BGM 的事件音量，避免重挂后回到 1.0（用户音量设置丢失）。
+        let volume = self.bgm_volume.get();
+        self.stop_bgm();
+        let player = Player::connect_new(handle);
+        self.bgm_volume.set(volume);
+        player.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
+        let voice = Voice::new();
+        player.append(SharedSamples::new(
+            sample, voice, 1.0, 0.0, self.rate(), self.silent_flag(), offset_ms,
+        ));
+        *self.bgm.borrow_mut() = Some(player);
     }
 
     /// Called from the in-game settings screen. Newly fired keysounds pick up
@@ -512,7 +613,9 @@ impl AudioEngine {
         self.bgm_volume.set(volume);
         player.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
         let voice = Voice::new();
-        player.append(SharedSamples::new(sample, voice, 1.0, 0.0));
+        player.append(SharedSamples::new(
+            sample, voice, 1.0, 0.0, self.rate(), self.silent_flag(), 0.0,
+        ));
         *self.bgm.borrow_mut() = Some(player);
     }
 
@@ -525,7 +628,9 @@ impl AudioEngine {
         let Some(sample) = self.bank.get(&ref_id) else { return };
         let voice = Voice::new();
         let gain = (volume * self.master_volume * self.key_volume).clamp(0.0, 1.0);
-        handle.add(SharedSamples::new(sample, Arc::clone(&voice), gain, pan));
+        handle.add(SharedSamples::new(
+            sample, Arc::clone(&voice), gain, pan, self.rate(), self.silent_flag(), 0.0,
+        ));
 
         let lane = lane.min(6);
         let idx = {
@@ -555,7 +660,9 @@ impl AudioEngine {
         let Some(sample) = self.bank.get(&ref_id) else { return };
         let voice = Voice::new();
         let gain = (volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0);
-        handle.add(SharedSamples::new(sample, Arc::clone(&voice), gain, pan));
+        handle.add(SharedSamples::new(
+            sample, Arc::clone(&voice), gain, pan, self.rate(), self.silent_flag(), 0.0,
+        ));
         let mut pool = self.auto_sinks.borrow_mut();
         pool.retain(|v| !v.done()); // drop voices whose sound finished
         pool.push(voice);

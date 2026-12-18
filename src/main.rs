@@ -91,6 +91,16 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.backspace |= batch.backspace;
     pending.slower |= batch.slower;
     pending.faster |= batch.faster;
+    pending.rate_down |= batch.rate_down;
+    pending.rate_up |= batch.rate_up;
+    pending.rate_normal |= batch.rate_normal;
+    pending.auto_play |= batch.auto_play;
+    pending.play_start |= batch.play_start;
+    pending.pause |= batch.pause;
+    pending.favorite |= batch.favorite;
+    pending.seg_start |= batch.seg_start;
+    pending.seg_end |= batch.seg_end;
+    pending.seg_clear |= batch.seg_clear;
     pending.typed.extend(batch.typed);
     pending.key_presses.extend(batch.key_presses);
     pending.mouse = batch.mouse;
@@ -127,7 +137,10 @@ struct State {
     last_click: Option<(Instant, f32, f32)>,
     left_held: bool,
     applied_vsync: bool,
-    last_frame: Instant,
+    /// Frames presented in the current fps measurement window.
+    fps_frames: u32,
+    fps_window: Instant,
+    /// Absolute deadline of the next paced frame (not reset after each draw).
     next_frame: Instant,
     pending_input: Input,
     dirty: bool,
@@ -162,7 +175,8 @@ impl State {
             right_click: None,
             last_click: None,
             left_held: false,
-            last_frame: Instant::now(),
+            fps_frames: 0,
+            fps_window: Instant::now(),
             next_frame: Instant::now(),
             pending_input: Input::default(),
             dirty: true,
@@ -427,12 +441,18 @@ impl ApplicationHandler for State {
                 self.ime_active = false;
             }
             WindowEvent::RedrawRequested => {
+                // Count real presented frames over a fixed window. 1/dt
+                // smoothing reacts to every scheduler jitter and made the HUD
+                // swing wildly even when the actual cadence was steady.
                 let now = Instant::now();
-                let dt = now.duration_since(self.last_frame).as_secs_f64();
-                self.last_frame = now;
-                if dt > 0.0 && dt < 1.0 {
-                    // Exponential smoothing so drag/drop-frame numbers stay readable.
-                    self.app.fps = self.app.fps * 0.9 + (1.0 / dt) * 0.1;
+                self.fps_frames += 1;
+                let span = now.duration_since(self.fps_window).as_secs_f64();
+                if span >= 0.5 {
+                    if self.fps_frames >= 2 && span > 0.0 {
+                        self.app.fps = self.fps_frames as f64 / span;
+                    }
+                    self.fps_window = now;
+                    self.fps_frames = 0;
                 }
                 if self.app.config.vsync != self.applied_vsync {
                     self.applied_vsync = self.app.config.vsync;
@@ -504,24 +524,9 @@ impl ApplicationHandler for State {
                 if covers_changed {
                     self.dirty = true;
                 }
-                let frame = self.frame_interval();
-                let animating_now = covers_changed
-                    || matches!(self.app.screen, Screen::Playing(_))
-                    || (self.animating && self.focused);
-                // Re-anchor the gate after every real draw; vsync has no gate.
-                if let Some(f) = frame {
-                    if animating_now {
-                        self.next_frame = Instant::now() + f;
-                    }
-                }
-                if animating_now {
-                    el.set_control_flow(match frame {
-                        Some(_) => ControlFlow::WaitUntil(self.next_frame.max(Instant::now())),
-                        None => ControlFlow::Poll,
-                    });
-                } else {
-                    el.set_control_flow(ControlFlow::Wait);
-                }
+                // Frame pacing is decided in about_to_wait on an absolute
+                // deadline; re-anchoring here would add this draw's cost to
+                // every period and make the cadence drift with load.
             }
             _ => {}
         }
@@ -592,6 +597,19 @@ impl ApplicationHandler for State {
                 // Play screen note-fall multiplier, one step per press.
                 n if n == kb.shortcuts[keys::SH_SLOWER].as_str() => input.slower = true,
                 n if n == kb.shortcuts[keys::SH_FASTER].as_str() => input.faster = true,
+                // 播放→速度：三档与原版一致（0.2 步进、0.2..4.0）。
+                n if n == kb.shortcuts[keys::SH_RATE_DOWN].as_str() => input.rate_down = true,
+                n if n == kb.shortcuts[keys::SH_RATE_UP].as_str() => input.rate_up = true,
+                n if n == kb.shortcuts[keys::SH_RATE_NORMAL].as_str() => input.rate_normal = true,
+                n if n == kb.shortcuts[keys::SH_AUTO_PLAY].as_str() => input.auto_play = true,
+                n if n == kb.shortcuts[keys::SH_PLAY_START].as_str() => input.play_start = true,
+                n if n == kb.shortcuts[keys::SH_PAUSE].as_str() => input.pause = true,
+                n if n == kb.shortcuts[keys::SH_FAVORITE].as_str() => input.favorite = true,
+                // 分段练习：固定用主键盘 1 / 2 / 3，但已被自定义键位
+                // 占用的数字键让位给绑定，避免一键两用。
+                "Digit1" if !kb.name_in_use("Digit1") => input.seg_start = true,
+                "Digit2" if !kb.name_in_use("Digit2") => input.seg_end = true,
+                "Digit3" if !kb.name_in_use("Digit3") => input.seg_clear = true,
                 _ => {}
             }
         }
@@ -602,32 +620,53 @@ impl ApplicationHandler for State {
         let playing = matches!(self.app.screen, Screen::Playing(_));
         let animate = playing || (self.animating && self.focused);
         let frame = self.frame_interval();
-        // Hold the dirty frame until the gate opens; input still accumulates
-        // losslessly. Static screens need the gate too: window drags emit
-        // Moved/CursorMoved at high frequency.
-        let gated = frame.is_some() && Instant::now() < self.next_frame;
-        if (self.dirty || animate) && !gated {
-            let on_demand = !animate;
-            self.dirty = false;
-            // On-demand frames have no RedrawRequested anchor, lock one.
-            if on_demand {
-                if let Some(f) = frame {
-                    self.next_frame = Instant::now() + f;
+        if animate {
+            if let Some(f) = frame {
+                // Absolute deadline: advance by f, never by "now + f" after a
+                // draw (that folded draw cost + scheduler jitter into the
+                // period). Windows' default timer is ~15.6ms, so WaitUntil
+                // rounds 16.67ms to 15.6 or 31.2 and the cadence flips
+                // between ~64 and ~32 fps. Sleep most of the wait and yield
+                // for the last fraction of a millisecond under Poll instead.
+                let now = Instant::now();
+                if self.next_frame <= now || self.next_frame > now + f {
+                    self.next_frame = now + f; // lost the anchor: re-anchor once
                 }
+                let wait = self.next_frame.saturating_duration_since(now);
+                if wait > Duration::from_micros(700) {
+                    std::thread::sleep(wait - Duration::from_micros(700));
+                }
+                while Instant::now() < self.next_frame {
+                    std::thread::yield_now();
+                }
+                self.next_frame += f;
             }
+            // vsync has no software gate: present() blocks to the refresh
+            // itself, and a gate with a different phase would only miss it.
+            self.dirty = false;
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
-        }
-        el.set_control_flow(match (animate, frame) {
-            (true, Some(_)) => ControlFlow::WaitUntil(self.next_frame.max(Instant::now())),
-            (true, None) => ControlFlow::Poll,
-            // Gate blocked a dirty frame: schedule a wake-up or Wait never fires.
-            (false, Some(_)) if self.dirty => {
-                ControlFlow::WaitUntil(self.next_frame.max(Instant::now()))
+            el.set_control_flow(ControlFlow::Poll);
+        } else {
+            // Static screens: on-demand draws. The gate only suppresses the
+            // high-frequency Moved/CursorMoved burst of a window drag.
+            let gated = frame.is_some() && Instant::now() < self.next_frame;
+            if self.dirty && !gated {
+                self.dirty = false;
+                if let Some(f) = frame {
+                    self.next_frame = Instant::now() + f;
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
-            (false, _) => ControlFlow::Wait,
-        });
+            el.set_control_flow(match (frame, self.dirty) {
+                // A gated dirty frame needs a wake-up or Wait never fires.
+                (Some(_), true) => ControlFlow::WaitUntil(self.next_frame.max(Instant::now())),
+                _ => ControlFlow::Wait,
+            });
+        }
     }
 }
 

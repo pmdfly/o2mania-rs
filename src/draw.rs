@@ -164,6 +164,8 @@ pub enum Action {
     ToggleSurvival,
     /// 随机谱面：BMS 每次开播重摇分支，OJN 用混乱戒指式的轨道置换。
     ToggleRandomChart,
+    /// 选曲页三态切换：正常下落 / 4D Notes / Speed Bat。
+    CycleNoteFx,
     /// 手动轨道数互斥单选：3 / 5 / 7，少于 7 时其余轨道自动演奏。
     KeyCountSet(u8),
     PlaySelected,
@@ -208,6 +210,8 @@ pub enum Action {
     VsyncToggle,
     /// 播放界面帧率显示开关（警告信息固定显示）。
     ToggleShowFps,
+    /// 播放界面 BGA / 视频背景播放开关。
+    TogglePlayBga,
     /// 弹奏区位置互斥单选：0 居左 / 1 居中 / 2 居右。
     FieldPositionSet(u8),
     /// 设置页「重置为默认」：先弹二次确认，确认后把设置页选项复位。
@@ -231,6 +235,10 @@ pub enum Action {
     /// Step to the previous / next song of a multi-song set.
     PrevSong,
     NextSong,
+    /// 播放页「加入收藏」：切换当前歌曲的收藏状态（F8）。
+    TogglePlayFavorite,
+    /// 播放页暂停 / 继续（F7）。
+    TogglePause,
     /// Swallows a click on a modal backdrop so it cannot reach the UI below.
     Noop,
 }

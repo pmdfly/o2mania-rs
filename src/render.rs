@@ -349,9 +349,18 @@ fn draw_select(
     label(out, "O2MANIA-RS", 24.0, 48.0, 32.0, skin.accent);
     label(out, "O2Jam / O2Mania 七键 · Rust 重制", 24.0, 68.0, 14.0, skin.dim);
     let top_bw = 108.0;
+    let lib_x = w - 28.0 - 2.0 * (top_bw + 8.0);
+    // 帧率与两个顶栏按钮同 y、同高、同字号、同 8px 间距，像第三格一样
+    // 排在「曲库管理」左侧；只在设置里打开帧率显示时出现。
+    if app.config.show_fps {
+        box_text(
+            out, &format!("帧率 {:.0}", app.fps),
+            [lib_x - 8.0 - top_bw, 28.0, top_bw, 36.0], 15.0, skin.accent, true,
+        );
+    }
     button(
         out, hits, "曲库管理",
-        [w - 28.0 - 2.0 * (top_bw + 8.0), 28.0, top_bw, 36.0],
+        [lib_x, 28.0, top_bw, 36.0],
         Action::OpenLibraries, skin, mouse,
     );
     button(
@@ -720,12 +729,26 @@ fn draw_select(
             }
             // 展开后的每一首成员行都带一个折叠按钮：放在封面左侧、整行
             // 垂直居中。组行本身已被替换掉，不点这里就没有收起入口。
+            // 展开增量 26 + 基础缩进 8 = 34 = gap*2 + bh，故行左边缘到
+            // 按钮、按钮到封面各留 7px，两侧间隔相等。
             if expanded && group.is_none() {
                 if let Some(gid) = app.expanded_group {
-                    let bh = 20.0;
-                    let fr = [cx - 24.0, y + (row_h - bh) * 0.5, bh, bh];
+                    const BH: f32 = 20.0;
+                    const GAP: f32 = 7.0;
+                    let fr = [cx - GAP - BH, y + (row_h - BH) * 0.5, BH, BH];
                     rect(out, fr[0], fr[1], fr[2], fr[3], skin.field);
-                    center_in(out, "-", fr, 14.0, skin.text);
+                    // 画一条真正几何居中的横杠，而不是让 "-" 字形受字体
+                    // 左右 bearing 影响而偏一点。
+                    let dash_w = 10.0;
+                    let dash_h = 2.0;
+                    rect(
+                        out,
+                        fr[0] + (BH - dash_w) * 0.5,
+                        fr[1] + (BH - dash_h) * 0.5,
+                        dash_w,
+                        dash_h,
+                        skin.text,
+                    );
                     hits.push(Hit { rect: fr, action: Action::ToggleGroup(gid) });
                 }
             }
@@ -862,26 +885,28 @@ fn draw_select(
         out, hits, "生存模式", [surv_x, by, BB_W, BB_H], BB_FS, app.survival,
         Action::ToggleSurvival, skin, mouse,
     );
-    // 随机谱面开关紧贴在生存模式左侧：BMS 每次重摇分支，OJN 用混乱戒指
+    // 正常下落 / 4D Notes / Speed Bat 三态切换放在随机谱面与生存模式之间。
+    let fx_x = surv_x - 8.0 - BB_W;
+    button_sized(
+        out, hits, crate::game::note_fx_label(app.note_fx),
+        [fx_x, by, BB_W, BB_H], BB_FS, Action::CycleNoteFx, skin, mouse,
+    );
+    // 随机谱面开关紧贴在特效按钮左侧：BMS 每次重摇分支，OJN 用混乱戒指
     // 式的轨道随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
     // 宽度与字号与「取消选择」同规格（BB_W / BB_FS），不再单独收窄。
-    let rand_x = surv_x - 8.0 - BB_W;
+    let rand_x = fx_x - 8.0 - BB_W;
     toggle_button(
         out, hits, "随机谱面", [rand_x, by, BB_W, BB_H], BB_FS,
         app.random_chart, Action::ToggleRandomChart, skin, mouse,
     );
-    // 手动轨道数互斥单选，默认 7 键；3 / 5 键时只保留中间轨道。
-    // 规格略收窄，让新开关与键数组仍能挤进生存模式左侧的同一排。
-    const KEY_W: f32 = 60.0;
-    let key_step = KEY_W + 4.0;
-    let keys_x = rand_x - 8.0 - (3.0 * KEY_W + 2.0 * 4.0);
-    for (i, n) in [3u8, 5, 7].iter().enumerate() {
-        toggle_button(
-            out, hits, &format!("{}键", n),
-            [keys_x + i as f32 * key_step, by, KEY_W, BB_H], BB_FS,
-            app.key_count == *n, Action::KeyCountSet(*n), skin, mouse,
-        );
-    }
+    // 轨道数回到原来的位置（随机谱面左侧）：单按钮循环 3 -> 5 -> 7 -> 3。
+    // 少于 7 键时只保留中间轨道，其余轨道隐藏并由原版等价的 AUTO 演奏。
+    let key_x = rand_x - 8.0 - BB_W;
+    let next_keys: u8 = match app.key_count { 3 => 5, 5 => 7, _ => 3 };
+    button_sized(
+        out, hits, &format!("{}键", app.key_count),
+        [key_x, by, BB_W, BB_H], BB_FS, Action::KeyCountSet(next_keys), skin, mouse,
+    );
     // 「取消选择」在单选态也可用：清空后不该还停在此前选中的那首。
     button_sized(out, hits, "取消选择", [428.0, by, BB_W, BB_H], BB_FS, Action::ClearSelection, skin, mouse);
     let info_x = 504.0;
@@ -895,7 +920,7 @@ fn draw_select(
         );
     }
     // 左侧留出一整块显示当前将播放的内容，右边界避让顺序/播放按钮。
-    let info_right = keys_x - 8.0;
+    let info_right = key_x - 8.0;
     // 多选且非等级排序时，在总时长右侧批量切换已选歌曲的谱面难度。
     let bulk = app.multi_select && app.sort != SortKey::Level;
     let bulk_w = 3.0 * BB_W + 2.0 * 3.0;
@@ -1377,6 +1402,13 @@ fn draw_settings(
         [x + 120.0, y_show, 96.0, SET_H], 15.0, app.config.show_fps,
         Action::ToggleShowFps, skin, mouse,
     );
+    // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。
+    label(out, "播放 BGA", x + 560.0, baseline(y_show), 20.0, skin.text);
+    toggle_button(
+        out, hits, if app.config.play_bga { "开" } else { "关" },
+        [x + 660.0, y_show, 96.0, SET_H], 15.0, app.config.play_bga,
+        Action::TogglePlayBga, skin, mouse,
+    );
     // 弹奏区位置独占下一行：标签左端与上方各行对齐，字号同为 20.0。
     let y_field = y_show + SET_GAP;
     label(out, "弹奏区位置", x, baseline(y_field), 20.0, skin.text);
@@ -1446,7 +1478,7 @@ fn draw_keybinds(
 ) {
     backdrop(hits, vp);
     let pw = 780.0;
-    let ph = 590.0;
+    let ph = 630.0;
     let px = (vp.w - pw) * 0.5;
     let py = ((vp.h - ph) * 0.5).max(20.0);
     rect(out, px, py, pw, ph, skin.key_cap);
@@ -1466,7 +1498,7 @@ fn draw_keybinds(
     for i in LANES..SLOT_COUNT {
         keybind_row(
             out, hits, app, skin, mouse, i as u8, px + 410.0,
-            y0 + (i - LANES) as f32 * 38.0,
+            y0 + (i - LANES) as f32 * 32.0,
         );
     }
 
@@ -1703,13 +1735,16 @@ fn draw_play(
     fps: f64,
     remaining_s: u32,
     show_fps: bool,
+    play_bga: bool,
     field_pos: FieldPosition,
+    favorited: bool,
     skin: &Skin,
     vp: Viewport,
     mouse: Mouse,
 ) {
     out.push(Draw::Clear(skin.bg));
-    if skin.show_bga {
+    // skin.ini 的 show_bga 是皮肤级总开关，设置页开关是用户级开关。
+    if play_bga && skin.show_bga {
         // An empty BMS track (no #BMPxx / video events) falls back to the
         // cover in `play.bga`, exactly like an OJN chart without BGA layers.
         let track = play.bga_track.as_ref().filter(|t| !t.is_empty());
@@ -1754,6 +1789,18 @@ fn draw_play(
     let y_at = |t: f64| -> f32 {
         (judge_line as f64 - visual_pos(t) * px_per_measure) as f32
     };
+    // 4D Notes：每轨固定一个 0.5..1.5 的下落倍率；Speed Bat：全轨共用一个
+    // 每帧在 1.0..0.1 摆动的倍率。判定窗 / 判定线不动，只改音符像素位置。
+    let note_m = |lane: usize| -> f64 {
+        match play.note_fx {
+            1 => play.fx_lane_factor[lane] as f64,
+            2 => play.bat_factor as f64,
+            _ => 1.0,
+        }
+    };
+    let y_note = |lane: usize, t: f64| -> f32 {
+        (judge_line as f64 - visual_pos(t) * px_per_measure * note_m(lane)) as f32
+    };
     // visual_delta 对 t1 单调，二分反解像素窗口对应的时间边界。
     let time_for_visual = |v: f64| -> f64 {
         let mut lo = now - play.chart.duration_ms - 10_000.0;
@@ -1790,7 +1837,7 @@ fn draw_play(
     // btn_h，随之上移并与按钮保持同高、墨迹垂直居中。
     let btn_y = 8.0;
     let btn_h = 36.0;
-    let fps_x = vp.w - 348.0; // 重新开始按钮（vp.w-250）左侧
+    let fps_x = vp.w - 600.0; // 右上按钮组左侧
     let fps_w = 90.0;
 
     rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
@@ -1828,8 +1875,14 @@ fn draw_play(
     // 反函数是浮点除法，恰好落在窗口边界的音符可能因舍入被排除；放宽一个
     // 音符高对应的坐标量，多出的候选仍会被下面的可见性判断剔除。
     let slack = note_h as f64 / px_per_measure;
-    let pos_lo = -40.0 / px_per_measure - slack;
-    let pos_hi = window_measures + 60.0 / px_per_measure + slack;
+    // 特效倍率 <1 的音符下落更慢，时间窗口要按最小倍率放宽，否则会被裁掉。
+    let min_m = match play.note_fx {
+        1 => play.fx_lane_factor.iter().copied().fold(1.0f32, f32::min) as f64,
+        2 => 0.1,
+        _ => 1.0,
+    };
+    let pos_lo = (-40.0 / px_per_measure - slack) / min_m;
+    let pos_hi = (window_measures + 60.0 / px_per_measure + slack) / min_m;
     let lo_t = time_for_visual(pos_lo) - play.chart.max_hold_ms;
     let hi_t = time_for_visual(pos_hi);
     let lo = play.notes.partition_point(|pn| pn.note.time_ms < lo_t);
@@ -1844,8 +1897,8 @@ fn draw_play(
         }
         // 长键开头漏击后不再消除，只把颜色变淡继续下落。
         let base_a = if pn.state == NoteState::Missed { 0.22 } else { 1.0 };
-        let head_y = y_at(pn.note.time_ms);
-        let tail_y = y_at(pn.note.end_ms());
+        let head_y = y_note(pn.note.lane, pn.note.time_ms);
+        let tail_y = y_note(pn.note.lane, pn.note.end_ms());
         if head_y < l.top - 60.0 || tail_y > judge_line + 40.0 {
             continue;
         }
@@ -2111,12 +2164,25 @@ fn draw_play(
         );
     }
 
-    if now < crate::chart::LEAD_IN_MS {
+    if play.countdown_s > 0.0 {
+        let n = play.countdown_s.ceil().max(1.0) as i32;
+        field_center(out, &format!("倒计时 {}", n), l.judge_y - 210.0, 54.0, skin.accent);
+    } else if now < crate::chart::LEAD_IN_MS {
         let n = ((crate::chart::LEAD_IN_MS - now) / 500.0).ceil() as i32;
         field_center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 42.0, skin.accent);
     }
+    if play.paused {
+        field_center(out, "已暂停 · F7 继续", l.judge_y - 280.0, 36.0, skin.warn);
+    }
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
+    // 分段练习选区：在进度条上叠一段高亮，一眼能看出练的是哪一段。
+    if let Some((a, b)) = play.segment() {
+        let d = play.chart.duration_ms.max(1.0);
+        let x0 = 24.0 + (vp.w - 48.0) * (a / d).clamp(0.0, 1.0) as f32;
+        let x1 = 24.0 + (vp.w - 48.0) * (b / d).clamp(0.0, 1.0) as f32;
+        rect(out, x0, vp.h - 22.0, (x1 - x0).max(2.0), 9.0, skin.combo.with_alpha(0.75));
+    }
     rect(out, 24.0, vp.h - 20.0, (vp.w - 48.0) * (prog as f32), 5.0, skin.accent);
     // 进度条上方右侧：已播放 / 当前曲总时长，多选时再接剩余未播曲总时长。
     let played = fmt_duration((now.max(0.0) / 1000.0).floor() as u32);
@@ -2133,11 +2199,18 @@ fn draw_play(
     } else {
         String::new()
     };
+    let seg = match play.segment() {
+        Some((a, b)) => format!("   选区 {:.1}-{:.1}s（1 起点 / 2 终点 / 3 取消）", a / 1000.0, b / 1000.0),
+        None => "   1 起点 / 2 终点 / 3 取消".to_string(),
+    };
     let info = format!(
-        "速度 x{:.2}（ - 减速 / = 加速 ）{}{}",
+        "速度 x{:.2}（-/=）  音乐 x{:.1}（←/→/↓）  {}{}{}{}",
         play.speed,
+        crate::game::music_rate(play.music_gear),
+        crate::game::note_fx_label(play.note_fx),
         if play.autoplay { "   自动演奏" } else { "   玩家演奏" },
-        set
+        set,
+        seg
     );
     label(out, &info, 24.0, vp.h - 30.0, 17.0, skin.dim);
     // 上一首 / 下一首移到「第 i/N 首」右侧，与底部信息同一行。
@@ -2160,7 +2233,17 @@ fn draw_play(
         );
     }
 
-    // 重新开始 / 退出同行：左重新开始，右退出。
+    // 重新开始左侧依次是「加入收藏」「暂停」，最右仍是退出。
+    button_sized(
+        out, hits, if play.paused { "继续" } else { "暂停" },
+        [vp.w - 482.0, btn_y, 110.0, btn_h], 18.0,
+        Action::TogglePause, skin, mouse,
+    );
+    button_sized(
+        out, hits, if favorited { "取消收藏" } else { "加入收藏" },
+        [vp.w - 366.0, btn_y, 110.0, btn_h], 18.0,
+        Action::TogglePlayFavorite, skin, mouse,
+    );
     button_sized(
         out, hits, "重新开始", [vp.w - 250.0, btn_y, 110.0, btn_h],
         18.0, Action::RestartSong, skin, mouse,
@@ -2184,6 +2267,13 @@ fn draw_results(
         draw_set_results(out, app, skin, vp);
     } else if let Some(r) = app.set_results.iter().flatten().last() {
         draw_single_results(out, r, skin);
+    }
+    // 右上角：与选曲页顶栏同一规格（右端 28px、y=28、36 高、15 号字）。
+    if app.config.show_fps {
+        box_text(
+            out, &format!("帧率 {:.0}", app.fps),
+            [vp.w - 28.0 - 108.0, 28.0, 108.0, 36.0], 15.0, skin.accent, true,
+        );
     }
     let bx = vp.w * 0.5 - 130.0;
     button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
@@ -2377,7 +2467,10 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
             draw_play(
                 &mut draws, &mut hits, p, app.fps, remaining_s,
                 app.config.show_fps,
-                app.config.field_position, skin, vp, mouse,
+                app.config.play_bga,
+                app.config.field_position,
+                app.favorites.contains(&p.song.path),
+                skin, vp, mouse,
             )
         }
         Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),

@@ -25,6 +25,7 @@ fn defaults_and_roundtrip() {
     assert_eq!(s.cover_size, 2); // 选曲页默认大封面
     assert!(!s.vsync);
     assert!(!s.show_fps);
+    assert!(s.play_bga);
     assert_eq!(parse(&serialize(&s)), s);
 }
 
@@ -117,6 +118,21 @@ fn hud_display_toggle_survives_a_restart() {
 }
 
 #[test]
+fn play_bga_toggle_survives_a_restart() {
+    for on in [true, false] {
+        let s = Settings { play_bga: on, ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains(&format!("play_bga = {}\n", if on { 1 } else { 0 })));
+        assert_eq!(parse(&text), s);
+    }
+    assert!(!parse("play_bga = 0\n").play_bga);
+    assert!(parse("play_bga = 1\n").play_bga);
+    // 无效值 / 旧配置里没有这一行都保持默认开启。
+    assert_eq!(parse("play_bga = nope\n").play_bga, Settings::default().play_bga);
+    assert_eq!(parse("[设置]\nshow_fps = 1\n").play_bga, Settings::default().play_bga);
+}
+
+#[test]
 fn field_position_survives_a_restart() {
     assert_eq!(Settings::default().field_position, FieldPosition::Center);
     for p in [FieldPosition::Left, FieldPosition::Center, FieldPosition::Right] {
@@ -196,7 +212,7 @@ fn page_up_and_page_down_shortcuts_are_configurable() {
     use o2mania_rs::keys::{SH_ENTER, SH_PAGE_DOWN, SH_PAGE_UP, SHORTCUTS};
 
     let s = Settings::default();
-    assert_eq!(SHORTCUTS, 7);
+    assert_eq!(SHORTCUTS, 14);
     assert_eq!(s.keybinds.shortcuts[SH_PAGE_UP], "PageUp");
     assert_eq!(s.keybinds.shortcuts[SH_PAGE_DOWN], "PageDown");
     assert_eq!(KeyBindings::slot_label(7), "上翻页");
@@ -217,4 +233,28 @@ fn page_up_and_page_down_shortcuts_are_configurable() {
     assert_eq!(old.shortcuts[SH_PAGE_UP], "PageUp");
     assert_eq!(old.shortcuts[SH_PAGE_DOWN], "PageDown");
     assert_eq!(old.shortcuts[SH_ENTER], "KeyZ");
+}
+
+#[test]
+fn play_rate_and_function_keys_are_bindable() {
+    use o2mania_rs::keys::{
+        SH_AUTO_PLAY, SH_FAVORITE, SH_PAUSE, SH_PLAY_START, SH_RATE_DOWN, SH_RATE_NORMAL,
+        SH_RATE_UP,
+    };
+    let s = Settings::default();
+    assert_eq!(s.keybinds.shortcuts[SH_RATE_DOWN], "ArrowLeft");
+    assert_eq!(s.keybinds.shortcuts[SH_RATE_UP], "ArrowRight");
+    assert_eq!(s.keybinds.shortcuts[SH_RATE_NORMAL], "ArrowDown");
+    assert_eq!(s.keybinds.shortcuts[SH_AUTO_PLAY], "F5");
+    assert_eq!(s.keybinds.shortcuts[SH_PLAY_START], "F6");
+    assert_eq!(s.keybinds.shortcuts[SH_PAUSE], "F7");
+    assert_eq!(s.keybinds.shortcuts[SH_FAVORITE], "F8");
+    let text = serialize(&s);
+    assert!(text.contains("key_rate_down = ArrowLeft\n"));
+    assert!(text.contains("key_favorite = F8\n"));
+    // 新槽同样可以改绑并往返保存。
+    let kb = parse("[设置]\nkey_rate_up = F9\nkey_pause = KeyP\n").keybinds;
+    assert_eq!(kb.shortcuts[SH_RATE_UP], "F9");
+    assert_eq!(kb.shortcuts[SH_PAUSE], "KeyP");
+    assert_eq!(parse(&serialize(&parse("[设置]\nkey_rate_up = F9\n"))), parse("[设置]\nkey_rate_up = F9\n"));
 }

@@ -726,6 +726,14 @@ impl Gfx {
         const TILE: u32 = 512;
         let x = (layer as u32 % 2) * TILE;
         let y = BGA_Y + (layer as u32 / 2) * TILE;
+        // Video frames arrive already at TILE x TILE: one straight upload,
+        // no RGBA clone and no Triangle resize on the render thread.
+        if img.w == TILE && img.h == TILE && img.rgba.len() >= (TILE * TILE * 4) as usize {
+            self.write_region(x, y, TILE, TILE, &img.rgba);
+            let rect = (x, y, TILE, TILE);
+            self.bga_layers[layer] = Some((Arc::clone(img), rect));
+            return Some(rect);
+        }
         let src = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())
             .unwrap_or_else(|| image::RgbaImage::new(1, 1));
         let scaled = image::DynamicImage::ImageRgba8(src)

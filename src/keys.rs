@@ -27,7 +27,7 @@ pub const KEY_NAMES: &[&str] = &[
     "PageUp", "PageDown",];
 
 pub const LANES: usize = 7;
-pub const SHORTCUTS: usize = 7;
+pub const SHORTCUTS: usize = 14;
 pub const SLOT_COUNT: usize = LANES + SHORTCUTS;
 
 /// Indices into the shortcuts half of `KeyBindings`.
@@ -38,9 +38,19 @@ pub const SH_ESCAPE: usize = 3;
 pub const SH_BACKSPACE: usize = 4;
 pub const SH_SLOWER: usize = 5;
 pub const SH_FASTER: usize = 6;
+/// 播放页音乐速度：左 / 右 / 下，档位与原版一致。
+pub const SH_RATE_DOWN: usize = 7;
+pub const SH_RATE_UP: usize = 8;
+pub const SH_RATE_NORMAL: usize = 9;
+/// F5 / F6 / F7 / F8：自动播放 / 播放 / 暂停 / 加入收藏。
+pub const SH_AUTO_PLAY: usize = 10;
+pub const SH_PLAY_START: usize = 11;
+pub const SH_PAUSE: usize = 12;
+pub const SH_FAVORITE: usize = 13;
 
 pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
     "上翻页", "下翻页", "确认", "返回", "退格", "减速", "加速",
+    "音乐减速", "音乐加速", "正常速度", "自动播放", "播放", "暂停", "加入收藏",
 ];
 
 /// INI keys, aligned with the shortcut indices. Named by meaning rather than
@@ -48,11 +58,14 @@ pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
 /// different action.
 pub const SHORTCUT_KEYS: [&str; SHORTCUTS] = [
     "key_page_up", "key_page_down", "key_confirm", "key_back", "key_backspace", "key_slower", "key_faster",
+    "key_rate_down", "key_rate_up", "key_rate_normal", "key_auto_play", "key_play_start",
+    "key_pause", "key_favorite",
 ];
 
 pub const DEFAULT_LANES: [&str; LANES] = ["KeyS", "KeyD", "KeyF", "Space", "KeyJ", "KeyK", "KeyL"];
 pub const DEFAULT_SHORTCUTS: [&str; SHORTCUTS] = [
     "PageUp", "PageDown", "Enter", "Escape", "Backspace", "Minus", "Equal",
+    "ArrowLeft", "ArrowRight", "ArrowDown", "F5", "F6", "F7", "F8",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +94,11 @@ impl KeyBindings {
 
     pub fn is_valid(name: &str) -> bool {
         Self::id_of(name).is_some()
+    }
+
+    /// 某个物理键是否已经被轨道 / 快捷键槽占用。
+    pub fn name_in_use(&self, name: &str) -> bool {
+        self.lanes.iter().chain(self.shortcuts.iter()).any(|s| s.as_str() == name)
     }
 
     /// Short text shown in the settings panel.
