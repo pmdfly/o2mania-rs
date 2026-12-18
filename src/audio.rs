@@ -298,7 +298,7 @@ impl Iterator for SharedSamples {
         let a = self.pcm.get(self.pos).copied()?;
         let b = self.pcm.get((self.pos + 1).min(self.end.saturating_sub(1))).copied().unwrap_or(a);
         let t = (self.frac - self.pos as f64).clamp(0.0, 1.0);
-        let v = a + (b - a) * t;
+        let v = a + (b - a) * (t as Sample);
         let ch = self.pos % self.src_channels as usize;
         self.frac += self.rate_scale();
         self.pos = (self.frac as usize).min(self.end);
@@ -577,6 +577,9 @@ impl AudioEngine {
         self.stop_bgm();
         self.clear_lane_slots();
         self.clear_auto();
+        // 暂停 / 倒计时中退出会把静音标志留在 true；清库时一并复位，
+        // 免得下一首歌开播前音频对象仍处于冻结态。
+        self.silent.store(false, Ordering::Relaxed);
         self.bgm_ref = None;
         self.bgm_seconds = 0.0;
         self.bank.clear();
