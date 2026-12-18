@@ -19,6 +19,7 @@ fn with_tempos(timings: Vec<TimingPoint>) -> Chart {
         timing_pos: Chart::build_timing_pos(&timings),
         timings,
         scroll_events: vec![],
+        spacing_events: vec![],
         max_hold_ms: 0.0,
         duration_ms: 0.0,
         total_judgement_points: 0,

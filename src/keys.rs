@@ -22,15 +22,17 @@ pub const KEY_NAMES: &[&str] = &[
     "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "SuperLeft",
     "SuperRight", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Numpad0",
     "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6",
-    "Numpad7", "Numpad8", "Numpad9", "NumpadEnter",];
+    "Numpad7", "Numpad8", "Numpad9", "NumpadEnter",
+    // 追加在末尾：id 是 on-disk 格式，不能改变已有键名的编号。
+    "PageUp", "PageDown",];
 
 pub const LANES: usize = 7;
 pub const SHORTCUTS: usize = 7;
 pub const SLOT_COUNT: usize = LANES + SHORTCUTS;
 
 /// Indices into the shortcuts half of `KeyBindings`.
-pub const SH_UP: usize = 0;
-pub const SH_DOWN: usize = 1;
+pub const SH_PAGE_UP: usize = 0;
+pub const SH_PAGE_DOWN: usize = 1;
 pub const SH_ENTER: usize = 2;
 pub const SH_ESCAPE: usize = 3;
 pub const SH_BACKSPACE: usize = 4;
@@ -38,19 +40,19 @@ pub const SH_SLOWER: usize = 5;
 pub const SH_FASTER: usize = 6;
 
 pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
-    "上", "下", "确认", "返回", "退格", "减速", "加速",
+    "上翻页", "下翻页", "确认", "返回", "退格", "减速", "加速",
 ];
 
 /// INI keys, aligned with the shortcut indices. Named by meaning rather than
 /// index so that removing a shortcut cannot shift a saved binding onto a
 /// different action.
 pub const SHORTCUT_KEYS: [&str; SHORTCUTS] = [
-    "key_up", "key_down", "key_confirm", "key_back", "key_backspace", "key_slower", "key_faster",
+    "key_page_up", "key_page_down", "key_confirm", "key_back", "key_backspace", "key_slower", "key_faster",
 ];
 
 pub const DEFAULT_LANES: [&str; LANES] = ["KeyS", "KeyD", "KeyF", "Space", "KeyJ", "KeyK", "KeyL"];
 pub const DEFAULT_SHORTCUTS: [&str; SHORTCUTS] = [
-    "ArrowUp", "ArrowDown", "Enter", "Escape", "Backspace", "Minus", "Equal",
+    "PageUp", "PageDown", "Enter", "Escape", "Backspace", "Minus", "Equal",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +96,8 @@ impl KeyBindings {
             "ArrowDown" => "↓",
             "ArrowLeft" => "←",
             "ArrowRight" => "→",
+            "PageUp" => "PgUp",
+            "PageDown" => "PgDn",
             "Minus" => "-",
             "Equal" => "=",
             "BracketLeft" => "[",

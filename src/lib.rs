@@ -10,6 +10,7 @@
 
 pub mod binary;
 pub mod bms;
+pub mod bmson;
 pub mod chart;
 pub mod config;
 pub mod error;

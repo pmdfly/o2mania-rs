@@ -20,6 +20,7 @@ metadata for the corresponding release track.
 | Crate | Range | License | Used for |
 |---|---|---|---|
 | `encoding_rs` | 0.8 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | OJN/BMS text encoding detection and decoding |
+| `serde_json` | 1 | `MIT OR Apache-2.0` | `.bmson` JSON chart parsing (core, headless) |
 | `winit` | 0.30 | `Apache-2.0` | windowing and input (feature `game`) |
 | `wgpu` | 30 | `MIT OR Apache-2.0` | rendering (feature `game`) |
 | `rodio` | 0.23 | `MIT OR Apache-2.0` | audio playback and decoding (feature `game`) |
@@ -42,6 +43,7 @@ BSD-3-Clause) apply to that crate.
 |---|---|---|
 | `symphonia`, `symphonia-bundle-*`, `symphonia-codec-*`, `symphonia-format-*`, `symphonia-core`, `symphonia-metadata` (pulled in through rodio's `mp3`, `mp4`, `flac`, `vorbis`, `wav` features) | **`MPL-2.0`** | File-level copyleft: distribution in executable form requires the covered source to be made available and recipients to be informed how to obtain it (§3.2), plus retention of notices (§3.4). Full text: `LICENSE-MPL-2.0`. |
 | `cpal` (rodio's `playback` backend) | `Apache-2.0` | Apache-2.0 §4 retention of copyright, patent, trademark and attribution notices, and copy of the license. |
+| `serde`, `itoa`, `ryu`, `memchr` (pulled in through `serde_json`) | permissive (MIT / Apache-2.0 family) | Same "retain copyright notice and license text" obligation. |
 | `naga`, `wgpu-core`, `wgpu-hal`, `wgpu-types`, `windows-sys`, `bytemuck_derive` and the rest of the Cargo graph | permissive (MIT / Apache-2.0 / Zlib / BSD-3-Clause / ISC family) | Same "retain copyright notice and license text" obligation; not verified crate-by-crate in this document. |
 
 ### MPL-2.0 source availability

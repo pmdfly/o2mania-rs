@@ -277,6 +277,57 @@ fn sample_bank_finds_common_keysound_formats() {
 }
 
 #[test]
+fn stagefile_falls_back_to_folder_covers() {
+    let dir = std::env::temp_dir().join(format!("o2mania_bms_cover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Mdrd_[B].bms");
+    std::fs::write(&path, "#TITLE Madrid\n#BPM 120\n#00011:01").unwrap();
+
+    // Nothing to fall back to yet.
+    let f = BmsFile::load_fixed(&path).unwrap();
+    assert_eq!(f.chart_stem, "Mdrd_[B]");
+    assert!(f.stagefile_path().is_none());
+
+    // Third convention: named after the chart file.
+    std::fs::write(dir.join("Mdrd_[B].jpg"), b"jpg").unwrap();
+    assert_eq!(f.stagefile_path().unwrap(), dir.join("Mdrd_[B].jpg"));
+
+    // cover.jpg outranks the chart-name convention.
+    std::fs::write(dir.join("cover.jpg"), b"cover").unwrap();
+    assert_eq!(f.stagefile_path().unwrap(), dir.join("cover.jpg"));
+
+    // 封面.jpg outranks both.
+    std::fs::write(dir.join("封面.jpg"), b"fengmian").unwrap();
+    assert_eq!(f.stagefile_path().unwrap(), dir.join("封面.jpg"));
+
+    // A declared #STAGEFILE wins over the folder conventions, and the
+    // extension-replacement behaviour is unchanged.
+    let p2 = dir.join("declared.bms");
+    std::fs::write(&p2, "#BPM 120\n#STAGEFILE stage\n#00011:01").unwrap();
+    std::fs::write(dir.join("stage.png"), b"png").unwrap();
+    assert_eq!(BmsFile::load_fixed(&p2).unwrap().stagefile_path().unwrap(), dir.join("stage.png"));
+
+    // A declared-but-missing file still falls through to the conventions.
+    let p3 = dir.join("missing.bms");
+    std::fs::write(&p3, "#BPM 120\n#STAGEFILE nowhere.png\n#00011:01").unwrap();
+    assert_eq!(BmsFile::load_fixed(&p3).unwrap().stagefile_path().unwrap(), dir.join("封面.jpg"));
+
+    // Video-looking files must not swallow the cover lookup.
+    let dir2 = std::env::temp_dir().join(format!("o2mania_bms_cover2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(dir2.join("封面.mpg"), b"vid").unwrap();
+    std::fs::write(dir2.join("cover.jpg"), b"cover").unwrap();
+    let p4 = dir2.join("x.bms");
+    std::fs::write(&p4, "#BPM 120\n#00011:01").unwrap();
+    assert_eq!(BmsFile::load_fixed(&p4).unwrap().stagefile_path().unwrap(), dir2.join("cover.jpg"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
 fn sample_bank_reports_missing_files_without_panicking() {
     let f = BmsFile::parse("#WAV01 missing_file_xyz.wav", PathBuf::from("/nonexistent"));
     let bank = f.sample_bank();
@@ -376,20 +427,55 @@ fn scroll_and_speed_channels_produce_visual_events() {
     assert_eq!(f.scroll_defs.get(&1), Some(&2.0));
     assert_eq!(f.speed_defs.get(&1), Some(&0.5));
     let c = f.build_chart(Difficulty::Easy).unwrap();
-    assert_eq!(c.scroll_events.len(), 2);
+    // SC and SP live on independent tracks; neither overrides the other.
+    assert_eq!(c.scroll_events.len(), 1);
     assert_eq!(c.scroll_events[0].factor, 2.0);
-    assert_eq!(c.scroll_events[1].factor, 0.5);
+    assert_eq!(c.spacing_events.len(), 1);
+    assert_eq!(c.spacing_events[0].factor, 0.5);
+    // At 1500 ms only SC is active (2.0); SP starts at 3500 ms.
+    assert_eq!(c.scroll_at(LEAD_IN_MS), 2.0);
+    assert_eq!(c.spacing_at(LEAD_IN_MS), 1.0);
+    assert_eq!(c.scroll_at(LEAD_IN_MS + 2000.0), 2.0);
+    assert_eq!(c.spacing_at(LEAD_IN_MS + 2000.0), 0.5);
+    // First measure: 1.0 chart measure * 2.0 = 2.0 visual measures.
+    assert!((c.visual_delta(LEAD_IN_MS, LEAD_IN_MS + 2000.0) - 2.0).abs() < 1e-9);
+    // Second measure: both factors active, 2.0 * 0.5 = 1.0.
+    assert!((c.visual_delta(LEAD_IN_MS + 2000.0, LEAD_IN_MS + 4000.0) - 1.0).abs() < 1e-9);
     // Visual distance is scaled, the judgement timeline is not.
     assert!(c.visual_delta(LEAD_IN_MS, LEAD_IN_MS + 2000.0)
         > c.chart_delta(LEAD_IN_MS, LEAD_IN_MS + 2000.0));
 }
 
 #[test]
+fn scroll_and_speed_are_not_overridden_by_each_other() {
+    // Interleaved SC and SP events: the last event overall must not clobber
+    // the other factor, and same-track events still override earlier ones.
+    let f = BmsFile::parse(
+        "#BPM 120\n#SCROLL01 2.0\n#SCROLL02 4.0\n#SPEED01 3.0\n\
+         #000SC:01\n#001SP:01\n#002SC:02\n\
+         #00011:01\n#00111:02\n#00211:03",
+        PathBuf::new(),
+    );
+    let c = f.build_chart(Difficulty::Easy).unwrap();
+    assert_eq!(c.scroll_events.len(), 2);
+    assert_eq!(c.spacing_events.len(), 1);
+    let t = |m: f64| LEAD_IN_MS + m * 2000.0;
+    // 0..1: SC 2.0; 1..2: SC 2.0 * SP 3.0; 2..3: SC 4.0 * SP 3.0.
+    assert!((c.visual_delta(t(0.0), t(1.0)) - 2.0).abs() < 1e-9);
+    assert!((c.visual_delta(t(1.0), t(2.0)) - 6.0).abs() < 1e-9);
+    assert!((c.visual_delta(t(2.0), t(3.0)) - 12.0).abs() < 1e-9);
+    // Reversed direction stays monotone in magnitude.
+    assert!((c.visual_delta(t(3.0), t(0.0)) + 20.0).abs() < 1e-9);
+}
+
+#[test]
 fn lntype2_chains_consecutive_objects_into_a_hold() {
-    let f = BmsFile::parse("#BPM 120\n#LNTYPE 2\n#00011:01020304", PathBuf::new());
+    // MGQ (#LNTYPE 2) applies to the 51..59 long-note channels, not 11..19.
+    let f = BmsFile::parse("#BPM 120\n#LNTYPE 2\n#00051:01020304", PathBuf::new());
     assert_eq!(f.ln_type, 2);
     let c = f.build_chart(Difficulty::Easy).unwrap();
     assert_eq!(c.notes.len(), 1);
+    assert_eq!(c.notes[0].lane, 1); // 51 -> internal 3 -> lane 1
     match c.notes[0].kind {
         NoteKind::Hold { end_ms } => {
             assert!((c.notes[0].time_ms - LEAD_IN_MS).abs() < 1e-6);
@@ -398,8 +484,58 @@ fn lntype2_chains_consecutive_objects_into_a_hold() {
         _ => panic!("expected an MGQ hold"),
     }
     // A gap splits the run into a tap and a new run.
-    let c2 = chart("#BPM 120\n#LNTYPE 2\n#00011:01000203");
+    let c2 = chart("#BPM 120\n#LNTYPE 2\n#00051:01000203");
     assert_eq!(c2.notes.len(), 2);
+    // Ordinary notes stay individual taps under #LNTYPE 2.
+    let c3 = chart("#BPM 120\n#LNTYPE 2\n#00011:01020304");
+    assert_eq!(c3.notes.len(), 4);
+    assert!(c3.notes.iter().all(|n| matches!(n.kind, NoteKind::Tap)));
+}
+
+#[test]
+fn hex_bpm_channel_is_an_object_stream() {
+    // #xxx03 is a 2-char hex BPM object stream, evenly spaced like 11.
+    // 3C=60 at 0, 00 = rest, 28=40 at 1/2, 78=120 at 3/4.
+    let c = chart("#BPM 120\n#00003:3C002878\n#00011:01");
+    assert_eq!(c.timings.len(), 4);
+    assert_eq!(c.timings[1].bpm, 60.0);
+    assert_eq!(c.timings[2].bpm, 40.0);
+    assert_eq!(c.timings[3].bpm, 120.0);
+    // 120 -> 60 BPM makes the first half-measure 2000 ms.
+    assert!((c.timings[2].time_ms - (LEAD_IN_MS + 2000.0)).abs() < 1e-6);
+    // 60 -> 40 BPM makes the next quarter-measure 1500 ms.
+    assert!((c.timings[3].time_ms - (LEAD_IN_MS + 3500.0)).abs() < 1e-6);
+    // A long multi-value line must not be dropped as one literal token.
+    let c2 = chart("#BPM 120\n#00003:3C280000000000000000000000000000\n#00011:01");
+    assert_eq!(c2.timings.len(), 3);
+    assert_eq!(c2.timings[1].bpm, 60.0);
+    assert_eq!(c2.timings[2].bpm, 40.0);
+}
+
+#[test]
+fn ordinary_and_long_note_states_are_independent() {
+    // 11 and 51 both map to lane 1 in the compatible layout; a shared
+    // pending slot let an ordinary tap close/reopen the 51 hold.
+    let c = chart("#BPM 120\n#LNTYPE 1\n#00051:01\n#00011:02\n#00151:03\n#00111:04");
+    assert_eq!(c.notes.len(), 3);
+    let holds: Vec<_> = c.notes.iter().filter(|n| matches!(n.kind, NoteKind::Hold { .. })).collect();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].lane, 1);
+    assert_eq!(holds[0].sample_ref, 1);
+    let refs: Vec<u32> = c.notes.iter().filter(|n| matches!(n.kind, NoteKind::Tap)).map(|n| n.sample_ref).collect();
+    assert_eq!(refs, vec![2, 4]);
+}
+
+#[test]
+fn long_note_slots_are_per_channel() {
+    // 57 and 58 both map to internal channel 8 (lane 6), so the nine
+    // channel slots must not be collapsed into the seven playable lanes.
+    let c = chart("#BPM 120\n#00057:01\n#00058:02\n#00157:03\n#00158:04");
+    let holds: Vec<_> = c.notes.iter().filter(|n| matches!(n.kind, NoteKind::Hold { .. })).collect();
+    assert_eq!(holds.len(), 2);
+    assert!(holds.iter().all(|n| n.lane == 6));
+    assert_eq!(holds[0].sample_ref, 1);
+    assert_eq!(holds[1].sample_ref, 2);
 }
 
 #[test]

@@ -6,6 +6,7 @@
 
 use crate::audio::AudioEngine;
 use crate::bms::{BgaTimeline, BmsFile};
+use crate::bmson::BmsonFile;
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
 use crate::draw::{hit_at, Action, CoverState, Hit};
@@ -20,7 +21,7 @@ use crate::gfx::FontBytes;
 use crate::settings::{FPS_MAX, FPS_MIN, FPS_STEP, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry, SongFormat, PINYIN_BOUNDS, PINYIN_INITIALS};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,8 +38,9 @@ pub struct Input {
     /// The original dispatches each keyboard event with its own timestamp
     /// (0x458440 -> 0x44236f), so judgement never waits for a frame.
     pub lane_events: Vec<(u8, bool, f64)>,
-    pub up: bool,
-    pub down_key: bool,
+    /// 选曲界面上/下翻页，一次滚动一整页可见行。
+    pub page_up: bool,
+    pub page_down: bool,
     pub enter: bool,
     pub escape: bool,
     pub backspace: bool,
@@ -186,6 +188,11 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
             let p = f.stagefile_path()?;
             decode_bga(&fs::read(&p).ok()?)
         }
+        SongFormat::Bmson => {
+            let f = BmsonFile::load_fixed(&song.path).ok()?;
+            let p = f.stagefile_path()?;
+            decode_bga(&fs::read(&p).ok()?)
+        }
     }
 }
 
@@ -245,6 +252,202 @@ pub struct PlayNote {
 pub struct Row {
     pub song: usize,
     pub difficulty: Difficulty,
+}
+
+/// 按歌曲名排序时，同目录下引用同一批音频资源（相同背景音乐）的多张
+/// 单谱面文件合成的一行。OJN 一个文件已经是「一首歌」，不参与聚合，
+/// 否则 O2Jam 曲库那个扁平 Music 目录会被整包并成一组。
+#[derive(Debug, Clone)]
+pub struct GroupView {
+    /// 按 (目录, 背景音乐标识) 排序后的稳定编号，供展开状态与命中矩形使用。
+    pub id: u16,
+    /// 组第一次出现时的代表行（供跳转锚点等按下标取 Row 的旧逻辑）。
+    pub first: Row,
+    /// 组内谱面索引，按当前列表顺序。
+    pub songs: Vec<usize>,
+    pub name: String,
+    pub artist: String,
+    pub genre: String,
+    pub level: String,
+    pub bpm: String,
+    /// 堆叠封面使用的前几张（渲染时按 CoverState 决定画哪几层）。
+    pub covers: Vec<usize>,
+}
+
+/// 选曲列表实际显示的一行：聚合行或单曲行。光标 / 滚动 / 跳转锚点
+/// 的下标都按这份序列，不再按底层 `list_rows()` 的谱面行。
+#[derive(Debug, Clone)]
+pub enum DisplayRow {
+    Group(GroupView),
+    Song(Row),
+}
+
+impl DisplayRow {
+    pub fn row(&self) -> Option<Row> {
+        match self {
+            DisplayRow::Song(r) => Some(*r),
+            DisplayRow::Group(_) => None,
+        }
+    }
+}
+
+/// 组名 = 在大部分谱面名中都出现的最长子串。不要求每首都包含：
+/// 覆盖率取严格多数（n/2+1），同长度时覆盖率更高、再按字典序取稳定结果。
+/// 首尾的难度分隔符不算有效结果，去掉后至少还要有 2 个字符。
+fn common_name(names: &[String]) -> String {
+    let Some(first) = names.first() else { return String::new() };
+    if names.len() == 1 {
+        return first.clone();
+    }
+    let threshold = names.len() / 2 + 1;
+    let trim = |s: &str| {
+        s.trim_matches(|c: char| c.is_whitespace() || "[]()（）-_~:：".contains(c))
+    };
+    // 每个名称的子串先局部去重，再累计出现在多少个名称里。
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for name in names {
+        let chars: Vec<char> = name.chars().collect();
+        let n = chars.len();
+        let mut local: HashSet<String> = HashSet::new();
+        for len in 2..=n {
+            for start in 0..=n - len {
+                local.insert(chars[start..start + len].iter().collect::<String>());
+            }
+        }
+        for sub in local {
+            *counts.entry(sub).or_insert(0) += 1;
+        }
+    }
+    let mut best: Option<(String, usize)> = None;
+    for (sub, count) in counts {
+        if count < threshold {
+            continue;
+        }
+        let t = trim(&sub).to_string();
+        if t.chars().count() < 2 {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((bt, bc)) => {
+                let (a, b) = (t.chars().count(), bt.chars().count());
+                a > b || (a == b && (count > *bc || (count == *bc && t.as_str() < bt.as_str())))
+            }
+        };
+        if better {
+            best = Some((t, count));
+        }
+    }
+    best.map(|(t, _)| t).unwrap_or_else(|| first.clone())
+}
+
+fn same_or(names: impl Iterator<Item = String>, fallback: &str) -> String {
+    let mut it = names.map(|s| s.trim().to_string());
+    let Some(first) = it.next() else { return String::new() };
+    if it.all(|s| s == first) { first } else { fallback.to_string() }
+}
+
+/// 生成聚合行；只在「按歌曲名排序」且同目录下至少两张单谱面文件引用同一批
+/// 音频资源（即相同背景音乐）时生效。组放在该键第一次出现的位置，组内保持原有排序。
+fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16>) -> Vec<DisplayRow> {
+    type GroupKey = (PathBuf, String);
+    let key_of = |s: &SongEntry| -> GroupKey {
+        (
+            s.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
+            s.bgm_key.clone(),
+        )
+    };
+    let mut dirs: BTreeMap<GroupKey, Vec<Row>> = BTreeMap::new();
+    for &r in rows.iter().skip(pinned_len) {
+        let s = &app.songs[r.song];
+        // 背景音乐标识为空时无法判定「同一首歌」，宁可不聚合。
+        if !s.format.is_single_chart() || s.bgm_key.is_empty() {
+            continue;
+        }
+        dirs.entry(key_of(s)).or_default().push(r);
+    }
+    let mut group_of_key: HashMap<GroupKey, (u16, GroupView)> = HashMap::new();
+    let mut next_id = 0u16;
+    for (key, song_rows) in &dirs {
+        if song_rows.len() < 2 {
+            continue;
+        }
+        let songs: Vec<usize> = song_rows.iter().map(|r| r.song).collect();
+        let names: Vec<String> = songs.iter().map(|&i| app.songs[i].title.clone()).collect();
+        let artist = same_or(songs.iter().map(|&i| app.songs[i].artist.clone()), "多位");
+        let genre = same_or(songs.iter().map(|&i| app.songs[i].genre_display.clone()), "多种");
+        let levels: Vec<u16> = song_rows.iter().map(|r| app.songs[r.song].level(r.difficulty)).collect();
+        let bpms: Vec<f32> = songs.iter().map(|&i| app.songs[i].bpm).collect();
+        let level = format!("{}~{}", levels.iter().min().unwrap_or(&0), levels.iter().max().unwrap_or(&0));
+        let lo = bpms.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = bpms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let view = GroupView {
+            id: next_id,
+            first: song_rows[0],
+            covers: songs.iter().take(3).copied().collect(),
+            songs,
+            name: common_name(&names),
+            artist,
+            genre,
+            level,
+            bpm: format!("{:.1}~{:.1}", lo, hi),
+        };
+        group_of_key.insert(key.clone(), (next_id, view));
+        next_id += 1;
+    }
+    let mut out: Vec<DisplayRow> = rows[..pinned_len]
+        .iter()
+        .map(|&r| DisplayRow::Song(r))
+        .collect();
+    let mut emitted: HashSet<(PathBuf, String)> = HashSet::new();
+    for &r in rows.iter().skip(pinned_len) {
+        let s = &app.songs[r.song];
+        let is_single = s.format.is_single_chart() && !s.bgm_key.is_empty();
+        let key = key_of(s);
+        if !is_single {
+            out.push(DisplayRow::Song(r));
+            continue;
+        }
+        if let Some((id, view)) = group_of_key.get(&key) {
+            if emitted.insert(key.clone()) {
+                if expanded != Some(*id) {
+                    out.push(DisplayRow::Group((*view).clone()));
+                    continue;
+                }
+                // 展开态：该组所有成员按原顺序逐行显示，组行本身不画。
+                if let Some(members) = dirs.get(&key) {
+                    for &m in members {
+                        out.push(DisplayRow::Song(m));
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(DisplayRow::Song(r));
+    }
+    out
+}
+
+/// 列表显示行序列（含聚合 / 展开）。导航、渲染、跳转锚点共用。
+pub fn display_rows(app: &App) -> Vec<DisplayRow> {
+    let (rows, pinned_len) = list_rows(app);
+    if app.sort == SortKey::Title {
+        build_groups(app, &rows, pinned_len, app.expanded_group)
+    } else {
+        rows.iter().map(|&r| DisplayRow::Song(r)).collect()
+    }
+}
+
+/// 与显示行等长的「代表谱面行」：聚合行取组内第一张谱面。
+/// `jump_groups` 等按下标工作、又需要 `Row` 的旧逻辑用它，无需另写一套。
+pub fn display_repr(app: &App) -> Vec<Row> {
+    display_rows(app)
+        .iter()
+        .map(|d| match d {
+            DisplayRow::Song(r) => *r,
+            DisplayRow::Group(g) => g.first,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +854,10 @@ pub struct App {
     pub sort_desc: bool,
     /// 布局输入版本号；`game::update` 发现筛选/排序等变化时递增，
     /// `ListCache` 据此决定是否需要重算列表。
+    /// 按歌曲名排序时当前展开的聚合组编号；滚出可见区会自动清掉。
+    pub expanded_group: Option<u16>,
+    /// 上一帧列表的可见窗口 (start, max_rows)，供「滚出后重新聚合」判定。
+    pub list_visible: (usize, usize),
     pub layout_rev: u64,
     pub multi_select: bool,
     /// 多选连播的顺序模式；false=顺序，true=随机（开播时洗牌一次）。
@@ -787,6 +994,8 @@ impl App {
             },
             sort: SortKey::Title,
             sort_desc: false,
+            expanded_group: None,
+            list_visible: (0, 0),
             layout_rev: 0,
             multi_select: false,
             random_order: false,
@@ -1235,6 +1444,40 @@ impl Play {
                 // chart instead of re-reading the .bms text.
                 let bga = if track.is_empty() {
                     bms.stagefile_path()
+                        .and_then(|p| fs::read(p).ok())
+                        .and_then(|bytes| decode_bga(&bytes))
+                } else {
+                    None
+                };
+                (chart, bga, Some(track), warning, None)
+            }
+            SongFormat::Bmson => {
+                // bmson has no #RANDOM / #SWITCH, so load is deterministic.
+                // build() reads the stems' bytes and describes every slice;
+                // AudioEngine decodes each stem once and shares its PCM.
+                let file = BmsonFile::load(&song.path)?;
+                let (chart, timeline, bank) = file.build(difficulty)?;
+                let missing_files = bank.warnings.len();
+                audio.load_bank(&bank, mode);
+                let failed = audio.decode_failures();
+                let warning = if missing_files + failed > 0 {
+                    let mut parts = Vec::new();
+                    if missing_files > 0 {
+                        parts.push(format!("{missing_files} 个音源未找到"));
+                    }
+                    if failed > 0 {
+                        parts.push(format!("{failed} 个解码失败"));
+                    }
+                    Some(format!("BMSON 音源：{}（详情见诊断输出）", parts.join("、")))
+                } else {
+                    None
+                };
+                let dir = song.path.parent().unwrap_or_else(|| Path::new("."));
+                let track = BgaTrack::from_timeline(&timeline, dir);
+                let bga = if track.is_empty() {
+                    timeline
+                        .stagefile
+                        .as_deref()
                         .and_then(|p| fs::read(p).ok())
                         .and_then(|bytes| decode_bga(&bytes))
                 } else {
@@ -1977,12 +2220,6 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
         if input.escape {
             return false;
         }
-        if input.up {
-            b.cursor = b.cursor.saturating_sub(1);
-        }
-        if input.down_key {
-            b.cursor = (b.cursor + 1).min(b.items.len().saturating_sub(1));
-        }
         if input.enter {
             let k = b.cursor;
             c.ui.browse = Some(b);
@@ -1999,14 +2236,6 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
     // Library list.
     if input.escape {
         return true;
-    }
-    if !c.libs.is_empty() {
-        if input.up {
-            c.ui.cursor = c.ui.cursor.saturating_sub(1);
-        }
-        if input.down_key {
-            c.ui.cursor = (c.ui.cursor + 1).min(c.libs.len() - 1);
-        }
     }
     if input.enter && !c.libs.is_empty() {
         let k = c.ui.cursor;
@@ -2368,6 +2597,12 @@ pub fn jump_items(app: &App, groups: &[JumpGroup]) -> Vec<JumpItem> {
 pub struct ListCache {
     rev: u64,
     pub rows: Vec<Row>,
+    /// 实际显示行（含聚合 / 展开），光标、滚动、渲染共用这份序列。
+    pub display: Vec<DisplayRow>,
+    /// 与 display 等长的代表行，供按下标工作的旧逻辑使用。
+    pub repr: Vec<Row>,
+    /// 展开组首个成员在 display 中的位置，用于画折叠按钮。
+    pub expanded_first: Option<usize>,
     /// 顶端「已选但不在筛选结果里」那一段的长度；其后是筛选结果。
     pub pinned_len: usize,
     pub groups: Vec<JumpGroup>,
@@ -2376,7 +2611,11 @@ pub struct ListCache {
 impl Default for ListCache {
     fn default() -> Self {
         // u64::MAX 保证首帧一定重算；layout_rev 从 0 起。
-        Self { rev: u64::MAX, rows: Vec::new(), pinned_len: 0, groups: Vec::new() }
+        Self {
+            rev: u64::MAX, rows: Vec::new(), display: Vec::new(),
+            repr: Vec::new(), expanded_first: None,
+            pinned_len: 0, groups: Vec::new(),
+        }
     }
 }
 
@@ -2387,14 +2626,65 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
         return;
     }
     let (rows, pinned_len) = list_rows(app);
-    let groups = jump_groups(app, &rows);
+    let grouping = app.sort == SortKey::Title;
+    let collapsed = if grouping {
+        build_groups(app, &rows, pinned_len, None)
+    } else {
+        rows.iter().map(|&r| DisplayRow::Song(r)).collect()
+    };
+    let expanded_first = app.expanded_group.and_then(|gid| {
+        collapsed.iter().position(|d| matches!(d, DisplayRow::Group(g) if g.id == gid))
+    });
+    let display = if grouping && app.expanded_group.is_some() {
+        build_groups(app, &rows, pinned_len, app.expanded_group)
+    } else {
+        collapsed
+    };
+    let repr: Vec<Row> = display.iter().map(|d| match d {
+        DisplayRow::Song(r) => *r,
+        DisplayRow::Group(g) => g.first,
+    }).collect();
+    let groups = jump_groups(app, &repr);
     cache.rows = rows;
+    cache.display = display;
+    cache.repr = repr;
+    cache.expanded_first = expanded_first;
     cache.pinned_len = pinned_len;
     cache.groups = groups;
     cache.rev = app.layout_rev;
 }
 
-/// 列表布局（`list_rows`）的全部输入。帧初/帧末比较它来决定是否让缓存失效，
+/// 展开组的所有成员行都滚出当前显示区域时自动收起，恢复聚合显示。
+/// 组行在收起态位于 pos，展开后成员正好占据 [pos, pos + 成员数)。
+fn collapse_offscreen(app: &mut App) {
+    let Some(gid) = app.expanded_group else { return };
+    if app.sort != SortKey::Title {
+        app.expanded_group = None;
+        return;
+    }
+    let (rows, pinned_len) = list_rows(app);
+    let collapsed = build_groups(app, &rows, pinned_len, None);
+    let Some(pos) = collapsed
+        .iter()
+        .position(|d| matches!(d, DisplayRow::Group(g) if g.id == gid))
+    else {
+        return;
+    };
+    let n = match &collapsed[pos] {
+        DisplayRow::Group(g) => g.songs.len(),
+        _ => 1,
+    };
+    let (start, rows) = app.list_visible;
+    if rows == 0 {
+        return;
+    }
+    let end = start.saturating_add(rows);
+    if pos >= end || pos.saturating_add(n) <= start {
+        app.expanded_group = None;
+    }
+}
+
+/// 布局输入（`list_rows`）的全部输入。帧初/帧末比较它来决定是否让缓存失效，
 /// 比在每个 Action 分支里手工标记更不容易漏。
 #[derive(PartialEq)]
 struct LayoutFingerprint {
@@ -2406,6 +2696,8 @@ struct LayoutFingerprint {
     favorites_len: usize,
     /// 完整集合而非长度：单选换歌时长度仍是 1，但置顶段内容已变。
     selected: HashSet<Row>,
+    /// 聚合组展开会改变显示行数，缓存必须随之重算。
+    expanded_group: Option<u16>,
     select_difficulty: Difficulty,
 }
 
@@ -2418,6 +2710,7 @@ fn layout_fingerprint(app: &App) -> LayoutFingerprint {
         song_difficulty: app.song_difficulty.clone(),
         favorites_len: app.favorites.len(),
         selected: app.selected.clone(),
+        expanded_group: app.expanded_group,
         select_difficulty: app.select.difficulty,
     }
 }
@@ -2432,7 +2725,7 @@ fn clear_selection(app: &mut App) {
 }
 
 fn sync_selection(app: &mut App) {
-    let (v, _) = list_rows(app);
+    let v = display_repr(app);
     app.select.cursor = app.select.cursor.min(v.len().saturating_sub(1));
     app.select.scroll = app.select.scroll.min(v.len().saturating_sub(1));
     let groups = jump_groups(app, &v);
@@ -2454,7 +2747,7 @@ fn sync_jump(app: &mut App, hits: &[Hit]) {
     if !matches!(&app.screen, Screen::Select) {
         return;
     }
-    let (v, _) = list_rows(app);
+    let v = display_repr(app);
     let groups = jump_groups(app, &v);
     if groups.is_empty() {
         app.select.jump_open = None;
@@ -2479,11 +2772,28 @@ fn sync_jump(app: &mut App, hits: &[Hit]) {
 /// 切换排序 / 筛选后把列表滚到首个已选歌曲，不动已选集合。
 /// `top_when_unselected` 为真时，当前列表里没有已选歌曲就回到列表顶部。
 fn scroll_to_selection(app: &mut App, top_when_unselected: bool) {
-    let (v, _) = list_rows(app);
+    let v = display_repr(app);
     if let Some(pos) = v.iter().position(|r| app.selected.contains(r)) {
         app.select.scroll = pos;
         app.select.cursor = pos;
     } else {
+        // 选中的谱面可能被收在聚合行里：展开它，否则搜索/换筛选后看不到。
+        let target = app.selected.iter().next().copied();
+        if let Some(r) = target {
+            let rows_now = display_rows(app);
+            if let Some(g) = rows_now.iter().find_map(|d| match d {
+                DisplayRow::Group(g) if g.songs.contains(&r.song) => Some(g.id),
+                _ => None,
+            }) {
+                app.expanded_group = Some(g);
+                let v = display_repr(app);
+                if let Some(pos) = v.iter().position(|x| app.selected.contains(x)) {
+                    app.select.scroll = pos;
+                    app.select.cursor = pos;
+                    return;
+                }
+            }
+        }
         if top_when_unselected {
             app.select.scroll = 0;
             app.select.cursor = 0;
@@ -2497,7 +2807,7 @@ fn scroll_to_selection(app: &mut App, top_when_unselected: bool) {
 /// 未选择时返回空，由 start_playback 给出「没有选中的歌曲」提示，
 /// 不再把光标默认所在的顶端歌曲当成已选。
 fn playback_targets(app: &App) -> Vec<Row> {
-    let (v, _) = list_rows(app);
+    let v = display_repr(app);
     if app.multi_select {
         let checked: Vec<Row> = v
             .iter()
@@ -2517,11 +2827,10 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         return None;
     }
     // 追加显示的「筛选外已选歌曲」也必须能播放，所以查完整列表而非筛选结果。
-    let (vis, _) = list_rows(app);
-    let Some(pos) = vis.iter().position(|&r| r == row) else {
-        return None;
-    };
-    app.select.cursor = pos;
+    let vis = display_repr(app);
+    if let Some(pos) = vis.iter().position(|&r| r == row) {
+        app.select.cursor = pos;
+    }
     app.edit = None;
     let song = app.songs[row.song].clone();
     let (set_index, set_total) = (app.set_index, app.set_total);
@@ -2657,6 +2966,29 @@ fn row_from(song: usize, d: u8) -> Row {
     Row { song, difficulty: Difficulty::ALL[(d as usize).min(2)] }
 }
 
+/// 在系统文件管理器里定位谱面文件：Windows 用 `explorer /select,`，
+/// macOS 用 `open -R`，其余平台退化为打开所在目录。
+fn open_file_location(path: &Path) -> std::io::Result<()> {
+    // spawn (not status) so a slow Explorer never stalls the render loop;
+    // each branch is cfg'd so no platform sees a dead command name.
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg("-R").arg(path).spawn()?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+    }
+    Ok(())
+}
+
 /// 删除歌曲文件：OJN 连同配对的 .ojm，BMS 只删谱面文件本身（`#WAVxx`
 /// 样本可能由多份谱面共用，一律不动）。
 fn delete_song_files(app: &mut App, song: usize) {
@@ -2743,7 +3075,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::ToggleRow(s, d) => {
             let row = row_from(s, d);
-            let (v, _) = list_rows(app);
+            let v = display_repr(app);
             if let Some(pos) = v.iter().position(|&r| r == row) {
                 app.select.cursor = pos;
             }
@@ -2754,6 +3086,25 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             } else {
                 app.selected.clear();
                 app.selected.insert(row);
+            }
+            None
+        }
+        Action::ToggleGroup(g) => {
+            // 一次只展开一组；再点已展开的组（组内首个成员行的折叠按钮）收起。
+            if app.expanded_group == Some(g) {
+                app.expanded_group = None;
+            } else {
+                // 在切换状态前按「全收起」定位组行；展开后组行被成员行取代，
+                // 且其它已展开组会收起，只有全收起态的位置对新列表仍然有效。
+                let (rows, pinned_len) = list_rows(app);
+                let collapsed = build_groups(app, &rows, pinned_len, None);
+                if let Some(pos) = collapsed
+                    .iter()
+                    .position(|d| matches!(d, DisplayRow::Group(v) if v.id == g))
+                {
+                    app.select.scroll = pos;
+                }
+                app.expanded_group = Some(g);
             }
             None
         }
@@ -2838,7 +3189,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::QuickJump(g) => {
-            let (v, _) = list_rows(app);
+            let v = display_repr(app);
             let groups = jump_groups(app, &v);
             if let Some(g) = groups.get(g as usize) {
                 app.select.scroll = g.pos;
@@ -2863,7 +3214,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ScrollBottom => {
-            let (v, _) = list_rows(app);
+            let v = display_repr(app);
             app.select.scroll = v.len().saturating_sub(1);
             None
         }
@@ -2971,6 +3322,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             }
             None
         }
+        Action::ContextOpenLocation => {
+            let path = app.context.and_then(|m| app.songs.get(m.song)).map(|s| s.path.clone());
+            if let Some(path) = path {
+                if let Err(e) = open_file_location(&path) {
+                    app.notice = Some(format!("无法打开文件所在位置：{e}"));
+                }
+            }
+            app.context = None;
+            None
+        }
         Action::ContextDeleteConfirm => {
             let song = app.context.map(|m| m.song);
             if let Some(s) = song {
@@ -3030,6 +3391,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         }
         Action::BackToSelect => match &mut app.screen {
             Screen::Playing(p) => {
+                // 标记本帧跳过 update，由 update 把当前成绩送进结算页。
                 p.abort = true;
                 None
             }
@@ -3194,7 +3556,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
 
 fn apply_wheel(app: &mut App, wheel: i32) {
     if matches!(&app.screen, Screen::Select) {
-        let (v, _) = list_rows(app);
+        let v = display_repr(app);
         if !v.is_empty() {
             let p = (app.select.scroll as i32 + wheel).clamp(0, v.len() as i32 - 1) as usize;
             app.select.scroll = p;
@@ -3383,7 +3745,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     .map(|h| h.rect[1] + h.rect[3])
                     .fold(f32::NEG_INFINITY, f32::max);
                 let frac = ((input.mouse.1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                let (v, _) = list_rows(app);
+                let v = display_repr(app);
                 let max_scroll = v.len().saturating_sub(1);
                 app.select.scroll = (frac * max_scroll as f32).round() as usize;
             }
@@ -3397,7 +3759,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     && h.contains(input.mouse.0, input.mouse.1)
             });
         if over_jump {
-            let (v, _) = list_rows(app);
+            let v = display_repr(app);
             let groups = jump_groups(app, &v);
             let n = jump_items(app, &groups).len();
             // 最大可滚位置是「条目数 - 一屏容量」；按 n-1 夹紧会让前
@@ -3416,7 +3778,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
 
     let has_queue = app.set_index < app.set_total;
     let vis_len = if matches!(&app.screen, Screen::Select) {
-        list_rows(app).0.len()
+        display_repr(app).len()
     } else {
         0
     };
@@ -3457,27 +3819,15 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 }
             } else {
                 if vis_len > 0 {
-                    // 滚动与选择解耦：方向键只移动列表，不改选中行。
-                    if input.up {
-                        app.select.scroll = app.select.scroll.saturating_sub(1);
+                    // 方向键已不再绑定任何功能；PgUp/PgDn 只滚动列表，
+                    // 不改选中行，勾选/展开只由点击完成。
+                    // 一页 = 上一帧渲染出的可见行数（尚未渲染时退化为 1 行）。
+                    let page = app.list_visible.1.max(1);
+                    if input.page_up {
+                        app.select.scroll = app.select.scroll.saturating_sub(page);
                     }
-                    if input.down_key {
-                        app.select.scroll = (app.select.scroll + 1).min(vis_len - 1);
-                    }
-                    if input.enter {
-                        // 回车 = 选中当前列表顶部那一行，绝不开始播放。
-                        let pos = app.select.scroll.min(vis_len - 1);
-                        let (v, _) = list_rows(app);
-                        let row = v[pos];
-                        app.select.cursor = pos;
-                        if app.multi_select {
-                            if !app.selected.remove(&row) {
-                                app.selected.insert(row);
-                            }
-                        } else {
-                            app.selected.clear();
-                            app.selected.insert(row);
-                        }
+                    if input.page_down {
+                        app.select.scroll = (app.select.scroll + page).min(vis_len - 1);
                     }
                 }
             }
@@ -3537,9 +3887,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     next = Some(Screen::Results);
                 }
             } else if p.abort {
+                // 播放页点「退出」也交出当前局的成绩，进结算页；
+                // 结算页的返回按钮再清连播状态回选曲。
+                recorded = Some(p.to_result());
+                app.set_life = p.score.life;
                 app.audio.clear_bank();
-                need_reset = true;
-                next = Some(Screen::Select);
+                next = Some(Screen::Results);
             }
         }
         Screen::Results => {
@@ -3583,6 +3936,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     if let Some(screen) = next {
         app.screen = screen;
     }
+    // 展开的组滚出当前显示区域后重新聚合；它会改布局指纹，下面自然会重算缓存。
+    collapse_offscreen(app);
     // 布局输入变了就作废列表缓存，让本次帧的第二次 build 重算一次。
     let layout_changed = layout_fingerprint(app) != fp_before;
     if layout_changed {
@@ -3591,6 +3946,61 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     // 滚动列表 / 换排序后自动展开到所属锚点并高亮它。
     if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
         sync_jump(app, hits);
+    }
+}
+
+#[cfg(test)]
+mod group_name_tests {
+    use super::{common_name, same_or};
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn common_name_keeps_the_longest_shared_part() {
+        assert_eq!(
+            common_name(&strings(&["Aragami [B]", "Aragami [I]", "Aragami [V1]", "Aragami [V2]"])),
+            "Aragami"
+        );
+        assert_eq!(
+            common_name(&strings(&["∞ Fields (SPA)", "∞ Fields (BMS ver.)"])),
+            "∞ Fields"
+        );
+        assert_eq!(common_name(&strings(&["Only One"])), "Only One");
+        // 只有单字符交集或完全不交集时退回第一首的标题。
+        assert_eq!(common_name(&strings(&["Alpha", "Beta"])), "Alpha");
+        assert_eq!(common_name(&strings(&["Alpha", "XYZ"])), "Alpha");
+    }
+
+    #[test]
+    fn common_name_only_needs_a_majority() {
+        // 4 张里 3 张含 Aragami，仍用它当组名；第 4 张写法完全不同也没关系。
+        assert_eq!(
+            common_name(&strings(&[
+                "Aragami [B]", "Aragami [I]", "Aragami [V1]", "Gorigami"
+            ])),
+            "Aragami"
+        );
+        // 最长的候选只出现在少数谱面里时不被选中。
+        assert_eq!(
+            common_name(&strings(&[
+                "Song A [H]", "Song A [N]", "Song A [A]", "Totally Different Long Name"
+            ])),
+            "Song A"
+        );
+    }
+
+    #[test]
+    fn artist_and_genre_collapse_only_when_different() {
+        let same = strings(&["xi", "xi"]);
+        let diff = strings(&["xi", "Ice"]);
+        assert_eq!(same_or(same.into_iter(), "多位"), "xi");
+        assert_eq!(same_or(diff.into_iter(), "多位"), "多位");
+        assert_eq!(same_or(strings(&["Chiptune", "Chiptune"]).into_iter(), "多种"), "Chiptune");
+        assert_eq!(same_or(strings(&["Chiptune", "Trance"]).into_iter(), "多种"), "多种");
+        // 首尾空白不影响「相同」判定。
+        assert_eq!(same_or(strings(&[" xi ", "xi"]).into_iter(), "多位"), "xi");
     }
 }
 

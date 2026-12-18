@@ -110,6 +110,7 @@ pub fn song_matches(s: &SongEntry, f: &SelectFilter, q: &str) -> bool {
     if q.is_empty() {
         return true;
     }
+    // 只搜文件名部分，不含扩展名；显示用的 `display_filename()` 另带后缀。
     let file = s.file_stem().to_lowercase();
     let title = s.title.to_lowercase();
     match f.mode {

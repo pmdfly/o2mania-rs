@@ -1,9 +1,12 @@
 //! Song library scan. OJN files contribute the 300-byte header only, so a large
 //! O2Jam `Music/` folder costs almost nothing; BMS/BME/BML files are small text
-//! charts read in full at scan time.
+//! charts read in full at scan time; `.bmson` is a JSON chart whose sound
+//! stems are sliced at play time.
 
 use crate::bms::BmsFile;
+use crate::bmson::BmsonFile;
 use crate::ojn::{Difficulty, OjnFile, OjnHeader, GENRE_COUNT};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// BMS 的 `#GENRE` 是自由文本，流派复选却按 `OjnHeader::GENRES` 精确匹配。
@@ -47,10 +50,13 @@ pub fn bms_genre(raw: &str) -> &'static str {
 
 
 /// Which parser produced this entry. `Play::new` dispatches on it.
+/// `.bme` / `.bml` are folded into `Bms` (same parser); `.bmson` has its own
+/// JSON parser but shares the "BMS" format checkbox and the single-chart UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SongFormat {
     Ojn,
     Bms,
+    Bmson,
 }
 
 /// Song-select format checkboxes, in display order. DJMAX / VOS have no
@@ -65,8 +71,13 @@ impl SongFormat {
     pub fn index(self) -> usize {
         match self {
             SongFormat::Ojn => 0,
-            SongFormat::Bms => 1,
+            SongFormat::Bms | SongFormat::Bmson => 1,
         }
+    }
+
+    /// One file is one chart: no EX/NM/HD difficulty sections to switch.
+    pub fn is_single_chart(self) -> bool {
+        self != SongFormat::Ojn
     }
 }
 
@@ -151,7 +162,8 @@ pub struct SongEntry {
     pub title: String,
     /// 预计算的歌曲名拼音排序键；Title 排序直接比较两个切片，不再每帧重算。
     pub title_sort: Box<[u32]>,
-    /// 预计算的 .ojn 主文件名（不含扩展名），同时供 File 排序、筛选和跳转使用。
+    /// 预计算的主文件名（不含扩展名），供 File 排序、文件名搜索与跳转使用；
+    /// 列表显示走 `display_filename()`，所有格式都带扩展名。
     pub file_stem: String,
     /// 文件名的字符序列；natural_cmp 直接在它上面跑，不再每次比较 collect。
     pub file_sort: Box<[char]>,
@@ -162,6 +174,10 @@ pub struct SongEntry {
     /// 歌曲信息里显示的流派文本，按谱面文件原样记录；BMS 的 `#GENRE` 是自由
     /// 文本，不能让筛选归一化改写它。OJN 与 `genre` 相同。
     pub genre_display: String,
+    /// 该谱面引用的音频资源清单（规范化文件名排序去重后拼接）。
+    /// BMS 的 keysounds 与 bmson 的 stem 就是背景音乐本身；引用同一批音频
+    /// 文件的谱面视为「使用相同背景音乐」。OJN 不参与聚合，留空。
+    pub bgm_key: String,
     pub bpm: f32,
     pub levels: [u16; 3],
     pub durations_s: [u32; 3],
@@ -178,15 +194,47 @@ impl SongEntry {
         self.sections[d.index()]
     }
 
-    /// 列表里显示的「文件名」：.ojn 的主文件名，不含扩展名。
+    /// 排序 / 跳转锚点 / 文件名搜索用的主文件名，不含扩展名。
+    /// 显示口径与它分开，内部结构不要被显示口径牵动。
     pub fn file_stem(&self) -> &str {
         &self.file_stem
+    }
+
+    /// 歌曲信息里显示的「文件名」：所有格式统一显示完整文件名（含扩展名），
+    /// 同目录混用 `.bms` / `.bme` / `.bml` / `.bmson` 时也能逐张区分。
+    /// File 排序、文件名搜索与跳转锚点仍用 `file_stem()`，不含扩展名。
+    pub fn display_filename(&self) -> Cow<'_, str> {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default()
     }
 
     /// 该难度的曲长（秒），用于列表显示。
     pub fn duration_s(&self, d: Difficulty) -> u32 {
         self.durations_s[d.index()]
     }
+}
+
+/// 把谱面引用的音频文件名规范化成可比较的「背景音乐」标识：
+/// 统一斜杠、只取文件名、小写、排序去重用 `|` 拼起来。
+/// 目录里 `sub\x.ogg` 与 `sub/x.ogg` 是同一个音源，不该被判成两首歌。
+pub fn audio_key(names: impl IntoIterator<Item = String>) -> String {
+    let mut v: Vec<String> = names
+        .into_iter()
+        .map(|n| {
+            n.replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.join("|")
 }
 
 fn resolve_ojm(ojn_path: &Path, declared: &str) -> PathBuf {
@@ -240,6 +288,7 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
         durations_s: h.durations_s,
         sections,
         encrypted: ojn.encrypted,
+        bgm_key: String::new(),
     })
 }
 
@@ -280,6 +329,43 @@ fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
         durations_s: [duration_s, 0, 0],
         sections: [true, false, false],
         encrypted: false,
+        bgm_key: audio_key(bms.wavs.values().cloned()),
+    })
+}
+
+fn from_bmson_file(path: &Path, library: &str) -> Option<SongEntry> {
+    let file = BmsonFile::load_fixed(path).ok()?;
+    if file.sound_channels.is_empty() {
+        return None;
+    }
+    let file_stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = if file.title.is_empty() {
+        file_stem.clone()
+    } else {
+        file.title.clone()
+    };
+    Some(SongEntry {
+        path: path.to_path_buf(),
+        ojm_path: PathBuf::new(),
+        format: SongFormat::Bmson,
+        library: library.to_string(),
+        title_sort: pinyin_sort_key(&title).into_boxed_slice(),
+        file_sort: file_stem.chars().collect::<Vec<char>>().into_boxed_slice(),
+        file_stem,
+        title,
+        artist: file.artist.clone(),
+        noter: String::new(),
+        genre: bms_genre(&file.genre).to_string(),
+        genre_display: file.genre.clone(),
+        bpm: file.init_bpm,
+        levels: [file.level, 0, 0],
+        durations_s: [file.estimate_duration_s(), 0, 0],
+        sections: [true, false, false],
+        encrypted: false,
+        bgm_key: audio_key(file.sound_channels.iter().map(|c| c.name.clone())),
     })
 }
 
@@ -305,6 +391,8 @@ fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
                     || e.eq_ignore_ascii_case("bml")
                 {
                     from_bms_file(&p, library)
+                } else if e.eq_ignore_ascii_case("bmson") {
+                    from_bmson_file(&p, library)
                 } else {
                     None
                 }

@@ -115,6 +115,8 @@ pub enum Action {
     ViewCover(usize),
     /// 关闭封面大图（模态背板 / Esc）。
     CloseCover,
+    /// 聚合行：展开 / 收起同一曲包目录里的多张谱面。
+    ToggleGroup(u16),
     /// 双击某行直接播放该行对应的难度。
     PlayRow(usize, u8),
     /// 行内难度按钮：非等级排序下选择这首歌用哪个谱面难度。
@@ -171,6 +173,8 @@ pub enum Action {
     ContextFavorite,
     ContextDelete,
     ContextDeleteConfirm,
+    /// 在系统文件管理器里定位该歌曲的谱面文件（单选右键菜单）。
+    ContextOpenLocation,
     /// 多选时批量操作已选歌曲。
     ContextFavoriteSelected,
     ContextDeleteSelected,
@@ -252,6 +256,8 @@ pub struct Scene {
     /// Lets the caller decode only the on-screen rows instead of the whole
     /// filtered library.
     pub cover_songs: Vec<usize>,
+    /// 选曲列表本帧可见行窗口 (start, max_rows)；其它屏幕为 (0, 0)。
+    pub list_visible: (usize, usize),
 }
 
 /// Later hits are drawn on top, so search backwards.

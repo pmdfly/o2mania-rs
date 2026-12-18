@@ -25,6 +25,8 @@ game = [
 
 [dependencies]
 encoding_rs = "0.8"
+# bmson is JSON; the headless core parses it too, so this is not behind `game`.
+serde_json = "1"
 winit = { version = "0.30", optional = true }
 wgpu = { version = "30", optional = true }
 fontdue = { version = "0.9", optional = true }

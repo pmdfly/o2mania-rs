@@ -37,6 +37,10 @@ struct DecodedSample {
     channels: u16,
     rate: u32,
     name: String,
+    /// bmson slices share the stem's `pcm` and only differ in this window
+    /// (sample indices). Whole-file samples use 0..pcm.len().
+    start: usize,
+    end: usize,
 }
 
 pub struct AudioEngine {
@@ -81,11 +85,14 @@ fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
     if pcm.is_empty() {
         return Err(Error::Audio(format!("{name}: decoded to zero samples")));
     }
+    let n = pcm.len();
     Ok(DecodedSample {
         pcm: Arc::new(pcm),
         channels,
         rate,
         name: name.to_string(),
+        start: 0,
+        end: n,
     })
 }
 
@@ -95,13 +102,14 @@ fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
 struct SharedSamples {
     pcm: Arc<Vec<Sample>>,
     pos: usize,
+    end: usize,
     channels: u16,
     rate: u32,
 }
 
 impl SharedSamples {
-    fn new(pcm: Arc<Vec<Sample>>, channels: u16, rate: u32) -> Self {
-        Self { pcm, pos: 0, channels, rate }
+    fn new(pcm: Arc<Vec<Sample>>, start: usize, end: usize, channels: u16, rate: u32) -> Self {
+        Self { pcm, pos: start, end, channels, rate }
     }
 }
 
@@ -109,13 +117,16 @@ impl Iterator for SharedSamples {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
+        if self.pos >= self.end {
+            return None;
+        }
         let v = self.pcm.get(self.pos).copied()?;
         self.pos += 1;
         Some(v)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.pcm.len().saturating_sub(self.pos);
+        let n = self.end.saturating_sub(self.pos);
         (n, Some(n))
     }
 }
@@ -134,16 +145,24 @@ impl Source for SharedSamples {
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        let frames = self.pcm.len() as f64 / self.channels.max(1) as f64;
+        let frames = self.end.saturating_sub(self.pos) as f64 / self.channels.max(1) as f64;
         Some(Duration::from_secs_f64(frames / self.rate.max(1) as f64))
     }
 }
 
 /// pan in [-1, 1]: negative = left, positive = right. A centred sample keeps
-/// sharing the cached buffer; only a panned one needs its own allocation.
-fn apply_pan(pcm: &Arc<Vec<Sample>>, channels: u16, pan: f32) -> (Arc<Vec<Sample>>, u16) {
+/// sharing the cached buffer; only a panned one needs its own allocation, and
+/// that allocation covers just the slice window, never the whole stem.
+/// Returns the buffer and the window to hand to `SharedSamples`.
+fn apply_pan(
+    pcm: &Arc<Vec<Sample>>,
+    start: usize,
+    end: usize,
+    channels: u16,
+    pan: f32,
+) -> (Arc<Vec<Sample>>, u16, usize, usize) {
     if pan.abs() < 1e-3 || channels > 2 {
-        return (Arc::clone(pcm), channels);
+        return (Arc::clone(pcm), channels, start, end);
     }
     let p = pan.clamp(-1.0, 1.0) as Sample;
     let lg = (1.0 - p.max(0.0)).clamp(0.0, 1.0);
@@ -151,22 +170,26 @@ fn apply_pan(pcm: &Arc<Vec<Sample>>, channels: u16, pan: f32) -> (Arc<Vec<Sample
     // Gains are in [0, 1] and decoded samples in [-1, 1], so the product
     // stays in range; no i16 clamp is needed any more.
     let scale = |v: Sample, g: Sample| -> Sample { v * g };
+    let a = start.min(pcm.len());
+    let b = end.min(pcm.len());
+    let range = &pcm.as_ref()[a..b];
     let out = if channels == 1 {
-        let mut out = Vec::with_capacity(pcm.len() * 2);
-        for &v in pcm.iter() {
+        let mut out = Vec::with_capacity(range.len() * 2);
+        for &v in range {
             out.push(scale(v, lg));
             out.push(scale(v, rg));
         }
         out
     } else {
-        let mut out = Vec::with_capacity(pcm.len());
-        for frame in pcm.as_ref().chunks_exact(2) {
+        let mut out = Vec::with_capacity(range.len());
+        for frame in range.chunks_exact(2) {
             out.push(scale(frame[0], lg));
             out.push(scale(frame[1], rg));
         }
         out
     };
-    (Arc::new(out), 2)
+    let len = out.len();
+    (Arc::new(out), 2, 0, len)
 }
 
 impl AudioEngine {
@@ -300,9 +323,41 @@ impl AudioEngine {
                 None => {} // every slot is written by a worker
             }
         }
+        // bmson slices: share the stem's already-decoded PCM, no second
+        // decode and no copy. Ids are sorted so diagnostics stay deterministic.
+        let mut slice_ids: Vec<u32> = bank.slices.keys().copied().collect();
+        slice_ids.sort_unstable();
+        let mut slice_count = 0usize;
+        for rid in slice_ids {
+            let sl = &bank.slices[&rid];
+            let (pcm, channels, rate, name, src_end) = match self.bank.get(&sl.source) {
+                Some(s) => (Arc::clone(&s.pcm), s.channels, s.rate, s.name.clone(), s.end),
+                None => continue, // stem failure is already in `misses`
+            };
+            let per_ms = rate.max(1) as f64 * channels.max(1) as f64 / 1000.0;
+            let at = |ms: f64| -> usize { ((ms.max(0.0) * per_ms) as usize).min(src_end) };
+            let start = at(sl.start_ms);
+            let end = sl.end_ms.map(at).unwrap_or(src_end).clamp(start, src_end);
+            if end <= start {
+                self.misses.push(rid);
+                continue;
+            }
+            self.bank.insert(
+                rid,
+                DecodedSample {
+                    pcm,
+                    channels,
+                    rate,
+                    name: format!("{name} [{start}..{end}]"),
+                    start,
+                    end,
+                },
+            );
+            slice_count += 1;
+        }
         let bgm_seconds = match self.bgm_ref.and_then(|r| self.bank.get(&r)) {
             Some(s) => {
-                let frames = s.pcm.len() as f64 / s.channels.max(1) as f64;
+                let frames = (s.end - s.start) as f64 / s.channels.max(1) as f64;
                 frames / s.rate.max(1) as f64
             }
             None => 0.0,
@@ -312,8 +367,9 @@ impl AudioEngine {
             eprintln!("[audio] {w}");
         }
         eprintln!(
-            "[audio] {} samples decoded, {} failed, BGM {:.1}s",
-            self.bank.len(),
+            "[audio] {} stems/samples decoded, {} slices, {} failed, BGM {:.1}s",
+            bank.samples.len(),
+            slice_count,
             self.misses.len(),
             self.bgm_seconds
         );
@@ -362,6 +418,8 @@ impl AudioEngine {
         // 不再把同一段 Ogg 循环排进 Player。
         player.append(SharedSamples::new(
             Arc::clone(&sample.pcm),
+            sample.start,
+            sample.end,
             sample.channels,
             sample.rate,
         ));
@@ -375,10 +433,11 @@ impl AudioEngine {
     pub fn play_key(&self, lane: usize, ref_id: u32, volume: f32, pan: f32) {
         let Some(handle) = self.handle.as_ref() else { return };
         let Some(sample) = self.bank.get(&ref_id) else { return };
-        let (pcm, channels) = apply_pan(&sample.pcm, sample.channels, pan);
+        let (pcm, channels, start, end) =
+            apply_pan(&sample.pcm, sample.start, sample.end, sample.channels, pan);
         let sink = Player::connect_new(handle);
         sink.set_volume((volume * self.master_volume * self.key_volume).clamp(0.0, 1.0));
-        sink.append(SharedSamples::new(pcm, channels, sample.rate));
+        sink.append(SharedSamples::new(pcm, start, end, channels, sample.rate));
 
         let lane = lane.min(6);
         let idx = {
@@ -409,10 +468,11 @@ impl AudioEngine {
             return;
         }
         let Some(sample) = self.bank.get(&ref_id) else { return };
-        let (pcm, channels) = apply_pan(&sample.pcm, sample.channels, pan);
+        let (pcm, channels, start, end) =
+            apply_pan(&sample.pcm, sample.start, sample.end, sample.channels, pan);
         let sink = Player::connect_new(handle);
         sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
-        sink.append(SharedSamples::new(pcm, channels, sample.rate));
+        sink.append(SharedSamples::new(pcm, start, end, channels, sample.rate));
         let mut pool = self.auto_sinks.borrow_mut();
         pool.retain(|s| !s.empty()); // drop players whose sound finished
         pool.push(sink);

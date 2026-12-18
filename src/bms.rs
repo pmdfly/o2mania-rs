@@ -31,6 +31,8 @@ const MS_PER_MEASURE_NUM: f64 = 240_000.0;
 /// `"SC"` / `"SP"` as base-36 channel numbers.
 pub const CH_SCROLL: u16 = 1020;
 pub const CH_SPEED: u16 = 1033;
+/// 51..59 long-note slots in O2Mania 1.4.2's 0x452703 state machine.
+const LN_SLOTS: usize = 9;
 const BGA_CHANNELS: [&str; 8] = ["04", "06", "07", "0A", "0B", "0C", "0D", "0E"];
 const OPACITY_CHANNELS: [&str; 4] = ["0B", "0C", "0D", "0E"];
 
@@ -93,6 +95,10 @@ fn iidx_like(events: &[BmsEvent]) -> bool {
         };
         internal_channel(vis) == Some(9)
     })
+}
+
+fn path_stem(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string()
 }
 
 /// BMS object ids and definition ids are base-36 (0..9, A..Z).
@@ -307,6 +313,9 @@ pub struct BmsFile {
     pub banner: Option<String>,
     pub events: Vec<BmsEvent>,
     pub dir: PathBuf,
+    /// 谱面文件主名（不含扩展名），给「同目录同名封面」兜底使用；
+    /// `parse` 系列没有路径，故为空串。
+    pub chart_stem: String,
 }
 
 /// Control-flow stack for `#RANDOM` and `#SWITCH` blocks. Directives are
@@ -474,7 +483,9 @@ impl BmsFile {
             .iter()
             .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
         let seed = crate::chart::fresh_seed() ^ path_hash;
-        Ok(Self::parse_seeded(&decode_text(&bytes), dir, Some(seed)))
+        let mut f = Self::parse_seeded(&decode_text(&bytes), dir, Some(seed));
+        f.chart_stem = path_stem(path);
+        Ok(f)
     }
 
     /// Same as `load` but branch blocks always take branch 1. Used by the
@@ -482,7 +493,9 @@ impl BmsFile {
     pub fn load_fixed(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        Ok(Self::parse(&decode_text(&bytes), dir))
+        let mut f = Self::parse(&decode_text(&bytes), dir);
+        f.chart_stem = path_stem(path);
+        Ok(f)
     }
 
     /// Deterministic parse: branch blocks always take branch 1.
@@ -515,6 +528,7 @@ impl BmsFile {
             banner: None,
             events: Vec::new(),
             dir,
+            chart_stem: String::new(),
         };
         let mut flow = match seed {
             Some(s) => Flow::seeded(s),
@@ -636,9 +650,11 @@ impl BmsFile {
     }
 
     fn push_message(&mut self, measure: u32, channel: u16, ct: &str, values: &str) {
-        // Channels 02 (measure length) and 03 (hex BPM) carry one literal
-        // token; every other channel is a stream of 2-char base-36 objects.
-        let raw: Vec<String> = if channel == 2 || channel == 3 {
+        // Only 02 (measure length) is a single literal token. 03 is a stream
+        // of 2-char HEX BPM objects (01-FF), and every other channel is a
+        // stream of 2-char base-36 objects; all of them share BM98's
+        // "objects are evenly spaced in the measure" rule.
+        let raw: Vec<String> = if channel == 2 {
             vec![values.to_string()]
         } else {
             values
@@ -648,16 +664,18 @@ impl BmsFile {
                 .collect()
         };
         let count = raw.len();
-        // 0B..0E carry a hex 01-FF opacity, not a base-36 object id.
+        // 0B..0E carry a hex 01-FF opacity, 03 a hex 01-FF BPM; neither is a
+        // base-36 object id.
         let opacity_ch = OPACITY_CHANNELS.contains(&ct);
+        let hex_bpm_ch = channel == 3;
         let allow_zero = opacity_ch;
         for (index, text) in raw.into_iter().enumerate() {
-            let value = if opacity_ch {
+            let value = if opacity_ch || hex_bpm_ch {
                 u16::from_str_radix(text.trim(), 16).unwrap_or(0)
             } else {
                 base36(&text).unwrap_or(0)
             };
-            if channel != 2 && channel != 3 && value == 0 && !allow_zero {
+            if channel != 2 && value == 0 && !allow_zero {
                 continue; // "00" = no object
             }
             self.events.push(BmsEvent {
@@ -730,13 +748,28 @@ impl BmsFile {
         found.into_iter().next()
     }
 
-    /// `#STAGEFILE` / `#BANNER` fallbacks for the song-list cover.
+    /// `#STAGEFILE` / `#BANNER` fallbacks for the song-list cover, then the
+    /// common folder-name conventions when neither declares a usable file.
     pub fn stagefile_path(&self) -> Option<PathBuf> {
         for s in [&self.stagefile, &self.banner] {
             if let Some(name) = s {
                 if let Some(p) = self.resolve_visual(name) {
                     return Some(p);
                 }
+            }
+        }
+        // Curated BMS packs often ship a cover without declaring it. Order
+        // matters: Chinese packs use 封面.jpg, western ones cover.jpg, and
+        // some name it after the chart file itself. Image extensions only --
+        // resolve_visual's video candidates must not swallow the lookup.
+        let exts = &["jpg", "jpeg", "png", "bmp", "JPG", "JPEG", "PNG", "BMP"];
+        let mut names = vec!["封面.jpg".to_string(), "cover.jpg".to_string()];
+        if !self.chart_stem.is_empty() {
+            names.push(format!("{}.jpg", self.chart_stem));
+        }
+        for name in names {
+            if let Some(p) = self.resolve(&name, exts) {
+                return Some(p);
             }
         }
         None
@@ -749,6 +782,7 @@ impl BmsFile {
             format: OjmFormat::M30,
             encryption_flag: 0,
             samples: HashMap::new(),
+            slices: HashMap::new(),
             warnings: Vec::new(),
             bgm_ref: None,
         };
@@ -816,15 +850,22 @@ impl BmsFile {
         let mut measure_len = 1.0f64;
         let mut timings = vec![TimingPoint { time_ms: timer, bpm: self.bpm.max(1.0) }];
         let mut scroll_events: Vec<ScrollPoint> = Vec::new();
+        let mut spacing_events: Vec<ScrollPoint> = Vec::new();
         let mut bga_events: Vec<BgaEvent> = Vec::new();
         let mut notes: Vec<Note> = Vec::new();
         let mut invisible: Vec<InvisibleNote> = Vec::new();
         let mut auto: Vec<AutoSample> = Vec::new();
+        // Ordinary 11..19 taps: one pending slot per playable lane.
         let mut pending: [Option<Pending>; LANE_COUNT] = [None; LANE_COUNT];
-        // MGQ (#LNTYPE 2): a run of consecutive non-00 objects in a lane
+        // Original 0x452703 keeps NINE independent long-note slots (51..59),
+        // indexed by channel-51. Sharing one state per lane made an ordinary
+        // note close/reopen a 51..59 hold (and vice versa), and made 57/58
+        // collide because both map to internal channel 8.
+        let mut pending_ln: [Option<Pending>; LN_SLOTS] = [None; LN_SLOTS];
+        // MGQ (#LNTYPE 2): a run of consecutive non-00 objects in a 51..59
         // channel is one long note from the first to the last of the run.
-        let mut mgq: [Option<MgqPending>; LANE_COUNT] = [None; LANE_COUNT];
-        let mut mgq_step: [Option<(u32, usize)>; LANE_COUNT] = [None; LANE_COUNT];
+        let mut mgq: [Option<MgqPending>; LN_SLOTS] = [None; LN_SLOTS];
+        let mut mgq_step: [Option<(u32, usize)>; LN_SLOTS] = [None; LN_SLOTS];
 
         for (measure, pos, channel, ev) in flat {
             while measure > cur_measure {
@@ -858,10 +899,12 @@ impl BmsFile {
             match channel {
                 2 => measure_len = ev.text.parse::<f64>().unwrap_or(1.0).clamp(0.01, 16.0),
                 3 => {
-                    if let Ok(v) = u16::from_str_radix(ev.text.trim(), 16) {
-                        bpm = (v as f64).max(1.0);
-                        timings.push(TimingPoint { time_ms: t, bpm: bpm as f32 });
-                    }
+                    // #xxx03 is a 2-char hex BPM object stream (01-FF); the
+                    // value IS the new BPM, and "00" was dropped in
+                    // push_message. Original 1.4.2 parses each object with
+                    // "%x" at 0x452934.
+                    bpm = (ev.value as f64).max(1.0);
+                    timings.push(TimingPoint { time_ms: t, bpm: bpm as f32 });
                 }
                 8 => {
                     if let Some(&v) = self.bpm_defs.get(&ev.value) {
@@ -876,9 +919,16 @@ impl BmsFile {
                     }
                 }
                 CH_SCROLL | CH_SPEED => {
-                    let defs = if channel == CH_SCROLL { &self.scroll_defs } else { &self.speed_defs };
+                    // SC (#SCROLLxx) = 滚动倍率，SP (#SPEEDxx) = 音符间距倍率。
+                    // 两条独立轨：同类后者覆盖前者，不同类型相乘生效，
+                    // 交错出现时不会互相覆盖（Bemuse / StepMania 的双乘数）。
+                    let (defs, dest) = if channel == CH_SCROLL {
+                        (&self.scroll_defs, &mut scroll_events)
+                    } else {
+                        (&self.speed_defs, &mut spacing_events)
+                    };
                     if let Some(&v) = defs.get(&ev.value) {
-                        scroll_events.push(ScrollPoint {
+                        dest.push(ScrollPoint {
                             time_ms: t,
                             factor: (v as f64).clamp(0.05, 16.0),
                         });
@@ -909,18 +959,16 @@ impl BmsFile {
                     }
                 }
                 11..=19 => match internal_channel(channel).map(|v| remapped(v, iidx)).and_then(dest) {
-                    Some(Dest::Lane(lane)) => {
-                        if self.ln_type == 2 {
-                            let step = (measure, ev.index);
-                            if mgq_step[lane].is_some_and(|(m, i)| m != measure || i + 1 != ev.index) {
-                                flush_mgq_lane(&mut mgq, &mut notes, lane);
-                            }
-                            mgq_step[lane] = Some(step);
-                            mgq_event(&mut mgq, lane, t, ev.value);
-                        } else {
-                            lane_event(&mut pending, &mut notes, lane, t, ev.value, false, self.ln_obj);
-                        }
-                    }
+                    Some(Dest::Lane(lane)) => lane_event(
+                        &mut pending,
+                        &mut notes,
+                        lane,
+                        lane,
+                        t,
+                        ev.value,
+                        false,
+                        self.ln_obj,
+                    ),
                     // 兼容布局下的 19（内部 9）与 IIDX-like 下的 16
                     // （内部 2→18）在原版都走 BGSnd 自动音组。
                     Some(Dest::Auto) => auto.push(AutoSample {
@@ -933,18 +981,34 @@ impl BmsFile {
                 },
                 // 51..59 是九条 1P 长键通道；减 40 还原成可见通道后走同一套
                 // 内部通道 / 重映射（56 = scratch LN，57 = foot pedal）。
+                // #LNTYPE 1 (RDM) 成对、#LNTYPE 2 (MGQ) 连续链，二者都只
+                // 作用于这一段通道（bmsrs LnNotation / 原版 0x452740）。
                 51..=59 => {
-                    flush_mgq(&mut mgq, &mut notes);
+                    let slot = (channel - 51) as usize;
                     match internal_channel(channel - 40).map(|v| remapped(v, iidx)).and_then(dest) {
-                        Some(Dest::Lane(lane)) => lane_event(
-                            &mut pending,
-                            &mut notes,
-                            lane,
-                            t,
-                            ev.value,
-                            true,
-                            self.ln_obj,
-                        ),
+                        Some(Dest::Lane(lane)) => {
+                            if self.ln_type == 2 {
+                                let step = (measure, ev.index);
+                                if mgq_step[slot]
+                                    .is_some_and(|(m, i)| m != measure || i + 1 != ev.index)
+                                {
+                                    flush_mgq_lane(&mut mgq, &mut notes, slot);
+                                }
+                                mgq_step[slot] = Some(step);
+                                mgq_event(&mut mgq, slot, t, ev.value, lane);
+                            } else {
+                                lane_event(
+                                    &mut pending_ln,
+                                    &mut notes,
+                                    slot,
+                                    lane,
+                                    t,
+                                    ev.value,
+                                    true,
+                                    self.ln_obj,
+                                );
+                            }
+                        }
                         Some(Dest::Auto) => auto.push(AutoSample {
                             time_ms: t,
                             sample_ref: ev.value as u32,
@@ -958,17 +1022,15 @@ impl BmsFile {
             }
         }
         flush_mgq(&mut mgq, &mut notes);
-        for (lane, p) in pending.into_iter().enumerate() {
-            if let Some(p) = p {
-                notes.push(Note {
-                    time_ms: p.time_ms,
-                    lane,
-                    kind: NoteKind::Tap,
-                    sample_ref: p.sample_ref,
-                    volume: 1.0,
-                    pan: 0.0,
-                });
-            }
+        for p in pending.into_iter().chain(pending_ln).flatten() {
+            notes.push(Note {
+                time_ms: p.time_ms,
+                lane: p.lane,
+                kind: NoteKind::Tap,
+                sample_ref: p.sample_ref,
+                volume: 1.0,
+                pan: 0.0,
+            });
         }
         if notes.is_empty() {
             return Err(Error::Parse("BMS 谱面里没有可演奏的音符".into()));
@@ -978,6 +1040,7 @@ impl BmsFile {
         invisible.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         scroll_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+        spacing_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         bga_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         let last = notes
             .iter()
@@ -1004,6 +1067,7 @@ impl BmsFile {
             auto,
             timings,
             scroll_events,
+            spacing_events,
             timing_pos,
             max_hold_ms,
             duration_ms,
@@ -1028,6 +1092,8 @@ fn non_empty(s: &str) -> Option<String> {
 struct Pending {
     time_ms: f64,
     sample_ref: u32,
+    /// Playable lane to emit on; the state slot itself is channel-based.
+    lane: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1035,27 +1101,33 @@ struct MgqPending {
     head_ms: f64,
     tail_ms: f64,
     sample_ref: u32,
+    lane: usize,
 }
 
-/// MGQ (#LNTYPE 2): chain consecutive objects in a lane into one hold.
-fn mgq_event(pending: &mut [Option<MgqPending>; LANE_COUNT], lane: usize, t: f64, value: u16) {
-    if lane >= LANE_COUNT {
+/// MGQ (#LNTYPE 2): chain consecutive objects in one 51..59 slot into a hold.
+fn mgq_event(pending: &mut [Option<MgqPending>], slot: usize, t: f64, value: u16, lane: usize) {
+    if slot >= pending.len() {
         return;
     }
-    match &mut pending[lane] {
+    match &mut pending[slot] {
         Some(p) => p.tail_ms = t, // latest object becomes the tail
-        slot @ None => *slot = Some(MgqPending { head_ms: t, tail_ms: t, sample_ref: value as u32 }),
+        p @ None => *p = Some(MgqPending {
+            head_ms: t,
+            tail_ms: t,
+            sample_ref: value as u32,
+            lane,
+        }),
     }
 }
 
-fn flush_mgq_lane(pending: &mut [Option<MgqPending>; LANE_COUNT], notes: &mut Vec<Note>, lane: usize) {
-    if lane >= LANE_COUNT {
+fn flush_mgq_lane(pending: &mut [Option<MgqPending>], notes: &mut Vec<Note>, slot: usize) {
+    if slot >= pending.len() {
         return;
     }
-    if let Some(p) = pending[lane].take() {
+    if let Some(p) = pending[slot].take() {
         notes.push(Note {
             time_ms: p.head_ms,
-            lane,
+            lane: p.lane,
             kind: if p.tail_ms > p.head_ms {
                 NoteKind::Hold { end_ms: p.tail_ms }
             } else {
@@ -1068,45 +1140,45 @@ fn flush_mgq_lane(pending: &mut [Option<MgqPending>; LANE_COUNT], notes: &mut Ve
     }
 }
 
-/// MGQ runs end at a gap (a dropped `00` object), another channel or a
-/// measure boundary.
-fn flush_mgq(pending: &mut [Option<MgqPending>; LANE_COUNT], notes: &mut Vec<Note>) {
-    for lane in 0..LANE_COUNT {
-        flush_mgq_lane(pending, notes, lane);
+/// MGQ runs end at a gap (a dropped `00` object) or a measure boundary.
+fn flush_mgq(pending: &mut [Option<MgqPending>], notes: &mut Vec<Note>) {
+    for slot in 0..pending.len() {
+        flush_mgq_lane(pending, notes, slot);
     }
 }
 
-/// Long notes in a lane channel: `#LNOBJ` marks the tail with a dedicated
-/// object id; channels 51..59 instead come in (head, tail) pairs. In both
-/// cases a normal object first waits in `pending` so a following tail can
-/// upgrade it into a hold.
+/// Long notes: `#LNOBJ` marks the tail with a dedicated object id on the
+/// ordinary 11..19 channels; 51..59 come in (head, tail) pairs instead.
+/// `slot` indexes the state array, `lane` is where the note is emitted; they
+/// differ for the nine long-note slots, which map onto seven lanes.
 fn lane_event(
-    pending: &mut [Option<Pending>; LANE_COUNT],
+    pending: &mut [Option<Pending>],
     notes: &mut Vec<Note>,
+    slot: usize,
     lane: usize,
     t: f64,
     value: u16,
     pair_channel: bool,
     ln_obj: Option<u16>,
 ) {
-    if lane >= LANE_COUNT {
+    if slot >= pending.len() || lane >= LANE_COUNT {
         return;
     }
     // A bare #LNOBJ object with no preceding note is a virtual marker, not a
     // playable note: drop it instead of sending a phantom keysound.
-    if !pair_channel && ln_obj == Some(value) && pending[lane].is_none() {
+    if !pair_channel && ln_obj == Some(value) && pending[slot].is_none() {
         return;
     }
     let is_tail = if pair_channel {
-        pending[lane].is_some()
+        pending[slot].is_some()
     } else {
         ln_obj == Some(value)
     };
     if is_tail {
-        if let Some(p) = pending[lane].take() {
+        if let Some(p) = pending[slot].take() {
             notes.push(Note {
                 time_ms: p.time_ms,
-                lane,
+                lane: p.lane,
                 kind: NoteKind::Hold { end_ms: t.max(p.time_ms) },
                 sample_ref: p.sample_ref,
                 volume: 1.0,
@@ -1115,17 +1187,17 @@ fn lane_event(
         }
         return;
     }
-    if let Some(p) = pending[lane].take() {
+    if let Some(p) = pending[slot].take() {
         notes.push(Note {
             time_ms: p.time_ms,
-            lane,
+            lane: p.lane,
             kind: NoteKind::Tap,
             sample_ref: p.sample_ref,
             volume: 1.0,
             pan: 0.0,
         });
     }
-    pending[lane] = Some(Pending { time_ms: t, sample_ref: value as u32 });
+    pending[slot] = Some(Pending { time_ms: t, sample_ref: value as u32, lane });
 }
 
 fn split_command(s: &str) -> (&str, &str) {

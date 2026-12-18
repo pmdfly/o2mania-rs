@@ -6,7 +6,7 @@ use crate::chart::{NoteKind, LANE_COUNT};
 use crate::color::Color;
 use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport};
 use crate::game::{
-    jump_items, App, ContextMenu, EditField, ListCache, NoteState, Play, Screen, SortKey,
+    jump_items, App, ContextMenu, DisplayRow, EditField, ListCache, NoteState, Play, Screen, SortKey,
     LANE_LABELS,
 };
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
@@ -260,7 +260,7 @@ fn fmt_duration(sec: u32) -> String {
 
 /// OJN 显示三个难度段的等级；BMS 一个文件就是一张谱面，只有一个等级。
 fn level_text(s: &SongEntry, d: Difficulty) -> String {
-    if s.format == SongFormat::Bms {
+    if s.format.is_single_chart() {
         return format!("等级 {:02}", s.level(d));
     }
     Difficulty::ALL
@@ -340,7 +340,7 @@ fn draw_select(
     vp: Viewport,
     mouse: Mouse,
     cache: &ListCache,
-) {
+) -> (usize, usize) {
     out.push(Draw::Clear(skin.bg));
     let w = vp.w;
     let h = vp.h;
@@ -450,7 +450,8 @@ fn draw_select(
         FILTER_FS, Action::ClearFilters, skin, mouse,
     );
 
-    let vis = &cache.rows;
+    // 代表行与 cache.display 等长，光标 / 滚动条 / 跳转栏都按它下标。
+    let vis = &cache.repr;
     let pinned_len = cache.pinned_len;
     // 按等级排序时列表把每个难度段各算一首，总数也用同样的口径。
     let total = if app.sort == SortKey::Level {
@@ -461,9 +462,19 @@ fn draw_select(
     } else {
         app.songs.len()
     };
+    // 聚合行按组内谱面数计入，保持「共 N 首」的谱面口径与右侧总数一致。
+    let shown: usize = cache
+        .display
+        .iter()
+        .skip(pinned_len)
+        .map(|d| match d {
+            DisplayRow::Group(g) => g.songs.len(),
+            DisplayRow::Song(_) => 1,
+        })
+        .sum();
     label(
         out,
-        &format!("共 {} / {} 首", vis.len() - pinned_len, total),
+        &format!("共 {} / {} 首", shown, total),
         (w - 142.0).max(reset_x + 72.0), fy + 22.0, FILTER_FS, skin.accent,
     );
     line(out, 24.0, fy + fh + 6.0, w - 24.0, fy + fh + 6.0, 1.0, skin.divider);
@@ -540,11 +551,20 @@ fn draw_select(
         label(out, "没有曲目符合当前筛选条件。", 28.0, list_top + 30.0, 22.0, skin.text);
         label(out, "点「重置」清空筛选，或调整等级 / 流派 / 搜索词。", 28.0, list_top + 60.0, 16.0, skin.dim);
     } else {
-        for (pos, &row) in vis.iter().enumerate().skip(start).take(max_rows) {
+        for (pos, item) in cache.display.iter().enumerate().skip(start).take(max_rows) {
+            let group = match item {
+                DisplayRow::Group(g) => Some(g),
+                DisplayRow::Song(_) => None,
+            };
+            let row = item.row().unwrap_or_else(|| group.unwrap().first);
             let song = &app.songs[row.song];
-            cover_songs.push(row.song);
+            if let Some(g) = group {
+                cover_songs.extend(g.covers.iter().copied());
+            } else {
+                cover_songs.push(row.song);
+            }
             let d = row.difficulty;
-            let checked = app.selected.contains(&row);
+            let checked = group.is_none() && app.selected.contains(&row);
             let focused = pos == app.select.cursor;
             // 单选态的 cursor 只是内部滚动/播放位置，不代表已选中。若把它
             // 也当选中外观，开程序时 cursor=0 会让最顶端那首凭空高亮成
@@ -565,22 +585,39 @@ fn draw_select(
                 rect(out, r[0], r[1], 3.0, r[3], skin.warn);
             }
 
-            // 封面 + 收藏红心（左上角）。
+            // 封面 + 收藏红心（左上角）。聚合行把前几张封面错开叠成一摞。
             let cx = jx + jw + 8.0;
             let cy = y + 4.0;
-            match app.covers.get(row.song) {
-                Some(CoverState::Ready(_)) => {
-                    out.push(Draw::Cover { song: row.song, x: cx, y: cy, w: cw, h: ch });
-                }
-                Some(CoverState::Missing) => {
-                    rect(out, cx, cy, cw, ch, skin.key_cap);
-                    if ch >= 80.0 {
-                        label(out, "无封面", cx + 8.0, cy + ch * 0.5, 13.0, skin.dim);
+            if let Some(g) = group {
+                // 从最底层（偏移最大）画到最上层，每层加一圈暗边框当卡边。
+                for (k, &si) in g.covers.iter().enumerate().rev() {
+                    let step = k as f32 * 4.0;
+                    let x = cx + step;
+                    rect(out, x - 2.0, cy - 2.0, cw + 4.0, ch + 4.0, skin.divider);
+                    match app.covers.get(si) {
+                        Some(CoverState::Ready(_)) => {
+                            out.push(Draw::Cover { song: si, x, y: cy, w: cw, h: ch });
+                        }
+                        _ => rect(out, x, cy, cw, ch, skin.key_cap),
                     }
                 }
-                _ => rect(out, cx, cy, cw, ch, skin.field),
+                // 右上角标出张数，堆叠看不清时仍能分辨是聚合行。
+                center_in(out, &g.songs.len().to_string(), [cx + cw - 22.0, cy + 4.0, 20.0, 18.0], 13.0, skin.text);
+            } else {
+                match app.covers.get(row.song) {
+                    Some(CoverState::Ready(_)) => {
+                        out.push(Draw::Cover { song: row.song, x: cx, y: cy, w: cw, h: ch });
+                    }
+                    Some(CoverState::Missing) => {
+                        rect(out, cx, cy, cw, ch, skin.key_cap);
+                        if ch >= 80.0 {
+                            label(out, "无封面", cx + 8.0, cy + ch * 0.5, 13.0, skin.dim);
+                        }
+                    }
+                    _ => rect(out, cx, cy, cw, ch, skin.field),
+                }
             }
-            if is_favorite(app, row.song) {
+            if group.is_none() && is_favorite(app, row.song) {
                 // 深色偏移 1px 的投影代替实心背景块，封面亮部也不糊成一团。
                 label(out, "♥", cx + 4.0, cy + 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.75));
                 label(out, "♥", cx + 3.0, cy + 17.0, 16.0, Color::new(1.0, 0.28, 0.38, 1.0));
@@ -589,20 +626,24 @@ fn draw_select(
             // 按等级排序时每行已是一个难度段，去掉行内难度按钮；BMS 一个
             // 文件只有一张谱面，也不显示。其余排序靠按钮切换 OJN 谱面难度，
             // 文字区给它们让出位置。
-            let show_diff_buttons = app.sort != SortKey::Level && song.format != SongFormat::Bms;
+            let show_diff_buttons = app.sort != SortKey::Level
+                && group.is_none()
+                && song.format == SongFormat::Ojn;
             let dbw = 52.0;
             let dbx = sb_x - 8.0 - 3.0 * (dbw + 4.0);
             let tx = cx + cw + 12.0;
             let text_right = if show_diff_buttons { dbx - 8.0 } else { sb_x - 8.0 };
             let tw = (text_right - tx).max(40.0);
             let color = if active { skin.text } else { skin.dim };
-            let mark = if app.multi_select {
+            let mark = if group.is_some() {
+                "+"
+            } else if app.multi_select {
                 if checked { "[√]" } else { "[ ]" }
             } else {
                 if checked { ">" } else { " " }
             };
             // 按等级排序时一行就是一个难度段，OJN 歌名右侧标出是哪一段。
-            let title = if app.sort == SortKey::Level && song.format != SongFormat::Bms {
+            let title = if app.sort == SortKey::Level && song.format == SongFormat::Ojn {
                 format!("{} [{}]", song.title, d.label())
             } else {
                 song.title.clone()
@@ -612,19 +653,31 @@ fn draw_select(
             } else {
                 title
             };
-            let stem = song.file_stem().to_string();
+            let file = song.display_filename().into_owned();
             let dur = fmt_duration(song.duration_s(d));
             let lv = level_text(song, d);
             let bpm = format!("BPM {:.1}", song.bpm);
-            let fields = [
-                format!("{} {}", mark, title),
-                song.artist.clone(),
-                song.genre_display.clone(),
-                dur,
-                lv,
-                bpm,
-                stem,
-            ];
+            let fields: Vec<String> = if let Some(g) = group {
+                vec![
+                    format!("{} {}", mark, g.name),
+                    g.artist.clone(),
+                    g.genre.clone(),
+                    "—".to_string(),
+                    format!("等级 {}", g.level),
+                    format!("BPM {}", g.bpm),
+                    format!("{} 张谱面", g.songs.len()),
+                ]
+            } else {
+                vec![
+                    format!("{} {}", mark, title),
+                    song.artist.clone(),
+                    song.genre_display.clone(),
+                    dur,
+                    lv,
+                    bpm,
+                    file,
+                ]
+            };
             let sub = if checked { skin.text } else { skin.dim };
             let scroll = hovered(r, mouse);
             match lines {
@@ -641,16 +694,34 @@ fn draw_select(
                 }
             }
 
-            // 整行点击（勾选 / 聚焦）。难度按钮在其后 push，命中优先级更高。
-            hits.push(Hit {
-                rect: r,
-                action: Action::ToggleRow(row.song, d.index() as u8),
-            });
-            // 封面单独可点：排在整行命中之后，点小图看大图而不是勾选。
-            hits.push(Hit {
-                rect: [cx, cy, cw, ch],
-                action: Action::ViewCover(row.song),
-            });
+            // 整行点击：聚合行展开，单曲行照常勾选 / 聚焦。
+            if let Some(g) = group {
+                hits.push(Hit { rect: r, action: Action::ToggleGroup(g.id) });
+                // 堆叠封面也点成展开，不打开某张单独的大图。
+                hits.push(Hit {
+                    rect: [cx, cy, cw + (g.covers.len().saturating_sub(1) as f32 * 4.0), ch],
+                    action: Action::ToggleGroup(g.id),
+                });
+            } else {
+                hits.push(Hit {
+                    rect: r,
+                    action: Action::ToggleRow(row.song, d.index() as u8),
+                });
+                // 封面单独可点：排在整行命中之后，点小图看大图而不是勾选。
+                hits.push(Hit {
+                    rect: [cx, cy, cw, ch],
+                    action: Action::ViewCover(row.song),
+                });
+            }
+            // 展开组的首个成员行留一个折叠入口，否则组行消失后无法收起。
+            if cache.expanded_first == Some(pos) && group.is_none() {
+                if let Some(gid) = app.expanded_group {
+                    let fr = [cx, cy, 18.0, 18.0];
+                    rect(out, fr[0], fr[1], fr[2], fr[3], skin.field);
+                    center_in(out, "-", fr, 13.0, skin.text);
+                    hits.push(Hit { rect: fr, action: Action::ToggleGroup(gid) });
+                }
+            }
             if show_diff_buttons {
                 let dby = y + (row_h - 24.0) * 0.5;
                 for (i, &di) in Difficulty::ALL.iter().enumerate() {
@@ -848,7 +919,7 @@ fn draw_select(
         // 单选态只显示真正选中的那首；未选择时留空，不再默认报出顶端行。
         let s = &app.songs[r.song];
         // BMS 没有 EX/NM/HD 三段，单选信息里不再标「简单 / 普通 / 困难」。
-        let head = if s.format == SongFormat::Bms {
+        let head = if s.format.is_single_chart() {
             s.title.clone()
         } else {
             format!("{} | {}", s.title, r.difficulty.label())
@@ -939,6 +1010,8 @@ fn draw_select(
         center(out, title, 42.0, 22.0, skin.text);
         center(out, "点击任意处或按 Esc 关闭", h - 26.0, 15.0, skin.dim);
     }
+
+    (start, max_rows)
 }
 
 fn draw_context(
@@ -957,9 +1030,9 @@ fn draw_context(
     let bh = if m.confirm_delete || m.confirm_bulk_delete {
         132.0
     } else if bulk {
-        186.0
+        216.0
     } else {
-        96.0
+        130.0
     };
     let x = m.x.min(vp.w - bw - 12.0);
     let y = m.y.min(vp.h - bh - 12.0);
@@ -989,9 +1062,14 @@ fn draw_context(
             Action::ContextFavorite, skin, mouse,
         );
         button(out, hits, "删除", [x + 10.0, y + 68.0, bw - 20.0, 26.0], Action::ContextDelete, skin, mouse);
+        button(
+            out, hits, "打开文件所在位置",
+            [x + 10.0, y + 98.0, bw - 20.0, 26.0],
+            Action::ContextOpenLocation, skin, mouse,
+        );
         if bulk {
             // 多选态额外给出已选数量与两个批量操作，与单选的收藏/删除分开。
-            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 116.0, 14.0, skin.dim);
+            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 146.0, 14.0, skin.dim);
             // 混合或全未收藏时是「收藏已选」（补齐未收藏的）；全部已收藏
             // 时改成「取消收藏已选」，判定与动作同源，不会各判各的。
             let fav_caption = if app.selected_all_favorited() {
@@ -1001,12 +1079,12 @@ fn draw_context(
             };
             button(
                 out, hits, fav_caption,
-                [x + 10.0, y + 124.0, bw - 20.0, 26.0],
+                [x + 10.0, y + 154.0, bw - 20.0, 26.0],
                 Action::ContextFavoriteSelected, skin, mouse,
             );
             button(
                 out, hits, "删除已选",
-                [x + 10.0, y + 154.0, bw - 20.0, 26.0],
+                [x + 10.0, y + 184.0, bw - 20.0, 26.0],
                 Action::ContextDeleteSelected, skin, mouse,
             );
         }
@@ -1653,7 +1731,8 @@ fn draw_play(
     // 小节；speed 只改这个比例，不改 now_ms，音乐与判定恒按真实时间。
     // 跨变速点时用 Chart::chart_delta 逐段积分，而不是拿判定线所在那一
     // 段的 BPM 算出单一 px_per_ms 套给整屏（那样全屏音符会一起跳）。
-    // BMS SC/SP 再乘上视觉倍率：visual_delta 分段积分，判定仍用 chart_delta。
+    // BMS SC 滚动倍率 × SP 间距倍率：visual_delta 按两类事件分段积分，
+    // 判定仍用 chart_delta。
     const SCROLL_CONSTANT: f64 = 275.0;
     let speed_f64 = play.speed.max(0.01) as f64;
     let window_measures = SCROLL_CONSTANT / 240.0 / speed_f64;
@@ -1882,7 +1961,7 @@ fn draw_play(
     let rh_w = 460.0;
     let rh_x = vp.w - 16.0 - rh_w;
     // BMS 一张谱面一个等级，不套 OJN 的 EX/NM/HD 名称。
-    let dim_text = if play.song.format == SongFormat::Bms {
+    let dim_text = if play.song.format.is_single_chart() {
         format!("等级 {}  BPM {:.1}", play.chart.level, play.chart.base_bpm)
     } else {
         format!(
@@ -2160,7 +2239,7 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
         label(out, &format!("{}", i + 1), cols[0], y, 14.0, col);
         row_line(
             out,
-            &if song.is_some_and(|s| s.format == SongFormat::Bms) {
+            &if song.is_some_and(|s| s.format.is_single_chart()) {
                 title.to_string()
             } else {
                 format!("{} [{}]", title, row.difficulty.label())
@@ -2213,7 +2292,7 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
     center(out, &r.title, 124.0, 26.0, skin.text);
     center(
         out,
-        &if r.format == SongFormat::Bms {
+        &if r.format.is_single_chart() {
             format!("等级 {}", r.level)
         } else {
             format!("谱面 {}   等级 {}", r.difficulty.label(), r.level)
@@ -2268,8 +2347,11 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
     let mut hits = Vec::new();
     let mut cover_songs = Vec::new();
     let skin = &app.skin;
+    let mut list_visible = (0, 0);
     match &app.screen {
-        Screen::Select => draw_select(&mut draws, &mut hits, &mut cover_songs, app, skin, vp, mouse, cache),
+        Screen::Select => {
+            list_visible = draw_select(&mut draws, &mut hits, &mut cover_songs, app, skin, vp, mouse, cache);
+        }
         Screen::Libraries => draw_libraries(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Settings => draw_settings(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Playing(p) => {
@@ -2293,5 +2375,5 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
         }
         Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
     }
-    Scene { draws, hits, cover_songs }
+    Scene { draws, hits, cover_songs, list_visible }
 }

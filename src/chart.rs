@@ -111,9 +111,12 @@ pub struct Chart {
     pub invisible: Vec<InvisibleNote>,
     pub auto: Vec<AutoSample>,
     pub timings: Vec<TimingPoint>,
-    /// BMS SC/SP 通道产生的视觉滚动倍率事件，按 time_ms 排好序。
+    /// BMS SC 通道（`#SCROLLxx`）的滚动倍率事件，按 time_ms 排好序。
     /// OJN 谱面为空。只影响绘制坐标，不进入判定窗口。
     pub scroll_events: Vec<ScrollPoint>,
+    /// BMS SP 通道（`#SPEEDxx`）的音符间距倍率事件，独立的一条轨。
+    /// 与 SC 同类型事件各自「后者覆盖前者」，不同类型则相乘，互不覆盖。
+    pub spacing_events: Vec<ScrollPoint>,
     /// `timings[i]` 处的绝对谱面坐标（以首个 tempo 点为 0），由
     /// `Chart::build_timing_pos` 一次算出。`measure_at` 靠它二分定位段，
     /// 判定与绘制共用同一份坐标，不再逐段积分。
@@ -337,6 +340,7 @@ impl Chart {
             auto,
             timings,
             scroll_events: Vec::new(),
+            spacing_events: Vec::new(),
             timing_pos,
             max_hold_ms,
             duration_ms,
@@ -448,7 +452,7 @@ impl Chart {
         self.measure_at(t1) - self.measure_at(t0)
     }
 
-    /// 当前生效的视觉滚动倍率（BMS SC/SP）；没有事件时恒为 1。
+    /// 当前生效的 SC 滚动倍率；没有事件时恒为 1。同类事件后者覆盖前者。
     pub fn scroll_at(&self, time_ms: f64) -> f64 {
         let i = self
             .scroll_events
@@ -457,24 +461,38 @@ impl Chart {
         self.scroll_events.get(i).map_or(1.0, |e| e.factor)
     }
 
-    /// 绘制用的坐标增量：把 `chart_delta` 按滚动事件分段积分，每段乘上
-    /// 该段起点的倍率。判定仍只用 `chart_delta`，所以变速不会动判定窗。
+    /// 当前生效的 SP 间距倍率；独立轨，与 SC 不互相覆盖。
+    pub fn spacing_at(&self, time_ms: f64) -> f64 {
+        let i = self
+            .spacing_events
+            .partition_point(|e| e.time_ms <= time_ms)
+            .saturating_sub(1);
+        self.spacing_events.get(i).map_or(1.0, |e| e.factor)
+    }
+
+    /// 绘制用的坐标增量：把 `chart_delta` 按两类视觉事件分段积分，每段乘上
+    /// 该段起点的 SC 滚动倍率 × SP 间距倍率。判定仍只用 `chart_delta`，
+    /// 所以变速不会动判定窗；两个乘数始终为正，`visual_delta` 保持单调。
     pub fn visual_delta(&self, t0: f64, t1: f64) -> f64 {
-        if self.scroll_events.is_empty() {
+        if self.scroll_events.is_empty() && self.spacing_events.is_empty() {
             return self.chart_delta(t0, t1);
         }
         let (a, b, sign) = if t0 <= t1 { (t0, t1, 1.0) } else { (t1, t0, -1.0) };
-        let mut cuts = Vec::with_capacity(self.scroll_events.len() + 2);
+        let mut cuts = Vec::with_capacity(
+            self.scroll_events.len() + self.spacing_events.len() + 2,
+        );
         cuts.push(a);
-        for e in &self.scroll_events {
+        for e in self.scroll_events.iter().chain(&self.spacing_events) {
             if e.time_ms > a && e.time_ms < b {
                 cuts.push(e.time_ms);
             }
         }
         cuts.push(b);
+        cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        cuts.dedup();
         let mut total = 0.0;
         for w in cuts.windows(2) {
-            total += self.chart_delta(w[0], w[1]) * self.scroll_at(w[0]);
+            total += self.chart_delta(w[0], w[1]) * self.scroll_at(w[0]) * self.spacing_at(w[0]);
         }
         sign * total
     }

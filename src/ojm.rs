@@ -59,11 +59,26 @@ pub struct Sample {
     pub codec_code: i16,
 }
 
+/// bmson: one keysound id that plays a time window of a whole-file stem.
+/// `AudioEngine::load_bank` decodes the stem once and lets every slice share
+/// its PCM, so a 19-stem bmson chart does not duplicate decoded audio.
+#[derive(Debug, Clone)]
+pub struct SampleSlice {
+    /// Ref id of the stem in `SampleBank::samples`.
+    pub source: u32,
+    /// Offset into the stem's own audio timeline (milliseconds).
+    pub start_ms: f64,
+    /// End of the window; `None` means "to the end of the stem".
+    pub end_ms: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SampleBank {
     pub format: OjmFormat,
     pub encryption_flag: i32,
     pub samples: HashMap<u32, Sample>,
+    /// bmson slices keyed by their own ref id. Empty for OJN / BMS banks.
+    pub slices: HashMap<u32, SampleSlice>,
     pub warnings: Vec<String>,
     /// Some later OJM packages contain no W-bank keysounds at all, only one
     /// whole-song Ogg (the BGM). The chart still references W refs 0..N, so
@@ -111,6 +126,7 @@ fn parse_m30(raw: &[u8], mode: M30Mode) -> Result<SampleBank> {
         format: OjmFormat::M30,
         encryption_flag,
         samples: HashMap::new(),
+        slices: HashMap::new(),
         warnings: Vec::new(),
         bgm_ref: None,
     };
@@ -256,6 +272,7 @@ fn parse_omc(raw: &[u8], encrypted: bool, format: OjmFormat) -> Result<SampleBan
         format,
         encryption_flag: 0,
         samples: HashMap::new(),
+        slices: HashMap::new(),
         warnings: Vec::new(),
         bgm_ref: None,
     };

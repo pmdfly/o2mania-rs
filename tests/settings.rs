@@ -22,6 +22,7 @@ fn defaults_and_roundtrip() {
     assert_eq!(s.judge_mode, JudgeMode::O2Jam);
     assert_eq!(s.judge_difficulty, JudgeDifficulty::Normal);
     assert_eq!(s.fps_limit, 60);
+    assert_eq!(s.cover_size, 2); // 选曲页默认大封面
     assert!(!s.vsync);
     assert!(!s.show_fps);
     assert_eq!(parse(&serialize(&s)), s);
@@ -188,4 +189,32 @@ fn comments_sections_and_unknown_keys_are_ignored() {
     );
     assert_eq!(parse(&text).master_volume, 0.55);
     assert_eq!(parse(&text).offset_ms, 0.0);
+}
+
+#[test]
+fn page_up_and_page_down_shortcuts_are_configurable() {
+    use o2mania_rs::keys::{SH_ENTER, SH_PAGE_DOWN, SH_PAGE_UP, SHORTCUTS};
+
+    let s = Settings::default();
+    assert_eq!(SHORTCUTS, 7);
+    assert_eq!(s.keybinds.shortcuts[SH_PAGE_UP], "PageUp");
+    assert_eq!(s.keybinds.shortcuts[SH_PAGE_DOWN], "PageDown");
+    assert_eq!(KeyBindings::slot_label(7), "上翻页");
+    assert_eq!(KeyBindings::slot_label(8), "下翻页");
+    assert_eq!(KeyBindings::display("PageUp"), "PgUp");
+    assert_eq!(KeyBindings::display("PageDown"), "PgDn");
+
+    let text = serialize(&s);
+    assert!(text.contains("key_page_up = PageUp\n"));
+    assert!(text.contains("key_page_down = PageDown\n"));
+    // 两个新槽可以像其它槽一样改绑，且能往返保存。
+    let kb = parse("[设置]\nkey_page_up = F3\nkey_page_down = F4\n").keybinds;
+    assert_eq!(kb.shortcuts[SH_PAGE_UP], "F3");
+    assert_eq!(kb.shortcuts[SH_PAGE_DOWN], "F4");
+    assert_eq!(parse(&serialize(&parse("[设置]\nkey_page_up = F3\n"))), parse("[设置]\nkey_page_up = F3\n"));
+    // 旧的上/下方向键快捷键行不再被识别，其余槽不受影响。
+    let old = parse("[设置]\nkey_up = ArrowUp\nkey_down = ArrowDown\nkey_confirm = KeyZ\n").keybinds;
+    assert_eq!(old.shortcuts[SH_PAGE_UP], "PageUp");
+    assert_eq!(old.shortcuts[SH_PAGE_DOWN], "PageDown");
+    assert_eq!(old.shortcuts[SH_ENTER], "KeyZ");
 }

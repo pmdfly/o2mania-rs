@@ -37,7 +37,8 @@ const KEY_CODES: &[KeyCode] = &[
     KeyCode::ShiftRight, KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft,
     KeyCode::SuperRight, KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::ArrowLeft, KeyCode::ArrowRight, KeyCode::Numpad0,
     KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3, KeyCode::Numpad4, KeyCode::Numpad5, KeyCode::Numpad6,
-    KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9, KeyCode::NumpadEnter,];
+    KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9, KeyCode::NumpadEnter,
+    KeyCode::PageUp, KeyCode::PageDown,];
 const _: () = assert!(KEY_CODES.len() == keys::KEY_NAMES.len());
 
 fn key_name(pk: PhysicalKey) -> Option<&'static str> {
@@ -83,8 +84,8 @@ fn accumulate(pending: &mut Input, batch: Input) {
     // 边沿必须无损累积：原版逐条派发事件队列，每帧只留一个布尔会把
     // 同轨连打压成一次，也让判定时刻被量化到帧。
     pending.lane_events.extend(batch.lane_events);
-    pending.up |= batch.up;
-    pending.down_key |= batch.down_key;
+    pending.page_up |= batch.page_up;
+    pending.page_down |= batch.page_down;
     pending.enter |= batch.enter;
     pending.escape |= batch.escape;
     pending.backspace |= batch.backspace;
@@ -464,6 +465,7 @@ impl ApplicationHandler for State {
                     &self.list_cache,
                 );
                 let input = std::mem::take(&mut self.pending_input);
+                self.app.list_visible = scene.list_visible;
                 game::update(&mut self.app, &input, &scene.hits);
                 self.sync_ime(&window);
                 // A click may change filters/sort: only recompute on a version bump.
@@ -582,8 +584,8 @@ impl ApplicationHandler for State {
                 continue;
             }
             match name {
-                n if n == kb.shortcuts[keys::SH_UP].as_str() => input.up = true,
-                n if n == kb.shortcuts[keys::SH_DOWN].as_str() => input.down_key = true,
+                n if n == kb.shortcuts[keys::SH_PAGE_UP].as_str() => input.page_up = true,
+                n if n == kb.shortcuts[keys::SH_PAGE_DOWN].as_str() => input.page_down = true,
                 n if n == kb.shortcuts[keys::SH_ENTER].as_str() || n == "NumpadEnter" => input.enter = true,
                 n if n == kb.shortcuts[keys::SH_BACKSPACE].as_str() => input.backspace = true,
                 n if n == kb.shortcuts[keys::SH_ESCAPE].as_str() => input.escape = true,

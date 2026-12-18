@@ -3,7 +3,7 @@
 
 use o2mania_rs::filter::{song_matches, SearchMode, SelectFilter};
 use o2mania_rs::ojn::Difficulty;
-use o2mania_rs::songdb::{bms_genre, SongEntry, SongFormat};
+use o2mania_rs::songdb::{audio_key, bms_genre, SongEntry, SongFormat};
 use std::path::PathBuf;
 
 fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongEntry {
@@ -30,6 +30,7 @@ fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongE
         durations_s: [100, 100, 100],
         sections,
         encrypted: false,
+        bgm_key: String::new(),
     }
 }
 
@@ -227,6 +228,56 @@ fn bms_genre_maps_chinese_and_english_names() {
 }
 
 #[test]
+fn every_format_displays_the_filename_with_extension() {
+    // 歌曲信息里显示的文件名一律含扩展名，OJN 也不例外。
+    let ojn = song("D:/Music/O2MA548.ojn", "花好月圆", [5, 12, 25], [true; 3]);
+    assert_eq!(ojn.display_filename().as_ref(), "O2MA548.ojn");
+    assert_eq!(ojn.file_stem(), "O2MA548");
+
+    // BMS/BME/BML 共用 Bms 格式，.bmson 单独一个解析器；四种后缀都显示完整
+    // 文件名以便区分同目录下的不同谱面。
+    for (path, fmt) in [
+        ("D:/Aragami/_Aragami_A.bml", SongFormat::Bms),
+        ("D:/Aragami/_Gorigami.bme", SongFormat::Bms),
+        ("D:/Aragami/_1_BAKA.bms", SongFormat::Bms),
+        ("D:/Bmson/inf_fields_SPA.bmson", SongFormat::Bmson),
+    ] {
+        let mut s = song(path, "Aragami", [12, 0, 0], [true, false, false]);
+        s.format = fmt;
+        let want = PathBuf::from(path).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(s.display_filename().as_ref(), want.as_str(), "{path}");
+        // 排序 / 跳转锚点 / 文件名搜索不被显示口径牵动。
+        assert_eq!(s.file_stem(), want.rsplit_once('.').unwrap().0);
+    }
+}
+
+#[test]
+fn file_name_search_ignores_the_extension() {
+    let mut s = song("D:/Aragami/_Aragami_A.bml", "Aragami", [12, 0, 0], [true, false, false]);
+    s.format = SongFormat::Bms;
+    let mut f = SelectFilter { mode: SearchMode::File, ..Default::default() };
+    // 显示的是 `_Aragami_A.bml`，但搜索只匹配文件名部分。
+    f.search = "aragami_a".into();
+    assert!(matches(&s, &f));
+    f.search = ".bml".into();
+    assert!(!matches(&s, &f));
+    f.search = "aragami_a.bml".into();
+    assert!(!matches(&s, &f));
+    f.search = ".bme".into();
+    assert!(!matches(&s, &f));
+    // OJN 也是同一口径：显示 `O2MA548.ojn`，搜后缀不命中、搜主名命中。
+    let ojn = song("D:/Music/O2MA548.ojn", "花好月圆", [5, 12, 25], [true; 3]);
+    f.search = ".ojn".into();
+    assert!(!matches(&ojn, &f));
+    f.search = "o2ma548".into();
+    assert!(matches(&ojn, &f));
+    // 歌曲名模式不受影响。
+    let mut f2 = SelectFilter { mode: SearchMode::Title, ..Default::default() };
+    f2.search = "aragami".into();
+    assert!(matches(&s, &f2));
+}
+
+#[test]
 fn bms_genre_falls_back_to_other_and_closes_the_filter_loop() {
     for raw in ["", "J-POP", "VOCALOID", "発狂BMS", "Ren'ai"] {
         assert_eq!(bms_genre(raw), "其他", "{raw}");
@@ -248,4 +299,17 @@ fn bms_genre_falls_back_to_other_and_closes_the_filter_loop() {
     s.genre = bms_genre("VOCALOID").to_string();
     assert_eq!(s.genre, "其他");
     assert!(matches(&s, &f));
+}
+
+#[test]
+fn audio_key_identifies_the_same_background_music() {
+    // 斜杠方向、目录前缀、大小写与定义顺序都不影响「同一批音源」判定。
+    let a = audio_key(["sub\\Kick.ogg".into(), "Mdrd.mp3".into(), "SUB/Bass.OGG".into()]);
+    let b = audio_key(["MDRD.MP3".into(), "sub/bass.ogg".into(), "sub/Kick.ogg".into()]);
+    assert_eq!(a, b);
+    assert_eq!(a, "bass.ogg|kick.ogg|mdrd.mp3");
+    // 少一个音源就是另一首歌；空清单不参与聚合。
+    let c = audio_key(["mdrd.mp3".into(), "sub/kick.ogg".into()]);
+    assert_ne!(a, c);
+    assert_eq!(audio_key(Vec::<String>::new()), "");
 }
