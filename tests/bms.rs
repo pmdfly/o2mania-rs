@@ -47,14 +47,18 @@ fn notes_and_auto_channel_share_the_wav_ids() {
         "#BPM 120\n#00011:0100\n#00001:02\n#00031:03\n#00111:04",
     );
     assert_eq!(c.notes.len(), 2);
-    assert_eq!(c.notes[0].lane, 0);
+    assert_eq!(c.notes[0].lane, 1); // 1.2 scratch table: 16,11,12,13,14,15,18
     assert_eq!(c.notes[0].sample_ref, 1);
     assert!((c.notes[0].time_ms - LEAD_IN_MS).abs() < 1e-6);
     assert_eq!(c.notes[1].sample_ref, 4);
     assert!((c.notes[1].time_ms - (LEAD_IN_MS + 2000.0)).abs() < 1e-6);
-    assert_eq!(c.auto.len(), 2);
+    assert_eq!(c.auto.len(), 1);
     assert_eq!(c.auto[0].sample_ref, 2); // channel 01
-    assert_eq!(c.auto[1].sample_ref, 3); // channel 31..39
+    // 31..39 是 invisible notes：不进 auto、不进 notes、不计判定点，
+    // 只在玩家按下对应轨时发声。
+    assert_eq!(c.invisible.len(), 1);
+    assert_eq!(c.invisible[0].sample_ref, 3);
+    assert_eq!(c.invisible[0].lane, 1); // 31 -> visible 11 -> lane 1
     assert_eq!(c.total_judgement_points, 2);
 }
 
@@ -121,7 +125,7 @@ fn lnobj_builds_a_hold() {
 fn paired_ln_channel_builds_a_hold() {
     let c = chart("#BPM 120\n#00051:0100\n#00151:0200");
     assert_eq!(c.notes.len(), 1);
-    assert_eq!(c.notes[0].lane, 0);
+    assert_eq!(c.notes[0].lane, 1); // 51 -> visible 11 -> lane 1 in the 1.2 table
     match c.notes[0].kind {
         NoteKind::Hold { end_ms } => assert!((end_ms - (LEAD_IN_MS + 2000.0)).abs() < 1e-6),
         _ => panic!("expected a hold"),
@@ -399,17 +403,71 @@ fn lntype2_chains_consecutive_objects_into_a_hold() {
 }
 
 #[test]
-fn long_note_channels_cover_nine_slots() {
+fn long_note_channels_follow_the_visible_lane_table() {
     let f = BmsFile::parse(
         "#BPM 120\n#LNTYPE 1\n#00058:0100\n#00158:0200\n#00011:03",
         PathBuf::new(),
     );
     let c = f.build_chart(Difficulty::Easy).unwrap();
-    // Channel 58 maps to lane 7, which a 7-lane layout drops; the normal
-    // lane note is still playable.
-    assert_eq!(c.notes.len(), 1);
-    assert_eq!(c.notes[0].sample_ref, 3);
+    // 58 -> visible 18 -> lane 6 in the 1.2 scratch table, so the pair is a
+    // hold; the ordinary 11 note is a separate tap on lane 1.
+    assert_eq!(c.notes.len(), 2);
+    let hold = c.notes.iter().find(|n| n.lane == 6).unwrap();
+    assert_eq!(hold.sample_ref, 1);
+    assert!(matches!(hold.kind, NoteKind::Hold { .. }));
+    let tap = c.notes.iter().find(|n| n.lane == 1).unwrap();
+    assert_eq!(tap.sample_ref, 3);
     assert!(f.events.iter().any(|e| e.channel == 58));
+}
+
+#[test]
+fn iidx_like_channels_when_19_appears() {
+    // Channel 19 switches to the IIDX-like 7-key table. Use distinct measures
+    // so the notes are unambiguously ordered by time.
+    let f = BmsFile::parse(
+        "#BPM 120\n#00011:01\n#00112:02\n#00213:03\n#00314:04\n\
+         #00415:05\n#00518:06\n#00619:07\n#00716:08\n#00817:09",
+        PathBuf::new(),
+    );
+    let c = f.build_chart(Difficulty::Easy).unwrap();
+    // 16 (scratch) 被重映射降级为自动音；17 与 18 在原版同落内部通道 8，
+    // 因此重映射后都到 lane 5，19 落 lane 6。
+    assert_eq!(c.notes.len(), 8);
+    let lanes: Vec<usize> = c.notes.iter().map(|n| n.lane).collect();
+    assert_eq!(&lanes[..7], &[0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(lanes[7], 5);
+    assert!(c.auto.iter().any(|a| a.sample_ref == 8));
+}
+
+#[test]
+fn scratch_layout_when_19_is_absent() {
+    let f = BmsFile::parse(
+        "#BPM 120\n#00016:01\n#00111:02\n#00212:03\n#00313:04\n\
+         #00414:05\n#00515:06\n#00618:07",
+        PathBuf::new(),
+    );
+    let c = f.build_chart(Difficulty::Easy).unwrap();
+    // No channel 19 anywhere: scratch (16) takes lane 0, then 11..15, 18.
+    assert_eq!(c.notes.len(), 7);
+    let lanes: Vec<usize> = c.notes.iter().map(|n| n.lane).collect();
+    assert_eq!(lanes, vec![0, 1, 2, 3, 4, 5, 6]);
+    let refs: Vec<u32> = c.notes.iter().map(|n| n.sample_ref).collect();
+    assert_eq!(refs, vec![1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn long_note_channels_use_iidx_table_with_19() {
+    let f = BmsFile::parse(
+        "#BPM 120\n#00059:0200\n#00159:0300\n#00256:0400\n#00356:0500\n#00419:01",
+        PathBuf::new(),
+    );
+    let c = f.build_chart(Difficulty::Easy).unwrap();
+    // 59 -> visible 19 -> 内部 9 -> 8 -> lane 6；56 -> 内部 2 -> 18
+    // （scratch 长键降级为自动音），不进可击打轨。
+    let holds: Vec<_> = c.notes.iter().filter(|n| matches!(n.kind, NoteKind::Hold { .. })).collect();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].lane, 6);
+    assert_eq!(holds[0].sample_ref, 2);
 }
 
 #[test]
@@ -464,4 +522,76 @@ fn fixed_load_always_takes_random_1_and_case_1() {
         }
     }
     assert!(seen.len() > 1);
+}
+
+#[test]
+fn invisible_notes_follow_the_spec() {
+    // 31-39 与 11-19 一一对应（减 20）：不显示、不判定、不计判定点，
+    // 也不落到自动音轨上（不按就不响）。
+    let c = chart(
+        "#BPM 120\n#00011:01\n#00131:02\n#00232:03\n#00333:04\n\
+         #00434:05\n#00535:06\n#00636:07\n#00737:08\n#00838:09\n#00939:0A",
+    );
+    assert_eq!(c.notes.len(), 1); // 只有 11 是可见音符
+    assert_eq!(c.total_judgement_points, 1);
+    assert!(c.auto.is_empty());
+    // 兼容布局：31..35 -> lane 1..5，36 -> lane 0，37/38 -> lane 6，
+    // 39 无对应按键轨（内部通道 9 是自动音），按规范忽略。
+    assert_eq!(c.invisible.len(), 8);
+    let lanes: Vec<usize> = c.invisible.iter().map(|n| n.lane).collect();
+    assert_eq!(lanes, vec![1, 2, 3, 4, 5, 0, 6, 6]);
+    let refs: Vec<u32> = c.invisible.iter().map(|n| n.sample_ref).collect();
+    assert_eq!(refs, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+    // 隐藏音也参与歌曲时长，末尾的 39 被忽略后最后一个是 38。
+    assert!(c.duration_ms > LEAD_IN_MS + 8.0 * 2000.0);
+}
+
+#[test]
+fn invisible_notes_use_iidx_lanes_when_19_appears() {
+    let c = chart("#BPM 120\n#00019:01\n#00131:02\n#00239:03\n#00336:04");
+    // 31 -> lane 0，39 -> lane 6；36 在 IIDX-like 下降级为自动音，忽略。
+    assert_eq!(c.invisible.len(), 2);
+    assert_eq!(c.invisible[0].lane, 0);
+    assert_eq!(c.invisible[1].lane, 6);
+    assert!(c.auto.is_empty()); // 36 的隐藏音不按就不响
+}
+
+#[test]
+fn channel_17_and_18_share_a_lane_like_the_original() {
+    // 原版 0x450820：17 与 18 都映射到内部通道 8，即同一条轨。
+    let c = chart("#BPM 120\n#00017:01\n#00118:02");
+    assert_eq!(c.notes.len(), 2);
+    assert!(c.notes.iter().all(|n| n.lane == 6));
+}
+
+#[test]
+fn channel_19_is_not_dropped_and_selects_iidx_layout() {
+    // 19 自身置位 flags[9] 触发重映射，内部 9 → 8 → lane 6；
+    // 兼容布局里那个「内部 9 走 BGSnd」的分支需要未还原的 songinfo
+    // 条件挡住重映射才会出现，本项目不模拟该条件，故 19 不再被静默丢弃。
+    let c = chart("#BPM 120\n#00011:01\n#00119:02");
+    assert_eq!(c.notes.len(), 2);
+    assert_eq!(c.notes[0].lane, 0); // 11 重映射后到 lane 0
+    assert_eq!(c.notes[1].lane, 6); // 19 重映射后到 lane 6
+    assert!(c.auto.is_empty());
+}
+
+#[test]
+fn channel_59_alone_selects_iidx_layout() {
+    // 原版重映射开关是 flags[9]，19 或 59 产出音符都会置位；
+    // 只看 19 会把「只有 59」的谱面落在兼容布局并丢掉 59。
+    let c = chart("#BPM 120\n#00011:01\n#00159:0200\n#00259:0300");
+    let lanes: Vec<usize> = c.notes.iter().map(|n| n.lane).collect();
+    // 11 -> 内部 3 -> 2 -> lane 0；59 对 -> 内部 9 -> 8 -> lane 6。
+    assert_eq!(lanes, vec![0, 6]);
+    assert!(c.auto.is_empty());
+}
+
+#[test]
+fn iidx_layout_downgrades_scratch_to_auto() {
+    // 0x45706a：内部 2（通道 16）在重映射后变 18，即自动音组。
+    let c = chart("#BPM 120\n#00019:01\n#00116:02");
+    assert_eq!(c.notes.len(), 1);
+    assert_eq!(c.notes[0].lane, 6); // 19
+    assert!(c.auto.iter().any(|a| a.sample_ref == 2));
 }

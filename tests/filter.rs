@@ -24,6 +24,7 @@ fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongE
         artist: "Someone".into(),
         noter: "N".into(),
         genre: "抒情".into(),
+        genre_display: "抒情".into(),
         bpm: 130.0,
         levels,
         durations_s: [100, 100, 100],
@@ -234,6 +235,9 @@ fn bms_genre_falls_back_to_other_and_closes_the_filter_loop() {
     let mut s = song("D:/Music/a.bms", "A", [5, 12, 25], [true; 3]);
     s.format = SongFormat::Bms;
     s.genre = bms_genre("Trance").to_string();
+    s.genre_display = "Trance".to_string(); // 归一化只进筛选值，显示仍是谱面原样
+    assert_eq!(s.genre, "电子");
+    assert_eq!(s.genre_display, "Trance");
     let mut f = SelectFilter::default();
     f.formats[1] = true;
     f.genres[3] = true; // 电子

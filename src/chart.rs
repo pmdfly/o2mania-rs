@@ -65,6 +65,17 @@ impl Note {
     }
 }
 
+/// BMS 通道 31-39 的 1P invisible notes：不显示、不判定，玩家在触发窗口内
+/// 按下对应轨时只播放 keysound。不进 `notes`，因此不计判定点、分数、连击或血量。
+#[derive(Debug, Clone)]
+pub struct InvisibleNote {
+    pub time_ms: f64,
+    pub lane: usize,
+    pub sample_ref: u32,
+    pub volume: f32,
+    pub pan: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct AutoSample {
     pub time_ms: f64,
@@ -96,6 +107,8 @@ pub struct Chart {
     pub level: u16,
     pub base_bpm: f32,
     pub notes: Vec<Note>,
+    /// BMS 31-39 隐藏音；OJN 谱面为空。见 [`InvisibleNote`]。
+    pub invisible: Vec<InvisibleNote>,
     pub auto: Vec<AutoSample>,
     pub timings: Vec<TimingPoint>,
     /// BMS SC/SP 通道产生的视觉滚动倍率事件，按 time_ms 排好序。
@@ -320,6 +333,7 @@ impl Chart {
             level: head.levels[difficulty.index()],
             base_bpm: head.bpm,
             notes,
+            invisible: Vec::new(),
             auto,
             timings,
             scroll_events: Vec::new(),

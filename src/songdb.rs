@@ -157,7 +157,11 @@ pub struct SongEntry {
     pub file_sort: Box<[char]>,
     pub artist: String,
     pub noter: String,
+    /// 流派复选的筛选用值：OJN 是表内中文名，BMS 经 `bms_genre` 归一到同一张表。
     pub genre: String,
+    /// 歌曲信息里显示的流派文本，按谱面文件原样记录；BMS 的 `#GENRE` 是自由
+    /// 文本，不能让筛选归一化改写它。OJN 与 `genre` 相同。
+    pub genre_display: String,
     pub bpm: f32,
     pub levels: [u16; 3],
     pub durations_s: [u32; 3],
@@ -230,6 +234,7 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
         artist: h.artist.clone(),
         noter: h.noter.clone(),
         genre: h.genre_name().to_string(),
+        genre_display: h.genre_name().to_string(),
         bpm: h.bpm,
         levels: h.levels,
         durations_s: h.durations_s,
@@ -267,6 +272,7 @@ fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
         artist: bms.artist.clone(),
         noter: String::new(),
         genre: bms_genre(&bms.genre).to_string(),
+        genre_display: bms.genre.clone(),
         bpm: bms.bpm,
         // A BMS file is one chart: only the first difficulty slot exists.
         // `#DEGREE` is O2Mania's own degree column; use it when PLAYLEVEL is 0.

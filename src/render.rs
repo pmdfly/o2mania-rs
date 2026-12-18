@@ -619,7 +619,7 @@ fn draw_select(
             let fields = [
                 format!("{} {}", mark, title),
                 song.artist.clone(),
-                song.genre.clone(),
+                song.genre_display.clone(),
                 dur,
                 lv,
                 bpm,

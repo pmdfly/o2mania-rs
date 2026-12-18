@@ -14,6 +14,7 @@ fn with_tempos(timings: Vec<TimingPoint>) -> Chart {
         level: 0,
         base_bpm: 180.0,
         notes: vec![],
+        invisible: vec![],
         auto: vec![],
         timing_pos: Chart::build_timing_pos(&timings),
         timings,

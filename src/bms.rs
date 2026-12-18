@@ -10,12 +10,15 @@
 //! 04/06/07/0A BGA layers), plus what this rebuild adds on top: runtime
 //! branch blocks (`#RANDOM` / `#SWITCH` families), SC/SP scroll events,
 //! 0B..0E layer opacity and `.bme` / `.bml`. Channels 01/02/03/08/09,
-//! 11..17, 31..39, 51..59 are read into one absolute-time timeline. BGA
-//! images and video are decoded by the `game` layer.
+//! 11..19, 31..39, 51..59 are read into one absolute-time timeline, with
+//! O2Mania 1.4.2's internal-channel remapping (IIDX-like when 19/59 appears).
+//! 31-39 invisible notes follow the spec instead of the original's rejection.
+//! BGA images and video are decoded by the `game` layer.
 
 use crate::binary::{decode_with, score, utf8_sane, TextEncoding};
 use crate::chart::{
-    AutoSample, Chart, Note, NoteKind, ScrollPoint, TimingPoint, LANE_COUNT, LEAD_IN_MS,
+    AutoSample, Chart, InvisibleNote, Note, NoteKind, ScrollPoint, TimingPoint, LANE_COUNT,
+    LEAD_IN_MS,
 };
 use crate::error::{Error, Result};
 use crate::ojm::{OjmFormat, Sample, SampleBank};
@@ -30,6 +33,67 @@ pub const CH_SCROLL: u16 = 1020;
 pub const CH_SPEED: u16 = 1033;
 const BGA_CHANNELS: [&str; 8] = ["04", "06", "07", "0A", "0B", "0C", "0D", "0E"];
 const OPACITY_CHANNELS: [&str; 4] = ["0B", "0C", "0D", "0E"];
+
+/// 原版 0x450820 的「通道 → 内部通道」表，取自 .text 里 0x450908 的 59 项
+/// 索引表与 0x4508d0 的跳转表。51..59 减 40、31..39 减 20 后复用同一张表。
+/// 返回 None 表示原版会拒绝该通道。
+fn internal_channel(ch: u16) -> Option<u16> {
+    match ch {
+        11 | 51 => Some(3),
+        12 | 52 => Some(4),
+        13 | 53 => Some(5),
+        14 | 54 => Some(6),
+        15 | 55 => Some(7),
+        16 | 56 => Some(2),
+        17 | 57 | 18 | 58 => Some(8),
+        19 | 59 => Some(9),
+        1 => Some(18),
+        3 => Some(1),
+        8 => Some(100),
+        _ => None,
+    }
+}
+
+/// 原版 0x457052 起的 IIDX-like 重映射：解析完成后，把内部 2 转成 18
+/// （scratch 降级为自动音），把 3..9 各减 1，于是 11..19 变成七条轨。
+/// 判据见 `iidx_like`。
+fn remapped(int: u16, iidx: bool) -> u16 {
+    if iidx && (2..=9).contains(&int) {
+        if int == 2 { 18 } else { int - 1 }
+    } else {
+        int
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dest {
+    Lane(usize),
+    /// 内部通道 >8：原版 0x45db1f 走 48..255 号 BGSnd 声道自动播放。
+    Auto,
+}
+
+/// 播放侧 0x45d970 只把内部 2..8 当可击打轨（lane = int-2），其余走自动音。
+fn dest(int: u16) -> Option<Dest> {
+    match int {
+        2..=8 => Some(Dest::Lane((int - 2) as usize)),
+        9 | 18 => Some(Dest::Auto),
+        _ => None,
+    }
+}
+
+/// 原版 0x45701c/0x457022 用 `flags[9]`（内部通道 9 产出过音符，即出现 19
+/// 或 59）加一个未还原的 songinfo 字段作为重映射开关；这里取前者，
+/// 后者未还原故忽略。31-39 原版整段忽略，不参与判据。
+fn iidx_like(events: &[BmsEvent]) -> bool {
+    events.iter().any(|e| {
+        let vis = match e.channel {
+            11..=19 => e.channel,
+            51..=59 => e.channel - 40,
+            _ => return false,
+        };
+        internal_channel(vis) == Some(9)
+    })
+}
 
 /// BMS object ids and definition ids are base-36 (0..9, A..Z).
 pub fn base36(s: &str) -> Option<u16> {
@@ -724,6 +788,9 @@ impl BmsFile {
     /// Build the playable chart and its BGA timeline in one pass, so both see
     /// exactly the same tempo/stop progression.
     pub fn build(&self, difficulty: Difficulty) -> Result<(Chart, BgaTimeline)> {
+        // O2Mania 1.3.0+ 在解析完成后按 flags[9] 逐音符重映射内部通道，
+        // 等价于「出现 19 或 59 就走 IIDX-like 七键布局」。
+        let iidx = iidx_like(&self.events);
         let mut flat: Vec<(u32, f64, u16, &BmsEvent)> = self
             .events
             .iter()
@@ -751,6 +818,7 @@ impl BmsFile {
         let mut scroll_events: Vec<ScrollPoint> = Vec::new();
         let mut bga_events: Vec<BgaEvent> = Vec::new();
         let mut notes: Vec<Note> = Vec::new();
+        let mut invisible: Vec<InvisibleNote> = Vec::new();
         let mut auto: Vec<AutoSample> = Vec::new();
         let mut pending: [Option<Pending>; LANE_COUNT] = [None; LANE_COUNT];
         // MGQ (#LNTYPE 2): a run of consecutive non-00 objects in a lane
@@ -822,40 +890,69 @@ impl BmsFile {
                     volume: 1.0,
                     pan: 0.0,
                 }),
-                // 31..39 (1P invisible keys) have no lane in a 7-key layout;
-                // play their keysounds on the auto timeline instead.
-                31..=39 => auto.push(AutoSample {
-                    time_ms: t,
-                    sample_ref: ev.value as u32,
-                    volume: 1.0,
-                    pan: 0.0,
-                }),
-                11..=17 => {
-                    let lane = (channel - 11) as usize;
-                    if self.ln_type == 2 {
-                        let step = (measure, ev.index);
-                        if mgq_step[lane].is_some_and(|(m, i)| m != measure || i + 1 != ev.index) {
-                            flush_mgq_lane(&mut mgq, &mut notes, lane);
-                        }
-                        mgq_step[lane] = Some(step);
-                        mgq_event(&mut mgq, lane, t, ev.value);
-                    } else {
-                        lane_event(&mut pending, &mut notes, lane, t, ev.value, false, self.ln_obj);
+                // 规范里的 1P invisible notes：与 11-19 一一对应（减 20），
+                // 不显示、不判定，只在玩家按下对应轨时播放 keysound。
+                // 落到自动音通道或无轨的（如兼容布局下的 39）直接忽略，
+                // 保证「不按不响」。
+                31..=39 => {
+                    if let Some(Dest::Lane(lane)) = internal_channel(channel - 20)
+                        .map(|v| remapped(v, iidx))
+                        .and_then(dest)
+                    {
+                        invisible.push(InvisibleNote {
+                            time_ms: t,
+                            lane,
+                            sample_ref: ev.value as u32,
+                            volume: 1.0,
+                            pan: 0.0,
+                        });
                     }
                 }
-                // 51..59 are the nine 1P long-note channels; the last two have
-                // no counterpart in a 7-lane layout and lane_event drops them.
+                11..=19 => match internal_channel(channel).map(|v| remapped(v, iidx)).and_then(dest) {
+                    Some(Dest::Lane(lane)) => {
+                        if self.ln_type == 2 {
+                            let step = (measure, ev.index);
+                            if mgq_step[lane].is_some_and(|(m, i)| m != measure || i + 1 != ev.index) {
+                                flush_mgq_lane(&mut mgq, &mut notes, lane);
+                            }
+                            mgq_step[lane] = Some(step);
+                            mgq_event(&mut mgq, lane, t, ev.value);
+                        } else {
+                            lane_event(&mut pending, &mut notes, lane, t, ev.value, false, self.ln_obj);
+                        }
+                    }
+                    // 兼容布局下的 19（内部 9）与 IIDX-like 下的 16
+                    // （内部 2→18）在原版都走 BGSnd 自动音组。
+                    Some(Dest::Auto) => auto.push(AutoSample {
+                        time_ms: t,
+                        sample_ref: ev.value as u32,
+                        volume: 1.0,
+                        pan: 0.0,
+                    }),
+                    None => continue,
+                },
+                // 51..59 是九条 1P 长键通道；减 40 还原成可见通道后走同一套
+                // 内部通道 / 重映射（56 = scratch LN，57 = foot pedal）。
                 51..=59 => {
                     flush_mgq(&mut mgq, &mut notes);
-                    lane_event(
-                        &mut pending,
-                        &mut notes,
-                        (channel - 51) as usize,
-                        t,
-                        ev.value,
-                        true,
-                        self.ln_obj,
-                    );
+                    match internal_channel(channel - 40).map(|v| remapped(v, iidx)).and_then(dest) {
+                        Some(Dest::Lane(lane)) => lane_event(
+                            &mut pending,
+                            &mut notes,
+                            lane,
+                            t,
+                            ev.value,
+                            true,
+                            self.ln_obj,
+                        ),
+                        Some(Dest::Auto) => auto.push(AutoSample {
+                            time_ms: t,
+                            sample_ref: ev.value as u32,
+                            volume: 1.0,
+                            pan: 0.0,
+                        }),
+                        None => continue,
+                    }
                 }
                 _ => {}
             }
@@ -878,6 +975,7 @@ impl BmsFile {
         }
 
         notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
+        invisible.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         scroll_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         bga_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
@@ -885,6 +983,7 @@ impl BmsFile {
             .iter()
             .map(|n| n.end_ms())
             .chain(auto.iter().map(|a| a.time_ms))
+            .chain(invisible.iter().map(|n| n.time_ms))
             .fold(LEAD_IN_MS, f64::max);
         let duration_ms = last + 2000.0;
         let total_judgement_points = notes.iter().map(|n| n.judgement_points()).sum();
@@ -901,6 +1000,7 @@ impl BmsFile {
             level: self.level,
             base_bpm: self.bpm.max(1.0),
             notes,
+            invisible,
             auto,
             timings,
             scroll_events,

@@ -44,6 +44,8 @@ jobs:
           Copy-Item 'target\release\o2mania-rs.exe' $dist
           Copy-Item 'target\release\ojninfo.exe' $dist
           Copy-Item -Recurse -Force 'assets' "$dist\assets"
+          # License texts and third-party notices must travel with the binaries.
+          Copy-Item 'LICENSE','LICENSE-MIT','LICENSE-APACHE','LICENSE-MPL-2.0','THIRD_PARTY_NOTICES.md' $dist
           Compress-Archive -Path $dist -DestinationPath 'o2mania-rs-windows-x86_64.zip' -Force
 
       - name: Upload artifact
@@ -85,4 +87,6 @@ jobs:
             Automated Windows portable build from `${{ github.sha }}`.
 
             Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            The zip contains LICENSE / LICENSE-MIT / LICENSE-APACHE / LICENSE-MPL-2.0 and THIRD_PARTY_NOTICES.md. MPL-2.0 covered source (the unmodified Symphonia crates resolved from this repository's Cargo.toml) is available from the corresponding crates.io source packages; see THIRD_PARTY_NOTICES.md for how to obtain it.
           files: o2mania-rs-windows-x86_64.zip

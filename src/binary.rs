@@ -403,8 +403,9 @@ pub fn decode_text(bytes: &[u8]) -> String {
 // Some byte strings are mathematically identical under two code pages: GBK
 // "荐龋玫荤" and cp949 "수호천사" are the same bytes, with no space or Korean
 // particle for `korean_structure` to catch. No byte-only score can separate
-// those, so the library's confirmed originals are listed here. This mirrors
-// KOREAN_FILES / FIELD_OVERRIDES in the standalone ojn_export tool.
+// those, so the library's confirmed originals are listed here. The table was
+// built by byte-level checks against this project's own OJN files; no data or
+// code was copied from an external tool.
 
 /// Whole-file EUC-KR overrides (all four fields are real Korean text).
 const EUCKR_FILES: &[&str] = &[

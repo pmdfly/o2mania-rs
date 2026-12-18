@@ -1062,6 +1062,10 @@ pub struct Play {
     pub lane_index: [Vec<usize>; LANE_COUNT],
     pub lane_cursor: [usize; LANE_COUNT],
     pub auto_cursor: usize,
+    /// 31-39 隐藏音：不进 `notes`，只在按下时按触发窗口取一次 keysound。
+    invisible_index: [Vec<usize>; LANE_COUNT],
+    invisible_cursor: [usize; LANE_COUNT],
+    invisible_done: Vec<bool>,
     pub holding: [Option<usize>; LANE_COUNT],
     pub down: [bool; LANE_COUNT],
     pub score: ScoreBoard,
@@ -1255,6 +1259,13 @@ impl Play {
                 lane_index[n.note.lane].push(i);
             }
         }
+        let mut invisible_index: [Vec<usize>; LANE_COUNT] = std::array::from_fn(|_| Vec::new());
+        for (i, n) in chart.invisible.iter().enumerate() {
+            if n.lane < LANE_COUNT {
+                invisible_index[n.lane].push(i);
+            }
+        }
+        let invisible_done = vec![false; chart.invisible.len()];
         let rule = JudgeRule::new(config.judge_mode, config.judge_difficulty);
         let mut score = ScoreBoard::with_rule(rule);
         score.total_points = chart.total_judgement_points;
@@ -1300,6 +1311,9 @@ impl Play {
             lane_index,
             lane_cursor: [0; LANE_COUNT],
             auto_cursor: 0,
+            invisible_index,
+            invisible_cursor: [0; LANE_COUNT],
+            invisible_done,
             holding: [None; LANE_COUNT],
             down: [false; LANE_COUNT],
             score,
@@ -1386,7 +1400,51 @@ impl Play {
         None
     }
 
+    /// 规范里的 1P invisible note（BMS 31-39）：不显示、不算判定点、
+    /// 不加分/连击/回血，也不因漏按扣血或断连。只在按下时刻落进
+    /// 与判定最外层窗口同口径的触发窗口时取一次 keysound 并消费。
+    /// 过期的隐藏音在这里静默丢弃，不产生任何 ScoreBoard 事件。
+    fn take_invisible(&mut self, lane: usize, now: f64) -> Option<(u32, f32, f32)> {
+        if lane >= LANE_COUNT {
+            return None;
+        }
+        let w = self.rule.outer_window() as f64;
+        let mut c = self.invisible_cursor[lane];
+        let mut out = None;
+        while c < self.invisible_index[lane].len() {
+            let idx = self.invisible_index[lane][c];
+            let d = self.chart.chart_delta(self.chart.invisible[idx].time_ms, now);
+            if d > w {
+                // 过期：只丢弃，不判 MISS、不扣血、不断连击。
+                self.invisible_done[idx] = true;
+                c += 1;
+                continue;
+            }
+            if d < -w {
+                break; // 还没到触发窗口
+            }
+            if !self.invisible_done[idx] {
+                self.invisible_done[idx] = true;
+                let n = &self.chart.invisible[idx];
+                out = Some((n.sample_ref, n.volume, n.pan));
+                c += 1;
+            } else {
+                c += 1;
+            }
+            break;
+        }
+        self.invisible_cursor[lane] = c;
+        out
+    }
+
     fn on_press(&mut self, lane: usize, now: f64, audio: &AudioEngine) {
+        // 隐藏音只由真人按下触发，完全不进入判定路径。AUTO 演奏、
+        // 3/5 键隐藏轨道的 -1 哨兵都不触发，因此自动代打时隐藏音保持静默。
+        if !self.autoplay {
+            if let Some((r, v, p)) = self.take_invisible(lane, now) {
+                audio.play_key(lane, r, v, p);
+            }
+        }
         // 发声与判定彻底解耦：按下即响，且每次按下都响（多按多音）；
         // 不按就没有任何自动触发（漏键少音）。keysound 由玩家手速决定，
         // 倍率只改音符下落，不改变按键音之间的间隔。

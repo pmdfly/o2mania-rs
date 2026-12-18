@@ -1,0 +1,20 @@
+o2mania-rs is distributed under either of
+
+  * the Apache License, Version 2.0  (LICENSE-APACHE)
+  * the MIT license                  (LICENSE-MIT)
+
+at your option. Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in the work is dual licensed as above,
+without any additional terms or conditions.
+
+This distribution also contains third-party components under their own
+licenses. Their copyright notices, license identifiers and the terms that
+apply to binary redistribution are collected in THIRD_PARTY_NOTICES.md.
+License texts shipped alongside this file:
+
+  LICENSE-APACHE        Apache License 2.0 (project, winit, cpal, WenQuanYi Micro Hei, and other Apache-2.0 crates)
+  LICENSE-MIT           MIT license (project and other MIT-licensed crates)
+  LICENSE-MPL-2.0       Mozilla Public License 2.0 (Symphonia crates)
+  assets/fonts/OFL.txt  SIL Open Font License 1.1 (Noto Sans SC)
+
+Font-specific copyright notices are in assets/fonts/FONT-NOTICES.md.
