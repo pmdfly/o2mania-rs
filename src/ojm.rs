@@ -56,6 +56,10 @@ pub struct Sample {
     pub name: String,
     /// Complete decodable file bytes: an Ogg stream or a RIFF/WAVE stream.
     pub data: Vec<u8>,
+    /// Source file on disk, if this sample came from a standalone file (BMS /
+    /// bmson). OJM/OJN internal samples have no path. Media Foundation needs a
+    /// URL, not a byte slice, to decode ASF/WMA keysounds.
+    pub path: Option<std::path::PathBuf>,
     pub codec_code: i16,
 }
 
@@ -187,7 +191,7 @@ fn parse_m30(raw: &[u8], mode: M30Mode) -> Result<SampleBank> {
             ));
         }
         bank.samples
-            .insert(ref_id, Sample { ref_id, name, data, codec_code });
+            .insert(ref_id, Sample { ref_id, name, data, path: None, codec_code });
     }
     Ok(bank)
 }
@@ -326,7 +330,7 @@ fn parse_omc(raw: &[u8], encrypted: bool, format: OjmFormat) -> Result<SampleBan
         );
         bank.samples.insert(
             ref_id,
-            Sample { ref_id, name, data, codec_code: 5 },
+            Sample { ref_id, name, data, path: None, codec_code: 5 },
         );
     }
 
@@ -356,7 +360,7 @@ fn parse_omc(raw: &[u8], encrypted: bool, format: OjmFormat) -> Result<SampleBan
         opos += size;
         bank.samples.insert(
             ref_id,
-            Sample { ref_id, name, data, codec_code: 0 },
+            Sample { ref_id, name, data, path: None, codec_code: 0 },
         );
     }
 

@@ -2,8 +2,14 @@
 //!
 //! O2Mania 1.4.2 plays `#VIDEOFILE` / `@*.mpg,*.wmv,*.avi` with DirectShow;
 //! MF's Source Reader is the supported Win32 replacement and needs no extra
-//! crate. Frames are pulled synchronously on demand and converted from RGB32
-//! (BGRA bytes) to the RGBA `BgaImage` the atlas expects.
+//! crate. Frames are pulled synchronously on demand and converted to the RGBA
+//! `BgaImage` the atlas expects.
+//!
+//! Two things matter for old AVI packs (XVID/DIVX MPEG-4 Part 2):
+//! * the decoder outputs YUV, so `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`
+//!   must be set to let the Source Reader insert the YUV -> RGB32 converter;
+//! * even then some FourCCs only offer a native YUV output type. We try RGB32
+//!   first and fall back to NV12 / YUY2 / I420 / YV12, converting ourselves.
 
 use crate::draw::BgaImage;
 use std::path::Path;
@@ -26,10 +32,46 @@ const MF_MT_FRAME_SIZE: GUID = GUID::from_values(
 const MFMediaType_Video: GUID = GUID::from_values(
     0x73646976, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
-// D3DFMT_X8R8G8B8 == 22, the fourcc used for MFVideoFormat_RGB32.
-const MFVideoFormat_RGB32: GUID = GUID::from_values(
-    0x00000016, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+// MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING (mfreadwrite.h).
+const MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING: GUID = GUID::from_values(
+    0xfb394f3d, 0xccf1, 0x42ee, [0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d],
 );
+const MF_TAIL: [u8; 8] = [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71];
+fn fourcc_subtype(fourcc: u32) -> GUID {
+    GUID::from_values(fourcc, 0x0000, 0x0010, MF_TAIL)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    /// D3DFMT_X8R8G8B8 == 22, fourcc used for MFVideoFormat_RGB32.
+    Rgb32,
+    Nv12,
+    Yuy2,
+    I420,
+    Iyuv,
+    Yv12,
+}
+
+impl OutputFormat {
+    fn guid(self) -> GUID {
+        match self {
+            OutputFormat::Rgb32 => GUID::from_values(0x00000016, 0x0000, 0x0010, MF_TAIL),
+            OutputFormat::Nv12 => fourcc_subtype(0x3231564e), // 'NV12'
+            OutputFormat::Yuy2 => fourcc_subtype(0x32595559), // 'YUY2'
+            OutputFormat::I420 => fourcc_subtype(0x30323449), // 'I420'
+            OutputFormat::Iyuv => fourcc_subtype(0x56555949), // 'IYUV'
+            OutputFormat::Yv12 => fourcc_subtype(0x32315659), // 'YV12'
+        }
+    }
+    /// Bytes needed for one frame of `w` x `h` pixels.
+    fn buffer_len(self, w: usize, h: usize) -> usize {
+        match self {
+            OutputFormat::Rgb32 => w * h * 4,
+            OutputFormat::Yuy2 => w * h * 2,
+            _ => w * h * 3 / 2, // 4:2:0 planar / semi-planar
+        }
+    }
+}
 
 const MF_SOURCE_READER_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
 const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
@@ -40,6 +82,7 @@ pub struct VideoReader {
     reader: IMFSourceReader,
     width: u32,
     height: u32,
+    format: OutputFormat,
     last: Option<Arc<BgaImage>>,
     next_ms: f64,
     ended: bool,
@@ -57,23 +100,93 @@ impl VideoReader {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
-            let mt = MFCreateMediaType().ok()?;
-            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
-            reader
-                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, None, &mt)
-                .ok()?;
-            let cur = reader
-                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM)
-                .ok()?;
-            let size = cur.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            // YUV -> RGB32 is only inserted when video processing is enabled;
+            // without it `SetCurrentMediaType(RGB32)` fails on every YUV codec
+            // (XVID/DIVX AVI in particular) and open() silently returned None.
+            // windows-rs keeps the `[out]` parameter for this one:
+            // MFCreateAttributes(&mut Option<IMFAttributes>, u32) -> Result<()>.
+            let mut attrs: Option<IMFAttributes> = None;
+            if let Err(e) = MFCreateAttributes(&mut attrs, 1) {
+                eprintln!("[video] MFCreateAttributes: {:?}", e);
+            }
+            if let Some(a) = &attrs {
+                if let Err(e) = a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) {
+                    eprintln!("[video] enable video processing: {:?}", e);
+                }
+            }
+            let reader = match &attrs {
+                Some(a) => MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(a)),
+                None => MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None),
+            };
+            let reader = match reader {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[video] MFCreateSourceReaderFromURL({}): {:?}", path.display(), e);
+                    return None;
+                }
+            };
+            let mut format = None;
+            for &f in &[
+                OutputFormat::Rgb32,
+                OutputFormat::Nv12,
+                OutputFormat::Yuy2,
+                OutputFormat::I420,
+                OutputFormat::Iyuv,
+                OutputFormat::Yv12,
+            ] {
+                let mt = match MFCreateMediaType() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("[video] MFCreateMediaType: {:?}", e);
+                        continue;
+                    }
+                };
+                if mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_err()
+                    || mt.SetGUID(&MF_MT_SUBTYPE, &f.guid()).is_err()
+                {
+                    continue;
+                }
+                match reader.SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    None,
+                    &mt,
+                ) {
+                    Ok(()) => {
+                        format = Some(f);
+                        break;
+                    }
+                    Err(e) => eprintln!("[video] SetCurrentMediaType({:?}): {:?}", f, e),
+                }
+            }
+            let format = match format {
+                Some(f) => f,
+                None => {
+                    eprintln!("[video] {}: no supported output media type", path.display());
+                    return None;
+                }
+            };
+            let cur = match reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[video] GetCurrentMediaType: {:?}", e);
+                    return None;
+                }
+            };
+            let size = match cur.GetUINT64(&MF_MT_FRAME_SIZE) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[video] MF_MT_FRAME_SIZE: {:?}", e);
+                    return None;
+                }
+            };
             let width = (size >> 32) as u32;
             let height = size as u32;
             if width == 0 || height == 0 || width > 4096 || height > 4096 {
+                eprintln!("[video] {}: bad frame size {}x{}", path.display(), width, height);
                 return None;
             }
-            Some(Self { reader, width, height, last: None, next_ms: -1.0, ended: false })
+            eprintln!("[video] {} opened {}x{} {:?}", path.display(), width, height, format);
+            Some(Self { reader, width, height, format, last: None, next_ms: -1.0, ended: false })
         }
     }
 
@@ -122,17 +235,12 @@ impl VideoReader {
                     let mut ptr: *mut u8 = std::ptr::null_mut();
                     let mut len = 0u32;
                     if buffer.Lock(&mut ptr, None, Some(&mut len as *mut u32)).is_ok() {
-                        let need = (self.width * self.height * 4) as usize;
+                        let w = self.width as usize;
+                        let h = self.height as usize;
+                        let need = self.format.buffer_len(w, h);
                         if !ptr.is_null() && len as usize >= need {
                             let src = std::slice::from_raw_parts(ptr, need);
-                            let mut rgba = vec![0u8; need];
-                            for i in 0..(self.width * self.height) as usize {
-                                let j = i * 4;
-                                rgba[j] = src[j + 2];
-                                rgba[j + 1] = src[j + 1];
-                                rgba[j + 2] = src[j];
-                                rgba[j + 3] = 255;
-                            }
+                            let rgba = to_rgba(self.format, w, h, src);
                             self.last = Some(Arc::new(BgaImage {
                                 w: self.width,
                                 h: self.height,
@@ -149,4 +257,76 @@ impl VideoReader {
             true
         }
     }
+}
+
+/// BT.601 limited-range YUV -> RGB, clamped to [0, 255].
+#[inline]
+fn yuv_pixel(y: u8, u: u8, v: u8) -> [u8; 3] {
+    let yy = (y as f32 - 16.0) * 1.164;
+    let uu = u as f32 - 128.0;
+    let vv = v as f32 - 128.0;
+    let r = yy + 1.596 * vv;
+    let g = yy - 0.392 * uu - 0.813 * vv;
+    let b = yy + 2.017 * uu;
+    [
+        r.clamp(0.0, 255.0) as u8,
+        g.clamp(0.0, 255.0) as u8,
+        b.clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn to_rgba(fmt: OutputFormat, w: usize, h: usize, src: &[u8]) -> Vec<u8> {
+    let mut rgba = vec![0u8; w * h * 4];
+    let at = |x: usize, y: usize, rgb: [u8; 3]| {
+        let j = (y * w + x) * 4;
+        rgba[j] = rgb[0];
+        rgba[j + 1] = rgb[1];
+        rgba[j + 2] = rgb[2];
+        rgba[j + 3] = 255;
+    };
+    if fmt == OutputFormat::Rgb32 {
+        for i in 0..w * h {
+            let j = i * 4;
+            at(i % w, i / w, [src[j + 2], src[j + 1], src[j]]);
+        }
+        return rgba;
+    }
+    // Chroma lookup at 2x2-subsampled (cx, cy) for the four 4:2:0 layouts.
+    let half_w = w / 2;
+    let half_h = h / 2;
+    let plane = w * h;
+    let chroma = |cx: usize, cy: usize| -> (u8, u8) {
+        let i = cy * half_w + cx;
+        match fmt {
+            OutputFormat::Nv12 => (
+                src.get(plane + i * 2).copied().unwrap_or(128),
+                src.get(plane + i * 2 + 1).copied().unwrap_or(128),
+            ),
+            OutputFormat::Yv12 => (
+                src.get(plane + half_w * half_h + i).copied().unwrap_or(128),
+                src.get(plane + i).copied().unwrap_or(128),
+            ),
+            // I420 / IYUV share a memory layout.
+            _ => (
+                src.get(plane + i).copied().unwrap_or(128),
+                src.get(plane + half_w * half_h + i).copied().unwrap_or(128),
+            ),
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let yy = src.get(y * w + x).copied().unwrap_or(16);
+            let (u, v) = if fmt == OutputFormat::Yuy2 {
+                let j = y * w * 2 + (x / 2) * 4;
+                (
+                    src.get(j + 1).copied().unwrap_or(128),
+                    src.get(j + 3).copied().unwrap_or(128),
+                )
+            } else {
+                chroma(x / 2, y / 2)
+            };
+            at(x, y, yuv_pixel(yy, u, v));
+        }
+    }
+    rgba
 }

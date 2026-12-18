@@ -805,6 +805,7 @@ impl BmsFile {
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| format!("WAV{}", id36(id))),
                             data,
+                            path: Some(path.clone()),
                             codec_code: 0,
                         },
                     );

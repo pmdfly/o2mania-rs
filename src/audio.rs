@@ -1,12 +1,12 @@
 //! Audio engine.
 //!
 //! Every keysound is decoded once into PCM and cached. On trigger we share that
-//! buffer through an `Arc`-backed `Source` and create a `Player`; rodio's output
-//! stream uses a dynamic mixer, so overlapping sinks sum naturally. Every sink
-//! stays owned by this engine so leaving a song can stop all of them -- a
-//! detached sink cannot be reached by `stop()` and would play to its end.
-//! If no audio device is available the engine degrades to silent mode instead
-//! of killing the game.
+//! buffer through an `Arc`-backed `Source` and hand it straight to rodio's
+//! `Mixer`. A `Voice` flag pair owns the trigger: `stop` cuts it off (the three
+//! rotating slots per lane), `done` tells the pool when it can be dropped.
+//! Building a `Player` per note used to create a fresh mpsc queue and an
+//! eight-layer `Source` chain for every hit, and every old player kept feeding
+//! silence into the mixer forever -- that is what made notes stutter mid-song.
 //!
 //! O2Mania 1.4.2 (`0x45d970`) splits playback in two:
 //! * channels 2..8 (the 7 playable lanes) use three rotating voice slots per
@@ -17,9 +17,7 @@
 //!   pool and stacks without cutting.
 //! The two pools are separate FMOD ChannelGroups `KeySnd` / `BGSnd` with
 //! independent `KeyVol` / `BGVol` (`0x45d78a`, `0x45d79e`), so this engine
-//! keeps two volume multipliers. Samples are configured while paused and only
-//! then started, matching `playSound(..., paused=TRUE)` -> setPan/setVolume ->
-//! `setPaused(FALSE)`.
+//! keeps two volume multipliers.
 
 use crate::error::{Error, Result};
 use crate::ojm::{M30Mode, SampleBank};
@@ -29,6 +27,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::num::NonZero;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +43,25 @@ struct DecodedSample {
     end: usize,
 }
 
+/// Per-trigger state shared with the audio thread. `Relaxed` is enough: these
+/// are independent flags, no data is published through them.
+struct Voice {
+    stop: AtomicBool,
+    done: AtomicBool,
+}
+
+impl Voice {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { stop: AtomicBool::new(false), done: AtomicBool::new(false) })
+    }
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+    fn done(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+}
+
 pub struct AudioEngine {
     _stream: Option<MixerDeviceSink>,
     /// Clone of `_stream.mixer()`; `Mixer` is an `Arc` handle, so it can be
@@ -55,7 +74,7 @@ pub struct AudioEngine {
     /// `BGSnd` group volume (auto-play / BGM, FMOD channels 48..255).
     bg_volume: f32,
     /// Three rotating voice slots per playable lane (0..6).
-    lane_slots: RefCell<[Vec<Option<Player>>; 7]>,
+    lane_slots: RefCell<[Vec<Option<Arc<Voice>>>; 7]>,
     lane_next: RefCell<[usize; 7]>,
     /// Volume of the currently running BGM sink, kept for live volume edits.
     bgm_volume: Cell<f32>,
@@ -65,22 +84,91 @@ pub struct AudioEngine {
     /// Decoded length of the BGM sample, in seconds (0 when there is none).
     bgm_seconds: f64,
     /// Kept (not detached) so returning to the song list can stop the music.
+    /// Only the whole-song BGM needs a `Player`: it is one per song, not one
+    /// per note, and `set_volume` is required for live volume edits.
     bgm: RefCell<Option<Player>>,
-    /// Auto-play / accompaniment players. They stack without cutting each other,
-    /// but must stay owned: `clear_bank()` stops them all on EXIT / song end.
-    /// Pruned by `empty()` on each trigger so the pool does not grow forever.
-    auto_sinks: RefCell<Vec<Player>>,
+    /// Auto-play / accompaniment voices. They stack without cutting each other.
+    auto_sinks: RefCell<Vec<Arc<Voice>>>,
 }
 
-fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
-    let cursor = Cursor::new(data.to_vec());
+/// ASF Header Object GUID (`75B22630-668E-11CF-A6D9-00AA0062CE6C`), in the
+/// little-endian byte order it appears in the file.
+const ASF_HEADER: [u8; 16] = [
+    0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
+    0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
+];
+
+fn is_asf(data: &[u8]) -> bool {
+    data.len() >= 16 && data[..16] == ASF_HEADER[..]
+}
+
+/// Some old BMS packs ship `.wav` files that are really RIFF/WAVE shells with
+/// `wFormatTag = WAVE_FORMAT_MPEGLAYER3` (0x0055): the `data` chunk is a bare
+/// MP3 stream. Symphonia's WAV demuxer rejects that codec outright, so peel
+/// the shell and hand the MP3 payload to the (already enabled) MP3 decoder.
+fn mp3_in_wav_payload(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut tag: Option<u16> = None;
+    let mut payload: Option<(usize, usize)> = None;
+    while off + 8 <= data.len() {
+        let id = &data[off..off + 4];
+        let sz = u32::from_le_bytes(data[off + 4..off + 8].try_into().ok()?) as usize;
+        let body = off + 8;
+        if body + sz > data.len() {
+            break;
+        }
+        if id == b"fmt " && sz >= 18 {
+            tag = Some(u16::from_le_bytes(data[body..body + 2].try_into().ok()?));
+        }
+        if id == b"data" {
+            payload = Some((body, sz));
+        }
+        off = body + sz + (sz & 1);
+    }
+    if tag != Some(0x0055) {
+        return None;
+    }
+    let (p, n) = payload?;
+    Some(data[p..p + n].to_vec())
+}
+
+fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<DecodedSample> {
+    // ASF/WMA has no demuxer in Symphonia; on Windows decode it with the same
+    // Media Foundation Source Reader the video BGA uses.
+    let _ = path; // Windows-only below; keep the signature uniform.
+    #[cfg(windows)]
+    {
+        if is_asf(data) {
+            if let Some(p) = path {
+                if let Some((pcm, channels, rate)) = crate::wma::decode_pcm(p) {
+                    // MF gives f32; `Sample` is rodio's configured float type.
+                    let pcm: Vec<Sample> = pcm.into_iter().map(|v| v as Sample).collect();
+                    let n = pcm.len();
+                    if n > 0 {
+                        return Ok(DecodedSample {
+                            pcm: Arc::new(pcm),
+                            channels,
+                            rate,
+                            name: name.to_string(),
+                            start: 0,
+                            end: n,
+                        });
+                    }
+                }
+            }
+            return Err(Error::Audio(format!("{name}: ASF/WMA 解码失败（Media Foundation）")));
+        }
+    }
+    let peeled = mp3_in_wav_payload(data);
+    let bytes: &[u8] = peeled.as_deref().unwrap_or(data);
+    let cursor = Cursor::new(bytes.to_vec());
     let decoder = Decoder::new(cursor)
         .map_err(|e| Error::Audio(format!("{name}: decoder init failed: {e:?}")))?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();
-    // 0.23 decodes to `Sample` (f32 by default, [-1, 1]); cache that
-    // directly, with no i16 round-trip or per-sample conversion on the
-    // audio thread. Costs 4 bytes/sample instead of 2 in the bank.
     let pcm: Vec<Sample> = decoder.collect();
     if pcm.is_empty() {
         return Err(Error::Audio(format!("{name}: decoded to zero samples")));
@@ -97,19 +185,54 @@ fn decode(data: &[u8], name: &str) -> Result<DecodedSample> {
 }
 
 /// A keysound source that borrows the decoded PCM instead of owning a copy.
-/// `Player::append` takes any `Source`, so sharing the `Arc` avoids copying
-/// the buffer on every trigger (real charts fire thousands of them).
+/// Volume and pan are plain per-sample gains, so triggering a note allocates
+/// nothing beyond the `Box` the mixer needs. Pan used to allocate and copy the
+/// whole PCM window on the render thread for every panned OJN note.
 struct SharedSamples {
     pcm: Arc<Vec<Sample>>,
     pos: usize,
     end: usize,
-    channels: u16,
+    src_channels: u16,
+    out_channels: u16,
     rate: u32,
+    gain: Sample,
+    pan_l: Sample,
+    pan_r: Sample,
+    /// Mono + panned: output stereo by emitting L then R for the same sample.
+    dup: bool,
+    pending: Option<Sample>,
+    voice: Arc<Voice>,
 }
 
 impl SharedSamples {
-    fn new(pcm: Arc<Vec<Sample>>, start: usize, end: usize, channels: u16, rate: u32) -> Self {
-        Self { pcm, pos: start, end, channels, rate }
+    fn new(s: &DecodedSample, voice: Arc<Voice>, gain: f32, pan: f32) -> Self {
+        let panned = pan.abs() >= 1e-3 && s.channels <= 2;
+        let (pan_l, pan_r) = if panned {
+            let p = pan.clamp(-1.0, 1.0) as Sample;
+            ((1.0 - p.max(0.0)).clamp(0.0, 1.0), (1.0 + p.min(0.0)).clamp(0.0, 1.0))
+        } else {
+            (1.0, 1.0)
+        };
+        let dup = panned && s.channels == 1;
+        Self {
+            pcm: Arc::clone(&s.pcm),
+            pos: s.start.min(s.end),
+            end: s.end.min(s.pcm.len()),
+            src_channels: s.channels.max(1),
+            out_channels: if dup { 2 } else { s.channels.max(1) },
+            rate: s.rate,
+            gain: gain.clamp(0.0, 1.0) as Sample,
+            pan_l,
+            pan_r,
+            dup,
+            pending: None,
+            voice,
+        }
+    }
+
+    fn output_left(&self) -> usize {
+        let mult = if self.dup { 2 } else { 1 };
+        (self.end.saturating_sub(self.pos)) * mult + if self.pending.is_some() { 1 } else { 0 }
     }
 }
 
@@ -117,16 +240,30 @@ impl Iterator for SharedSamples {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
-        if self.pos >= self.end {
+        if self.voice.stop.load(Ordering::Relaxed) || self.pos >= self.end {
+            self.voice.done.store(true, Ordering::Relaxed);
             return None;
         }
+        if let Some(v) = self.pending.take() {
+            return Some(v);
+        }
         let v = self.pcm.get(self.pos).copied()?;
+        let ch = self.pos % self.src_channels as usize;
         self.pos += 1;
-        Some(v)
+        if self.dup {
+            self.pending = Some(v * self.gain * self.pan_r);
+            return Some(v * self.gain * self.pan_l);
+        }
+        let g = if self.src_channels == 2 {
+            if ch == 0 { self.pan_l } else { self.pan_r }
+        } else {
+            1.0
+        };
+        Some(v * self.gain * g)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.end.saturating_sub(self.pos);
+        let n = self.output_left();
         (n, Some(n))
     }
 }
@@ -137,7 +274,7 @@ impl Source for SharedSamples {
     }
 
     fn channels(&self) -> NonZero<u16> {
-        NonZero::new(self.channels).unwrap_or(NonZero::<u16>::MIN)
+        NonZero::new(self.out_channels).unwrap_or(NonZero::<u16>::MIN)
     }
 
     fn sample_rate(&self) -> NonZero<u32> {
@@ -145,51 +282,11 @@ impl Source for SharedSamples {
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        let frames = self.end.saturating_sub(self.pos) as f64 / self.channels.max(1) as f64;
-        Some(Duration::from_secs_f64(frames / self.rate.max(1) as f64))
+        let n = self.output_left() as f64;
+        Some(Duration::from_secs_f64(
+            n / self.out_channels.max(1) as f64 / self.rate.max(1) as f64,
+        ))
     }
-}
-
-/// pan in [-1, 1]: negative = left, positive = right. A centred sample keeps
-/// sharing the cached buffer; only a panned one needs its own allocation, and
-/// that allocation covers just the slice window, never the whole stem.
-/// Returns the buffer and the window to hand to `SharedSamples`.
-fn apply_pan(
-    pcm: &Arc<Vec<Sample>>,
-    start: usize,
-    end: usize,
-    channels: u16,
-    pan: f32,
-) -> (Arc<Vec<Sample>>, u16, usize, usize) {
-    if pan.abs() < 1e-3 || channels > 2 {
-        return (Arc::clone(pcm), channels, start, end);
-    }
-    let p = pan.clamp(-1.0, 1.0) as Sample;
-    let lg = (1.0 - p.max(0.0)).clamp(0.0, 1.0);
-    let rg = (1.0 + p.min(0.0)).clamp(0.0, 1.0);
-    // Gains are in [0, 1] and decoded samples in [-1, 1], so the product
-    // stays in range; no i16 clamp is needed any more.
-    let scale = |v: Sample, g: Sample| -> Sample { v * g };
-    let a = start.min(pcm.len());
-    let b = end.min(pcm.len());
-    let range = &pcm.as_ref()[a..b];
-    let out = if channels == 1 {
-        let mut out = Vec::with_capacity(range.len() * 2);
-        for &v in range {
-            out.push(scale(v, lg));
-            out.push(scale(v, rg));
-        }
-        out
-    } else {
-        let mut out = Vec::with_capacity(range.len());
-        for frame in range.chunks_exact(2) {
-            out.push(scale(frame[0], lg));
-            out.push(scale(frame[1], rg));
-        }
-        out
-    };
-    let len = out.len();
-    (Arc::new(out), 2, 0, len)
 }
 
 impl AudioEngine {
@@ -270,11 +367,11 @@ impl AudioEngine {
         self.lane_next.borrow_mut().fill(0);
     }
 
-    /// Stop every still-owned auto-play sink. Called on EXIT, song end and
+    /// Stop every still-owned auto-play voice. Called on EXIT, song end and
     /// before loading the next bank, so no accompaniment outlives the song.
     fn clear_auto(&self) {
-        for sink in self.auto_sinks.borrow_mut().drain(..) {
-            sink.stop();
+        for v in self.auto_sinks.borrow_mut().drain(..) {
+            v.stop();
         }
     }
 
@@ -306,7 +403,7 @@ impl AudioEngine {
                 scope.spawn(move || {
                     for (i, &id) in ids_part.iter().enumerate() {
                         let s = &samples[&id];
-                        out_part[i] = Some(decode(&s.data, &s.name));
+                        out_part[i] = Some(decode(&s.data, &s.name, s.path.as_deref()));
                     }
                 });
             }
@@ -414,30 +511,21 @@ impl AudioEngine {
         let player = Player::connect_new(handle);
         self.bgm_volume.set(volume);
         player.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
-        // 整曲 BGM 只播一遍：音频先于谱面结束时后面保持静音，
-        // 不再把同一段 Ogg 循环排进 Player。
-        player.append(SharedSamples::new(
-            Arc::clone(&sample.pcm),
-            sample.start,
-            sample.end,
-            sample.channels,
-            sample.rate,
-        ));
+        let voice = Voice::new();
+        player.append(SharedSamples::new(sample, voice, 1.0, 0.0));
         *self.bgm.borrow_mut() = Some(player);
     }
 
     /// A playable keysound: OJN channels 2..8, i.e. `lane = channel - 2`.
     /// O2Mania keeps three rotating voice slots per lane (`0xa0fc`); firing
     /// a slot stops the sample already sounding there. Missing refs are silent
-    /// (`0x45d9b0`), and the sample is configured before it is started.
+    /// (`0x45d9b0`).
     pub fn play_key(&self, lane: usize, ref_id: u32, volume: f32, pan: f32) {
         let Some(handle) = self.handle.as_ref() else { return };
         let Some(sample) = self.bank.get(&ref_id) else { return };
-        let (pcm, channels, start, end) =
-            apply_pan(&sample.pcm, sample.start, sample.end, sample.channels, pan);
-        let sink = Player::connect_new(handle);
-        sink.set_volume((volume * self.master_volume * self.key_volume).clamp(0.0, 1.0));
-        sink.append(SharedSamples::new(pcm, start, end, channels, sample.rate));
+        let voice = Voice::new();
+        let gain = (volume * self.master_volume * self.key_volume).clamp(0.0, 1.0);
+        handle.add(SharedSamples::new(sample, Arc::clone(&voice), gain, pan));
 
         let lane = lane.min(6);
         let idx = {
@@ -451,16 +539,13 @@ impl AudioEngine {
         while slot.len() <= idx {
             slot.push(None);
         }
-        if let Some(old) = slot[idx].take() {
+        if let Some(old) = slot[idx].replace(voice) {
             old.stop();
         }
-        slot[idx] = Some(sink);
     }
 
     /// An auto-play / accompaniment sample (all other channels). These go to
     /// the `BGSnd` pool (48..255 in FMOD) and stack without cutting each other.
-    /// The sinks stay in `auto_sinks` instead of being detached, otherwise a
-    /// whole-song Ogg would keep playing after EXIT / the results screen.
     pub fn play_auto(&self, ref_id: u32, volume: f32, pan: f32) {
         let Some(handle) = self.handle.as_ref() else { return };
         if self.bgm_ref == Some(ref_id) {
@@ -468,13 +553,11 @@ impl AudioEngine {
             return;
         }
         let Some(sample) = self.bank.get(&ref_id) else { return };
-        let (pcm, channels, start, end) =
-            apply_pan(&sample.pcm, sample.start, sample.end, sample.channels, pan);
-        let sink = Player::connect_new(handle);
-        sink.set_volume((volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0));
-        sink.append(SharedSamples::new(pcm, start, end, channels, sample.rate));
+        let voice = Voice::new();
+        let gain = (volume * self.master_volume * self.bg_volume).clamp(0.0, 1.0);
+        handle.add(SharedSamples::new(sample, Arc::clone(&voice), gain, pan));
         let mut pool = self.auto_sinks.borrow_mut();
-        pool.retain(|s| !s.empty()); // drop players whose sound finished
-        pool.push(sink);
+        pool.retain(|v| !v.done()); // drop voices whose sound finished
+        pool.push(voice);
     }
 }

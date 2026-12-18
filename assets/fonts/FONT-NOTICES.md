@@ -38,5 +38,6 @@ file name.
 
 ## Related
 
-`THIRD_PARTY_NOTICES.md` at the repository / zip root covers the Cargo
-dependencies and the other license texts shipped with the binaries.
+`THIRD_PARTY_NOTICES.md` at the repository root (in the release zip's
+`LICENSE/` folder) covers the Cargo dependencies and the other license texts
+shipped with the binaries.

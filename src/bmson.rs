@@ -623,6 +623,7 @@ impl BmsonFile {
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| ch.name.clone()),
                                 data,
+                                path: Some(p.clone()),
                                 codec_code: 0,
                             },
                         );

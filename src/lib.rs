@@ -40,6 +40,8 @@ pub mod render;
 pub mod skin;
 #[cfg(all(feature = "game", windows))]
 pub mod video;
+#[cfg(all(feature = "game", windows))]
+pub mod wma;
 
 pub use bms::BmsFile;
 pub use chart::{Chart, Note, NoteKind};

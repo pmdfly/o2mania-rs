@@ -585,8 +585,13 @@ fn draw_select(
                 rect(out, r[0], r[1], 3.0, r[3], skin.warn);
             }
 
+            // 展开组的成员行整体右移，让左侧空出折叠按钮的位置；聚合行
+            // 本身不缩进。文字区右端不动，tw 会随缩进自动收窄。
+            let expanded = cache
+                .expanded_range
+                .map_or(false, |(s, n)| pos >= s && pos < s + n);
+            let cx = jx + jw + 8.0 + if expanded { 26.0 } else { 0.0 };
             // 封面 + 收藏红心（左上角）。聚合行把前几张封面错开叠成一摞。
-            let cx = jx + jw + 8.0;
             let cy = y + 4.0;
             if let Some(g) = group {
                 // 从最底层（偏移最大）画到最上层，每层加一圈暗边框当卡边。
@@ -713,12 +718,14 @@ fn draw_select(
                     action: Action::ViewCover(row.song),
                 });
             }
-            // 展开组的首个成员行留一个折叠入口，否则组行消失后无法收起。
-            if cache.expanded_first == Some(pos) && group.is_none() {
+            // 展开后的每一首成员行都带一个折叠按钮：放在封面左侧、整行
+            // 垂直居中。组行本身已被替换掉，不点这里就没有收起入口。
+            if expanded && group.is_none() {
                 if let Some(gid) = app.expanded_group {
-                    let fr = [cx, cy, 18.0, 18.0];
+                    let bh = 20.0;
+                    let fr = [cx - 24.0, y + (row_h - bh) * 0.5, bh, bh];
                     rect(out, fr[0], fr[1], fr[2], fr[3], skin.field);
-                    center_in(out, "-", fr, 13.0, skin.text);
+                    center_in(out, "-", fr, 14.0, skin.text);
                     hits.push(Hit { rect: fr, action: Action::ToggleGroup(gid) });
                 }
             }

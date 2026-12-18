@@ -1434,7 +1434,7 @@ impl Play {
                     if failed > 0 {
                         parts.push(format!("{failed} 个解码失败"));
                     }
-                    Some(format!("BMS 按键音：{}（详情见诊断输出）", parts.join("、")))
+                    Some(format!("BMS 按键音：{}", parts.join("、")))
                 } else {
                     None
                 };
@@ -1470,7 +1470,7 @@ impl Play {
                     if failed > 0 {
                         parts.push(format!("{failed} 个解码失败"));
                     }
-                    Some(format!("BMSON 音源：{}（详情见诊断输出）", parts.join("、")))
+                    Some(format!("BMSON 音源：{}", parts.join("、")))
                 } else {
                     None
                 };
@@ -2603,8 +2603,9 @@ pub struct ListCache {
     pub display: Vec<DisplayRow>,
     /// 与 display 等长的代表行，供按下标工作的旧逻辑使用。
     pub repr: Vec<Row>,
-    /// 展开组首个成员在 display 中的位置，用于画折叠按钮。
-    pub expanded_first: Option<usize>,
+    /// 展开组成员在 display 中的区间 [start, start+count)，用于缩进与
+    /// 每首成员行各自的折叠按钮。
+    pub expanded_range: Option<(usize, usize)>,
     /// 顶端「已选但不在筛选结果里」那一段的长度；其后是筛选结果。
     pub pinned_len: usize,
     pub groups: Vec<JumpGroup>,
@@ -2615,7 +2616,7 @@ impl Default for ListCache {
         // u64::MAX 保证首帧一定重算；layout_rev 从 0 起。
         Self {
             rev: u64::MAX, rows: Vec::new(), display: Vec::new(),
-            repr: Vec::new(), expanded_first: None,
+            repr: Vec::new(), expanded_range: None,
             pinned_len: 0, groups: Vec::new(),
         }
     }
@@ -2634,8 +2635,15 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     } else {
         rows.iter().map(|&r| DisplayRow::Song(r)).collect()
     };
-    let expanded_first = app.expanded_group.and_then(|gid| {
-        collapsed.iter().position(|d| matches!(d, DisplayRow::Group(g) if g.id == gid))
+    let expanded_range = app.expanded_group.and_then(|gid| {
+        let pos = collapsed
+            .iter()
+            .position(|d| matches!(d, DisplayRow::Group(g) if g.id == gid))?;
+        let n = match &collapsed[pos] {
+            DisplayRow::Group(g) => g.songs.len(),
+            _ => 1,
+        };
+        Some((pos, n))
     });
     let display = if grouping && app.expanded_group.is_some() {
         build_groups(app, &rows, pinned_len, app.expanded_group)
@@ -2650,7 +2658,7 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     cache.rows = rows;
     cache.display = display;
     cache.repr = repr;
-    cache.expanded_first = expanded_first;
+    cache.expanded_range = expanded_range;
     cache.pinned_len = pinned_len;
     cache.groups = groups;
     cache.rev = app.layout_rev;
@@ -2975,8 +2983,41 @@ fn open_file_location(path: &Path) -> std::io::Result<()> {
     // each branch is cfg'd so no platform sees a dead command name.
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // Explorer's /select, needs an absolute path. canonicalize also
+        // resolves `..` and returns a \\?\-prefixed long path, which
+        // Explorer does not accept -- strip just that prefix.
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            std::env::current_dir().unwrap_or_default().join(path)
+        });
+        let mut text = abs.to_string_lossy().into_owned();
+        // Long-path prefix is not a valid Explorer path; UNC needs the
+        // `\\?\UNC\` form converted back to `\\server\share\...`.
+        text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            text
+        };
+        // Rust's normal arg quoting wraps the WHOLE `/select,C:\...` in
+        // quotes when the path has spaces; Explorer then fails to parse it
+        // and falls back to "This PC" / "My Files". raw_arg keeps the
+        // canonical form: /select,"C:\..." (only the path is quoted).
+        // OsString args go to CreateProcessW as UTF-16, so full-width and
+        // other non-ASCII characters survive intact.
+        let select = format!("/select,\"{}\"", text);
+        if std::process::Command::new("explorer")
+            .raw_arg(&select)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Last resort: open the containing folder, never "This PC".
+        let dir = abs.parent().unwrap_or(&abs).to_string_lossy().into_owned();
         std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format!("\"{}\"", dir))
             .spawn()?;
     }
     #[cfg(target_os = "macos")]
@@ -3092,7 +3133,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ToggleGroup(g) => {
-            // 一次只展开一组；再点已展开的组（组内首个成员行的折叠按钮）收起。
+            // 一次只展开一组；组内每一行的折叠按钮都能收起。
             if app.expanded_group == Some(g) {
                 app.expanded_group = None;
             } else {

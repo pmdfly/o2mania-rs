@@ -5,7 +5,8 @@ This file accompanies the portable Windows build (`o2mania-rs.exe`,
 copyright/license status of third-party components that are compiled into, or
 shipped alongside, the binaries. The license texts referenced below are
 included in the same distribution: `LICENSE-APACHE`, `LICENSE-MIT`,
-`LICENSE-MPL-2.0`, `assets/fonts/OFL.txt`.
+`LICENSE-MPL-2.0` in the release zip's `LICENSE/` folder, plus
+`assets/fonts/OFL.txt`.
 
 The project's own code is dual-licensed `MIT OR Apache-2.0`; see `LICENSE`,
 `LICENSE-MIT` and `LICENSE-APACHE`.
@@ -61,9 +62,9 @@ text is shipped as `LICENSE-MPL-2.0`.
 
 | Family | Requirement | How this distribution satisfies it |
 |---|---|---|
-| MIT, BSD-3-Clause, Zlib, ISC | Copyright notice and license text in all copies or substantial portions | This notice file plus the license texts in the release zip root |
-| Apache-2.0 | Copy of the license; retention of all copyright/patent/trademark/attribution notices; reproduction of upstream NOTICE content where present; marking modified files | `LICENSE-APACHE` in the zip root; no upstream crate source files are modified or vendored here |
-| MPL-2.0 | Retain notices (§3.4); executable-form distribution must be accompanied by information on obtaining Source Code Form (§3.2) | § above; `LICENSE-MPL-2.0` in the zip root |
+| MIT, BSD-3-Clause, Zlib, ISC | Copyright notice and license text in all copies or substantial portions | This notice file plus the license texts in the release zip's `LICENSE/` folder |
+| Apache-2.0 | Copy of the license; retention of all copyright/patent/trademark/attribution notices; reproduction of upstream NOTICE content where present; marking modified files | `LICENSE/LICENSE-APACHE` in the release zip; no upstream crate source files are modified or vendored here |
+| MPL-2.0 | Retain notices (§3.4); executable-form distribution must be accompanied by information on obtaining Source Code Form (§3.2) | § above; `LICENSE/LICENSE-MPL-2.0` in the release zip |
 | OFL-1.1 | Copyright notice and full license text with every copy of the Font Software; Reserved Font Name restrictions; font remains under OFL | `assets/fonts/OFL.txt`; see `assets/fonts/FONT-NOTICES.md` |
 
 ## Fonts
@@ -71,7 +72,7 @@ text is shipped as `LICENSE-MPL-2.0`.
 Two font files are shipped in `assets/fonts/`. Their copyright holders,
 reserved names and license texts are recorded in
 `assets/fonts/FONT-NOTICES.md`, with the OFL full text in `assets/fonts/OFL.txt`
-and the Apache-2.0 full text in `LICENSE-APACHE`.
+and the Apache-2.0 full text in `LICENSE/LICENSE-APACHE`.
 
 ## Not part of the distributed binaries
 
