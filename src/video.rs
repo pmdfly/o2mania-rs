@@ -114,10 +114,8 @@ impl VideoReader {
                     eprintln!("[video] enable video processing: {:?}", e);
                 }
             }
-            let reader = match &attrs {
-                Some(a) => MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(a)),
-                None => MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None),
-            };
+            // Option<&IMFAttributes> implements windows-core's Param<IMFAttributes>.
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), attrs.as_ref());
             let reader = match reader {
                 Ok(r) => r,
                 Err(e) => {
@@ -275,19 +273,23 @@ fn yuv_pixel(y: u8, u: u8, v: u8) -> [u8; 3] {
     ]
 }
 
+/// A plain helper instead of a closure: capturing `&mut rgba` in a closure
+/// would keep the borrow alive until the end of the scope and conflict with
+/// returning the buffer (and needs `let mut` just to be callable).
+fn put(rgba: &mut [u8], w: usize, x: usize, y: usize, rgb: [u8; 3]) {
+    let j = (y * w + x) * 4;
+    rgba[j] = rgb[0];
+    rgba[j + 1] = rgb[1];
+    rgba[j + 2] = rgb[2];
+    rgba[j + 3] = 255;
+}
+
 fn to_rgba(fmt: OutputFormat, w: usize, h: usize, src: &[u8]) -> Vec<u8> {
     let mut rgba = vec![0u8; w * h * 4];
-    let at = |x: usize, y: usize, rgb: [u8; 3]| {
-        let j = (y * w + x) * 4;
-        rgba[j] = rgb[0];
-        rgba[j + 1] = rgb[1];
-        rgba[j + 2] = rgb[2];
-        rgba[j + 3] = 255;
-    };
     if fmt == OutputFormat::Rgb32 {
         for i in 0..w * h {
             let j = i * 4;
-            at(i % w, i / w, [src[j + 2], src[j + 1], src[j]]);
+            put(&mut rgba, w, i % w, i / w, [src[j + 2], src[j + 1], src[j]]);
         }
         return rgba;
     }
@@ -325,7 +327,7 @@ fn to_rgba(fmt: OutputFormat, w: usize, h: usize, src: &[u8]) -> Vec<u8> {
             } else {
                 chroma(x / 2, y / 2)
             };
-            at(x, y, yuv_pixel(yy, u, v));
+            put(&mut rgba, w, x, y, yuv_pixel(yy, u, v));
         }
     }
     rgba
