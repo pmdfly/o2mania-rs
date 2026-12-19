@@ -36,7 +36,9 @@ python3 tools/verify_real_pak.py /path/to/ai.pak --full \
 
 已用该真实 pak 验证：368 个条目全部解密 / LZO1X 解压 / CRC32 通过，目录末尾偏移与文件长度精确对齐；`song/ai/SND` 的 251 个音源覆盖 4 张谱面的全部 249 / 207 个 OGG 引用，Eyecatch 按难度选中 `AI_ORG_hd.jpg` / `AI_ORG_mx.jpg`。真实 pak 也暴露并修正了三处问题：目录 checksum 字节原版只计算不拦截、`<tag>_<5|7>k[难度]` 命名、以及谱面在磁盘而音源在 pak 内的关联方式。
 
-二次复查又收紧了几处边界并同步了测试：`PakRef::chart` 改为 `Option<String>` 后 `tests/pak.rs` 的两处断言/调用、`scan` 会向上找 pak 导致 `tests/real_pt.rs` 多出一条 pak 内谱面（改为按 tag 过滤并显式断言该条目存在）、`PakArchive::find` 的后缀匹配加路径分隔符边界、`pick_eyecatch` 改为按 `_<难度>` 后缀精确选封面，并订正了 pan 中心值与资源布局的过时注释。核心解密 / 解压算法未改动，全量 368 条目 CRC 回归仍通过。沙盒无 Rust 工具链，`cargo test` 需在本地执行；上述结论由纯标准库的等价复刻脚本逐项复核。
+二次复查又收紧了几处边界并同步了测试：`PakRef::chart` 改为 `Option<String>` 后 `tests/pak.rs` 的两处断言/调用、`scan` 会向上找 pak 导致 `tests/real_pt.rs` 多出一条 pak 内谱面（改为按 tag 过滤并显式断言该条目存在）、`PakArchive::find` 的后缀匹配加路径分隔符边界、`pick_eyecatch` 改为按 `_<难度>` 后缀精确选封面，并订正了 pan 中心值与资源布局的过时注释。核心解密 / 解压算法未改动，全量 368 条目 CRC 回归仍通过。
+
+`cargo test --no-default-features` 实跑后修正了两处测试期望：`tests/pak.rs` 的 12 字节解密向量后两块转写有误（社区 `mul_mod` / `pow_mod` 值本身正确，真实 `ai.pak` 的 secretA 用同一走表解出 `file_offset=413, count=368, checksum=1`）；`di.dat` 唯一 tag 数应为 163——164 行数据里 `ElasticSTAR` 有 ORG 与 rm1 两行。另清掉了 `parse_stem` 的一处 `unused_parens` 警告。
 
 ## 许可与第三方声明
 

@@ -621,7 +621,7 @@ pub fn parse_stem(stem: &str) -> PtStem {
             }
             continue;
         }
-        if (b[0] == b'5' || b[0] == b'7') {
+        if b[0] == b'5' || b[0] == b'7' {
             if let Some(d) = l.get(1..3) {
                 if DIFFS.contains(&d) {
                     key = b[0] - b'0';

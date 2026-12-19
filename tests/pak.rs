@@ -23,16 +23,21 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn rsa_like_decrypt_matches_community_vector() {
-    // tests.py from the XIP2 reverse-engineering notes.
+    // tests.py from the XIP2 reverse-engineering notes: the published
+    // mul_mod / pow_mod vector. `k1` / `k2` are key-table entry 0x0c.
     let x = 0x002f97f96a02a06fu64;
     let k1 = 0x00477c427f1d0a5bu64;
     let k2 = 0x002fa82c33e83ac1u64;
     assert_eq!(mul_mod(1, x, k1), 0x2f97f96a02a06f);
     assert_eq!(pow_mod(x, k2, k1), 0xab1102);
 
+    // Three-block secretA and its plain bytes under the *shipped* key tables:
+    // the first block is the vector above; blocks 2/3 verify the key index
+    // walks 0x0c -> 0x0d -> 0x0e (a constant index produces different bytes).
+    // The same walk decrypts the real ai.pak secretA to (413, 368, 1).
     let input = b"o\xa0\x02j\xf9\x97/\x00\x00\x00~\x00\x00\x00\x00\x00\xbaHu\xbe?\"\x0b\x00";
     let out = xip_rsa_decrypt(input, 0x0c).unwrap();
-    assert_eq!(out.as_slice(), &[0x02, 0x11, 0xab, 0x00, 0x00, 0x07, 0xe0, 0x00, 0x00, 0x00, 0x12, 0x2a]);
+    assert_eq!(out.as_slice(), &[0x02, 0x11, 0xab, 0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x01, 0x2a]);
 }
 
 #[test]
@@ -103,5 +108,7 @@ fn unicode_di_dat_has_no_mojibake() {
     assert_eq!(m.title_display(), "♪ 바람에게 부탁해");
     assert_eq!(m.composer, "Forte_Escape");
     assert_eq!(m.levels_7, [2, 6, 0, 8, 0]);
-    assert_eq!(db.by_tag.len(), 165);
+    // 164 data rows; `ElasticSTAR` appears twice (VersionTag ORG and rm1),
+    // so the tag-keyed map has 163 distinct entries.
+    assert_eq!(db.by_tag.len(), 163);
 }
