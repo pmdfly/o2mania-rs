@@ -41,7 +41,7 @@ fn real_chart_lanes_and_counts() {
     for &(stem, key, diff, _, playable, auto_n, tick_end) in FILES {
         let pt = read_pt(stem);
         assert_eq!(pt.tick_end(), tick_end, "{stem} last tick");
-        let chart = pt.build_chart(key, diff, 11, "♪ A. I", "Forte Escape", 146).unwrap();
+        let chart = pt.build_chart(key, diff, 11, "♪ A ．I", "Forte Escape", 146).unwrap();
         assert_eq!(chart.notes.len(), playable, "{stem} playable notes");
         assert_eq!(chart.auto.len(), auto_n, "{stem} auto events");
         assert_eq!(chart.level, 11);
@@ -58,16 +58,32 @@ fn real_chart_lanes_and_counts() {
             assert!(chart.notes.iter().any(|n| n.lane == 0), "{stem} scratch lane");
             assert!(chart.notes.iter().any(|n| n.lane == 6), "{stem} pedal lane");
         }
-        // Every note references a real keysound in the OGG table.
-        let ids: std::collections::HashSet<u8> = pt.oggs.iter().map(|x| x.0).collect();
-        assert!(
-            chart.notes.iter().all(|n| ids.contains(&(n.sample_ref as u8))),
-            "{stem} dangling note sample ref"
-        );
-        assert!(
-            chart.auto.iter().all(|a| ids.contains(&(a.sample_ref as u8))),
-            "{stem} dangling auto sample ref"
-        );
+        // HD charts declare every keysound their events reference. The two MX
+        // charts are a real-world exception: their event stream references 23
+        // ids that are *absent* from the packed OGG table -- the 22 ids missing
+        // from 1..229 plus id 230 just beyond the table. Those keysounds were
+        // not shipped with the pak; the player silently drops them via
+        // `SampleBank::get` like the original does. Pin the known set so a
+        // parsing offset -- which would produce many new dangling ids -- still
+        // fails the test.
+        const MX_MISSING: &[u32] = &[
+            72, 74, 93, 95, 96, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+            136, 137, 178, 179, 188, 207, 210, 211, 230,
+        ];
+        let ids: std::collections::HashSet<u32> = pt.oggs.iter().map(|x| x.0 as u32).collect();
+        let dangling: std::collections::HashSet<u32> = chart
+            .notes
+            .iter()
+            .map(|n| n.sample_ref)
+            .chain(chart.auto.iter().map(|a| a.sample_ref))
+            .filter(|r| !ids.contains(r))
+            .collect();
+        let expected: std::collections::HashSet<u32> = if diff == "mx" {
+            MX_MISSING.iter().copied().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        assert_eq!(dangling, expected, "{stem} unexpected dangling sample refs");
     }
 }
 
@@ -77,7 +93,8 @@ fn real_di_dat_row_for_ai() {
     let db = DjmaxDb::parse(bytes);
     let m = db.get("ai").expect("tag AI in di.dat");
     assert_eq!(m.title, "♪_A_．I");
-    assert_eq!(m.title_display(), "♪ A. I");
+    // di.dat 原表里就是全角句点 U+FF0E，title_display 只把下划线换成空格。
+    assert_eq!(m.title_display(), "♪ A ．I");
     assert_eq!(m.composer, "Forte_Escape");
     assert_eq!(m.genre, "Techno");
     assert_eq!(m.bpm, 138.0);
