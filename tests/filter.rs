@@ -31,6 +31,7 @@ fn song(path: &str, title: &str, levels: [u16; 3], sections: [bool; 3]) -> SongE
         sections,
         encrypted: false,
         bgm_key: String::new(),
+        djmax: None,
     }
 }
 

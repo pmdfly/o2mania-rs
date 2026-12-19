@@ -9,6 +9,7 @@ use crate::bms::{BgaTimeline, BmsFile};
 use crate::bmson::BmsonFile;
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
+use crate::djmax::{djmax_pak, PtFile};
 use crate::draw::{hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
@@ -206,6 +207,20 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
             let p = f.stagefile_path()?;
             decode_bga(&fs::read(&p).ok()?)
         }
+        SongFormat::Djmax => {
+            let dj = song.djmax.as_ref()?;
+            // `Song/<Tag>/Eyecatch/<Tag>_ORG_*.jpg`, resolved at scan time --
+            // on disk first, then straight out of the XIP2 pak.
+            if let Some(p) = &dj.eyecatch {
+                if let Some(img) = fs::read(p).ok().and_then(|b| decode_bga(&b)) {
+                    return Some(img);
+                }
+            }
+            let pak = djmax_pak(dj)?;
+            let name = dj.eyecatch_pak.as_ref()?;
+            let bytes = pak.read_named(name).ok()?;
+            decode_bga(&bytes)
+        }
     }
 }
 
@@ -293,12 +308,13 @@ pub struct Row {
     pub difficulty: Difficulty,
 }
 
-/// 按歌曲名排序时，同目录下引用同一批音频资源（相同背景音乐）的多张
-/// 单谱面文件合成的一行。OJN 一个文件已经是「一首歌」，不参与聚合，
-/// 否则 O2Jam 曲库那个扁平 Music 目录会被整包并成一组。
+/// 按歌曲名排序时，同一分组根下属于同一首歌的多张谱面合成的一行。
+/// BMS / bmson 按 keysound 清单的重叠度认歌（不要求清单完全相同），
+/// DJMAX 按 `di.dat` 的 tag 认歌；OJN 一个文件已经是「一首歌」，
+/// 不参与聚合，否则 O2Jam 曲库那个扁平 Music 目录会被整包并成一组。
 #[derive(Debug, Clone)]
 pub struct GroupView {
-    /// 按 (目录, 背景音乐标识) 排序后的稳定编号，供展开状态与命中矩形使用。
+    /// 按 (分组根, 歌曲键) 排序后的稳定编号，供展开状态与命中矩形使用。
     pub id: u16,
     /// 组第一次出现时的代表行（供跳转锚点等按下标取 Row 的旧逻辑）。
     pub first: Row,
@@ -388,24 +404,113 @@ fn same_or(names: impl Iterator<Item = String>, fallback: &str) -> String {
     if it.all(|s| s == first) { first } else { fallback.to_string() }
 }
 
-/// 生成聚合行；只在「按歌曲名排序」且同目录下至少两张单谱面文件引用同一批
-/// 音频资源（即相同背景音乐）时生效。组放在该键第一次出现的位置，组内保持原有排序。
-fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16>) -> Vec<DisplayRow> {
-    type GroupKey = (PathBuf, String);
-    let key_of = |s: &SongEntry| -> GroupKey {
-        (
-            s.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
-            s.bgm_key.clone(),
-        )
-    };
-    let mut dirs: BTreeMap<GroupKey, Vec<Row>> = BTreeMap::new();
-    for &r in rows.iter().skip(pinned_len) {
-        let s = &app.songs[r.song];
-        // 背景音乐标识为空时无法判定「同一首歌」，宁可不聚合。
-        if !s.format.is_single_chart() || s.bgm_key.is_empty() {
-            continue;
+/// 聚合行的分组根：一般取谱面所在目录。DJMAX 的 pak 内谱面用的是虚拟路径
+/// （pak 目录 / 内部名），与同曲包里磁盘 `.pt` 的目录不同，统一到 pak 所在
+/// 目录，两种来源才能聚成同一首歌。
+fn group_root(s: &SongEntry) -> PathBuf {
+    if s.format == SongFormat::Djmax {
+        if let Some(r) = s.djmax.as_ref().and_then(|d| d.pak.as_ref()) {
+            return r.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         }
-        dirs.entry(key_of(s)).or_default().push(r);
+    }
+    s.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+}
+
+type GroupKey = (PathBuf, String);
+
+/// BMS 谱面判为同一首歌所需的最低音源重叠度：两张谱面共用音源数 /
+/// 较小清单音源数。0.8 允许同一首歌的不同难度多出或少了几个采样，
+/// 又不至于把同目录里只共用一两个通用鼓点的两首歌并成一组。
+const BMS_AUDIO_OVERLAP_MIN: f32 = 0.8;
+
+/// 两个已排序去重、以 `|` 拼接的 keysound 清单的重叠系数（Szymkiewicz–
+/// Simpson coefficient）：交集大小 / 较小集合大小。用双指针归并，零分配。
+fn audio_overlap(a: &str, b: &str) -> f32 {
+    let mut ia = a.split('|').filter(|s| !s.is_empty());
+    let mut ib = b.split('|').filter(|s| !s.is_empty());
+    let (mut x, mut y) = (ia.next(), ib.next());
+    let (mut na, mut nb, mut shared) = (0usize, 0usize, 0usize);
+    while x.is_some() || y.is_some() {
+        match (x, y) {
+            (Some(sa), Some(sb)) => match sa.cmp(sb) {
+                std::cmp::Ordering::Less => { na += 1; x = ia.next(); }
+                std::cmp::Ordering::Greater => { nb += 1; y = ib.next(); }
+                std::cmp::Ordering::Equal => {
+                    na += 1; nb += 1; shared += 1;
+                    x = ia.next(); y = ib.next();
+                }
+            },
+            (Some(_), None) => { na += 1; x = ia.next(); }
+            (None, Some(_)) => { nb += 1; y = ib.next(); }
+            (None, None) => break,
+        }
+    }
+    let denom = na.min(nb);
+    if denom == 0 { 0.0 } else { shared as f32 / denom as f32 }
+}
+
+/// 把同一分组根内、keysound 清单重叠达标的谱面归到同一桶；返回与输入等长
+/// 的桶编号（按首次出现顺序）。桶的代表清单固定为创建时的第一张，不与后续
+/// 成员合并，避免一张张漂移把不相干的谱面串成一组。
+fn cluster_audio(entries: &[(PathBuf, String)]) -> Vec<usize> {
+    let mut reps: Vec<(PathBuf, String)> = Vec::new();
+    let mut ids = Vec::with_capacity(entries.len());
+    for (root, audio) in entries {
+        let found = reps
+            .iter()
+            .position(|(r, a)| r == root && audio_overlap(a, audio) >= BMS_AUDIO_OVERLAP_MIN);
+        let id = match found {
+            Some(i) => i,
+            None => {
+                reps.push((root.clone(), audio.clone()));
+                reps.len() - 1
+            }
+        };
+        ids.push(id);
+    }
+    ids
+}
+
+/// 给每个显示行分配分组键；`None` 表示不参与聚合。DJMAX 用 tag 精确匹配，
+/// BMS / bmson 走 keysound 重叠聚类，OJN 不参与。
+fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey>> {
+    let mut keys = vec![None; rows.len()];
+    let mut bms: Vec<(usize, PathBuf, String)> = Vec::new();
+    for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
+        let s = &app.songs[r.song];
+        match s.format {
+            SongFormat::Ojn => {}
+            SongFormat::Djmax => {
+                if let Some(k) = s.group_key() {
+                    keys[i] = Some((group_root(s), k));
+                }
+            }
+            SongFormat::Bms | SongFormat::Bmson => {
+                if let Some(audio) = s.group_key() {
+                    bms.push((i, group_root(s), audio));
+                }
+            }
+        }
+    }
+    let entries: Vec<(PathBuf, String)> = bms
+        .iter()
+        .map(|(_, root, audio)| (root.clone(), audio.clone()))
+        .collect();
+    for ((i, root, _), id) in bms.iter().zip(cluster_audio(&entries)) {
+        keys[*i] = Some((root.clone(), format!("bms:{id:04}")));
+    }
+    keys
+}
+
+/// 生成聚合行；只在「按歌曲名排序」且同一分组根下至少两张谱面属于同一首歌
+/// 时生效。组放在该键第一次出现的位置，组内保持原有排序。
+fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16>) -> Vec<DisplayRow> {
+    let keys = assign_group_keys(app, rows, pinned_len);
+    let mut dirs: BTreeMap<GroupKey, Vec<Row>> = BTreeMap::new();
+    for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
+        if let Some(key) = keys[i].clone() {
+            dirs.entry(key).or_default().push(r);
+        }
     }
     let mut group_of_key: HashMap<GroupKey, (u16, GroupView)> = HashMap::new();
     let mut next_id = 0u16;
@@ -440,16 +545,13 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
         .iter()
         .map(|&r| DisplayRow::Song(r))
         .collect();
-    let mut emitted: HashSet<(PathBuf, String)> = HashSet::new();
-    for &r in rows.iter().skip(pinned_len) {
-        let s = &app.songs[r.song];
-        let is_single = s.format.is_single_chart() && !s.bgm_key.is_empty();
-        let key = key_of(s);
-        if !is_single {
+    let mut emitted: HashSet<GroupKey> = HashSet::new();
+    for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
+        let Some(key) = &keys[i] else {
             out.push(DisplayRow::Song(r));
             continue;
-        }
-        if let Some((id, view)) = group_of_key.get(&key) {
+        };
+        if let Some((id, view)) = group_of_key.get(key) {
             if emitted.insert(key.clone()) {
                 if expanded != Some(*id) {
                     out.push(DisplayRow::Group((*view).clone()));
@@ -1585,6 +1687,59 @@ impl Play {
                     None
                 };
                 (chart, bga, Some(track), warning, None)
+            }
+            SongFormat::Djmax => {
+                // The .pt chart, its unpacked OGG keysounds and the di.dat
+                // metadata are three separate inputs, exactly as in the
+                // original client. `.vcq` BGA video has no decoder here, so
+                // the Eyecatch title image is used as the playing backdrop.
+                let dj = song
+                    .djmax
+                    .as_ref()
+                    .ok_or_else(|| Error::Parse("DJMAX 曲目资源缺失".into()))?;
+                // `0x412e40` / `0x4130e0` in the original: open the pak and
+                // decrypt the requested file block in place. Disk `.pt` and
+                // unpacked OGG trees remain supported as a fallback.
+                let pak = djmax_pak(dj);
+                let pt = match pak.as_ref().zip(dj.pak.as_ref().and_then(|r| r.chart.as_ref())) {
+                    Some((p, chart)) => PtFile::from_bytes(&p.read_named(chart)?)?,
+                    None => PtFile::load(&song.path)?,
+                };
+                let bank = pt.sample_bank_with(&dj.snd_dirs, pak.as_ref());
+                let missing = bank.warnings.len();
+                audio.load_bank(&bank, mode);
+                let failed = audio.decode_failures();
+                let warning = if missing + failed > 0 {
+                    let mut parts = Vec::new();
+                    if missing > 0 {
+                        parts.push(format!("{missing} 个音源未找到"));
+                    }
+                    if failed > 0 {
+                        parts.push(format!("{failed} 个解码失败"));
+                    }
+                    Some(format!("DJMAX 音源：{}", parts.join("、")))
+                } else {
+                    None
+                };
+                let chart = pt.build_chart(
+                    dj.key,
+                    &dj.difficulty,
+                    song.level(Difficulty::Easy),
+                    &song.title,
+                    &song.artist,
+                    song.duration_s(Difficulty::Easy),
+                )?;
+                let bga = dj
+                    .eyecatch
+                    .as_ref()
+                    .and_then(|p| fs::read(p).ok())
+                    .and_then(|bytes| decode_bga(&bytes))
+                    .or_else(|| {
+                        let p = pak.as_ref()?;
+                        let name = dj.eyecatch_pak.as_ref()?;
+                        decode_bga(&p.read_named(name).ok()?)
+                    });
+                (chart, bga, None, warning, None)
             }
         };
         if chart.notes.is_empty() {
@@ -4442,6 +4597,155 @@ mod group_name_tests {
         assert_eq!(same_or(strings(&["Chiptune", "Trance"]).into_iter(), "多种"), "多种");
         // 首尾空白不影响「相同」判定。
         assert_eq!(same_or(strings(&[" xi ", "xi"]).into_iter(), "多位"), "xi");
+    }
+}
+
+#[cfg(test)]
+mod group_key_tests {
+    use super::{audio_overlap, cluster_audio, group_root, BMS_AUDIO_OVERLAP_MIN};
+    use crate::djmax::{DjmaxSong, PakRef};
+    use crate::songdb::{audio_key, pinyin_sort_key, SongEntry, SongFormat};
+    use std::path::{Path, PathBuf};
+
+    fn base(path: &str, format: SongFormat) -> SongEntry {
+        let title = "A.I";
+        let file_stem = Path::new(path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        SongEntry {
+            path: PathBuf::from(path),
+            ojm_path: PathBuf::new(),
+            format,
+            library: "DJMAX".into(),
+            title: title.into(),
+            title_sort: pinyin_sort_key(title).into_boxed_slice(),
+            file_sort: file_stem.chars().collect::<Vec<char>>().into_boxed_slice(),
+            file_stem,
+            artist: "Forte Escape".into(),
+            noter: String::new(),
+            genre: "电子".into(),
+            genre_display: "Techno".into(),
+            bgm_key: String::new(),
+            bpm: 138.0,
+            levels: [11, 0, 0],
+            durations_s: [146, 0, 0],
+            sections: [true, false, false],
+            encrypted: false,
+            djmax: None,
+        }
+    }
+
+    fn dj(path: &str, tag: &str, bgm: &str, pak: Option<&str>) -> SongEntry {
+        let mut s = base(path, SongFormat::Djmax);
+        s.bgm_key = bgm.into();
+        s.djmax = Some(DjmaxSong {
+            tag: tag.into(),
+            key: 7,
+            difficulty: "hd".into(),
+            snd_dirs: Vec::new(),
+            eyecatch: None,
+            pak: pak.map(|p| PakRef { path: PathBuf::from(p), chart: None }),
+            eyecatch_pak: None,
+        });
+        s
+    }
+
+    /// `audio_key` 保证排序去重，正好是 `audio_overlap` 要求的输入形态。
+    fn key(names: &[&str]) -> String {
+        audio_key(names.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn audio_overlap_is_the_shared_part_of_the_smaller_list() {
+        assert_eq!(audio_overlap("a|b|c", "a|b|c"), 1.0);
+        // 一方多几个采样不该判成两首歌。
+        assert_eq!(audio_overlap("a|b|c", "a|b|c|d|e"), 1.0);
+        assert_eq!(audio_overlap("a|b|c|d|e", "a|b|c"), 1.0);
+        let ten = key(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let eight = key(&["a", "b", "c", "d", "e", "f", "g", "h", "x", "y"]);
+        assert_eq!(audio_overlap(&ten, &eight), 0.8);
+        assert!(audio_overlap(&ten, &eight) >= BMS_AUDIO_OVERLAP_MIN);
+        let seven = key(&["a", "b", "c", "d", "e", "f", "g", "x", "y", "z"]);
+        assert_eq!(audio_overlap(&ten, &seven), 0.7);
+        assert!(audio_overlap(&ten, &seven) < BMS_AUDIO_OVERLAP_MIN);
+        assert_eq!(audio_overlap("a|b", "c|d"), 0.0);
+        assert_eq!(audio_overlap("", "a"), 0.0);
+    }
+
+    #[test]
+    fn bms_charts_group_when_keysounds_only_partly_overlap() {
+        let root = PathBuf::from("D:/BMS");
+        let full = key(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let variant = key(&["a", "b", "c", "d", "e", "f", "g", "h", "extra"]);
+        let unrelated = key(&["kick", "snare", "hat", "ride", "tom"]);
+        let entries = vec![
+            (root.clone(), full.clone()),
+            (root.clone(), variant.clone()),
+            (root.clone(), unrelated),
+            (PathBuf::from("D:/Other"), full),
+        ];
+        let ids = cluster_audio(&entries);
+        assert_eq!(ids[0], ids[1], "different keysound lists still one song");
+        assert_ne!(ids[0], ids[2], "unrelated keysounds stay separate");
+        assert_ne!(ids[0], ids[3], "same list in another directory stays separate");
+        assert_eq!(ids.len(), entries.len());
+    }
+
+    #[test]
+    fn cluster_representative_does_not_drift() {
+        // A~B 达标、B~C 达标，但 C 与组代表 A 不达标时不应被串进来。
+        let root = PathBuf::from("D:/BMS");
+        let a = key(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let b = key(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "x"]);
+        let c = key(&["a", "b", "c", "d", "e", "f", "g", "x", "y", "z"]);
+        assert!(audio_overlap(&a, &b) >= BMS_AUDIO_OVERLAP_MIN);
+        assert!(audio_overlap(&b, &c) >= BMS_AUDIO_OVERLAP_MIN);
+        assert!(audio_overlap(&a, &c) < BMS_AUDIO_OVERLAP_MIN);
+        let ids = cluster_audio(&[(root.clone(), a), (root.clone(), b), (root, c)]);
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+    }
+
+    #[test]
+    fn only_single_chart_formats_can_group() {
+        assert!(base("D:/Music/x.ojn", SongFormat::Ojn).group_key().is_none());
+        // BMS 没有任何 keysound 引用时无法判定「同一首歌」。
+        assert!(base("D:/BMS/x.bms", SongFormat::Bms).group_key().is_none());
+        let mut bms = base("D:/BMS/x.bms", SongFormat::Bms);
+        bms.bgm_key = "a.ogg|b.ogg".into();
+        assert_eq!(bms.group_key().as_deref(), Some("a.ogg|b.ogg"));
+        let mut bmson = base("D:/BMS/x.bmson", SongFormat::Bmson);
+        bmson.bgm_key = "a.ogg|b.ogg".into();
+        assert_eq!(bmson.group_key(), bms.group_key());
+    }
+
+    #[test]
+    fn djmax_groups_by_tag_even_when_keysounds_differ() {
+        let hd = dj("D:/Songs/ai_7k.pt", "ai", "0-ai.ogg|a.ogg|b.ogg", None);
+        let mx = dj("D:/Songs/ai_7kMX.pt", "ai", "0-ai.ogg|a.ogg", None);
+        assert_ne!(hd.bgm_key, mx.bgm_key, "old rule would split these");
+        assert_eq!(hd.group_key(), mx.group_key());
+        assert_eq!(hd.group_key().as_deref(), Some("djmax:ai"));
+
+        let other = dj("D:/Songs/ai_5k.pt", "other", "0-ai.ogg|a.ogg", None);
+        assert_ne!(hd.group_key(), other.group_key());
+        // 同 tag 不同曲包仍分开（分组根不同）。
+        let pack_b = dj("D:/Other/ai_7k.pt", "ai", "0-ai.ogg|a.ogg", None);
+        assert_eq!(hd.group_key(), pack_b.group_key());
+        assert_ne!(group_root(&hd), group_root(&pack_b));
+    }
+
+    #[test]
+    fn pak_charts_share_the_pack_root() {
+        // pak 内谱面用的是虚拟路径（pak 目录 / 内部名）。
+        let in_pak = dj("D:/Songs/Song/Music/ai_5k.pt", "ai", "x.ogg", Some("D:/Songs/ai.pak"));
+        let on_disk = dj("D:/Songs/ai_7k.pt", "ai", "y.ogg", Some("D:/Songs/ai.pak"));
+        assert_eq!(group_root(&in_pak), PathBuf::from("D:/Songs"));
+        assert_eq!(group_root(&in_pak), group_root(&on_disk));
+        assert_eq!(in_pak.group_key(), on_disk.group_key());
+        assert!(group_root(&base("D:/BMS/x.bms", SongFormat::Bms)).ends_with("BMS"));
     }
 }
 

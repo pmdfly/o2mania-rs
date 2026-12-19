@@ -5,6 +5,8 @@
 
 use crate::bms::BmsFile;
 use crate::bmson::BmsonFile;
+use crate::djmax::{eyecatch_path, find_pak_resources, parse_stem, pick_eyecatch, scan_paks, snd_dirs, DjmaxDb, DjmaxSong, PakRef, PtFile};
+use crate::pak::{PakArchive, PakEntry};
 use crate::ojn::{Difficulty, OjnFile, OjnHeader, GENRE_COUNT};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -52,19 +54,21 @@ pub fn bms_genre(raw: &str) -> &'static str {
 /// Which parser produced this entry. `Play::new` dispatches on it.
 /// `.bme` / `.bml` are folded into `Bms` (same parser); `.bmson` has its own
 /// JSON parser but shares the "BMS" format checkbox and the single-chart UI.
+/// DJMAX Online uses `PTFF` charts with keysounds unpacked from XIP2 paks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SongFormat {
     Ojn,
     Bms,
     Bmson,
+    Djmax,
 }
 
-/// Song-select format checkboxes, in display order. DJMAX / VOS have no
-/// parser yet, so their boxes are shown disabled.
+/// Song-select format checkboxes, in display order. VOS has no parser yet,
+/// so its box stays disabled.
 pub const FORMAT_COUNT: usize = 4;
 pub const FORMAT_NAMES: [&str; FORMAT_COUNT] = ["O2JAM", "BMS", "DJMAX", "VOS"];
 /// Index of the first format whose parser is not implemented.
-pub const FORMAT_IMPLEMENTED: usize = 2;
+pub const FORMAT_IMPLEMENTED: usize = 3;
 
 impl SongFormat {
     /// Index into `FORMAT_NAMES` / `SelectFilter::formats`.
@@ -72,6 +76,7 @@ impl SongFormat {
         match self {
             SongFormat::Ojn => 0,
             SongFormat::Bms | SongFormat::Bmson => 1,
+            SongFormat::Djmax => 2,
         }
     }
 
@@ -183,6 +188,9 @@ pub struct SongEntry {
     pub durations_s: [u32; 3],
     pub sections: [bool; 3],
     pub encrypted: bool,
+    /// DJMAX Online only: tag, key count, difficulty and resource directories.
+    /// `None` for OJN / BMS / BMSON.
+    pub djmax: Option<DjmaxSong>,
 }
 
 impl SongEntry {
@@ -213,6 +221,27 @@ impl SongEntry {
     /// 该难度的曲长（秒），用于列表显示。
     pub fn duration_s(&self, d: Difficulty) -> u32 {
         self.durations_s[d.index()]
+    }
+
+    /// 按歌曲名排序时判定「同一首歌」的依据；`None` 表示不参与聚合。
+    ///
+    /// BMS / bmson 返回规范化的 keysound 清单，供分组时做**重叠度比较**，
+    /// 不要求两张谱面引用的音频文件完全相同。DJMAX 返回 `djmax:<tag>`：
+    /// 同一首歌的 5K / 7K、EZ~SC 谱面共享 `di.dat` 的 tag，但各自的 OGG
+    /// 引用表可以不同（真实曲包里 HD 是 249 个音源、MX 是 207 个），按清单
+    /// 会把它们拆成几组。OJN 一个文件已是一首歌，不参与，以免扁平的
+    /// Music 目录被整包并成一组。
+    pub fn group_key(&self) -> Option<String> {
+        match self.format {
+            SongFormat::Ojn => None,
+            SongFormat::Bms | SongFormat::Bmson => {
+                (!self.bgm_key.is_empty()).then(|| self.bgm_key.clone())
+            }
+            SongFormat::Djmax => self
+                .djmax
+                .as_ref()
+                .map(|d| format!("djmax:{}", d.tag.to_ascii_lowercase())),
+        }
     }
 }
 
@@ -289,6 +318,7 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
         sections,
         encrypted: ojn.encrypted,
         bgm_key: String::new(),
+        djmax: None,
     })
 }
 
@@ -330,6 +360,7 @@ fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
         sections: [true, false, false],
         encrypted: false,
         bgm_key: audio_key(bms.wavs.values().cloned()),
+        djmax: None,
     })
 }
 
@@ -366,10 +397,142 @@ fn from_bmson_file(path: &Path, library: &str) -> Option<SongEntry> {
         sections: [true, false, false],
         encrypted: false,
         bgm_key: audio_key(file.sound_channels.iter().map(|c| c.name.clone())),
+        djmax: None,
     })
 }
 
-fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
+
+/// DJMAX Online: one `.pt` is one chart (one key count, one difficulty).
+/// Title / composer / genre / level come from `di.dat`, not from the chart:
+/// the original keeps them in a server-side database whose local mirror is
+/// `plus/di.dat`. Without it the tag is shown as the title and level is 0.
+fn from_pt_file(
+    path: &Path,
+    library: &str,
+    db: &DjmaxDb,
+    paks: &[(PathBuf, PakArchive)],
+) -> Option<SongEntry> {
+    let pt = PtFile::load(path).ok()?;
+    let file_stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = parse_stem(&file_stem);
+    // Real packs (e.g. `ai.pak` + `ai_7k.pt`) keep the chart outside the
+    // archive and the keysounds / Eyecatch inside it.
+    let (pak, eyecatch_pak) = find_pak_resources(paks, &stem.tag, &stem.difficulty);
+    make_pt_entry(path, file_stem, &pt, library, db, dir, pak, eyecatch_pak)
+}
+
+/// Build one SongEntry from a parsed PTFF chart, whether the bytes came from
+/// a plain `.pt` file or from an entry inside a XIP2 pak.
+fn make_pt_entry(
+    path: &Path,
+    file_stem: String,
+    pt: &PtFile,
+    library: &str,
+    db: &DjmaxDb,
+    dir: &Path,
+    pak: Option<PakRef>,
+    eyecatch_pak: Option<String>,
+) -> Option<SongEntry> {
+    if pt.tracks.iter().all(|t| t.notes.is_empty()) {
+        return None;
+    }
+    let stem = parse_stem(&file_stem);
+    let meta = db.get(&stem.tag);
+    let title = meta
+        .map(|m| m.title_display())
+        .unwrap_or_else(|| stem.tag.replace('_', " "));
+
+    let resources = snd_dirs(dir, &stem.tag);
+    let dj = DjmaxSong {
+        tag: stem.tag.clone(),
+        key: stem.key,
+        difficulty: stem.difficulty.clone(),
+        snd_dirs: resources,
+        eyecatch: eyecatch_path(dir, &stem.tag),
+        pak,
+        eyecatch_pak,
+    };
+    let duration_s = meta.map_or_else(
+        || (pt.time_at(pt.tick_end()) / 1000.0).ceil() as u32,
+        |m| m.play_time_s,
+    );
+    let level = meta.map_or(0, |m| m.level(stem.key, &stem.difficulty));
+    let genre_display = meta.map_or_else(String::new, |m| m.genre.clone());
+    Some(SongEntry {
+        path: path.to_path_buf(),
+        ojm_path: PathBuf::new(),
+        format: SongFormat::Djmax,
+        library: library.to_string(),
+        title_sort: pinyin_sort_key(&title).into_boxed_slice(),
+        file_sort: file_stem.chars().collect::<Vec<char>>().into_boxed_slice(),
+        file_stem,
+        title,
+        artist: meta.map_or_else(String::new, |m| m.composer.clone()),
+        noter: String::new(),
+        genre: bms_genre(&genre_display).to_string(),
+        genre_display,
+        bgm_key: pt.bgm_key(),
+        bpm: match meta.map(|m| m.bpm) {
+            Some(b) if b > 0.0 => b,
+            _ => pt.initial_bpm(),
+        },
+        levels: [level, 0, 0],
+        durations_s: [duration_s, 0, 0],
+        sections: [true, false, false],
+        encrypted: false,
+        djmax: Some(dj),
+    })
+}
+
+/// A `.pt` chart stored inside a XIP2 pak. Its virtual path mirrors the pak's
+/// internal name so sorting / filename search / favourites keep working, while
+/// `DjmaxSong::pak` carries the real archive path for playback.
+fn from_pak_pt(
+    pak_path: &Path,
+    pak: &PakArchive,
+    entry: &PakEntry,
+    library: &str,
+    db: &DjmaxDb,
+) -> Option<SongEntry> {
+    let bytes = pak.read(entry).ok()?;
+    let pt = PtFile::from_bytes(&bytes).ok()?;
+    let internal = entry.name.replace('\\', "/");
+    let file_name = internal.rsplit('/').next().unwrap_or(&internal);
+    let file_stem = file_name.strip_suffix(".pt")
+        .or_else(|| file_name.strip_suffix(".PT"))
+        .unwrap_or(file_name)
+        .to_string();
+    let virtual_path = pak_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&internal);
+    let dir = virtual_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = parse_stem(&file_stem);
+    let eyecatch = pick_eyecatch(pak, &stem.tag, &stem.difficulty);
+    make_pt_entry(
+        &virtual_path,
+        file_stem,
+        &pt,
+        library,
+        db,
+        dir,
+        Some(PakRef { path: pak_path.to_path_buf(), chart: Some(entry.name.clone()) }),
+        eyecatch,
+    )
+}
+
+fn walk(
+    dir: &Path,
+    depth: usize,
+    library: &str,
+    db: &DjmaxDb,
+    paks: &[(PathBuf, PakArchive)],
+    out: &mut Vec<SongEntry>,
+) {
     if depth > 4 {
         return;
     }
@@ -377,7 +540,7 @@ fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk(&p, depth + 1, library, out);
+            walk(&p, depth + 1, library, db, paks, out);
             continue;
         }
         let song = p
@@ -393,6 +556,8 @@ fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
                     from_bms_file(&p, library)
                 } else if e.eq_ignore_ascii_case("bmson") {
                     from_bmson_file(&p, library)
+                } else if e.eq_ignore_ascii_case("pt") {
+                    from_pt_file(&p, library, db, paks)
                 } else {
                     None
                 }
@@ -405,6 +570,19 @@ fn walk(dir: &Path, depth: usize, library: &str, out: &mut Vec<SongEntry>) {
 
 pub fn scan(dir: &Path, library: &str) -> Vec<SongEntry> {
     let mut songs = Vec::new();
-    walk(dir, 0, library, &mut songs);
+    let paks = scan_paks(dir);
+    let db = DjmaxDb::load_near_with(dir, &paks);
+    walk(dir, 0, library, &db, &paks, &mut songs);
+    // XIP2 paks are read in place, exactly like the original client: every
+    // `.pt` inside becomes a playable song without unpacking anything.
+    for (pak_path, pak) in &paks {
+        for e in &pak.entries {
+            if e.name.to_ascii_lowercase().ends_with(".pt") {
+                if let Some(song) = from_pak_pt(pak_path, pak, e, library, &db) {
+                    songs.push(song);
+                }
+            }
+        }
+    }
     songs
 }
