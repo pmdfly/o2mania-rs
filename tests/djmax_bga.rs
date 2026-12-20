@@ -117,7 +117,7 @@ fn vcm_of(images: &[&str], keys: usize) -> Vec<u8> {
         block[0x58..0x5c].copy_from_slice(&0.0025f32.to_le_bytes()); // 2/800
         block[0x60..0x70].copy_from_slice(&f32s(&[255.0, 255.0, 255.0, 255.0]));
         block[0x7c..0x80].copy_from_slice(&65537u32.to_le_bytes()); // has slopes
-        let slope = if k == 0 { 0.5 } else { 0.0 };
+        let slope: f32 = if k == 0 { 0.5 } else { 0.0 };
         block[0x88..0x8c].copy_from_slice(&slope.to_le_bytes());
         let frame = (k as u32 + 1) * 400;
         block[0xf4..0xf8].copy_from_slice(&frame.to_le_bytes());
@@ -227,7 +227,7 @@ fn real_vcq_layout_matches_the_original() {
     assert_eq!(v.tracks[0].events[24].kind, 1);
     assert_eq!(v.tracks[1].events[0].clip.as_deref(), Some("light.vce"));
     // Last event frame ~= song length (8699 / 60 = 145 s for A.I).
-    assert!((8699.0 / 60.0 - 145.0).abs() < 0.1);
+    assert!((8699.0f64 / 60.0 - 145.0).abs() < 0.1);
 }
 
 #[test]
