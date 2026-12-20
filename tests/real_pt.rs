@@ -142,7 +142,14 @@ fn real_charts_scan_as_djmax_songs() {
     assert_eq!(ai.len(), 4, "four real A.I charts");
     for s in ai {
         assert_eq!(s.format, SongFormat::Djmax);
-        assert_eq!(s.title, "ai", "no di.dat next to the fixtures -> tag fallback");
+        // No disk table next to the fixtures: the trimmed plus/di.dat embedded
+        // in the binary supplies the metadata, so the title is the real song
+        // name rather than a bare tag fallback.
+        assert_eq!(s.title, "A ．I");
+        assert_eq!(s.artist, "Forte_Escape");
+        assert_eq!(s.genre_display, "Techno");
+        assert_eq!(s.bpm, 138.0);
+        assert_eq!(s.levels[0], 11, "embedded level, not 00");
         let dj = s.djmax.as_ref().unwrap();
         assert_eq!(dj.tag, "ai");
         assert!(["hd", "mx"].contains(&dj.difficulty.as_str()));
