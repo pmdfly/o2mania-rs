@@ -2,7 +2,8 @@
 //!
 //! Pure-Rust, dependency-light implementation of the O2Jam formats and the
 //! rhythm-game logic. Windowing, wgpu rendering and audio are behind the
-//! `game` feature, so the parser and tests also build on a headless machine:
+//! `game` feature, so the parser and tests also build on a headless machine;
+//! `color` / `draw` are pure data types and are available headless too:
 //!
 //! ```text
 //! cargo test --no-default-features
@@ -29,9 +30,10 @@ pub mod settings;
 pub mod songdb;
 pub mod vos;
 
-#[cfg(feature = "game")]
+// Pure scene description and colour types: no windowing, GPU or audio
+// dependency, so they stay available to headless tests (e.g. DJMAX's
+// top-left 800x600 Eyecatch crop). Only the modules below need `game`.
 pub mod color;
-#[cfg(feature = "game")]
 pub mod draw;
 #[cfg(feature = "game")]
 pub mod audio;
