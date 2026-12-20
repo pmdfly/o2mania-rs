@@ -74,12 +74,13 @@ fn real_pak_supplies_keysounds_and_cover() {
     let Some(path) = real_pak() else { return };
     let pak = PakArchive::open(&path).unwrap();
     let paks = vec![(path.clone(), pak)];
-    let (r, eye) = find_pak_resources(&paks, "ai", "hd");
+    let (r, eye, mini) = find_pak_resources(&paks, "ai", "hd");
     let r = r.expect("ai resources found in pak");
     assert_eq!(r.path, path);
     assert!(r.chart.is_none(), "chart is a plain .pt, not inside the pak");
     assert!(r.extra.is_empty(), "only one pak in this fixture");
     assert_eq!(eye.as_deref(), Some("song\\ai\\EYECATCH\\AI_ORG_hd.jpg"));
+    assert!(mini.is_none(), "this fixture has no MiniEyecatch tree");
     assert_eq!(
         find_pak_resources(&paks, "ai", "mx").1.as_deref(),
         Some("song\\ai\\EYECATCH\\AI_ORG_mx.jpg")

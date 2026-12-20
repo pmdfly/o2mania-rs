@@ -65,6 +65,48 @@ pub struct Vcq {
     pub tracks: Vec<VcqTrack>,
 }
 
+/// Normalize a pak entry name for BGA lookups: Windows separators to `/`,
+/// lower case. The original stores `Song\<Tag>\BGA\<Tag>_ORG.vcq` and refers
+/// to clips by bare file name, so every comparison goes through this.
+pub fn norm_bga_name(s: &str) -> String {
+    s.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// True for an `_ORG.vcq` timeline. Some packs name the BGA folder differently
+/// from the `.pt` tag, so the tag match is a *preference* applied by the
+/// caller, not a filter here: accepting any `_ORG.vcq` in the song's archives
+/// is what keeps those songs' BGA from silently disappearing.
+pub fn is_vcq_name(name: &str) -> bool {
+    norm_bga_name(name).ends_with("_org.vcq")
+}
+
+/// Directory prefix of an entry, including the trailing `/`, for looking up
+/// sibling clips / sprites in the same pak folder.
+pub fn entry_dir(name: &str) -> Option<String> {
+    let n = norm_bga_name(name);
+    let (pre, _) = n.rsplit_once('/')?;
+    Some(format!("{pre}/"))
+}
+
+/// Lookup keys for a clip / sprite name, best first: the VCQ's own directory
+/// plus the bare name, the original (possibly path-qualified) name, then the
+/// bare name. `PakArchive::find` is case- and separator-insensitive, so the
+/// names need only be normalized here, not matched exactly.
+pub fn resource_keys(name: &str, dir: Option<&str>) -> Vec<String> {
+    let n = norm_bga_name(name);
+    let bare = n.rsplit('/').next().unwrap_or("").to_string();
+    let mut out = Vec::with_capacity(3);
+    if let Some(d) = dir {
+        out.push(format!("{d}{bare}"));
+    }
+    if n != bare {
+        out.push(n);
+    }
+    out.push(bare);
+    out.dedup();
+    out
+}
+
 /// Parse a VCQ timeline, consuming the file exactly (as the original does).
 pub fn parse_vcq(d: &[u8]) -> Result<Vcq> {
     let magic: [u8; 4] = d.get(0..4)

@@ -239,14 +239,16 @@ impl State {
         }
     }
 
+    /// Software pacing deadline, always active. `fps_limit` is a *cap*: with
+    /// vsync on, `present()` still aligns the frame to the nearest refresh, so
+    /// on a 240 Hz display a 60 fps limit presents every 4th refresh while a
+    /// 300 fps limit is naturally clamped to 240. Dropping the gate whenever
+    /// vsync is on made the setting a no-op and let a high-refresh monitor
+    /// drive the whole render loop as fast as the CPU could build frames.
     fn frame_interval(&self) -> Option<Duration> {
-        if self.app.config.vsync {
-            None
-        } else {
-            Some(Duration::from_micros(
-                (1_000_000.0 / self.app.config.fps_limit.max(1) as f64) as u64,
-            ))
-        }
+        Some(Duration::from_micros(
+            (1_000_000.0 / self.app.config.fps_limit.max(1) as f64) as u64,
+        ))
     }
 
 }
@@ -475,8 +477,9 @@ impl ApplicationHandler for State {
                     h: size.height.max(1) as f32,
                 };
                 // Hits come from the SAME layout pass that draws the scene.
-                // A click can switch screen, so rebuild afterwards to keep the
-                // displayed frame and the next frame's hit regions in sync.
+                // If a click changed the layout or switched screen, rebuild
+                // once afterwards to keep the displayed frame and the next
+                // frame's hit regions in sync; otherwise reuse this scene.
                 o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
                 let scene = o2mania_rs::render::build(
                     &self.app,
@@ -486,16 +489,28 @@ impl ApplicationHandler for State {
                 );
                 let input = std::mem::take(&mut self.pending_input);
                 self.app.list_visible = scene.list_visible;
+                let rev_before = self.app.layout_rev;
+                let screen_before = std::mem::discriminant(&self.app.screen);
                 game::update(&mut self.app, &input, &scene.hits);
                 self.sync_ime(&window);
-                // A click may change filters/sort: only recompute on a version bump.
-                o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
-                let scene = o2mania_rs::render::build(
-                    &self.app,
-                    vp,
-                    self.mouse,
-                    &self.list_cache,
-                );
+                // `update` bumps layout_rev when filters / sort / selection
+                // change, and swaps `screen` on a screen transition. Those are
+                // the only reasons the hits-producing build above is stale.
+                // The play screen has no filter or sort, so it normally reuses
+                // the first scene and builds its (note-heavy) draw list once.
+                let rebuild = self.app.layout_rev != rev_before
+                    || std::mem::discriminant(&self.app.screen) != screen_before;
+                let scene = if rebuild {
+                    o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                    o2mania_rs::render::build(
+                        &self.app,
+                        vp,
+                        self.mouse,
+                        &self.list_cache,
+                    )
+                } else {
+                    scene
+                };
                 // `cover_songs` is exactly the on-screen window of rows, so the
                 // cache decodes those songs only -- not every matching song.
                 let covers_changed = self.app.ensure_covers(&scene.cover_songs);
@@ -641,8 +656,11 @@ impl ApplicationHandler for State {
                 }
                 self.next_frame += f;
             }
-            // vsync has no software gate: present() blocks to the refresh
-            // itself, and a gate with a different phase would only miss it.
+            // The software gate above caps the cadence; with vsync on,
+            // present() additionally aligns it to the nearest refresh. The
+            // gate never tries to predict that phase, so a limit that is not
+            // an exact multiple of the refresh interval simply settles on the
+            // nearest achievable rate instead of dropping to a fraction.
             self.dirty = false;
             if let Some(window) = &self.window {
                 window.request_redraw();

@@ -285,6 +285,26 @@ pub struct BgaImage {
     pub rgba: Vec<u8>,
 }
 
+/// Crop decoded RGBA to `(x1, y1, x2, y2)` in source pixels, clamped to the
+/// image. Shared by BMS `#BGAxx` crops and DJMAX's full Eyecatch, whose list
+/// cover is the top-left 800x600 region. `None` means the crop is empty, so
+/// callers can fall back to the whole image.
+pub fn crop_bga(img: &BgaImage, x1: u32, y1: u32, x2: u32, y2: u32) -> Option<Arc<BgaImage>> {
+    let (x1, y1) = (x1.min(img.w), y1.min(img.h));
+    let (x2, y2) = (x2.min(img.w), y2.min(img.h));
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+    let (w, h) = (x2 - x1, y2 - y1);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let src = (((y1 + y) * img.w + x1) * 4) as usize;
+        let dst = (y * w * 4) as usize;
+        rgba[dst..dst + (w * 4) as usize].copy_from_slice(&img.rgba[src..src + (w * 4) as usize]);
+    }
+    Some(Arc::new(BgaImage { w, h, rgba }))
+}
+
 /// Screen size handed to the scene builder so it never queries a window API.
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {

@@ -29,7 +29,7 @@ const MF_MT_SUBTYPE: GUID = GUID::from_values(
 const MF_MT_FRAME_SIZE: GUID = GUID::from_values(
     0x1652c33d, 0xd6b2, 0x4012, [0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d],
 );
-const MFMediaType_Video: GUID = GUID::from_values(
+const MFMEDIA_TYPE_VIDEO: GUID = GUID::from_values(
     0x73646976, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
 // MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING (mfreadwrite.h).
@@ -139,7 +139,7 @@ impl VideoReader {
                         continue;
                     }
                 };
-                if mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_err()
+                if mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMEDIA_TYPE_VIDEO).is_err()
                     || mt.SetGUID(&MF_MT_SUBTYPE, &f.guid()).is_err()
                 {
                     continue;
@@ -196,8 +196,11 @@ impl VideoReader {
         }
         // A slow render frame used to make this loop decode every frame it
         // missed in one go: one huge hitch, then idle frames. Cap the catch-up
-        // so the work is spread over the following frames instead.
-        let mut budget = 2;
+        // so the work is spread over the following frames instead. One frame
+        // per render frame is enough: at a 60 fps limit with 30 fps video the
+        // loop naturally skips every other call, whereas a budget of 2 decoded
+        // (and displayed) a frame ahead and doubled the per-frame CPU cost.
+        let mut budget = 1;
         while self.next_ms <= target_ms && budget > 0 {
             budget -= 1;
             if !self.read_one() {
@@ -267,19 +270,26 @@ impl VideoReader {
     }
 }
 
-/// BT.601 limited-range YUV -> RGB, clamped to [0, 255].
+/// BT.601 limited-range YUV -> RGB, clamped to [0, 255]. Fixed-point with a
+/// 10-bit fractional scale keeps it within one unit of the float version, but
+/// avoids six f32 multiplies and three saturating f32->u8 casts per pixel --
+/// this runs over every pixel of every decoded video frame on the render
+/// thread. Coefficients are round(1.164, 1.596, 0.392, 0.813, 2.017 * 1024).
 #[inline]
 fn yuv_pixel(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let yy = (y as f32 - 16.0) * 1.164;
-    let uu = u as f32 - 128.0;
-    let vv = v as f32 - 128.0;
-    let r = yy + 1.596 * vv;
-    let g = yy - 0.392 * uu - 0.813 * vv;
-    let b = yy + 2.017 * uu;
+    const SCALE: i32 = 1024;
+    let yy = (y as i32 - 16) * 1192;
+    let uu = u as i32 - 128;
+    let vv = v as i32 - 128;
+    // Scale once at the end, like the float form, so rounding cannot drift
+    // by more than one unit per channel.
+    let r = (yy + 1634 * vv) / SCALE;
+    let g = (yy - 401 * uu - 832 * vv) / SCALE;
+    let b = (yy + 2065 * uu) / SCALE;
     [
-        r.clamp(0.0, 255.0) as u8,
-        g.clamp(0.0, 255.0) as u8,
-        b.clamp(0.0, 255.0) as u8,
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
     ]
 }
 
@@ -365,4 +375,35 @@ fn to_rgba(fmt: OutputFormat, w: usize, h: usize, src: &[u8]) -> Vec<u8> {
         }
     }
     rgba
+}
+
+#[cfg(test)]
+mod yuv_tests {
+    use super::yuv_pixel;
+
+    /// The fixed-point conversion replaced the float one to cut the per-pixel
+    /// cost of every decoded video frame; keep it within one unit per channel
+    /// so the BGA does not visibly change colour.
+    #[test]
+    fn fixed_point_matches_float_within_one_unit() {
+        for y in (0..=255).step_by(7) {
+            for u in (0..=255).step_by(11) {
+                for v in (0..=255).step_by(13) {
+                    let yy = (y as f32 - 16.0) * 1.164;
+                    let uu = u as f32 - 128.0;
+                    let vv = v as f32 - 128.0;
+                    let want = [
+                        (yy + 1.596 * vv).clamp(0.0, 255.0) as u8,
+                        (yy - 0.392 * uu - 0.813 * vv).clamp(0.0, 255.0) as u8,
+                        (yy + 2.017 * uu).clamp(0.0, 255.0) as u8,
+                    ];
+                    let got = yuv_pixel(y as u8, u as u8, v as u8);
+                    for c in 0..3 {
+                        let d = (want[c] as i32 - got[c] as i32).abs();
+                        assert!(d <= 1, "y={y} u={u} v={v} ch={c}: {} vs {}", want[c], got[c]);
+                    }
+                }
+            }
+        }
+    }
 }

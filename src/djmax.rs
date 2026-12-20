@@ -433,14 +433,16 @@ pub fn snd_dirs(pt_dir: &Path, tag: &str) -> Vec<PathBuf> {
 }
 
 /// `Song/<Tag>/Eyecatch/<Tag>_ORG_<something>.jpg` is the original's title
-/// image (`0x502fe7`). The last component varies by difficulty, so pick the
-/// first JPEG in that folder when the exact name is unknown.
-pub fn eyecatch_path(pt_dir: &Path, tag: &str) -> Option<PathBuf> {
+/// image (`0x502fe7`); the small list covers come from the sibling
+/// `MiniEyecatch` tree. The last component varies by difficulty, so pick the
+/// first image in that folder when the exact name is unknown.
+pub fn eyecatch_path(pt_dir: &Path, tag: &str, mini: bool) -> Option<PathBuf> {
     let parent = pt_dir.parent().unwrap_or_else(|| Path::new("."));
+    let folder = if mini { "MiniEyecatch" } else { "Eyecatch" };
     let dirs = [
-        pt_dir.join(tag).join("Eyecatch"),
-        pt_dir.join("Song").join(tag).join("Eyecatch"),
-        parent.join("Song").join(tag).join("Eyecatch"),
+        pt_dir.join(tag).join(folder),
+        pt_dir.join("Song").join(tag).join(folder),
+        parent.join("Song").join(tag).join(folder),
     ];
     for dir in dirs {
         let exact = dir.join(format!("{tag}_ORG.jpg"));
@@ -474,13 +476,18 @@ pub struct DjmaxSong {
     pub key: u8,
     pub difficulty: String,
     pub snd_dirs: Vec<PathBuf>,
+    /// Full-size Eyecatch image on disk (large cover slot, 800x600 top-left).
     pub eyecatch: Option<PathBuf>,
+    /// MiniEyecatch image on disk (small / medium cover slots).
+    pub mini_eyecatch: Option<PathBuf>,
     /// XIP2 pak supplying this chart's resources. `None` means everything is
     /// on disk; `PakRef::chart == Some` means the chart itself lives inside
     /// the pak, `None` means only keysounds / artwork do.
     pub pak: Option<PakRef>,
-    /// Eyecatch image inside that pak, if the archive ships one.
+    /// Eyecatch image inside a pak, if the archive ships one.
     pub eyecatch_pak: Option<String>,
+    /// MiniEyecatch image inside a pak (small / medium slots).
+    pub mini_eyecatch_pak: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,13 +505,14 @@ pub struct PakRef {
 /// Find pak-supplied resources for a disk chart. The original opens
 /// `%s%s.pak` then `%s%s_%04d.pak` (`0x4134c0` / `0x4135f0`) for one song,
 /// so a tag may own several archives; keysounds, Eyecatch and BGA clips can
-/// be split across them. Return the primary archive plus its siblings, and
-/// the cover matching the chart's difficulty from whichever pak has it.
+/// be split across them. Return the primary archive plus its siblings, then
+/// the full Eyecatch and MiniEyecatch names matching the chart's difficulty
+/// from whichever pak has them.
 pub fn find_pak_resources(
     paks: &[(PathBuf, PakArchive)],
     tag: &str,
     difficulty: &str,
-) -> (Option<PakRef>, Option<String>) {
+) -> (Option<PakRef>, Option<String>, Option<String>) {
     let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let ts = tag.to_ascii_lowercase();
     let snd = format!("song/{ts}/snd/");
@@ -536,37 +544,45 @@ pub fn find_pak_resources(
     // the order read_dir happened to return.
     candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     let mut best_eye: Option<(usize, String)> = None;
+    let mut best_mini: Option<(usize, String)> = None;
     for (path, _) in &candidates {
         let Some((_, pak)) = paks.iter().find(|(p, _)| p == path) else { continue };
-        for (rank, name) in eyecatch_candidates(pak, tag, difficulty) {
+        for (rank, name) in eyecatch_candidates(pak, tag, difficulty, false) {
             if best_eye.as_ref().map_or(true, |(r, _)| rank < *r) {
                 best_eye = Some((rank, name));
+            }
+        }
+        for (rank, name) in eyecatch_candidates(pak, tag, difficulty, true) {
+            if best_mini.as_ref().map_or(true, |(r, _)| rank < *r) {
+                best_mini = Some((rank, name));
             }
         }
     }
     let mut it = candidates.into_iter();
     let Some((primary, _)) = it.next() else {
-        return (None, None);
+        return (None, None, None);
     };
     let extra: Vec<PathBuf> = it.map(|(p, _)| p).collect();
     (
         Some(PakRef { path: primary, chart: None, extra }),
         best_eye.map(|(_, n)| n),
+        best_mini.map(|(_, n)| n),
     )
 }
 
-pub fn pick_eyecatch(pak: &PakArchive, tag: &str, difficulty: &str) -> Option<String> {
-    eyecatch_candidates(pak, tag, difficulty)
+pub fn pick_eyecatch(pak: &PakArchive, tag: &str, difficulty: &str, mini: bool) -> Option<String> {
+    eyecatch_candidates(pak, tag, difficulty, mini)
         .into_iter()
         .next()
         .map(|x| x.1)
 }
 
-fn eyecatch_candidates(pak: &PakArchive, tag: &str, difficulty: &str) -> Vec<(usize, String)> {
+fn eyecatch_candidates(pak: &PakArchive, tag: &str, difficulty: &str, mini: bool) -> Vec<(usize, String)> {
     // Real paks ship `song/ai/EYECATCH/AI_ORG_<ez|nm|hd|mx|sc>.jpg` plus a
     // separate `MiniEyecatch` tree. Match the tag folder and the pattern
     // suffix on the file stem so `hd` cannot match an unrelated path part.
-    let folder = format!("{tag}/eyecatch/").to_ascii_lowercase();
+    let tree = if mini { "minieyecatch" } else { "eyecatch" };
+    let folder = format!("{tag}/{tree}/").to_ascii_lowercase();
     let suffix = format!("_{difficulty}").to_ascii_lowercase();
     let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let mut imgs: Vec<(usize, String)> = pak
@@ -869,7 +885,8 @@ impl DjmaxDb {
     /// columns but only the one row for that song. Disk keeps the original
     /// "first non-empty table wins" rule (DiscStock.csv over di.dat); every
     /// pak table is then merged by tag, so one-row song tables supplement and
-    /// refresh the base instead of replacing it.
+    /// refresh the base instead of replacing it. When no disk table exists the
+    /// trimmed `plus/di.dat` embedded in the binary is used as the base.
     pub fn load_near(dir: &Path) -> Self {
         Self::load_near_with(dir, &scan_paks(dir))
     }
@@ -890,6 +907,13 @@ impl DjmaxDb {
                     }
                 }
             }
+        }
+        // No disk table (e.g. a portable exe moved away from its `plus/`
+        // folder): fall back to the trimmed table compiled into the binary so
+        // DJMAX songs still get artist / genre / level / BPM. Pak tables then
+        // merge on top by tag, letting a song's own row refresh its entry.
+        if db.is_empty() {
+            db = Self::parse(include_bytes!("../plus/di.dat"));
         }
         for (_, pak) in paks {
             for name in ["DiscStock.csv", "di.dat"] {

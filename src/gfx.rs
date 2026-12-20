@@ -157,6 +157,12 @@ pub struct Gfx {
     /// BMS BGA layers: one fixed 512x512 quadrant of the left lower atlas
     /// half each, so up to four different images coexist in one frame.
     bga_layers: [Option<(Arc<BgaImage>, (u32, u32, u32, u32))>; 4],
+    /// 512x512 resampled copies of BMS `#BMPxx` frames, keyed by the source
+    /// image's pointer. Holding the source Arc keeps the key from being
+    /// recycled. A layer switch (e.g. an A/B alternating animation) used to
+    /// re-run a Triangle resize on the render thread every single time; this
+    /// cache leaves only the texture upload on the hot path.
+    bga_scaled: HashMap<usize, (Arc<BgaImage>, Arc<BgaImage>)>,
     /// Song-list covers: pointer -> (uv rect, scaled w, scaled h).
     thumbs: HashMap<usize, (Arc<BgaImage>, [f32; 4], u32, u32)>,
     thumb_next: u32,
@@ -464,6 +470,7 @@ impl Gfx {
             font_idle: 0,
             bga: None,
             bga_layers: [None, None, None, None],
+            bga_scaled: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_next: 0,
             phase: 0,
@@ -738,14 +745,36 @@ impl Gfx {
             self.bga_layers[layer] = Some((Arc::clone(img), rect));
             return Some(rect);
         }
-        let src = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())
-            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
-        let scaled = image::DynamicImage::ImageRgba8(src)
-            .resize(TILE, TILE, image::imageops::FilterType::Triangle)
-            .to_rgba8();
-        let (w, h) = (scaled.width(), scaled.height());
-        self.write_region(x, y, w, h, &scaled.into_raw());
-        let rect = (x, y, w, h);
+        // Reuse the resampled copy if this exact source became active before;
+        // otherwise do the (expensive) Triangle resize once and cache it.
+        let key = Arc::as_ptr(img) as usize;
+        let cached = self
+            .bga_scaled
+            .get(&key)
+            .filter(|(src, _)| Arc::ptr_eq(src, img))
+            .map(|(_, out)| Arc::clone(out));
+        let scaled = match cached {
+            Some(out) => out,
+            None => {
+                // Bound the cache like the song-list thumbs: a full clear is
+                // cheaper than per-entry LRU bookkeeping on the render thread.
+                const SCALED_MAX: usize = 32;
+                if self.bga_scaled.len() >= SCALED_MAX {
+                    self.bga_scaled.clear();
+                }
+                let src = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())
+                    .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+                let s = image::DynamicImage::ImageRgba8(src)
+                    .resize(TILE, TILE, image::imageops::FilterType::Triangle)
+                    .to_rgba8();
+                let (w, h) = (s.width(), s.height());
+                let out = Arc::new(BgaImage { w, h, rgba: s.into_raw() });
+                self.bga_scaled.insert(key, (Arc::clone(img), Arc::clone(&out)));
+                out
+            }
+        };
+        self.write_region(x, y, scaled.w, scaled.h, &scaled.rgba);
+        let rect = (x, y, scaled.w, scaled.h);
         self.bga_layers[layer] = Some((Arc::clone(img), rect));
         Some(rect)
     }

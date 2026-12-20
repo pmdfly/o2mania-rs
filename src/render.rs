@@ -1373,19 +1373,15 @@ fn draw_settings(
     // 「-30  [数值]  +30」：+30 按钮与帧率值互换，数值落到中间槽位；
     // 垂直同步开启时同一槽位直接显示「跟随显示器」，不再另画说明文字。
     let y_fps = y_desc + SET_GAP;
-    label(out, "帧率", x, baseline(y_fps), 20.0, skin.text);
+    label(out, "帧率上限", x, baseline(y_fps), 20.0, skin.text);
     let fps_down = [x + 100.0, y_fps, 64.0, SET_H];
     let fps_up = [x + 252.0, y_fps, 64.0, SET_H];
     let fps_value_x = x + 172.0;
-    if app.config.vsync {
-        disabled_button(out, "-30", fps_down, skin);
-        disabled_button(out, "+30", fps_up, skin);
-        label(out, "跟随显示器", fps_value_x, baseline(y_fps), 15.0, skin.dim);
-    } else {
-        button(out, hits, "-30", fps_down, Action::FpsDown, skin, mouse);
-        button(out, hits, "+30", fps_up, Action::FpsUp, skin, mouse);
-        label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), 20.0, skin.accent);
-    }
+    // Also active with vsync on: the cap is then aligned to the monitor's
+    // refresh by present(), instead of being ignored entirely.
+    button(out, hits, "-30", fps_down, Action::FpsDown, skin, mouse);
+    button(out, hits, "+30", fps_up, Action::FpsUp, skin, mouse);
+    label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), 20.0, skin.accent);
     label(out, "垂直同步", x + 560.0, baseline(y_fps), 20.0, skin.text);
     toggle_button(
         out, hits, if app.config.vsync { "开" } else { "关" },
@@ -1619,12 +1615,6 @@ fn label_wrap(
         n += 1;
     }
     n
-}
-
-/// 不可用按钮：画出来但不注册命中区，点击会落到它下面的空白。
-fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], skin: &Skin) {
-    rect(out, r[0], r[1], r[2], r[3], skin.progress_track);
-    center_in(out, text, r, 15.0, skin.divider);
 }
 
 /// 竖向直角条的一条横带（无圆角）：按 inset 内缩后铺满整条宽度。

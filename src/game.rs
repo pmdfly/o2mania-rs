@@ -11,7 +11,7 @@ use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
 use crate::djmax::{djmax_paks, DjmaxSong, PtFile};
 use crate::djmax_bga;
-use crate::draw::{hit_at, Action, CoverState, Hit};
+use crate::draw::{crop_bga, hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
 use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
@@ -212,19 +212,30 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
         }
         SongFormat::Djmax => {
             let dj = song.djmax.as_ref()?;
-            // `Song/<Tag>/Eyecatch/<Tag>_ORG_*.jpg`, resolved at scan time --
-            // on disk first, then straight out of the XIP2 pak.
-            if let Some(p) = &dj.eyecatch {
-                if let Some(img) = fs::read(p).ok().and_then(|b| decode_bga(&b)) {
-                    return Some(img);
-                }
+            // Small / medium slots use the MiniEyecatch tree; the large slot
+            // uses the full Eyecatch cropped to its top-left 800x600 region.
+            let (on_disk, in_pak) = if prefer_thumb {
+                (&dj.mini_eyecatch, &dj.mini_eyecatch_pak)
+            } else {
+                (&dj.eyecatch, &dj.eyecatch_pak)
+            };
+            let img = on_disk
+                .as_ref()
+                .and_then(|p| fs::read(p).ok())
+                .and_then(|b| decode_bga(&b))
+                .or_else(|| {
+                    // The cover may live in a numbered sibling archive, not
+                    // the one the chart came from.
+                    let name = in_pak.as_ref()?;
+                    djmax_paks(dj)
+                        .iter()
+                        .find_map(|p| decode_bga(&p.read_named(name).ok()?))
+                });
+            if prefer_thumb {
+                img
+            } else {
+                img.map(|i| crop_bga(&i, 0, 0, 800, 600).unwrap_or(i))
             }
-            let name = dj.eyecatch_pak.as_ref()?;
-            // The cover may live in a numbered sibling archive, not the one
-            // the chart came from.
-            djmax_paks(dj)
-                .iter()
-                .find_map(|p| decode_bga(&p.read_named(name).ok()?))
         }
         // VOS files carry no artwork; the play screen keeps its plain backdrop.
         SongFormat::Vos => None,
@@ -405,6 +416,16 @@ fn common_name(names: &[String]) -> String {
     best.map(|(t, _)| t).unwrap_or_else(|| first.clone())
 }
 
+/// Folded-group level text: identical bounds show the plain number.
+fn level_range_text(lo: u16, hi: u16) -> String {
+    if lo == hi { lo.to_string() } else { format!("{lo}~{hi}") }
+}
+
+/// Folded-group BPM text, same rule with one decimal.
+fn bpm_range_text(lo: f32, hi: f32) -> String {
+    if lo == hi { format!("{lo:.1}") } else { format!("{lo:.1}~{hi:.1}") }
+}
+
 fn same_or(names: impl Iterator<Item = String>, fallback: &str) -> String {
     let mut it = names.map(|s| s.trim().to_string());
     let Some(first) = it.next() else { return String::new() };
@@ -531,7 +552,11 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
         let genre = same_or(songs.iter().map(|&i| app.songs[i].genre_display.clone()), "多种");
         let levels: Vec<u16> = song_rows.iter().map(|r| app.songs[r.song].level(r.difficulty)).collect();
         let bpms: Vec<f32> = songs.iter().map(|&i| app.songs[i].bpm).collect();
-        let level = format!("{}~{}", levels.iter().min().unwrap_or(&0), levels.iter().max().unwrap_or(&0));
+        let lo_l = levels.iter().copied().min().unwrap_or(0);
+        let hi_l = levels.iter().copied().max().unwrap_or(0);
+        // A folded group whose levels (or BPMs) are all equal shows the plain
+        // number, not "11~11". DJMAX charts of one tag share both values.
+        let level = level_range_text(lo_l, hi_l);
         let lo = bpms.iter().copied().fold(f32::INFINITY, f32::min);
         let hi = bpms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let view = GroupView {
@@ -543,7 +568,7 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
             artist,
             genre,
             level,
-            bpm: format!("{:.1}~{:.1}", lo, hi),
+            bpm: bpm_range_text(lo, hi),
         };
         group_of_key.insert(key.clone(), (next_id, view));
         next_id += 1;
@@ -1010,7 +1035,8 @@ pub struct App {
     pub sort: SortKey,
     pub sort_desc: bool,
     /// 布局输入版本号；`game::update` 发现筛选/排序等变化时递增，
-    /// `ListCache` 据此决定是否需要重算列表。
+    /// `ListCache` 据此决定是否需要重算列表，主循环据此决定是否需要
+    /// 重建本帧的 Draw 列表。
     /// 按歌曲名排序时当前展开的聚合组编号；滚出可见区会自动清掉。
     pub expanded_group: Option<u16>,
     /// 上一帧列表的可见窗口 (start, max_rows)，供「滚出后重新聚合」判定。
@@ -1308,19 +1334,7 @@ fn find_bms_resource(dir: &Path, name: &str) -> Option<PathBuf> {
 fn decode_bms_image(path: &Path, crop: Option<[u32; 4]>) -> Option<Arc<BgaImage>> {
     let img = decode_bga(&fs::read(path).ok()?)?;
     let Some([x1, y1, x2, y2]) = crop else { return Some(img) };
-    let (x1, y1) = (x1.min(img.w), y1.min(img.h));
-    let (x2, y2) = (x2.min(img.w), y2.min(img.h));
-    if x2 <= x1 || y2 <= y1 {
-        return Some(img);
-    }
-    let (w, h) = (x2 - x1, y2 - y1);
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        let src = (((y1 + y) * img.w + x1) * 4) as usize;
-        let dst = (y * w * 4) as usize;
-        rgba[dst..dst + (w * 4) as usize].copy_from_slice(&img.rgba[src..src + (w * 4) as usize]);
-    }
-    Some(Arc::new(BgaImage { w, h, rgba }))
+    Some(crop_bga(&img, x1, y1, x2, y2).unwrap_or(img))
 }
 
 /// One decoded DJMAX BGA sprite (PNG / JPEG -> RGBA8).
@@ -1362,31 +1376,57 @@ fn read_pak_resource(
     pak_bga: Option<&str>,
     name: &str,
 ) -> Option<Vec<u8>> {
-    for p in paks {
-        if let Some(pre) = pak_bga {
-            if let Ok(b) = p.read_named(&format!("{pre}{name}")) {
+    let keys = djmax_bga::resource_keys(name, pak_bga);
+    for key in &keys {
+        for p in paks {
+            if let Ok(b) = p.read_named(key) {
                 return Some(b);
             }
-        }
-        if let Ok(b) = p.read_named(name) {
-            return Some(b);
         }
     }
     None
 }
 
-/// Find a directory whose file name matches `want`, ignoring case.
-fn case_dir(base: &Path, want: &str) -> Option<PathBuf> {
-    let rd = fs::read_dir(base).ok()?;
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() && p.file_name().and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(want))
-        {
-            return Some(p);
+/// Find the `BGA` folder of a song in the layouts the original and an
+/// unpacked `.pak` produce: `Song/<Tag>/BGA`, `<Tag>/BGA`, `BGA`, and the
+/// unpacked `ai/song/ai/BGA` shape where the pak's own folder sits between
+/// the chart and the `Song` tree. Bounded so a huge library cannot stall the
+/// play screen.
+fn find_bga_dir(base: &Path, tag: &str) -> Option<PathBuf> {
+    let mut queue = vec![base.to_path_buf()];
+    let mut best: Option<((usize, usize), PathBuf)> = None;
+    let mut visited = 0usize;
+    while let Some(d) = queue.pop() {
+        if visited >= 512 {
+            break;
         }
+        visited += 1;
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let mut children = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let parent = p.parent().and_then(|n| n.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+            if name.eq_ignore_ascii_case("BGA") {
+                // Prefer the one whose parent is the song's tag folder, then
+                // the shallowest remaining candidate.
+                let rank = if parent.eq_ignore_ascii_case(tag) { 0 } else { 1 };
+                let depth = p.components().count();
+                let key = (rank, depth);
+                if best.as_ref().map_or(true, |(b, _)| key < *b) {
+                    best = Some((key, p.clone()));
+                }
+            }
+            if p.components().count().saturating_sub(base.components().count()) < 4 {
+                children.push(p);
+            }
+        }
+        queue.extend(children);
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 fn case_file(dir: &Path, want: &str) -> Option<PathBuf> {
@@ -1416,16 +1456,13 @@ impl DjmaxBgaPlayer {
         cover: Option<Arc<BgaImage>>,
     ) -> Option<Self> {
         let dir = chart.parent().unwrap_or_else(|| Path::new("."));
+        // The chart may sit at the client root, in an unpacked pak folder, or
+        // in a `Song` subtree; search both it and its parent.
         let mut disk_bga = None;
         for base in [dir.to_path_buf(), dir.parent().unwrap_or(dir).to_path_buf()] {
-            if let Some(song) = case_dir(&base, "Song").or_else(|| Some(base.clone())) {
-                let tag_dir = case_dir(&song, &dj.tag).or_else(|| Some(song.clone()));
-                if let Some(t) = tag_dir {
-                    if let Some(bga) = case_dir(&t, "BGA") {
-                        disk_bga = Some(bga);
-                        break;
-                    }
-                }
+            if let Some(p) = find_bga_dir(&base, &dj.tag) {
+                disk_bga = Some(p);
+                break;
             }
         }
         let vcq_name = format!("{}_ORG.vcq", dj.tag);
@@ -1440,8 +1477,10 @@ impl DjmaxBgaPlayer {
                         let p = e.path();
                         let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
                         if n.ends_with("_org.vcq") {
-                            vcq_bytes = fs::read(p).ok();
-                            break;
+                            vcq_bytes = fs::read(&p).ok();
+                            if vcq_bytes.is_some() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1449,21 +1488,49 @@ impl DjmaxBgaPlayer {
         }
         let mut pak_bga = None;
         if vcq_bytes.is_none() {
+            // Prefer the song's own BGA folder, but accept any `_ORG.vcq` in
+            // the song's archives: some packs name the folder differently
+            // from the `.pt` tag, and requiring an exact prefix silently
+            // disabled the whole BGA.
             let folder = format!("song/{}/bga/", dj.tag.to_ascii_lowercase());
-            'outer: for p in &paks {
+            let mut fallback: Option<(usize, String)> = None;
+            'outer: for (pi, p) in paks.iter().enumerate() {
                 for e in &p.entries {
                     let n = norm_path(&e.name);
-                    if n.contains(&folder) && n.ends_with("_org.vcq") {
+                    if !djmax_bga::is_vcq_name(&n) {
+                        continue;
+                    }
+                    let dir_pre = djmax_bga::entry_dir(&n);
+                    if n.contains(&folder) {
                         vcq_bytes = p.read_named(&e.name).ok();
-                        pak_bga = n.rsplit_once('/').map(|(pre, _)| format!("{pre}/"));
+                        pak_bga = dir_pre;
                         if vcq_bytes.is_some() {
                             break 'outer;
                         }
+                    } else if fallback.is_none() {
+                        fallback = Some((pi, e.name.clone()));
                     }
                 }
             }
+            if vcq_bytes.is_none() {
+                if let Some((pi, name)) = fallback {
+                    vcq_bytes = paks[pi].read_named(&name).ok();
+                    pak_bga = djmax_bga::entry_dir(&name);
+                }
+            }
         }
-        let vcq = djmax_bga::parse_vcq(&vcq_bytes?).ok()?;
+        let Some(vcq_bytes) = vcq_bytes else {
+            eprintln!("[djmax-bga] {}: no VCQ timeline (disk={:?}, {} pak(s))",
+                dj.tag, disk_bga, paks.len());
+            return None;
+        };
+        let vcq = match djmax_bga::parse_vcq(&vcq_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[djmax-bga] {}: VCQ rejected: {e}", dj.tag);
+                return None;
+            }
+        };
         let mut clips = HashMap::new();
         for t in &vcq.tracks {
             for ev in &t.events {
@@ -1475,13 +1542,15 @@ impl DjmaxBgaPlayer {
                     .and_then(|d| case_file(d, name))
                     .and_then(|p| fs::read(p).ok())
                     .or_else(|| read_pak_resource(&paks, pak_bga.as_deref(), name));
-                if let Some(clip) = bytes.and_then(|b| djmax_bga::parse_vcm(&b).ok()) {
-                    clips.insert(name.to_string(), clip);
+                match bytes.and_then(|b| djmax_bga::parse_vcm(&b).ok()) {
+                    Some(clip) => { clips.insert(name.to_string(), clip); }
+                    None => eprintln!("[djmax-bga] {}: clip {name} missing or unreadable", dj.tag),
                 }
             }
         }
         let timeline = djmax_bga::Timeline::new(vcq, clips);
         if !timeline.has_events() || timeline.clips.is_empty() {
+            eprintln!("[djmax-bga] {}: no usable clip events ({} clips)", dj.tag, timeline.clips.len());
             return None;
         }
         Some(Self {
@@ -1542,8 +1611,13 @@ impl DjmaxBgaPlayer {
             }
         }
         if jobs.is_empty() {
-            self.last = None;
-            return self.cover.clone();
+            // Between clips the original holds the last composed frame (or
+            // the Eyecatch before the first clip). Clearing the layer here
+            // made the whole BGA panel go blank for a frame, which reads as
+            // the BGA not playing at all.
+            let hold = self.last.clone().or_else(|| self.cover.clone());
+            self.last = hold.clone();
+            return hold;
         }
         let mut canvas = vec![0u8; BGA_TILE * BGA_TILE * 4];
         for px in canvas.chunks_exact_mut(4) {
@@ -1742,7 +1816,11 @@ impl BgaTrack {
     /// A DJMAX BGA uses one frame slot that the script player overwrites on
     /// every 60 fps frame change; no static `#BMPxx` events are involved.
     fn from_djmax(player: DjmaxBgaPlayer) -> Self {
-        let frames = vec![Arc::new(BgaImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255] })];
+        // Before the first VCQ clip the panel shows the Eyecatch, not an
+        // empty 1x1 pixel stretched across the screen.
+        let frames = vec![player.cover.clone().unwrap_or_else(|| {
+            Arc::new(BgaImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255] })
+        })];
         Self {
             frames,
             events: Vec::new(),
@@ -1799,11 +1877,11 @@ impl BgaTrack {
             let frame = ((now_ms - LEAD_IN_MS).max(0.0) / 1000.0 * djmax_bga::FPS) as u32;
             if let Some(img) = p.frame_at(frame) {
                 self.frames[slot] = img;
-                self.active[0] = Some(slot);
-            } else {
-                // No active clip: fall back to the Eyecatch / cover backdrop.
-                self.active[0] = None;
             }
+            // Keep the layer lit even when the player has no image yet:
+            // clearing it drops the Eyecatch backdrop and leaves a plain
+            // panel for the gaps between clips.
+            self.active[0] = Some(slot);
         }
     }
 
@@ -3453,8 +3531,9 @@ pub fn jump_items(app: &App, groups: &[JumpGroup]) -> Vec<JumpItem> {
     items
 }
 
-/// 选曲列表的一次布局结果。`render::build` 每帧调用两次（hits 与 draws），
-/// 只有布局输入变化时才重算 `list_rows` + `jump_groups`，两次调用共用同一份。
+/// 选曲列表的一次布局结果。`render::build` 通常每帧只调一次；只有
+/// `game::update` 改了布局输入或切换屏幕时才再调一次。无论哪种情况，
+/// 只有布局输入变化时才重算 `list_rows` + `jump_groups`，多次调用共用同一份。
 #[derive(Debug, Clone)]
 pub struct ListCache {
     rev: u64,
@@ -3483,7 +3562,7 @@ impl Default for ListCache {
 }
 
 /// 版本号不变就直接复用缓存。调用点在每次 `render::build` 之前，
-/// 所以 `game::update` 若改了筛选/排序，第二次 build 会自动拿到新布局。
+/// 所以 `game::update` 若改了筛选/排序，重建的那次 build 会自动拿到新布局。
 pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     if cache.rev == app.layout_rev {
         return;
@@ -4407,12 +4486,13 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::FpsDown | Action::FpsUp => {
-            if !app.config.vsync {
-                let step = if a == Action::FpsDown { -(FPS_STEP as i32) } else { FPS_STEP as i32 };
-                app.config.fps_limit = ((app.config.fps_limit as i32 + step)
-                    .clamp(FPS_MIN as i32, FPS_MAX as i32)) as u32;
-                save_cfg(app);
-            }
+            // With vsync on this is a ceiling, not an exact rate: present()
+            // still aligns to the monitor's refresh. 240 Hz + 60 fps cap
+            // presents every 4th refresh; 300 fps is clamped to 240.
+            let step = if a == Action::FpsDown { -(FPS_STEP as i32) } else { FPS_STEP as i32 };
+            app.config.fps_limit = ((app.config.fps_limit as i32 + step)
+                .clamp(FPS_MIN as i32, FPS_MAX as i32)) as u32;
+            save_cfg(app);
             None
         }
         Action::VsyncToggle => {
@@ -5081,8 +5161,10 @@ mod group_key_tests {
             difficulty: "hd".into(),
             snd_dirs: Vec::new(),
             eyecatch: None,
+            mini_eyecatch: None,
             pak: pak.map(|p| PakRef { path: PathBuf::from(p), chart: None, extra: Vec::new() }),
             eyecatch_pak: None,
+            mini_eyecatch_pak: None,
         });
         s
     }
@@ -5278,5 +5360,88 @@ mod pinned_tests {
                 row(4, Difficulty::Hard),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod group_range_tests {
+    use super::{bpm_range_text, level_range_text};
+
+    #[test]
+    fn identical_levels_show_one_number() {
+        assert_eq!(level_range_text(11, 11), "11");
+        assert_eq!(level_range_text(0, 0), "0");
+        assert_eq!(level_range_text(8, 12), "8~12");
+    }
+
+    #[test]
+    fn identical_bpms_show_one_number() {
+        assert_eq!(bpm_range_text(138.0, 138.0), "138.0");
+        assert_eq!(bpm_range_text(120.0, 160.0), "120.0~160.0");
+    }
+}
+
+#[cfg(test)]
+mod djmax_bga_player_tests {
+    use super::{BgaTrack, DjmaxBgaPlayer, DjmaxSong, LEAD_IN_MS};
+    use std::path::PathBuf;
+
+    fn png_bytes() -> Vec<u8> {
+        let mut img = image::RgbaImage::new(8, 8);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([200, 60, 40, 255]);
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn unpacked_bga_tree_produces_frames() {
+        // Layout made by unpacking `ai.pak`: `ai/song/ai/BGA/...`. The old
+        // one-level `Song/<Tag>/BGA` search missed this, so `open()` returned
+        // None and the song played with no BGA at all.
+        let base = std::env::temp_dir().join(format!("o2mania_bga_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bga = base.join("ai").join("song").join("ai").join("BGA");
+        std::fs::create_dir_all(&bga).unwrap();
+        let fix = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real");
+        for f in ["AI_ORG.vcq", "BG_8_1.vce", "Light.vce"] {
+            std::fs::copy(fix.join(f), bga.join(f)).unwrap();
+        }
+        for n in [
+            "img-10-0001.png", "img-10-0002.png", "img-10-0003.png", "img-10-0004.png",
+            "img-8-0001.png",
+        ] {
+            std::fs::write(bga.join(n), png_bytes()).unwrap();
+        }
+        let chart = base.join("ai_7k.pt");
+        std::fs::write(&chart, b"").unwrap();
+
+        let dj = DjmaxSong {
+            tag: "ai".into(),
+            key: 7,
+            difficulty: "hd".into(),
+            snd_dirs: Vec::new(),
+            eyecatch: None,
+            mini_eyecatch: None,
+            pak: None,
+            eyecatch_pak: None,
+            mini_eyecatch_pak: None,
+        };
+        let mut player = DjmaxBgaPlayer::open(&chart, &dj, Vec::new(), None)
+            .expect("VCQ + clips resolve from the unpacked tree");
+        // Frame 104 is the first clip event (bg_8_1.vce + light.vce).
+        let img = player.frame_at(104).expect("composed BGA frame");
+        assert_eq!((img.w, img.h), (512, 512));
+        assert!(img.rgba.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
+            "sprite must actually be drawn onto the tile");
+        // The BGA layer stays lit during a gap before the first clip.
+        let mut track = BgaTrack::from_djmax(player);
+        track.advance(LEAD_IN_MS);
+        assert_eq!(track.layer(0).map(|(i, _)| i), Some(0));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

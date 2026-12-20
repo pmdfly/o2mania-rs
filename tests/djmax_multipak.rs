@@ -25,13 +25,14 @@ fn find_pak_resources_collects_numbered_siblings() {
     let dir = fixture_dir("find");
     let paks = scan_paks(&dir);
     assert_eq!(paks.len(), 2, "both archives of the song are scanned");
-    let (r, eye) = find_pak_resources(&paks, "testtag", "hd");
+    let (r, eye, mini) = find_pak_resources(&paks, "testtag", "hd");
     let r = r.expect("resources found");
     assert!(r.path.ends_with("testtag.pak"), "primary is the base pak");
     assert!(r.chart.is_none(), "chart is a plain .pt on disk");
     assert_eq!(r.extra.len(), 1);
     assert!(r.extra[0].ends_with("testtag_0001.pak"));
     assert!(eye.is_none(), "no Eyecatch in this fixture");
+    assert!(mini.is_none(), "no MiniEyecatch in this fixture");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

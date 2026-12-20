@@ -246,3 +246,25 @@ fn real_vce_clips_decode_to_sprite_cycles() {
         assert!(v.image_at(0).is_some());
     }
 }
+
+#[test]
+fn bga_resource_lookup_keys_cover_every_layout() {
+    use o2mania_rs::djmax_bga::{entry_dir, is_vcq_name, norm_bga_name, resource_keys};
+
+    // The original's pak path, the unpacked folder and a differently-cased
+    // folder all normalize to the same prefix.
+    assert_eq!(norm_bga_name(r"song\AI\BGA\AI_ORG.vcq"), "song/ai/bga/ai_org.vcq");
+    assert_eq!(entry_dir(r"song\AI\BGA\AI_ORG.vcq").as_deref(), Some("song/ai/bga/"));
+    assert!(is_vcq_name(r"song\ai\BGA\AI_ORG.vcq"));
+    assert!(is_vcq_name("AI_ORG.VCQ"));
+    assert!(!is_vcq_name(r"song\ai\BGA\clip.vce"));
+    // A pack whose folder tag differs from the .pt tag must still be found.
+    assert!(is_vcq_name(r"song\other\BGA\other_ORG.vcq"));
+
+    // Bare clip names, path-qualified names and the VCQ directory prefix.
+    assert_eq!(resource_keys("bg_8_1.vce", Some("song/ai/bga/")),
+        vec!["song/ai/bga/bg_8_1.vce", "bg_8_1.vce"]);
+    assert_eq!(resource_keys(r"song\ai\BGA\img.png", Some("song/ai/bga/")),
+        vec!["song/ai/bga/img.png", "img.png"]);
+    assert_eq!(resource_keys("light.vce", None), vec!["light.vce"]);
+}

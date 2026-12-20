@@ -30,7 +30,9 @@ fn per_song_discstock_rows_are_merged() {
     let paks = scan_paks(&dir);
     assert_eq!(paks.len(), 2);
     let db = DjmaxDb::load_near_with(&dir, &paks);
-    assert_eq!(db.by_tag.len(), 2, "both one-row tables contribute");
+    // No disk table here, so the embedded trimmed table is the base: the
+    // pak's `ai` row refreshes that entry and `packonly` adds exactly one.
+    assert_eq!(db.by_tag.len(), 279, "embedded base + both one-row tables");
 
     // The `ai` row came from its own pak, so its 7K levels are the refreshed
     // ones rather than the shipped di.dat values.

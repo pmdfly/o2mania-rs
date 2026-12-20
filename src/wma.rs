@@ -25,11 +25,11 @@ const MF_MT_AUDIO_SAMPLES_PER_SECOND: GUID = GUID::from_values(
 const MF_MT_AUDIO_BITS_PER_SAMPLE: GUID = GUID::from_values(
     0xf2deb57f, 0x40fa, 0x4764, [0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69],
 );
-const MFMediaType_Audio: GUID = GUID::from_values(
+const MFMEDIA_TYPE_AUDIO: GUID = GUID::from_values(
     0x73647561, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
-// MFAudioFormat_PCM == WAVE_FORMAT_PCM (1) as an MF subtype GUID.
-const MFAudioFormat_PCM: GUID = GUID::from_values(
+// SDK name MFAudioFormat_PCM == WAVE_FORMAT_PCM (1) as an MF subtype GUID.
+const MFAUDIO_FORMAT_PCM: GUID = GUID::from_values(
     0x00000001, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
 );
 
@@ -55,8 +55,8 @@ pub fn decode_pcm(path: &Path) -> Option<(Vec<f32>, u16, u32)> {
             }
         };
         let mt = MFCreateMediaType().ok()?;
-        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
-        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMEDIA_TYPE_AUDIO).ok()?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAUDIO_FORMAT_PCM).ok()?;
         if let Err(e) = reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, None, &mt) {
             eprintln!("[wma] SetCurrentMediaType(PCM): {:?}", e);
             return None;

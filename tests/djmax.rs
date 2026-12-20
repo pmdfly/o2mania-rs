@@ -321,13 +321,20 @@ fn stray_pt_without_pak_is_hidden() {
 fn eyecatch_resolution() {
     let dir = temp_dir("eye");
     let eye = dir.join("Song").join("TestTag").join("Eyecatch");
+    let mini = dir.join("Song").join("TestTag").join("MiniEyecatch");
     std::fs::create_dir_all(&eye).unwrap();
+    std::fs::create_dir_all(&mini).unwrap();
     std::fs::write(eye.join("TestTag_ORG_HD.jpg"), b"not really a jpeg").unwrap();
+    std::fs::write(mini.join("TestTag_ORG_HD.jpg"), b"not really a jpeg either").unwrap();
     assert_eq!(
-        o2mania_rs::djmax::eyecatch_path(&dir, "TestTag").as_deref(),
+        o2mania_rs::djmax::eyecatch_path(&dir, "TestTag", false).as_deref(),
         Some(eye.join("TestTag_ORG_HD.jpg").as_path())
     );
-    assert!(o2mania_rs::djmax::eyecatch_path(Path::new("/does/not/exist"), "X").is_none());
+    assert_eq!(
+        o2mania_rs::djmax::eyecatch_path(&dir, "TestTag", true).as_deref(),
+        Some(mini.join("TestTag_ORG_HD.jpg").as_path())
+    );
+    assert!(o2mania_rs::djmax::eyecatch_path(Path::new("/does/not/exist"), "X", false).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -395,4 +402,38 @@ fn load_near_prefers_discstock_csv() {
     assert!(db.get("ai").is_some(), "DiscStock.csv wins over di.dat");
     assert!(db.get("testtag").is_none());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn embedded_song_table_supplies_djmax_metadata() {
+    // A portable exe moved away from its `plus/` folder still has the
+    // embedded table as the base for artist / genre / level / BPM.
+    let db = o2mania_rs::djmax::DjmaxDb::load_near_with(
+        Path::new("/does/not/exist/o2mania-rs-embedded-table"),
+        &[],
+    );
+    assert_eq!(db.by_tag.len(), 278);
+    let ai = db.get("AI").expect("AI row in the embedded table");
+    assert_eq!(ai.composer, "Forte_Escape");
+    assert_eq!(ai.genre, "Techno");
+    assert_eq!(ai.level(7, "hd"), 11);
+    assert_eq!(ai.bpm, 138.0);
+}
+
+#[test]
+fn djmax_large_cover_crops_top_left_800x600() {
+    use o2mania_rs::draw::{crop_bga, BgaImage};
+    // 820x620: mark (0,0) and (819,619) so the crop's origin and its right /
+    // bottom cut are both observable without decoding a real JPEG.
+    let (w, h) = (820u32, 620u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    rgba[3] = 255;
+    let last = ((h - 1) * w + (w - 1)) as usize * 4;
+    rgba[last + 3] = 255;
+    let img = BgaImage { w, h, rgba };
+    let cropped = crop_bga(&img, 0, 0, 800, 600).unwrap();
+    assert_eq!((cropped.w, cropped.h), (800, 600));
+    assert_eq!(cropped.rgba[3], 255, "top-left origin kept");
+    assert_eq!(cropped.rgba[(599 * 800 + 799) as usize * 4 + 3], 0);
+    assert!(crop_bga(&img, 900, 700, 1000, 800).is_none(), "empty crop rejected");
 }

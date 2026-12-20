@@ -429,9 +429,10 @@ fn from_pt_file(
     // archive and the keysounds / Eyecatch inside it. A chart that no pak
     // can supply resources for is a stray extraction: the client shipped
     // charts and keysounds together, so it would play silently. Hide it.
-    let (pak, eyecatch_pak) = find_pak_resources(paks, &stem.tag, &stem.difficulty);
+    let (pak, eyecatch_pak, mini_eyecatch_pak) =
+        find_pak_resources(paks, &stem.tag, &stem.difficulty);
     let pak = pak?;
-    make_pt_entry(path, file_stem, &pt, library, db, dir, Some(pak), eyecatch_pak)
+    make_pt_entry(path, file_stem, &pt, library, db, dir, Some(pak), eyecatch_pak, mini_eyecatch_pak)
 }
 
 /// Build one SongEntry from a parsed PTFF chart, whether the bytes came from
@@ -445,6 +446,7 @@ fn make_pt_entry(
     dir: &Path,
     pak: Option<PakRef>,
     eyecatch_pak: Option<String>,
+    mini_eyecatch_pak: Option<String>,
 ) -> Option<SongEntry> {
     if pt.tracks.iter().all(|t| t.notes.is_empty()) {
         return None;
@@ -461,9 +463,11 @@ fn make_pt_entry(
         key: stem.key,
         difficulty: stem.difficulty.clone(),
         snd_dirs: resources,
-        eyecatch: eyecatch_path(dir, &stem.tag),
+        eyecatch: eyecatch_path(dir, &stem.tag, false),
+        mini_eyecatch: eyecatch_path(dir, &stem.tag, true),
         pak,
         eyecatch_pak,
+        mini_eyecatch_pak,
     };
     let duration_s = meta.map_or_else(
         || (pt.time_at(pt.tick_end()) / 1000.0).ceil() as u32,
@@ -525,14 +529,17 @@ fn from_pak_pt(
     // A chart can live in one pak while its keysounds / artwork sit in a
     // numbered sibling (`<tag>_0001.pak`). Collect those too, excluding the
     // archive the chart itself came from.
-    let (siblings, eye_multi) = find_pak_resources(paks, &stem.tag, &stem.difficulty);
+    let (siblings, eye_multi, mini_multi) =
+        find_pak_resources(paks, &stem.tag, &stem.difficulty);
     let mut extra: Vec<PathBuf> = siblings
         .map(|r| std::iter::once(r.path).chain(r.extra).collect::<Vec<_>>())
         .unwrap_or_default();
     extra.retain(|p| p.as_path() != pak_path);
     let mut seen = std::collections::HashSet::new();
     extra.retain(|p| seen.insert(p.to_path_buf()));
-    let eyecatch = eye_multi.or_else(|| pick_eyecatch(pak, &stem.tag, &stem.difficulty));
+    let eyecatch = eye_multi.or_else(|| pick_eyecatch(pak, &stem.tag, &stem.difficulty, false));
+    let mini_eyecatch =
+        mini_multi.or_else(|| pick_eyecatch(pak, &stem.tag, &stem.difficulty, true));
     make_pt_entry(
         &virtual_path,
         file_stem,
@@ -546,6 +553,7 @@ fn from_pak_pt(
             extra,
         }),
         eyecatch,
+        mini_eyecatch,
     )
 }
 
