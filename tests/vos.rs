@@ -316,11 +316,19 @@ fn real_salamander_holds_and_tempo_changes() {
 #[test]
 fn real_charts_scan_into_the_library() {
     let songs = scan(std::path::Path::new(REAL), "VOS");
-    assert_eq!(songs.len(), 2);
-    let mut titles: Vec<String> = songs.iter().map(|s| s.title.clone()).collect();
+    // `scan` deliberately also looks one directory up for XIP2 paks; the
+    // synthetic `tests/fixtures/djmax_chart.pak` and `djmax_alt_chart.pak`
+    // each contribute a pak-resident DJMAX chart. Only the two real `.vos`
+    // files belong to this test (same filter as `tests/real_pt.rs`).
+    let vos: Vec<_> = songs
+        .iter()
+        .filter(|s| s.format == SongFormat::Vos)
+        .collect();
+    assert_eq!(vos.len(), 2);
+    let mut titles: Vec<String> = vos.iter().map(|s| s.title.clone()).collect();
     titles.sort();
     assert_eq!(titles, vec!["Salamander (沙罗曼蛇) Super.ver", "魂斗罗"]);
-    for s in &songs {
+    for &s in &vos {
         assert_eq!(s.format, SongFormat::Vos);
         assert_eq!(s.genre_display, "Game & Anime");
         assert!((100.0..250.0).contains(&s.bpm), "first tempo of the chart");
