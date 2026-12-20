@@ -15,7 +15,7 @@
 //! warning, matching the original being a Windows-only DirectMusic client.
 
 /// One short MIDI message, stamped with chart time (ms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MidiEvent {
     pub time_ms: f64,
     pub status: u8,
@@ -52,9 +52,12 @@ fn order(status: u8) -> u8 {
 #[cfg(all(windows, feature = "game"))]
 mod sys {
     use super::MidiDevice;
-    use windows::Win32::Media::Multimedia::{
+    // The Win32 metadata puts mmeapi.h's MIDI output APIs under
+    // `Win32::Media::Audio` (the `Win32_Media_Audio` feature), not
+    // `Win32::Media::Multimedia` (AVI / MCI / mmio).
+    use windows::Win32::Media::Audio::{
         midiOutClose, midiOutGetDevCapsW, midiOutGetNumDevs, midiOutOpen,
-        midiOutReset, midiOutShortMsg, HMIDIOUT, MIDIOUTCAPSW,
+        midiOutReset, midiOutShortMsg, HMIDIOUT, MIDI_WAVE_OPEN_TYPE, MIDIOUTCAPSW,
     };
 
     pub fn devices() -> Vec<MidiDevice> {
@@ -66,12 +69,11 @@ mod sys {
             if unsafe { midiOutGetDevCapsW(id as _, &mut caps, size as _) } != 0 {
                 continue;
             }
-            let end = caps
-                .szPname
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(caps.szPname.len());
-            let name = String::from_utf16_lossy(&caps.szPname[..end]);
+            // MIDIOUTCAPSW is #[repr(C, packed(1))]: copy the array out by
+            // value before borrowing it, or rustc rejects an unaligned ref.
+            let pname = caps.szPname;
+            let end = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
+            let name = String::from_utf16_lossy(&pname[..end]);
             // MOD_MIDIPORT / MOD_SYNTH / ... from mmsystem.h. The descriptions
             // are the same ones the original builds from DMUS_PORTCAPS.dwFlags.
             let tech = match caps.wTechnology {
@@ -98,8 +100,12 @@ mod sys {
     impl Out {
         pub fn open(id: u32) -> Option<Self> {
             let mut h = unsafe { std::mem::zeroed::<HMIDIOUT>() };
-            // No callback, no instance data, no flags: pure output access.
-            let r = unsafe { midiOutOpen(&mut h, id as _, 0, 0, 0) };
+            // No callback, no instance data, CALLBACK_NULL (0): pure output.
+            // windows-rs types dwcallback/dwinstance as Option<usize> and
+            // fdwopen as MIDI_WAVE_OPEN_TYPE(pub u32), so 0/0/0 won't infer.
+            let r = unsafe {
+                midiOutOpen(&mut h, id, None, None, MIDI_WAVE_OPEN_TYPE(0))
+            };
             (r == 0).then(|| Self(h))
         }
 

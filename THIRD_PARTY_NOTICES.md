@@ -23,15 +23,15 @@ metadata for the corresponding release track.
 | `encoding_rs` | 0.8 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | OJN/BMS text encoding detection and decoding |
 | `serde_json` | 1 | `MIT OR Apache-2.0` | `.bmson` JSON chart parsing (core, headless) |
 | `winit` | 0.30 | `Apache-2.0` | windowing and input (feature `game`) |
-| `wgpu` | 30 | `MIT OR Apache-2.0` | rendering (feature `game`) |
+| `wgpu` | 31 | `MIT OR Apache-2.0` | rendering (feature `game`) |
 | `rodio` | 0.23 | `MIT OR Apache-2.0` | audio playback and decoding (feature `game`) |
 | `image` | 0.25 | `MIT OR Apache-2.0` | cover/BGA image decoding (feature `game`) |
 | `fontdue` | 0.9 | `Apache-2.0 OR MIT OR Zlib` | glyph rasterisation (feature `game`) |
 | `ttf-parser` | 0.25 | `MIT OR Apache-2.0` | font-face validation (feature `game`) |
 | `bytemuck` | 1 | `Zlib OR Apache-2.0 OR MIT` | GPU instance data casting (feature `game`) |
-| `pollster` | 0.3 | `MIT OR Apache-2.0` | blocking on wgpu futures (feature `game`) |
+| `pollster` | 1 | `MIT OR Apache-2.0` | blocking on wgpu futures (feature `game`) |
 | `arboard` | 3 | `MIT OR Apache-2.0` | clipboard in text inputs (feature `game`) |
-| `windows` | 0.62 | `MIT OR Apache-2.0` | Media Foundation video BGA, Windows only |
+| `windows` | 0.101 | `MIT OR Apache-2.0` | Media Foundation video BGA, Windows only |
 | `winresource` | 0.1 | `MIT` | build script: embed the icon resource |
 
 `encoding_rs` carries the additional `BSD-3-Clause` condition for its

@@ -175,7 +175,7 @@ impl Gfx {
         // default gather order selects it instead.
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        // wgpu 30 uses raw-window-handle 0.6 safe handles. The unsafe raw-handle
+        // wgpu 31 uses raw-window-handle 0.6 safe handles. The unsafe raw-handle
         // path keeps `Gfx` free of a lifetime parameter: the returned
         // `Surface<'static>` owns no window handle, so the caller must keep the
         // window alive until `Gfx` is dropped. `State` declares `gfx` before
@@ -231,7 +231,7 @@ impl Gfx {
             .formats
             .iter()
             .copied()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "surface exposes no texture format".to_string())?;
         let size = window.inner_size();
@@ -305,6 +305,10 @@ impl Gfx {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            // wgpu 31 needs an explicit binding view dimension on GLES/WebGL
+            // devices without ARBITRARY_BINDING_VIEW_DIMENSIONS. The atlas and
+            // its bind-group entry are both plain 2D, so D2 is exact.
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let clear = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
@@ -1213,7 +1217,11 @@ impl Gfx {
                 pass.draw(0..6, 0..self.quads.len() as u32);
             }
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
+        // wgpu 31 returns Option<SubmissionIndex>: None means the submission
+        // never reached the driver, in which case there is nothing to present.
+        if self.queue.submit(std::iter::once(encoder.finish())).is_none() {
+            return Err("queue.submit failed".to_string());
+        }
         self.queue.present(output);
         if self.font_cold {
             self.font_cold = false;

@@ -28,9 +28,9 @@ encoding_rs = "0.8"
 # bmson is JSON; the headless core parses it too, so this is not behind `game`.
 serde_json = "1"
 winit = { version = "0.30", optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { version = "31", optional = true }
 fontdue = { version = "0.9", optional = true }
-pollster = { version = "0.3", optional = true }
+pollster = { version = "1", optional = true }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "bmp", "png"] }
 # Same version fontdue 0.9 uses internally; no extra crate in the build.
@@ -41,9 +41,9 @@ arboard = { version = "3", optional = true, default-features = false }
 # Video BGA (`#VIDEOFILE` / @*.mpg) through Media Foundation. Windows-only
 # and gated behind `game`, so headless core tests need no Win32 bindings.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", optional = true, features = [
+windows = { version = "0.101", optional = true, features = [
     "Win32_Media_MediaFoundation",
-    "Win32_Media_Multimedia",
+    "Win32_Media_Audio",
     "Win32_System_Com",
 ] }
 
