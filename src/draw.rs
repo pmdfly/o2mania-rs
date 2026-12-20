@@ -76,11 +76,13 @@ pub enum Draw {
     },
     /// Draw one BMS BGA layer (or the current video frame) full-screen.
     /// `image` indexes the frame list supplied to `gfx::draw`; `layer` picks
-    /// its fixed atlas quadrant.
+    /// its fixed atlas quadrant. `stretch` maps the whole quadrant to the
+    /// viewport instead of aspect-cropping it (DJMAX's 800x600 canvas).
     BgaFrame {
         image: usize,
         layer: usize,
         alpha: f32,
+        stretch: bool,
     },
     /// Draw song `song`'s cover into a `w x h` slot. The renderer letterboxes
     /// non-matching aspect ratios instead of stretching them.

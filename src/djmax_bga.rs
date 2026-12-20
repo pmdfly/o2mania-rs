@@ -176,7 +176,14 @@ pub struct Transform {
     /// (base + 0x80). Only present when the keyframe's +0x7c flag is set.
     pub slopes: [f32; 18],
     pub origin: [f32; 2],
+    /// Kept for API compatibility. `0x45f15b` transforms the quad corners
+    /// with no extra scale: the four words at +0x10..+0x1c are UV base
+    /// values, not a scale factor. Always [1, 1].
     pub scale: [f32; 2],
+    /// Texture-coordinate base (u0, v0, du, dv) from the first six base
+    /// words (+0x10..+0x1c). `0x45f33e`..`0x45f3d1` builds the four vertex
+    /// UVs as (u0,v0), (u0+du,v0), (u0,v0+dv), (u0+du,v0+dv).
+    pub uv: [f32; 4],
     /// Four (x,y) corners relative to `origin`, as D3D vertices. The
     /// original writes them in the order 0,1,3,2 (`0x45f15b`), so the
     /// stored corners become a TRIANGLESTRIP with the odd triangle flipped.
@@ -185,9 +192,13 @@ pub struct Transform {
     /// Vertex colour R,G,B,A as 0..255 floats (`0x45f098`..`0x45f13e`
     /// packs them into one D3D `D3DCOLOR`).
     pub color: [f32; 4],
-    /// Rotation in degrees; `0x45f04a` converts it with deg/180*pi and
-    /// takes sin/cos before transforming the corners.
+    /// Rotation in degrees, read from the key's +0x5c (NOT base[5], which is
+    /// the UV dv word). `0x45f04a` converts it with deg/180*pi and takes
+    /// sin/cos before transforming the corners.
     pub rotation: f32,
+    /// Per-frame rotation slope at key +0xdc; `0x45eeea` evaluates
+    /// `rotation + slope * (frame - key.frame)`.
+    pub rotation_slope: f32,
     /// Image-index driver: `raw = local_frame * step + base`, mode selects
     /// one of the six cases in the `0x45f42c` jump table.
     pub image_base: f32,
@@ -197,16 +208,28 @@ pub struct Transform {
 
 impl Transform {
     pub fn default_at(frame: u32) -> Self {
+        let mut base = [0.0f32; 18];
+        base[0] = LOGICAL_W / 2.0; // origin x
+        base[1] = LOGICAL_H / 2.0; // origin y
+        base[2] = 0.0; // uv u0
+        base[3] = 0.0; // uv v0
+        base[4] = 1.0; // uv du
+        base[5] = 1.0; // uv dv
+        base[6..10].copy_from_slice(&[-128.0, 128.0, -128.0, 128.0]); // quad x
+        base[10..14].copy_from_slice(&[-128.0, -128.0, 128.0, 128.0]); // quad y
+        base[14..18].copy_from_slice(&[255.0; 4]); // RGBA
         let mut t = Self {
             frame,
-            base: [0.0; 18],
+            base,
             slopes: [0.0; 18],
             origin: [LOGICAL_W / 2.0, LOGICAL_H / 2.0],
             scale: [1.0, 1.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
             quad: [-128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0],
             alpha: 1.0,
             color: [255.0, 255.0, 255.0, 255.0],
             rotation: 0.0,
+            rotation_slope: 0.0,
             image_base: 0.0,
             image_mode: 0,
             image_step: 0.0,
@@ -215,13 +238,14 @@ impl Transform {
         t
     }
 
-    /// Re-derive the friendly fields from `base`. Base channel layout:
-    /// 0..2 origin, 3..5 scale, 5 rotation degrees (shared with the 6-word
-    /// block at +0x8), 6..10 quad x, 10..14 quad y, 14..18 RGBA.
+    /// Re-derive the friendly fields from `base`. Base channel layout, per
+    /// `0x45eb50`: 0..2 origin (+0x8), 2..6 UV base (+0x10), 6..10 quad x
+    /// (+0x30), 10..14 quad y (+0x40), 14..18 RGBA (+0x60). Rotation lives
+    /// outside this array at +0x5c and is handled by `eval_at` / `key_at`.
     fn sync_from_base(&mut self) {
         self.origin = [self.base[0], self.base[1]];
-        self.scale = [self.base[3], self.base[4]];
-        self.rotation = self.base[5];
+        self.scale = [1.0, 1.0];
+        self.uv = [self.base[2], self.base[3], self.base[4], self.base[5]];
         for i in 0..4 {
             self.quad[i * 2] = self.base[6 + i];
             self.quad[i * 2 + 1] = self.base[10 + i];
@@ -250,6 +274,8 @@ impl Transform {
         for j in 0..18 {
             t.base[j] = self.base[j] + self.slopes[j] * delta;
         }
+        let rot = self.rotation + self.rotation_slope * delta;
+        t.rotation = if rot.is_finite() { rot } else { self.rotation };
         t.sync_from_base();
         t
     }
@@ -395,6 +421,13 @@ fn key_at(d: &[u8], p: usize, frames: u32, fallback: u32) -> Option<Transform> {
     t.base = base;
     t.slopes = slopes;
     t.sync_from_base();
+    // +0x5c is the rotation in degrees (0x45f04a -> /180*pi -> sin/cos),
+    // +0xdc its per-frame slope (0x45eeea). It is not one of the 18 base
+    // channels and must survive sync_from_base() untouched.
+    let rot = f32le(d, p + 0x5c).unwrap_or(0.0);
+    t.rotation = if rot.is_finite() && rot.abs() <= 8192.0 { rot } else { 0.0 };
+    let rot_slope = if has_slopes { f32le(d, p + 0xdc).unwrap_or(0.0) } else { 0.0 };
+    t.rotation_slope = if rot_slope.is_finite() && rot_slope.abs() <= 8192.0 { rot_slope } else { 0.0 };
     t.image_base = f32le(d, p + 0x50).unwrap_or(0.0);
     t.image_mode = u32le(d, p + 0x54).unwrap_or(0);
     t.image_step = f32le(d, p + 0x58).unwrap_or(0.0);

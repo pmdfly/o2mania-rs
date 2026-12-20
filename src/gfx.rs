@@ -69,17 +69,22 @@ fn glyph_px(size: f32) -> u16 {
 /// queue on backends that expose no Immediate mode.
 fn choose_present_mode(caps: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
     use wgpu::PresentMode as P;
+    // OFF must never land on Fifo unless the backend has nothing else: Fifo
+    // is refresh-synchronised and would make the switch (and the fps cap)
+    // look like a no-op. Auto* modes are deliberately absent -- wgpu resolves
+    // them to whatever it likes, so the main loop could not know whether
+    // present() paces the frame or not.
     let want: &[P] = if vsync {
-        &[P::Fifo, P::FifoRelaxed, P::AutoVsync]
+        &[P::Fifo, P::FifoRelaxed]
     } else {
-        &[P::Immediate, P::Mailbox, P::FifoRelaxed, P::AutoNoVsync, P::Fifo]
+        &[P::Immediate, P::Mailbox, P::FifoRelaxed, P::Fifo]
     };
     for &m in want {
-        if caps.contains(&m) || matches!(m, P::AutoVsync | P::AutoNoVsync) {
+        if caps.contains(&m) {
             return m;
         }
     }
-    if vsync { P::AutoVsync } else { P::AutoNoVsync }
+    P::Fifo // guaranteed by wgpu for any surface
 }
 
 const SHADER: &str = r#"
@@ -530,6 +535,15 @@ impl Gfx {
         }
     }
 
+    /// Whether `present()` blocks until the next display refresh. The event
+    /// loop uses this to avoid adding a software gate on top of it.
+    pub fn refresh_paced(&self) -> bool {
+        matches!(
+            self.config.present_mode,
+            wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed
+        )
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         self.config.width = w;
@@ -864,6 +878,22 @@ impl Gfx {
         ]
     }
 
+    /// UVs covering one atlas rectangle exactly, without viewport-aspect
+    /// cropping. Used by DJMAX's 800x600 D3D canvas, which is already
+    /// composed into the whole quadrant with independent x/y scales.
+    fn full_uv(rect: (u32, u32, u32, u32)) -> [f32; 4] {
+        let (x, y, w, h) = rect;
+        if w == 0 || h == 0 {
+            return [WHITE_UV[0], WHITE_UV[1], WHITE_UV[0], WHITE_UV[1]];
+        }
+        [
+            (x as f32 + 0.5) / ATLAS_W as f32,
+            (y as f32 + 0.5) / ATLAS_H as f32,
+            (x as f32 + w as f32 - 0.5) / ATLAS_W as f32,
+            (y as f32 + h as f32 - 0.5) / ATLAS_H as f32,
+        ]
+    }
+
     fn push_quad(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: Color) {
         if w <= 0.0 || h <= 0.0 {
             return;
@@ -1153,12 +1183,12 @@ impl Gfx {
                         }
                     }
                 }
-                Draw::BgaFrame { image, layer, alpha } => {
+                Draw::BgaFrame { image, layer, alpha, stretch } => {
                     // Each layer has its own atlas quadrant (ensure_bga_layer),
                     // so all four can be sampled in the same frame.
                     if let Some(img) = bga_frames.get(*image) {
                         if let Some(rect) = self.ensure_bga_layer(img, *layer) {
-                            let uv = Gfx::bga_uv(rect, vp);
+                            let uv = if *stretch { Gfx::full_uv(rect) } else { Gfx::bga_uv(rect, vp) };
                             self.push_quad(0.0, 0.0, vp.w, vp.h, uv, Color::new(1.0, 1.0, 1.0, *alpha));
                         }
                     }

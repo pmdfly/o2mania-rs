@@ -49,6 +49,10 @@ jobs:
           # XIP2 key tables are compiled into the exe by include_bytes! in
           # src/pak.rs and src/djmax_bga.rs; no runtime copy is shipped.
           Remove-Item -Recurse -Force "$dist\assets\xip2"
+          # Likewise the 800x600 default cover and its 80x80 thumbnail are
+          # embedded by include_bytes! in src/game.rs; loose copies here
+          # could not replace them at runtime.
+          Remove-Item -Force "$dist\assets\default_cover.png","$dist\assets\default_cover_thumb.png"
           # License texts and third-party notices must travel with the binaries;
           # keep them together in a LICENSE folder so the zip root stays clean.
           $lic = Join-Path $dist 'LICENSE'

@@ -137,9 +137,9 @@ struct State {
     last_click: Option<(Instant, f32, f32)>,
     left_held: bool,
     applied_vsync: bool,
-    /// Current monitor refresh in Hz, used to decide when vsync can do the
-    /// pacing on its own. Zero when the platform cannot report it.
-    refresh_hz: u32,
+    /// True when `present()` itself blocks to the monitor's refresh. In that
+    /// case the software gate must stand down or the two spacings add up.
+    present_paces: bool,
     /// Frames presented in the current fps measurement window.
     fps_frames: u32,
     fps_window: Instant,
@@ -161,7 +161,7 @@ impl State {
             gfx: None,
             window: None,
             applied_vsync: app.config.vsync,
-            refresh_hz: 0,
+            present_paces: true,
             app,
             held: HashSet::new(),
             just: Vec::new(),
@@ -243,16 +243,21 @@ impl State {
         }
     }
 
-    /// Software pacing deadline. `fps_limit` is a *cap*; with vsync on and a
-    /// cap at or above the monitor's refresh rate, `present()` already paces
-    /// the loop, so the software gate must stand down. Keeping it active in
-    /// that case adds one whole gate interval after every draw and quantises
-    /// a 240 Hz display down to roughly 70 fps. When the limit is below the
-    /// refresh rate, the gate still caps it (60 fps on 240 Hz presents every
-    /// 4th refresh).
+    /// Software pacing deadline. `fps_limit` is a *cap*, but it must never be
+    /// applied on top of a refresh-synchronised `present()`: the two spacings
+    /// add up, so 240 fps on a 240 Hz display settled at ~110-120 fps.
+    ///
+    /// * vsync on -> present() aligns every frame to the monitor refresh, the
+    ///   cap is ignored (the settings page greys it out).
+    /// * vsync off but the backend only offers Fifo -> present() still aligns;
+    ///   stand the gate down when the cap cannot beat the refresh rate.
+    /// * otherwise the software gate paces to exactly `fps_limit`.
     fn frame_interval(&self) -> Option<Duration> {
         let limit = self.app.config.fps_limit.max(1);
-        if self.app.config.vsync && self.refresh_hz > 0 && limit >= self.refresh_hz {
+        let refresh = self.app.refresh_hz;
+        if self.present_paces
+            && (self.app.config.vsync || (refresh > 0 && limit >= refresh))
+        {
             return None;
         }
         Some(Duration::from_micros(
@@ -260,6 +265,20 @@ impl State {
         ))
     }
 
+    /// Monitor refresh drives both the vsync cap and the settings-page label.
+    /// Re-read on window moves / resizes so dragging to another monitor keeps
+    /// the pacing decision correct.
+    fn sync_monitor(&mut self, window: &Window) {
+        if let Some(m) = window.current_monitor() {
+            if let Some(mhz) = m.refresh_rate_millihertz() {
+                let hz = (mhz / 1000).max(1);
+                if self.app.refresh_hz != hz {
+                    self.app.refresh_hz = hz;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for State {
@@ -289,11 +308,7 @@ impl ApplicationHandler for State {
                 return;
             }
         };
-        if let Some(m) = window.current_monitor() {
-            if let Some(mhz) = m.refresh_rate_millihertz() {
-                self.refresh_hz = (mhz / 1000).max(1);
-            }
-        }
+        self.sync_monitor(&window);
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
         // only leave ASCII keys and committed text never reaches the input box.
         window.set_ime_allowed(true);
@@ -308,6 +323,7 @@ impl ApplicationHandler for State {
         };
         // Gfx::new starts on AutoVsync; correct it once from settings.ini.
         gfx.set_vsync(self.app.config.vsync);
+        self.present_paces = gfx.refresh_paced();
         self.gfx = Some(gfx);
         self.window = Some(window);
         self.dirty = true;
@@ -316,6 +332,14 @@ impl ApplicationHandler for State {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                // Take an Arc clone first: borrowing self.window while also
+                // calling &mut self would not compile.
+                let win = self.window.clone();
+                if let Some(w) = &win {
+                    self.sync_monitor(w);
+                }
+            }
             WindowEvent::Focused(f) => {
                 self.focused = *f;
                 // Key releases are not delivered while unfocused; without this
@@ -474,6 +498,7 @@ impl ApplicationHandler for State {
                     self.applied_vsync = self.app.config.vsync;
                     if let Some(gfx) = self.gfx.as_mut() {
                         gfx.set_vsync(self.applied_vsync);
+                        self.present_paces = gfx.refresh_paced();
                     }
                 }
                 if let Some((w, h)) = self.pending_size.take() {
@@ -530,14 +555,17 @@ impl ApplicationHandler for State {
                 let covers_changed = self.app.ensure_covers(&scene.cover_songs);
                 let (bga, bga_frames): (Option<&Arc<BgaImage>>, &[Arc<BgaImage>]) =
                     match &self.app.screen {
-                        Screen::Playing(p) => (
-                            p.bga.as_ref(),
-                            p.bga_track
-                                .as_ref()
-                                .map(|t| t.frame_images())
-                                .unwrap_or(&[]),
-                        ),
-                        // Song-select cover preview uses the BGA upload path.
+                        Screen::Playing(p)
+                            if self.app.config.play_bga && self.app.skin.show_bga =>
+                        {
+                            (p.bga.as_ref(), p.bga_track.as_ref().map(|t| t.frame_images()).unwrap_or(&[]))
+                        }
+                        // With BGA off the play screen draws the static
+                        // cover (or the bundled fallback) through Draw::Bga.
+                        // No frame list is uploaded; ensure_bga caches on the
+                        // stable Arc, so switching the toggle off costs one
+                        // texture upload per song rather than per frame.
+                        Screen::Playing(p) => (Some(&p.cover), &[]),
                         _ => (self.app.cover_big.as_ref().map(|(_, img)| img), &[]),
                     };
                 if let Some(gfx) = self.gfx.as_mut() {
@@ -676,10 +704,11 @@ impl ApplicationHandler for State {
                 }
                 self.next_frame += f;
             }
-            // When present, the software gate caps the cadence; with vsync on,
-            // present() aligns it to the nearest refresh. At caps >= refresh
-            // frame_interval() already returned None, so present() is the only
-            // pacer and no extra interval is folded into the period.
+            // When present, the software gate caps the cadence. Whenever
+            // present() is refresh-synchronised (vsync on, or a Fifo-only
+            // backend with a cap at/above refresh) frame_interval() returned
+            // None, so present() is the only pacer and no second interval is
+            // folded into the period.
             self.dirty = false;
             if let Some(window) = &self.window {
                 window.request_redraw();

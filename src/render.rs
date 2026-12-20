@@ -105,6 +105,13 @@ fn button_sized(
     hits.push(Hit { rect: r, action });
 }
 
+/// Greyed-out control: same shape as `button`, dimmer foreground and no hit
+/// region, so clicking it cannot change the setting behind it.
+fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], size: f32, skin: &Skin) {
+    rect(out, r[0], r[1], r[2], r[3], skin.bg);
+    center_in(out, text, r, size, skin.dim.with_alpha(0.45));
+}
+
 /// Main-action button with its own colour (blue = play, green = auto play).
 /// Hover keeps the hue and just brightens it, so the two actions stay
 /// distinguishable even under the pointer.
@@ -1369,19 +1376,31 @@ fn draw_settings(
     let y_desc = y_judge + 50.0;
     label_wrap(out, &desc, x, y_desc, w - x - 28.0, 13.5, 19.0, skin.dim, 3);
 
-    // 帧率 / 垂直同步：同一行；垂直同步与帧率上限同时生效。
-    // 「-30  [数值]  +30」：+30 按钮与帧率值互换，数值落到中间槽位；
-    // 上限达到刷新率时由 present() 负责对齐，不再叠加软件 gate。
+    // 帧率 / 垂直同步：同一行。垂直同步开启时帧率上限跟随显示器刷新率，
+    // 「-30 / 数值 / +30」整组置灰且不再产生命中区。
+    // 「-30  [数值]  +30」：+30 按钮与帧率值互换，数值落到中间槽位。
     let y_fps = y_desc + SET_GAP;
     label(out, "帧率上限", x, baseline(y_fps), 20.0, skin.text);
     let fps_down = [x + 100.0, y_fps, 64.0, SET_H];
     let fps_up = [x + 252.0, y_fps, 64.0, SET_H];
     let fps_value_x = x + 172.0;
-    // Also active with vsync on: the cap is then aligned to the monitor's
-    // refresh by present(), instead of being ignored entirely.
-    button(out, hits, "-30", fps_down, Action::FpsDown, skin, mouse);
-    button(out, hits, "+30", fps_up, Action::FpsUp, skin, mouse);
-    label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), 20.0, skin.accent);
+    let vsync = app.config.vsync;
+    if vsync {
+        disabled_button(out, "-30", fps_down, 15.0, skin);
+        disabled_button(out, "+30", fps_up, 15.0, skin);
+        // 与显示器刷新率对齐：显示实测刷新率而不是被忽略的 fps_limit。
+        let hz = if app.refresh_hz > 0 {
+            format!("{} fps", app.refresh_hz)
+        } else {
+            "跟随".to_string()
+        };
+        label(out, &hz, fps_value_x, baseline(y_fps), 20.0, skin.dim);
+        label(out, "跟随显示器刷新率", x + 330.0, baseline(y_fps), 16.0, skin.dim);
+    } else {
+        button(out, hits, "-30", fps_down, Action::FpsDown, skin, mouse);
+        button(out, hits, "+30", fps_up, Action::FpsUp, skin, mouse);
+        label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), 20.0, skin.accent);
+    }
     label(out, "垂直同步", x + 560.0, baseline(y_fps), 20.0, skin.text);
     toggle_button(
         out, hits, if app.config.vsync { "开" } else { "关" },
@@ -1761,12 +1780,21 @@ fn draw_play(
                         image,
                         layer,
                         alpha: skin.bga_alpha * opacity,
+                        // DJMAX composes the 800x600 D3D canvas into the
+                        // whole quadrant; BMS layers/video keep the aspect
+                        // crop used for square #BMPxx / video frames.
+                        stretch: play.song.format == crate::songdb::SongFormat::Djmax,
                     });
                 }
             }
         } else if play.bga.is_some() {
             out.push(Draw::Bga { alpha: skin.bga_alpha });
         }
+    } else {
+        // 关闭 BGA 播放（或皮肤级总开关关闭）时显示歌曲封面。
+        // `Play::cover` 恒有值，缺失封面回退到内嵌默认图；main.rs 据此
+        // 把同一个 Arc 交给 gfx，ensure_bga 只在换曲时上传一次。
+        out.push(Draw::Bga { alpha: skin.bga_alpha });
     }
     let lane_first = play.lane_first;
     let lane_end = lane_first + play.lane_count;

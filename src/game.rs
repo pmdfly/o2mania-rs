@@ -28,7 +28,7 @@ use crate::vos::VosFile;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Windowing-neutral input snapshot. winit edge events are folded into this by
@@ -183,6 +183,38 @@ pub fn decode_bga(bytes: &[u8]) -> Option<Arc<BgaImage>> {
         h: img.height(),
         rgba: img.into_raw(),
     }))
+}
+
+/// Bundled 800x600 fallback artwork, compiled into the exe so a lone binary
+/// still has a cover for songs without one (VOS, OJN with an empty cover
+/// segment, DJMAX without Eyecatch). This is the large-slot / full-size
+/// viewer / play-screen cover. Decoded once and shared by every song:
+/// `gfx::ensure_bga` and `gfx::ensure_thumb` cache on `Arc::ptr_eq`, so a
+/// stable pointer means one texture upload for the whole session instead of
+/// one per frame or one per coverless song.
+pub fn default_cover() -> Arc<BgaImage> {
+    static COVER: OnceLock<Arc<BgaImage>> = OnceLock::new();
+    COVER.get_or_init(|| {
+        decode_bga(include_bytes!("../assets/default_cover.png"))
+            .expect("bundled default cover must decode")
+    }).clone()
+}
+
+/// The 80x80 centre crop of `default_cover`, pre-scaled so the small / medium
+/// list slots never decode the 800x600 original. Shares the same stable-Arc
+/// caching property as the full-size fallback.
+pub fn default_cover_thumb() -> Arc<BgaImage> {
+    static COVER: OnceLock<Arc<BgaImage>> = OnceLock::new();
+    COVER.get_or_init(|| {
+        decode_bga(include_bytes!("../assets/default_cover_thumb.png"))
+            .expect("bundled default cover thumbnail must decode")
+    }).clone()
+}
+
+/// Which bundled fallback belongs to a cover slot: 40/80 slots use the
+/// pre-scaled thumbnail, the 160x120 slot the full 800x600 artwork.
+pub fn default_cover_for(use_thumbnail: bool) -> Arc<BgaImage> {
+    if use_thumbnail { default_cover_thumb() } else { default_cover() }
 }
 
 /// The song's cover: OJN's embedded JPEG/BMP, or BMS's `#STAGEFILE` /
@@ -1048,6 +1080,10 @@ pub struct App {
     pub context: Option<ContextMenu>,
     /// 平滑后的帧率，由 main.rs 每帧写入，游玩界面 HUD 显示。
     pub fps: f64,
+    /// 当前显示器的刷新率（Hz），由 main.rs 在窗口创建 / 跨屏移动时写入。
+    /// 垂直同步开启时帧率上限跟随它，设置页也据此显示「跟随显示器」。
+    /// 0 表示平台未报告。
+    pub refresh_hz: u32,
     pub screen: Screen,
     pub audio: AudioEngine,
     /// Ordered fallback chain; `gfx.rs` picks the first font with the glyph.
@@ -1208,6 +1244,7 @@ impl App {
             random_order: false,
             context: None,
             fps: 60.0,
+            refresh_hz: 0,
             screen: Screen::Select,
             audio,
             font,
@@ -1243,8 +1280,8 @@ impl App {
             self.cover_lru.clear();
         }
         // Switching sizes also switches the source bytes (thumbnail vs full
-        // JPEG), so already-decoded RGBA is the wrong image. `Missing` stays:
-        // a chart without either cover is missing at every size.
+        // JPEG), so already-decoded RGBA is the wrong image -- including the
+        // bundled fallback, which has its own 80x80 and 800x600 variants.
         if self.cover_cache_size != self.cover_size {
             for c in &mut self.covers {
                 if matches!(c, CoverState::Ready(_)) {
@@ -1282,11 +1319,14 @@ impl App {
             decoded += 1;
             // OJN has two embedded sizes (the 40/80 slots prefer the 80x80
             // BMP); BMS has a single external #STAGEFILE / #BANNER image.
-            let img = load_song_cover(&self.songs[i], self.cover_size.use_thumbnail());
-            self.covers[i] = match img {
-                Some(img) => CoverState::Ready(img),
-                None => CoverState::Missing,
-            };
+            let use_thumb = self.cover_size.use_thumbnail();
+            let img = load_song_cover(&self.songs[i], use_thumb)
+                // Charts with no artwork (VOS, empty OJN cover segment,
+                // DJMAX without Eyecatch) show the bundled default instead
+                // of a blank slot. The stable shared Arc keeps every such
+                // song on one cached thumbnail in gfx's atlas.
+                .unwrap_or_else(|| default_cover_for(use_thumb));
+            self.covers[i] = CoverState::Ready(img);
             changed = true;
         }
         changed
@@ -1634,12 +1674,15 @@ impl DjmaxBgaPlayer {
     }
 }
 
-/// The original's logical BGA canvas is 800x600; letterbox it into the
-/// 512x512 atlas quadrant with one uniform scale, so a 4:3 script is not
-/// squeezed into a square.
+/// The original's D3D canvas is 800x600 stretched to the backbuffer
+/// (`0x4fbd3c` = 800.0, `0x4fe3d8` = 600.0 in the no-image draw path).
+/// The atlas quadrant is square, so compose with independent x/y scales and
+/// let the full-screen quad stretch the tile to the viewport. A uniform
+/// scale + pad would letterbox a second time in `Gfx::bga_uv`, shrinking the
+/// BGA and cropping its top/bottom on non-4:3 windows.
 const BGA_TILE: usize = 512;
-const BGA_SCALE: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_W;
-const BGA_PAD_Y: f32 = (BGA_TILE as f32 - djmax_bga::LOGICAL_H * BGA_SCALE) / 2.0;
+const BGA_SCALE_X: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_W;
+const BGA_SCALE_Y: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_H;
 
 /// Composite one sprite onto the 512x512 tile the way `0x45eb50` builds its
 /// D3D draw record: four 24-byte vertices (x,y,z,colour,u,v) from the
@@ -1656,16 +1699,31 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
     }
     let rad = t.rotation as f64 / 180.0 * std::f64::consts::PI;
     let (sin, cos) = (rad.sin() as f32, rad.cos() as f32);
-    // 0,1,3,2 -> triangle-strip order; UVs are the matching unit corners.
+    // 0,1,3,2 -> triangle-strip order (`0x45f15b` swaps corners 2 and 3).
+    // `0x45f33e`..`0x45f3d1` writes UVs by *vertex slot*: u = u0 for slots
+    // 0/2, u0+du for 1/3, v = v0 for 0/1, v0+dv for 2/3. The old unit-UV
+    // array used (1,1) at slot 2 and (0,1) at slot 3, mirroring the lower
+    // triangle of every sprite.
     let corners = [0usize, 1, 3, 2];
-    let uv = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let (u0, v0, du, dv) = (t.uv[0], t.uv[1], t.uv[2], t.uv[3]);
+    // Real clips keep (0,1,1,0) here -- the packed base words are not
+    // normalised UV deltas; the original's per-image UV fixups live in the
+    // 0x9c image records (`0x45f2e3`). Until those are parsed, only a
+    // plausible 0..1 range is usable; anything else falls back to the unit
+    // square so no keyframe samples outside the sprite.
+    let sane = [u0, v0, du, dv].iter().all(|x| x.is_finite())
+        && u0 >= 0.0 && v0 >= 0.0 && du > 0.0 && dv > 0.0
+        && u0 + du <= 1.001 && v0 + dv <= 1.001;
+    let (u0, v0, du, dv) = if sane { (u0, v0, du, dv) } else { (0.0, 0.0, 1.0, 1.0) };
+    let uv = [(u0, v0), (u0 + du, v0), (u0, v0 + dv), (u0 + du, v0 + dv)];
     let mut vx = [0f32; 4];
     let mut vy = [0f32; 4];
     for (i, &c) in corners.iter().enumerate() {
-        let qx = t.quad[c * 2] * t.scale[0];
-        let qy = t.quad[c * 2 + 1] * t.scale[1];
-        vx[i] = (t.origin[0] + qx * cos - qy * sin) * BGA_SCALE;
-        vy[i] = (t.origin[1] + qx * sin + qy * cos) * BGA_SCALE + BGA_PAD_Y;
+        // No quad scale in the original: the +0x10..+0x1c words are UV base.
+        let qx = t.quad[c * 2];
+        let qy = t.quad[c * 2 + 1];
+        vx[i] = (t.origin[0] + qx * cos - qy * sin) * BGA_SCALE_X;
+        vy[i] = (t.origin[1] + qx * sin + qy * cos) * BGA_SCALE_Y;
     }
     let gain = [
         (t.color[0] / 255.0).clamp(0.0, 1.0),
@@ -1975,6 +2033,9 @@ pub struct Play {
     pub seg_end: Option<f64>,
     /// F5 / F6 触发的选区单次播放：播完暂停而不是循环。
     pub sel_once: bool,
+    /// Static cover shown when BGA playback is switched off; always present,
+    /// falling back to the bundled default artwork for charts with none.
+    pub cover: Arc<BgaImage>,
     /// F7 暂停。
     pub paused: bool,
     /// VOS 专用：把谱面事件发往系统 MIDI 合成器；其它格式为 None。
@@ -2295,6 +2356,15 @@ impl Play {
                 .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
         });
 
+        // With BGA playback off the play screen shows the song's cover.
+        // Reuse the already-decoded `bga` when the chart carries one (OJN,
+        // DJMAX Eyecatch, BMS without BGA events); otherwise read the cover
+        // from disk, and finally fall back to the bundled 800x600 artwork.
+        let cover = bga
+            .clone()
+            .or_else(|| load_song_cover(&song, false))
+            .unwrap_or_else(default_cover);
+
         Ok(Play {
             song,
             chart,
@@ -2334,6 +2404,7 @@ impl Play {
             autoplay,
             bga,
             bga_track,
+            cover,
             music_gear,
             note_fx,
             fx_lane_factor,
@@ -4070,11 +4141,10 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ViewCover(s) => {
             // 列表缓存里小/中档是 80x80 缩略图，大图必须单独读 cover 段；
             // 只在点击那一刻解一次，之后由 cover_big 持有。
-            let img = app.songs.get(s).and_then(|s| load_song_cover(s, false));
-            match img {
-                Some(img) => app.cover_big = Some((s, img)),
-                None => app.notice = Some("该歌曲没有可用封面".to_string()),
-            }
+            let img = app.songs.get(s)
+                .and_then(|s| load_song_cover(s, false))
+                .unwrap_or_else(default_cover);
+            app.cover_big = Some((s, img));
             None
         }
         Action::CloseCover => {
@@ -4488,9 +4558,12 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::FpsDown | Action::FpsUp => {
-            // With vsync on this is a ceiling, not an exact rate: present()
-            // still aligns to the monitor's refresh. 240 Hz + 60 fps cap
-            // presents every 4th refresh; 300 fps is clamped to 240.
+            // Vsync owns the cadence: present() aligns it to the monitor's
+            // refresh, so the cap is ignored and the buttons are greyed out.
+            // Guard here too in case an older hit region is still in flight.
+            if app.config.vsync {
+                return None;
+            }
             let step = if a == Action::FpsDown { -(FPS_STEP as i32) } else { FPS_STEP as i32 };
             app.config.fps_limit = ((app.config.fps_limit as i32 + step)
                 .clamp(FPS_MIN as i32, FPS_MAX as i32)) as u32;
@@ -5447,5 +5520,72 @@ mod djmax_bga_player_tests {
         track.advance(LEAD_IN_MS);
         assert_eq!(track.layer(0).map(|(i, _)| i), Some(0));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn default_covers_match_their_slots_and_stay_pointer_stable() {
+        // The full fallback is exactly the 800x600 canvas used by DJMAX
+        // Eyecatch crops; the small/medium one is its 80x80 centre crop.
+        // Both must keep one Arc for the whole session: gfx::ensure_bga and
+        // ensure_thumb only skip the resize + upload on ptr_eq, so a fresh
+        // Arc per frame / per coverless song would defeat the cache.
+        let big = super::default_cover();
+        assert_eq!((big.w, big.h), (800, 600));
+        assert_eq!(big.rgba.len(), 800 * 600 * 4);
+        assert!(std::sync::Arc::ptr_eq(&big, &super::default_cover()));
+
+        let thumb = super::default_cover_thumb();
+        assert_eq!((thumb.w, thumb.h), (80, 80));
+        assert_eq!(thumb.rgba.len(), 80 * 80 * 4);
+        assert!(std::sync::Arc::ptr_eq(&thumb, &super::default_cover_thumb()));
+        assert!(!std::sync::Arc::ptr_eq(&big, &thumb));
+
+        // Large slot -> full artwork; small/medium -> thumbnail.
+        assert!(std::sync::Arc::ptr_eq(
+            &super::default_cover_for(false), &big
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &super::default_cover_for(true), &thumb
+        ));
+        assert_eq!(super::CoverSize::Large.use_thumbnail(), false);
+        assert_eq!(super::CoverSize::Small.use_thumbnail(), true);
+        assert_eq!(super::CoverSize::Medium.use_thumbnail(), true);
+    }
+
+    #[test]
+    fn sprite_corners_follow_the_original_uv_order() {
+        use crate::djmax_bga::Transform;
+        // Real VCMF quads are stored [TL,TR,BR,BL]; 0x45f15b writes them to
+        // vertices [0,1,3,2] and 0x45f33e assigns (u0,v0),(u1,v0),
+        // (u0,v1),(u1,v1) *by vertex*. Using corner-indexed UVs mirrored
+        // the lower triangle of every sprite.
+        let mut t = Transform::default_at(0);
+        t.quad = [-128.0, -128.0, 128.0, -128.0, 128.0, 128.0, -128.0, 128.0];
+        let sprite = super::DjmaxSprite {
+            w: 2,
+            h: 2,
+            rgba: vec![
+                200, 0, 0, 255, 0, 200, 0, 255, // TL red, TR green
+                0, 0, 200, 255, 255, 255, 255, 255, // BL blue, BR white
+            ],
+        };
+        let mut canvas = vec![0u8; super::BGA_TILE * super::BGA_TILE * 4];
+        for px in canvas.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        super::draw_djmax_sprite(&mut canvas, &sprite, &t);
+        let at = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * super::BGA_TILE + x) * 4;
+            [canvas[i], canvas[i + 1], canvas[i + 2]]
+        };
+        // 800x600 -> 512x512 with independent scales: x*0.64, y*0.8533.
+        let x0 = ((400.0f32 - 128.0) * super::BGA_SCALE_X) as usize + 12;
+        let x1 = ((400.0f32 + 128.0) * super::BGA_SCALE_X) as usize - 12;
+        let y0 = ((300.0f32 - 128.0) * super::BGA_SCALE_Y) as usize + 12;
+        let y1 = ((300.0f32 + 128.0) * super::BGA_SCALE_Y) as usize - 12;
+        assert_eq!(at(x0, y0), [200, 0, 0], "top-left must be red");
+        assert_eq!(at(x1, y0), [0, 200, 0], "top-right must be green");
+        assert_eq!(at(x0, y1), [0, 0, 200], "bottom-left must be blue");
+        assert_eq!(at(x1, y1), [255, 255, 255], "bottom-right must be white");
     }
 }

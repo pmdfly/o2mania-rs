@@ -266,6 +266,27 @@ fn real_clip_keyframes_keep_sprites_visible() {
 }
 
 #[test]
+fn key_rotation_comes_from_0x5c_with_a_slope() {
+    // `0x45f04a` divides the +0x5c word by 180 and multiplies by pi, then
+    // takes sin/cos at `0x45f07b`. `0x45eeea` evaluates that word as
+    // `base + slope(+0xdc) * delta`. It is NOT base[5] (+0x1c), which is
+    // the UV dv word: real clips have 0 there, so rotation used to be lost.
+    let mut d = vcm_of(&["a.png"], 1);
+    let p = 0xc4; // first 0xf8 key block in vcm_of
+    d[p + 0x5c..p + 0x60].copy_from_slice(&90.0f32.to_le_bytes());
+    d[p + 0xdc..p + 0xe0].copy_from_slice(&0.5f32.to_le_bytes());
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.keys[0].rotation, 90.0);
+    assert_eq!(v.keys[0].rotation_slope, 0.5);
+    assert_eq!(v.keys[0].scale, [1.0, 1.0], "+0x14/+0x18 are UV, not scale");
+    assert_eq!(v.keys[0].uv, [0.0, 1.0, 1.0, 0.0]);
+    // Key frame stamp is 400; transform_at(500) has delta 100.
+    assert_eq!(v.transform_at(400).rotation, 90.0);
+    assert_eq!(v.transform_at(500).rotation, 140.0);
+    assert_eq!(v.transform_at(500).scale, [1.0, 1.0]);
+}
+
+#[test]
 fn bga_resource_lookup_keys_cover_every_layout() {
     use o2mania_rs::djmax_bga::{entry_dir, is_vcq_name, norm_bga_name, resource_keys};
 

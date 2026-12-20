@@ -125,7 +125,12 @@ def key_at(d, p, frames, fallback):
     step, mode, ibase = f32(d, p + 0x58), u32(d, p + 0x54), f32(d, p + 0x50)
     if step != step or abs(step) == float("inf") or mode > 5:
         step, mode, ibase = 0.0, 0, 0.0
+    rot = f32(d, p + 0x5c) if p + 0x60 <= len(d) else 0.0
+    rot = rot if rot == rot and abs(rot) != float("inf") and abs(rot) <= 8192 else 0.0
+    rs = f32(d, p + 0xdc) if u32(d, p + 0x7c) != 0 and p + 0xe0 <= len(d) else 0.0
+    rs = rs if rs == rs and abs(rs) != float("inf") and abs(rs) <= 8192 else 0.0
     return sync(dict(frame=frame, base=base, slopes=slopes,
+                     rotation=rot, rotation_slope=rs,
                      image_base=ibase, image_mode=mode, image_step=step))
 
 
@@ -140,7 +145,9 @@ def sync(k):
         color = [255.0] * 4
     elif color[3] < 1.0:
         color[3] = 255.0
-    k.update(origin=(b[0], b[1]), scale=(b[3], b[4]), rotation=b[5],
+    # The original has no quad scale: +0x10..+0x1c are the UV base
+    # (u0, v0, du, dv). Rotation lives outside the 18 channels at +0x5c.
+    k.update(origin=(b[0], b[1]), scale=(1.0, 1.0), uv=(b[2], b[3], b[4], b[5]),
              quad=tuple(b[6 + j] if i % 2 == 0 else b[10 + j]
                         for i in range(8) for j in [i // 2]),
              color=tuple(color), alpha=max(0.0, min(1.0, color[3] / 255)))
@@ -150,6 +157,7 @@ def sync(k):
 def eval_key(k, delta):
     out = dict(k)
     out["base"] = [a + s * delta for a, s in zip(k["base"], k["slopes"])]
+    out["rotation"] = k.get("rotation", 0.0) + k.get("rotation_slope", 0.0) * delta
     return sync(out)
 
 
@@ -231,8 +239,9 @@ def transform_at(clip, frame):
     k = key_for(clip, frame)
     if k is None:
         return dict(frame=frame, origin=(400.0, 300.0), scale=(1.0, 1.0),
+                    uv=(0.0, 0.0, 1.0, 1.0),
                     quad=(-128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0),
-                    color=(255.0,) * 4, alpha=1.0, rotation=0.0)
+                    color=(255.0,) * 4, alpha=1.0, rotation=0.0, rotation_slope=0.0)
     t = eval_key(k, max(0, frame - k["frame"]))
     t["frame"] = frame
     return t
