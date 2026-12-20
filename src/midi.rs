@@ -69,14 +69,17 @@ mod sys {
             if unsafe { midiOutGetDevCapsW(id as _, &mut caps, size as _) } != 0 {
                 continue;
             }
-            // MIDIOUTCAPSW is #[repr(C, packed(1))]: copy the array out by
-            // value before borrowing it, or rustc rejects an unaligned ref.
+            // MIDIOUTCAPSW is #[repr(C, packed(1))]: copy fields out by value
+            // before borrowing/formatting them, or rustc rejects an unaligned
+            // reference (format_args! takes a reference to each argument).
             let pname = caps.szPname;
+            let technology = caps.wTechnology;
+            let voices = caps.wVoices;
             let end = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
             let name = String::from_utf16_lossy(&pname[..end]);
             // MOD_MIDIPORT / MOD_SYNTH / ... from mmsystem.h. The descriptions
             // are the same ones the original builds from DMUS_PORTCAPS.dwFlags.
-            let tech = match caps.wTechnology {
+            let tech = match technology {
                 1 => "MIDI 端口",
                 2 => "合成器",
                 3 => "方波合成器",
@@ -89,7 +92,7 @@ mod sys {
             out.push(MidiDevice {
                 id: id as u32,
                 name,
-                caps: format!("{tech} · {} 复音", caps.wVoices),
+                caps: format!("{tech} · {voices} 复音"),
             });
         }
         out
