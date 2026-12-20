@@ -127,22 +127,102 @@ pub fn unmask_vce(d: &[u8]) -> Vec<u8> {
 #[derive(Debug, Clone, Copy)]
 pub struct Transform {
     pub frame: u32,
+    /// 18 base channels, in the order the original's `0x45ed7e`..`0x45ee8e`
+    /// reads them: 6 at +0x8, 8 quad coords at +0x30, 4 colours at +0x60.
+    pub base: [f32; 18],
+    /// Per-frame slopes for the same 18 channels, at +0x88 / +0xb0 / +0xe0
+    /// (base + 0x80). Only present when the keyframe's +0x7c flag is set.
+    pub slopes: [f32; 18],
     pub origin: [f32; 2],
     pub scale: [f32; 2],
-    /// Four (x,y) corners relative to `origin`, as D3D vertices.
+    /// Four (x,y) corners relative to `origin`, as D3D vertices. The
+    /// original writes them in the order 0,1,3,2 (`0x45f15b`), so the
+    /// stored corners become a TRIANGLESTRIP with the odd triangle flipped.
     pub quad: [f32; 8],
     pub alpha: f32,
+    /// Vertex colour R,G,B,A as 0..255 floats (`0x45f098`..`0x45f13e`
+    /// packs them into one D3D `D3DCOLOR`).
+    pub color: [f32; 4],
+    /// Rotation in degrees; `0x45f04a` converts it with deg/180*pi and
+    /// takes sin/cos before transforming the corners.
+    pub rotation: f32,
+    /// Image-index driver: `raw = local_frame * step + base`, mode selects
+    /// one of the six cases in the `0x45f42c` jump table.
+    pub image_base: f32,
+    pub image_mode: u32,
+    pub image_step: f32,
 }
 
 impl Transform {
     pub fn default_at(frame: u32) -> Self {
-        Self {
+        let mut t = Self {
             frame,
+            base: [0.0; 18],
+            slopes: [0.0; 18],
             origin: [LOGICAL_W / 2.0, LOGICAL_H / 2.0],
             scale: [1.0, 1.0],
             quad: [-128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0],
             alpha: 1.0,
+            color: [255.0, 255.0, 255.0, 255.0],
+            rotation: 0.0,
+            image_base: 0.0,
+            image_mode: 0,
+            image_step: 0.0,
+        };
+        t.sync_from_base();
+        t
+    }
+
+    /// Re-derive the friendly fields from `base`. Base channel layout:
+    /// 0..2 origin, 3..5 scale, 5 rotation degrees (shared with the 6-word
+    /// block at +0x8), 6..10 quad x, 10..14 quad y, 14..18 RGBA.
+    fn sync_from_base(&mut self) {
+        self.origin = [self.base[0], self.base[1]];
+        self.scale = [self.base[3], self.base[4]];
+        self.rotation = self.base[5];
+        for i in 0..4 {
+            self.quad[i * 2] = self.base[6 + i];
+            self.quad[i * 2 + 1] = self.base[10 + i];
         }
+        for i in 0..4 {
+            self.color[i] = self.base[14 + i];
+        }
+        // A zero D3DCOLOR means the clip does not modulate its vertices
+        // (the other draw path forces alpha to 0xff); keep the sprite
+        // visible instead of blending it away entirely.
+        if self.color.iter().all(|v| *v <= 0.0) {
+            self.color = [255.0; 4];
+        } else if self.color[3] <= 0.0 {
+            self.color[3] = 255.0;
+        }
+        self.alpha = (self.color[3] / 255.0).clamp(0.0, 1.0);
+    }
+
+    /// Original evaluation: `value = base + slope * delta` on the active
+    /// keyframe (`0x45ed5f`), not a lerp between two keyframes.
+    pub fn eval_at(&self, delta: f32) -> Self {
+        let mut t = *self;
+        for j in 0..18 {
+            t.base[j] = self.base[j] + self.slopes[j] * delta;
+        }
+        t.sync_from_base();
+        t
+    }
+}
+
+/// The original's six image-index loop modes (`0x45f42c` jump table):
+/// 0/2 clamp to the last sprite, 3/4/5 wrap modulo the sprite count,
+/// 1 uses the raw value and drops the frame when it leaves the table.
+pub fn image_index(raw: f32, count: usize, mode: u32) -> Option<usize> {
+    if count == 0 || !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    let i = raw as usize;
+    match mode {
+        0 | 2 => Some(i.min(count - 1)),
+        3 | 4 | 5 => Some(i % count),
+        1 => (i < count).then_some(i),
+        _ => None,
     }
 }
 
@@ -155,52 +235,44 @@ pub struct Vcm {
 }
 
 impl Vcm {
-    /// The clip's sprite cycle, evenly spread over its length like the
-    /// original's eight-frame loops (8 sprites over 799/800 frames).
+    /// The clip's sprite cycle. `0x45ef14` computes
+    /// `raw = local_frame * step + base` with step/base/mode from the active
+    /// keyframe, then `0x45f42c` picks one of six loop behaviours.
     pub fn image_at(&self, frame: u32) -> Option<&str> {
-        if self.images.is_empty() {
+        let n = self.images.len();
+        if n == 0 {
             return None;
         }
-        let n = self.images.len() as u64;
-        let f = frame.min(self.frames.saturating_sub(1)) as u64;
-        let idx = (f.saturating_mul(n) / self.frames.max(1) as u64).min(n - 1) as usize;
+        let f = frame.min(self.frames.saturating_sub(1)) as f32;
+        let key = self.key_for(frame);
+        let (step, base, mode) = match key {
+            Some(k) if k.image_step != 0.0 || k.image_mode != 0 => {
+                (k.image_step, k.image_base, k.image_mode)
+            }
+            // Clips whose keyframes carry no image driver fall back to the
+            // even cycle over the clip length (8 sprites / 799 frames).
+            _ => (n as f32 / self.frames.max(1) as f32, 0.0, 0),
+        };
+        let idx = image_index(f * step + base, n, mode)?;
         Some(&self.images[idx])
     }
 
-    /// Transform at `frame`. The original drives its D3D quad by
-    /// interpolating between the 0xf8 keyframes (readme 1.4.0 fixes a
-    /// "image displacement" bug here); before the first and after the last
-    /// key the nearest one is held.
+    /// Active keyframe: the last one whose frame stamp is <= `frame`
+    /// (`0x45ecd9`..`0x45ed2e` binary search over the 0xfc key array).
+    fn key_for(&self, frame: u32) -> Option<&Transform> {
+        let i = self.keys.partition_point(|k| k.frame <= frame);
+        if i == 0 { self.keys.first() } else { self.keys.get(i - 1) }
+    }
+
+    /// Transform at `frame`: hold the nearest key before/after the range,
+    /// else evaluate `base + slope * (frame - key.frame)` on the active key.
     pub fn transform_at(&self, frame: u32) -> Transform {
-        let Some(first) = self.keys.first() else {
+        let Some(k) = self.key_for(frame) else {
             return Transform::default_at(frame);
         };
-        if frame <= first.frame {
-            let mut t = *first;
-            t.frame = frame;
-            return t;
-        }
-        let last = self.keys.last().unwrap();
-        if frame >= last.frame {
-            let mut t = *last;
-            t.frame = frame;
-            return t;
-        }
-        let i = self.keys.partition_point(|k| k.frame <= frame) - 1;
-        let a = self.keys[i];
-        let b = self.keys[i + 1];
-        let span = (b.frame - a.frame).max(1) as f32;
-        let u = ((frame - a.frame) as f32 / span).clamp(0.0, 1.0);
-        let lerp = |x: f32, y: f32| x + (y - x) * u;
-        let mut t = Transform::default_at(frame);
-        for j in 0..2 {
-            t.origin[j] = lerp(a.origin[j], b.origin[j]);
-            t.scale[j] = lerp(a.scale[j], b.scale[j]);
-        }
-        for j in 0..8 {
-            t.quad[j] = lerp(a.quad[j], b.quad[j]);
-        }
-        t.alpha = lerp(a.alpha, b.alpha);
+        let delta = frame.saturating_sub(k.frame) as f32;
+        let mut t = k.eval_at(delta);
+        t.frame = frame;
         t
     }
 }
@@ -245,30 +317,47 @@ fn image_table(d: &[u8]) -> (usize, Vec<String>) {
     (start, images)
 }
 
-/// A 0xf8 keyframe block: origin at +4/+8, scale at +0x14/+0x18, four
-/// (x,y) quad vertices at +0x2c..+0x48, colour/alpha words near +0x64,
-/// and an end-frame u32 in the last four bytes.
+/// A 0xf8 on-disk keyframe block. The in-memory record is 0xfc
+/// (`imul $0xfc` at `0x45ecd9`): a leading frame stamp plus this block, with
+/// the frame moved from the block's +0xf4 tail to the front.
 fn key_at(d: &[u8], p: usize, frames: u32, fallback: u32) -> Option<Transform> {
     if p + VCM_KEY_BLOCK > d.len() {
         return None;
     }
-    let origin = [f32le(d, p + 4).ok()?, f32le(d, p + 8).ok()?];
-    let scale = [f32le(d, p + 0x14).ok()?, f32le(d, p + 0x18).ok()?];
-    let mut quad = [0f32; 8];
-    for i in 0..8 {
-        quad[i] = f32le(d, p + 0x2c + i * 4).ok()?;
-    }
-    if !origin.iter().chain(scale.iter()).chain(quad.iter())
-        .all(|v| v.is_finite() && v.abs() <= 8192.0)
-    {
+    let mut base = [0f32; 18];
+    // 6 words at +0x8, 8 quad coords at +0x30, 4 colours at +0x60.
+    for i in 0..6 { base[i] = f32le(d, p + 8 + i * 4).ok()?; }
+    for i in 0..8 { base[6 + i] = f32le(d, p + 0x30 + i * 4).ok()?; }
+    for i in 0..4 { base[14 + i] = f32le(d, p + 0x60 + i * 4).ok()?; }
+    if !base.iter().all(|v| v.is_finite() && v.abs() <= 8192.0) {
         return None;
     }
-    // Some blocks end with a frame stamp; otherwise spread blocks evenly.
     let tail = u32le(d, p + VCM_KEY_BLOCK - 4).ok()?;
     let frame = if tail > 0 && tail <= frames.saturating_add(1) { tail } else { fallback };
-    let word = u32le(d, p + 0x64).ok().unwrap_or(255);
-    let alpha = if word >= 1 && word <= 255 { word as f32 / 255.0 } else { 1.0 };
-    Some(Transform { frame, origin, scale, quad, alpha })
+    // +0x7c flag: when zero the original copies the base words verbatim;
+    // otherwise it adds the per-frame slopes at base+0x80.
+    let has_slopes = u32le(d, p + 0x7c).unwrap_or(0) != 0;
+    let mut slopes = [0f32; 18];
+    if has_slopes {
+        for i in 0..6 { slopes[i] = f32le(d, p + 0x88 + i * 4).unwrap_or(0.0); }
+        for i in 0..8 { slopes[6 + i] = f32le(d, p + 0xb0 + i * 4).unwrap_or(0.0); }
+        for i in 0..4 { slopes[14 + i] = f32le(d, p + 0xe0 + i * 4).unwrap_or(0.0); }
+        if !slopes.iter().all(|v| v.is_finite() && v.abs() <= 8192.0) {
+            return None;
+        }
+    }
+    let mut t = Transform::default_at(frame);
+    t.base = base;
+    t.slopes = slopes;
+    t.sync_from_base();
+    t.image_base = f32le(d, p + 0x50).unwrap_or(0.0);
+    t.image_mode = u32le(d, p + 0x54).unwrap_or(0);
+    t.image_step = f32le(d, p + 0x58).unwrap_or(0.0);
+    if !t.image_step.is_finite() || t.image_mode > 5 {
+        t.image_step = 0.0;
+        t.image_mode = 0;
+    }
+    Some(t)
 }
 
 /// Parse a `VCMF` clip. The XOR stream only touches byte 8 onward, so the
@@ -335,20 +424,43 @@ impl Timeline {
     }
 
     /// Active clip on each track at a global frame: `(track, clip name,
-    /// local frame, event kind)`. The last event on a track whose clip is
-    /// still running wins, mirroring the original's ten cursor arrays.
+    /// local frame, event kind)`.
+    ///
+    /// This mirrors `CVCXBGA`'s update loop (`0x45eb50`) on the clip array
+    /// built from the VCQ events: at most one clip runs per track, the last
+    /// started one wins, a kind-1 record terminates the track, kind 2 runs
+    /// once over `[start, start + clip.frames)` and kind 3 loops with
+    /// `local = (frame - start) % clip.frames`. The returned order is the
+    /// clip-array order (track order, then event order) that the original
+    /// pushes its draw records in.
     pub fn active(&self, frame: u32) -> Vec<(usize, &str, u32, u8)> {
-        let mut out = Vec::new();
+        let mut out: Vec<(usize, &str, u32, u8)> = Vec::new();
         for (track, t) in self.vcq.tracks.iter().enumerate() {
             let mut best: Option<(&VcqEvent, u32)> = None;
             for e in &t.events {
                 if e.frame > frame {
                     break;
                 }
+                if e.kind == 1 {
+                    // `0x45ec09`: clear the running clip and, if the previous
+                    // track's clip started earlier, that one too.
+                    best = None;
+                    // `0x45ebfd`: the preceding entry in the clip array is
+                    // cleared too when it started no later than this stopper.
+                    if !out.is_empty() {
+                        out.pop();
+                    }
+                    continue;
+                }
                 let Some(name) = e.clip.as_deref() else { continue };
                 let Some(clip) = self.clips.get(name) else { continue };
-                let local = frame - e.frame;
-                if local < clip.frames && best.map_or(true, |(b, _)| e.frame >= b.frame) {
+                let len = clip.frames.max(1);
+                let delta = frame - e.frame;
+                let local = if e.kind == 3 { delta % len } else { delta };
+                if e.kind != 3 && delta >= len {
+                    continue;
+                }
+                if best.map_or(true, |(b, _)| e.frame >= b.frame) {
                     best = Some((e, local));
                 }
             }

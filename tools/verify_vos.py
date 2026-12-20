@@ -307,37 +307,43 @@ def timing_points(tempos):
     return [(LEAD, b0)] + [(ms_at(q, tempos), b) for q, b in tempos[1:]]
 
 
+def midi_order(status):
+    return {0xc: 0, 0x8: 1, 0x9: 2}.get(status >> 4, 3)
+
+
 def build(x):
+    """Mirror VosFile::build: a Chart plus a chart-time-stamped MIDI queue."""
     tempos, notes = x["tempos"], x["notes"]
-    assign, names, cn, auto = {}, [], [], []
+    cn, events, assigned = [], [], set()
     for n in notes:
+        ch = n["track"] & 0x0f
         st = ms_at(n["tick"] / TPQ, tempos)
         en = max(ms_at((n["tick"] + n["length"]) / TPQ, tempos), st)
-        lm = max(20, min(4000, round(en - st)))
-        bucket = (lm // 50) * 50
-        key = (n["instrument"], n["pitch"], bucket)
-        rid = assign.setdefault(key, len(assign))
-        if rid == len(names):
-            names.append((rid,) + key)
-        if len(assign) > 4096:
-            raise Bad("too many samples")
-        vol, pan = n["velocity"] / 127.0, ((n["track"] & 15) - 7.5) / 7.5 * 0.4
+        vel = min(n["velocity"], 127)
+        pair = (ch, n["instrument"])
+        if pair not in assigned:
+            assigned.add(pair)
+            events.append((st, 0xc0 | ch, min(n["instrument"], 127), 0))
+        events.append((st, 0x90 | ch, n["pitch"], vel))
+        events.append((en, 0x80 | ch, n["pitch"], 0))
         lane = n["lane"]
         if lane is not None:
-            cn.append((st, lane, n["hold"], en, rid, vol, pan))
-        else:
-            auto.append((st, rid, vol, pan))
-    dur = max([c[3] for c in cn] + [a[0] for a in auto] + [LEAD, x["secs"] * 1000.0]) + 2000.0
+            cn.append((st, lane, n["hold"], en, 0xffffffff,
+                       vel / 127.0, (ch - 7.5) / 7.5 * 0.4))
+    cn.sort(key=lambda c: c[0])
+    dur = max([c[3] for c in cn] + [LEAD, x["secs"] * 1000.0]) + 2000.0
     points = sum(2 if c[2] else 1 for c in cn)
     max_hold = max([c[3] - c[0] if c[2] else 0.0 for c in cn] or [0.0])
     tp = timing_points(tempos)
     tpos = [0.0]
     for i in range(len(tp) - 1):
         tpos.append(tpos[-1] + (tp[i + 1][0] - tp[i][0]) * tp[i][1] / 240000.0)
-    wav_len = lambda k: 44 + 2 * int(44100 * min(k[2] + 90, 4000) / 1000)
-    return dict(notes=cn, auto=auto, names=names, tp=tp, tpos=tpos, dur=dur,
-                points=points, max_hold=max_hold,
-                wav_len=[wav_len(k[1:]) for k in names])
+    ordered = sorted(events, key=lambda e: (e[0], midi_order(e[1])))
+    return dict(notes=cn, auto=[], events=events, ordered=ordered,
+                programs=sum(e[1] >> 4 == 0xc for e in events),
+                note_ons=sum(e[1] >> 4 == 0x9 for e in events),
+                note_offs=sum(e[1] >> 4 == 0x8 for e in events),
+                tp=tp, tpos=tpos, dur=dur, points=points, max_hold=max_hold)
 
 
 def eq(a, b, what):
@@ -347,13 +353,15 @@ def eq(a, b, what):
 
 def check_common(x, r):
     eq(len(r["notes"]), 3, "playable notes")
-    eq(len(r["auto"]), 2, "auto samples")
-    eq(len(r["names"]), 5, "distinct WAVs")
-    eq([c[4] for c in r["notes"]], [2, 3, 4], "playable ref ids")
-    eq([a[1] for a in r["auto"]], [0, 1], "auto ref ids")
+    eq(len(r["auto"]), 0, "no waveform auto samples")
+    eq(r["note_ons"], len(x["notes"]), "one note-on per VOS note")
+    eq(r["note_offs"], len(x["notes"]), "one note-off per VOS note")
+    eq(len(r["events"]), 2 * len(x["notes"]) + r["programs"], "event total")
+    eq([c[4] for c in r["notes"]], [0xffffffff] * 3, "no waveform bank refs")
     eq([c[1] for c in r["notes"]], [0, 2, 6], "lanes")
     eq(r["points"], 4, "judgement points")
-    assert r["wav_len"][0] > r["wav_len"][2], "longer note -> longer WAV"
+    eq(r["ordered"][0][0], min(e[0] for e in r["events"]), "queue is time-ordered")
+    eq(r["ordered"][-1][0], max(e[0] for e in r["events"]), "queue ends at last note-off")
     eq(x["artist"], "Composer", "artist")
     eq(x["noter"], "Charter", "noter")
     eq(x["genre"], "Rock", "genre")
@@ -370,8 +378,9 @@ def main():
     print(" timings", r["tp"], "tpos", r["tpos"], "dur", r["dur"],
           "max_hold", r["max_hold"])
     print(" note times", [c[0] for c in r["notes"]], "hold end", r["notes"][1][3])
-    print(" auto times", [a[0] for a in r["auto"]])
-    print(" pans", [c[6] for c in r["notes"]], "names", r["names"])
+    print(" MIDI events", len(r["events"]), "programs", r["programs"],
+          "note-on/off", r["note_ons"], r["note_offs"])
+    print(" pans", [c[6] for c in r["notes"]], "first events", r["ordered"][:5])
     eq(x["fmt"], "Original", "format")
     eq(x["midi_addr"], 1560, "midi_addr")
     eq(x["chan_start"], 1121, "channel start")
@@ -383,7 +392,8 @@ def main():
     eq(r["max_hold"], 1000.0, "max hold")
     eq([c[0] for c in r["notes"]], [1500.0, 2000.0, 3000.0], "note times")
     eq(r["notes"][1][3], 3000.0, "hold end")
-    eq([a[0] for a in r["auto"]], [1500.0, 2500.0], "auto times")
+    eq(r["note_ons"], 5, "5 VOS notes -> 5 note-on messages")
+    eq(r["ordered"][0], (1500.0, 0xc0, 40, 0), "first event: GM program of ch0")
     eq(r["notes"][0][5], 100 / 127.0, "volume")
     eq(r["notes"][1][6], -6.5 / 7.5 * 0.4, "pan")
     check_common(x, r)
@@ -429,7 +439,8 @@ def main():
         print(" timings", rw["tp"], "tpos", rw["tpos"], "dur", rw["dur"])
         print(" note times", [c[0] for c in rw["notes"]],
               "pans", [c[6] for c in rw["notes"]],
-              "hold end", rw["notes"][1][3], "names", rw["names"])
+              "hold end", rw["notes"][1][3],
+              "MIDI events", len(rw["events"]), "programs", rw["programs"])
         eq(w["fmt"], expect_fmt, "format")
         eq(w["title"], "Creator Song", "title")
         eq(w["level"], 5, "level from divider")

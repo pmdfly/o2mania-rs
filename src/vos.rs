@@ -26,10 +26,10 @@
 //! `build_timing_pos` agrees with the parser on one piecewise timeline.
 //!
 //! There are no waveform files to load: the original sends MIDI note-on/off
-//! messages on the chart clock. Here the notes are rendered into short
-//! RIFF/WAVE samples so the existing `SampleBank` / `AudioEngine` chain is
-//! reused unchanged. `AudioEngine::set_pitch_locked` keeps the music gear
-//! from resampling them, matching the original's lack of a stretchable stream.
+//! messages on the chart clock to a port chosen in its settings dialog.
+//! `build()` produces the same kind of chart-time-stamped `MidiEvent` queue;
+//! `crate::midi::MidiPlayer` opens the system synthesizer and sends them, so
+//! the music gear moves the event times without resampling any sound.
 //!
 //! Layout follows the community reverse-engineering notes ("Vos File
 //! Analysis" by vilinwei, "VOS vs. MIDI", and the Fudan BBS VOS022 repost).
@@ -43,11 +43,11 @@
 //! does not line up.
 
 use crate::binary::{decode_text_with, detect_encoding, Reader};
-use crate::chart::{AutoSample, Chart, Note, NoteKind, TimingPoint, LEAD_IN_MS, LANE_COUNT};
+use crate::chart::{Chart, Note, NoteKind, TimingPoint, LEAD_IN_MS, LANE_COUNT};
 use crate::error::{parse_err, Result};
-use crate::ojm::{OjmFormat, Sample, SampleBank};
+use crate::midi::MidiEvent;
 use crate::ojn::Difficulty;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// MTIME ticks per quarter note; the SMF's own division is used only to
@@ -62,15 +62,6 @@ const CHANNEL_HEAD: usize = 22; // 4 instrument + 4 count + 14 padding
 const NOTE_SIZE_V2: usize = 15;
 /// VOS022/VOS006: `00 [level] 0A 00 "Mixed Mode" 00 00 00 00`.
 const DIVIDER_SIZE_V2: usize = 18;
-/// A real 10-minute chart needs ~1400 distinct (instrument, pitch, length)
-/// tones. VOS refs are looked up directly in the decoded bank -- unlike OJN
-/// they never pass through `note_to_ref` -- so the W-bank's 0..999 range does
-/// not apply. 4096 leaves headroom for long charts without letting a corrupt
-/// file allocate unbounded PCM.
-const MAX_SAMPLES: usize = 4096;
-/// Length bucket for the synthesised tone (ms). 50 ms is below the timing
-/// granularity of a note-on/off queue after the chart clock is applied.
-const LENGTH_BUCKET_MS: u32 = 50;
 
 /// VOS022/VOS006 `song type` codes (0..10), from "VOS vs. MIDI".
 pub const GENRES: [&str; 11] = [
@@ -386,7 +377,7 @@ fn smf(data: &[u8], start: usize) -> Result<(u16, Vec<VosTempo>)> {
         while p < stop {
             let Some(dt) = vlq(data, &mut p) else { break };
             tick = tick.saturating_add(dt);
-            let mut status = *data.get(p)?;
+            let Some(mut status) = data.get(p).copied() else { break };
             if status & 0x80 != 0 {
                 p += 1;
                 running = Some(status);
@@ -522,69 +513,69 @@ impl VosFile {
             .fold(LEAD_IN_MS, f64::max)
     }
 
-    /// Build the playable chart plus a bank of synthesised keysounds.
-    /// One short WAV per distinct `(instrument, pitch, length, velocity)`;
-    /// the chart clock decides when each one fires, exactly as the original's
-    /// MIDI note-on / note-off timestamp queue does.
-    pub fn build(&self) -> Result<(Chart, SampleBank)> {
+    /// Build the playable chart and the chart-time-stamped MIDI message queue.
+    /// There is no waveform bank: like the original, the play clock decides
+    /// when each note-on / note-off is sent to the system synthesizer, so the
+    /// music gear moves the events in time without resampling any sound.
+    pub fn build(&self) -> Result<(Chart, Vec<MidiEvent>)> {
         let timings = timing_points(&self.tempos);
         let time_of = |tick: u32| ms_at_quarter(tick as f64 / TICKS_PER_QUARTER, &self.tempos);
-        let mut assign: HashMap<(u32, u8, u32), u32> = HashMap::new();
-        let mut names: Vec<(u32, u32, u8, u32)> = Vec::new();
         let mut notes: Vec<Note> = Vec::new();
-        let mut auto: Vec<AutoSample> = Vec::new();
+        let mut events: Vec<MidiEvent> = Vec::with_capacity(self.notes.len() * 2 + 16);
+        let mut assigned: HashSet<(u8, u32)> = HashSet::new();
         for n in &self.notes {
+            let ch = n.track & 0x0f;
             let start = time_of(n.tick);
             let end = time_of(n.tick.saturating_add(n.length)).max(start);
-            let length_ms = ((end - start).round() as u32).clamp(20, 4000);
             let velocity = n.velocity.min(127);
-            // Velocity is a per-note gain in `Note.volume` / `AutoSample.volume`;
-            // baking it into the WAV would both double-attenuate the sound and
-            // multiply the number of decoded PCM buffers for real charts.
-            let bucket = (length_ms / LENGTH_BUCKET_MS) * LENGTH_BUCKET_MS;
-            let key = (n.instrument, n.pitch, bucket);
-            let next = assign.len() as u32;
-            let ref_id = *assign.entry(key).or_insert_with(|| {
-                names.push((next, n.instrument, n.pitch, bucket));
-                next
-            });
-            if assign.len() > MAX_SAMPLES {
-                return Err(parse_err("VOS 音源种类过多"));
+            // The original loads `.\Tmp.mid` into DirectMusic so every PChannel
+            // gets its GM program. Send one program change per (MIDI channel,
+            // instrument) pair at that pair's first note: several VOS channels
+            // can share a MIDI channel yet use different instruments.
+            if assigned.insert((ch, n.instrument)) {
+                events.push(MidiEvent {
+                    time_ms: start,
+                    status: 0xc0 | ch,
+                    data1: n.instrument.min(127) as u8,
+                    data2: 0,
+                });
             }
-            let volume = (velocity as f32 / 127.0).clamp(0.05, 1.0);
-            let pan = ((n.track & 0x0f) as f32 - 7.5) / 7.5 * 0.4;
-            match n.lane() {
-                Some(lane) if lane < LANE_COUNT => notes.push(Note {
-                    time_ms: start,
-                    lane,
-                    kind: if n.hold {
-                        NoteKind::Hold { end_ms: end.max(start) }
-                    } else {
-                        NoteKind::Tap
-                    },
-                    sample_ref: ref_id,
-                    volume,
-                    pan,
-                }),
-                _ => auto.push(AutoSample {
-                    time_ms: start,
-                    sample_ref: ref_id,
-                    volume,
-                    pan,
-                }),
+            events.push(MidiEvent {
+                time_ms: start,
+                status: 0x90 | ch,
+                data1: n.pitch,
+                data2: velocity,
+            });
+            events.push(MidiEvent {
+                time_ms: end,
+                status: 0x80 | ch,
+                data1: n.pitch,
+                data2: 0,
+            });
+            if let Some(lane) = n.lane() {
+                if lane < LANE_COUNT {
+                    notes.push(Note {
+                        time_ms: start,
+                        lane,
+                        kind: if n.hold {
+                            NoteKind::Hold { end_ms: end }
+                        } else {
+                            NoteKind::Tap
+                        },
+                        // No waveform bank: keysounds come from the MIDI port.
+                        sample_ref: u32::MAX,
+                        volume: (velocity as f32 / 127.0).clamp(0.05, 1.0),
+                        pan: (ch as f32 - 7.5) / 7.5 * 0.4,
+                    });
+                }
             }
         }
         notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
-        auto.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
         if notes.is_empty() {
             return Err(parse_err("VOS 弹奏频道没有可演奏的音符"));
         }
         let declared = self.declared_seconds as f64 * 1000.0;
-        let last = notes
-            .iter()
-            .map(|n| n.end_ms())
-            .chain(auto.iter().map(|a| a.time_ms))
-            .fold(LEAD_IN_MS, f64::max);
+        let last = notes.iter().map(|n| n.end_ms()).fold(LEAD_IN_MS, f64::max);
         let duration_ms = last.max(declared) + 2000.0;
         let total_judgement_points = notes.iter().map(|n| n.judgement_points()).sum();
         let max_hold_ms = notes
@@ -599,7 +590,7 @@ impl VosFile {
             base_bpm: self.bpm(),
             notes,
             invisible: Vec::new(),
-            auto,
+            auto: Vec::new(),
             timings: timings.clone(),
             scroll_events: Vec::new(),
             spacing_events: Vec::new(),
@@ -608,29 +599,7 @@ impl VosFile {
             duration_ms,
             total_judgement_points,
         };
-        let mut samples = HashMap::new();
-        for (ref_id, instrument, pitch, length_ms) in names {
-            let name = format!("vos_{ref_id:04}.wav");
-            samples.insert(
-                ref_id,
-                Sample {
-                    ref_id,
-                    name,
-                    data: synth_wav(instrument, pitch, length_ms),
-                    path: None,
-                    codec_code: -1,
-                },
-            );
-        }
-        let bank = SampleBank {
-            format: OjmFormat::M30,
-            encryption_flag: 0,
-            samples,
-            slices: HashMap::new(),
-            warnings: Vec::new(),
-            bgm_ref: None,
-        };
-        Ok((chart, bank))
+        Ok((chart, events))
     }
 }
 
@@ -809,73 +778,6 @@ fn parse_creator(data: &[u8], format: VosFormat) -> Result<VosFile> {
         tempos,
         notes,
     })
-}
-
-/// A tiny GM-ish tone generator. This is deliberately not a SoundFont: the
-/// original delegates to the system's DLS synthesizer, but shipping a PCM
-/// renderer here keeps the audio chain identical across platforms and lets
-/// the existing rate/pause/countdown machinery work without a MIDI port.
-/// A handful of harmonic recipes approximate the GM families; pitch and
-/// length are exact, timbre is not.
-fn synth_wav(instrument: u32, pitch: u8, length_ms: u32) -> Vec<u8> {
-    const RATE: u32 = 44_100;
-    let freq = 440.0 * 2.0_f64.powf((pitch as f64 - 69.0) / 12.0);
-    let dur_ms = (length_ms.max(20) + 90).min(4000) as usize;
-    let frames = (RATE as usize * dur_ms / 1000).min(180_000);
-    // Full-scale tone: MIDI velocity is applied once by the note's gain.
-    let amp = 0.42;
-    // (relative amplitude, harmonic, detune) per GM family.
-    let harmonics: &[(f64, f64, f64)] = match instrument % 8 {
-        0 => &[(1.0, 1.0, 0.0), (0.30, 2.0, 0.0), (0.12, 3.0, 0.0)], // piano-ish
-        1 => &[(1.0, 1.0, 0.0), (0.06, 2.0, 0.0), (0.04, 3.0, 0.0)], // mallet / sine
-        2 => &[(1.0, 1.0, 0.0), (0.55, 2.0, 0.0), (0.25, 3.0, 0.0), (0.12, 4.0, 0.0)],
-        3 => &[(1.0, 1.0, 0.0), (0.80, 2.0, 0.0), (0.45, 3.0, 0.0)], // reed / brass
-        4 => &[(1.0, 1.0, 0.0), (0.18, 2.0, 0.0), (0.42, 3.0, 0.0), (0.10, 5.0, 0.0)],
-        5 => &[(1.0, 1.0, 0.0), (0.02, 2.0, 0.0), (0.02, 3.0, 0.0)], // flute
-        6 => &[(1.0, 1.0, 0.0), (0.35, 2.0, 1.002), (0.20, 3.0, 0.998)],
-        _ => &[(1.0, 1.0, 0.0), (0.22, 2.0, 0.0), (0.09, 3.0, 0.0)],
-    };
-    let attack = (RATE as f64 * 0.004).max(1.0);
-    let release = (RATE as f64 * 0.07).max(1.0);
-    let body = (frames as f64 - release).max(1.0);
-    let mut pcm = Vec::with_capacity(frames * 2);
-    for i in 0..frames {
-        let t = i as f64 / RATE as f64;
-        let env = if i as f64 < attack {
-            i as f64 / attack
-        } else if i as f64 > body {
-            ((frames as f64 - i as f64) / release).clamp(0.0, 1.0)
-        } else {
-            (0.55 + 0.45 * (-3.0 * (i as f64 - attack) / body).exp()).max(0.25)
-        };
-        let mut v = 0.0;
-        for &(a, h, detune) in harmonics {
-            let f = freq * h * if detune == 0.0 { 1.0 } else { detune };
-            v += a * (2.0 * std::f64::consts::PI * f * t).sin() * (-t * h * 0.55).exp();
-        }
-        let s = (v * env * amp).clamp(-1.0, 1.0);
-        let q = (s * 32767.0) as i16;
-        pcm.extend_from_slice(&q.to_le_bytes());
-    }
-    wav_header(&pcm, RATE)
-}
-
-fn wav_header(pcm: &[u8], rate: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(44 + pcm.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    out.extend_from_slice(pcm);
-    out
 }
 
 /// Creator-era `song type` -> text.

@@ -383,8 +383,8 @@ impl AudioEngine {
 
     /// 播放→速度：与原版 `setFrequency = default_freq x rate` 等价。倍率
     /// 立即作用于所有已在响的 keysound / 自动音 / 整曲 BGM，且伴随变调。
-    /// VOS 走 `set_pitch_locked(true)`：原版没有可拉伸的音频流，倍率只改
-    /// 谱面时钟，故这里的 PCM 保持 1.0 倍，避免音色被重采样变调。
+    /// VOS 走 `set_pitch_locked(true)`：它的声音由系统 MIDI 合成器按谱面
+    /// 时钟发出，波形链里没有可拉伸的音频流，倍率因此保持 1.0。
     pub fn set_music_rate(&self, rate: f32) {
         let value = if self.pitch_locked.get() {
             1.0

@@ -20,14 +20,16 @@ EXPECT = {
         fmt="Original", title="»ê¶·ÂÞ", genre="Game & Anime", level=8,
         secs=643, midi_addr=375435, division=480, tempos=14, notes=28765,
         lanes=[613, 472, 194, 455, 543, 585, 172], holds=0,
-        chart_notes=3034, auto=25731, wavs=958, points=3034, timings=14,
+        chart_notes=3034, events=57538, programs=8,
+        note_ons=28765, note_offs=28765, points=3034, timings=14,
     ),
     "salamander(沙罗曼蛇)super ver.vos": dict(
         fmt="Original", title="Salamander (É³ÂÞÂüÉß) Super.ver",
         genre="Game & Anime", level=9, secs=562, midi_addr=323574,
         division=480, tempos=10, notes=24771,
         lanes=[729, 848, 839, 893, 909, 847, 730], holds=1328,
-        chart_notes=5795, auto=18976, wavs=1392, points=6459, timings=10,
+        chart_notes=5795, events=49555, programs=13,
+        note_ons=24771, note_offs=24771, points=6459, timings=10,
     ),
 }
 
@@ -57,17 +59,19 @@ def main():
             tempos=len(x["tempos"]), notes=len(x["notes"]),
             lanes=lane_counts(x["notes"]),
             holds=sum(n["hold"] for n in x["notes"]),
-            chart_notes=len(r["notes"]), auto=len(r["auto"]),
-            wavs=len(r["names"]), points=r["points"], timings=len(r["tp"]),
+            chart_notes=len(r["notes"]), events=len(r["events"]),
+            programs=r["programs"], note_ons=r["note_ons"],
+            note_offs=r["note_offs"], points=r["points"], timings=len(r["tp"]),
         )
         bad = {k: (got[k], e[k]) for k in e if got[k] != e[k]}
-        wav_mib = sum(r["wav_len"]) / 1024 / 1024
         print(f"\n=== {name} ({len(x['d'])} bytes)")
         print(f"  {x['fmt']} / {got['genre']} / Lv{got['level']} / {got['secs']}s"
               f" / {got['division']} ticks-per-quarter / {got['tempos']} tempo events")
         print(f"  notes={got['notes']} lanes={got['lanes']} holds={got['holds']}")
-        print(f"  chart: {got['chart_notes']} playable + {got['auto']} auto,"
-              f" {got['points']} judgement points, {got['wavs']} WAVs ({wav_mib:.1f} MiB)")
+        print(f"  chart: {got['chart_notes']} playable, {got['points']} judgement points,"
+              f" 0 waveform samples")
+        print(f"  MIDI: {got['events']} messages = {got['note_ons']} on +"
+              f" {got['note_offs']} off + {got['programs']} program changes")
         print(f"  duration {r['dur'] / 1000:.1f}s, max hold {r['max_hold']:.0f}ms")
         if bad:
             print("  MISMATCH:", bad)
@@ -77,7 +81,10 @@ def main():
         # Sanity ranges shared with the Rust test.
         assert r["dur"] > e["secs"] * 1000
         assert r["notes"][-1][0] > e["secs"] * 1000
-        assert len(r["names"]) <= 4096
+        assert r["auto"] == []
+        assert all(ev[2] <= 127 and ev[3] <= 127 for ev in r["events"])
+        assert r["ordered"] == sorted(
+            r["events"], key=lambda ev: (ev[0], V.midi_order(ev[1])))
     print("\nREAL CORPUS OK" if ok else "\nREAL CORPUS FAILED")
     return 0 if ok else 1
 

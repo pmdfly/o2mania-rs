@@ -214,6 +214,9 @@ pub enum Action {
     TogglePlayBga,
     /// 弹奏区位置互斥单选：0 居左 / 1 居中 / 2 居右。
     FieldPositionSet(u8),
+    /// 设置页「MIDI 输出」：在系统 MIDI 端口列表里前 / 后循环切换。
+    MidiPrev,
+    MidiNext,
     /// 设置页「重置为默认」：先弹二次确认，确认后把设置页选项复位。
     ResetSettings,
     ResetSettingsConfirm,

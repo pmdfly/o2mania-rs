@@ -103,19 +103,51 @@ def image_table(d):
 
 
 def key_at(d, p, frames, fallback):
+    """0xf8 on-disk keyframe; in-memory record is 0xfc (frame stamp moved
+    from the tail to the front). base + slope*delta is the original's
+    evaluation at 0x45ed5f."""
     if p + 0xf8 > len(d):
         return None
-    origin = (f32(d, p + 4), f32(d, p + 8))
-    scale = (f32(d, p + 0x14), f32(d, p + 0x18))
-    quad = tuple(f32(d, p + 0x2c + i * 4) for i in range(8))
-    vals = origin + scale + quad
-    if not all(abs(v) <= 8192 and v == v and abs(v) != float("inf") for v in vals):
+    base = [f32(d, p + 8 + i * 4) for i in range(6)]
+    base += [f32(d, p + 0x30 + i * 4) for i in range(8)]
+    base += [f32(d, p + 0x60 + i * 4) for i in range(4)]
+    if not all(v == v and abs(v) != float("inf") and abs(v) <= 8192 for v in base):
         return None
     tail = u32(d, p + 0xf4)
     frame = tail if 0 < tail <= frames + 1 else fallback
-    word = u32(d, p + 0x64)
-    alpha = word / 255 if 1 <= word <= 255 else 1.0
-    return dict(frame=frame, origin=origin, scale=scale, quad=quad, alpha=alpha)
+    slopes = [0.0] * 18
+    if u32(d, p + 0x7c) != 0:
+        slopes = [f32(d, p + 0x88 + i * 4) for i in range(6)]
+        slopes += [f32(d, p + 0xb0 + i * 4) for i in range(8)]
+        slopes += [f32(d, p + 0xe0 + i * 4) for i in range(4)]
+        if not all(v == v and abs(v) != float("inf") and abs(v) <= 8192 for v in slopes):
+            return None
+    step, mode, ibase = f32(d, p + 0x58), u32(d, p + 0x54), f32(d, p + 0x50)
+    if step != step or abs(step) == float("inf") or mode > 5:
+        step, mode, ibase = 0.0, 0, 0.0
+    return sync(dict(frame=frame, base=base, slopes=slopes,
+                     image_base=ibase, image_mode=mode, image_step=step))
+
+
+def sync(k):
+    """Re-derive friendly fields from the 18 base channels."""
+    b = k["base"]
+    color = [b[14 + i] for i in range(4)]
+    if all(v <= 0 for v in color):
+        color = [255.0] * 4
+    elif color[3] <= 0:
+        color[3] = 255.0
+    k.update(origin=(b[0], b[1]), scale=(b[3], b[4]), rotation=b[5],
+             quad=tuple(b[6 + j] if i % 2 == 0 else b[10 + j]
+                        for i in range(8) for j in [i // 2]),
+             color=tuple(color), alpha=max(0.0, min(1.0, color[3] / 255)))
+    return k
+
+
+def eval_key(k, delta):
+    out = dict(k)
+    out["base"] = [a + s * delta for a, s in zip(k["base"], k["slopes"])]
+    return sync(out)
 
 
 def parse_vcm(raw):
@@ -159,28 +191,48 @@ def image_at(clip, frame):
     if not imgs:
         return None
     f = min(frame, clip["frames"] - 1)
-    return imgs[min(f * len(imgs) // clip["frames"], len(imgs) - 1)]
+    keys = clip["keys"]
+    k = key_for(clip, frame)
+    if k and (k["image_step"] != 0 or k["image_mode"] != 0):
+        step, mode, base = k["image_step"], k["image_mode"], k["image_base"]
+    else:
+        step, mode, base = len(imgs) / max(1, clip["frames"]), 0, 0.0
+    raw = f * step + base
+    if raw != raw or raw < 0:
+        return None
+    i = int(raw)
+    if mode in (0, 2):
+        i = min(i, len(imgs) - 1)
+    elif mode in (3, 4, 5):
+        i %= len(imgs)
+    elif mode == 1:
+        if i >= len(imgs):
+            return None
+    else:
+        return None
+    return imgs[i]
+
+
+def key_for(clip, frame):
+    keys = clip["keys"]
+    if not keys:
+        return None
+    idx = 0
+    while idx < len(keys) and keys[idx]["frame"] <= frame:
+        idx += 1
+    return keys[max(0, idx - 1)]
 
 
 def transform_at(clip, frame):
-    """Linear interpolation between 0xf8 keyframes (matches Rust)."""
-    keys = clip["keys"]
-    if not keys:
+    """base + slope*delta on the active keyframe, as in 0x45eb50."""
+    k = key_for(clip, frame)
+    if k is None:
         return dict(frame=frame, origin=(400.0, 300.0), scale=(1.0, 1.0),
-                    quad=(-128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0), alpha=1.0)
-    if frame <= keys[0]["frame"]:
-        return dict(keys[0], frame=frame)
-    if frame >= keys[-1]["frame"]:
-        return dict(keys[-1], frame=frame)
-    i = max(j for j, k in enumerate(keys) if k["frame"] <= frame)
-    a, b = keys[i], keys[i + 1]
-    u = (frame - a["frame"]) / max(1, b["frame"] - a["frame"])
-    lerp = lambda x, y: x + (y - x) * u
-    return dict(frame=frame,
-                origin=tuple(lerp(a["origin"][j], b["origin"][j]) for j in range(2)),
-                scale=tuple(lerp(a["scale"][j], b["scale"][j]) for j in range(2)),
-                quad=tuple(lerp(a["quad"][j], b["quad"][j]) for j in range(8)),
-                alpha=lerp(a["alpha"], b["alpha"]))
+                    quad=(-128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0),
+                    color=(255.0,) * 4, alpha=1.0, rotation=0.0)
+    t = eval_key(k, max(0, frame - k["frame"]))
+    t["frame"] = frame
+    return t
 
 
 def active(timeline, frame):
@@ -188,15 +240,23 @@ def active(timeline, frame):
     for track, (_, events) in enumerate(timeline["vcq"]["tracks"]):
         best = None
         for ev_frame, kind, name in events:
-            # Real VCQ timelines are frame-ordered; active() stops early.
             if ev_frame > frame:
                 break
+            if kind == 1:
+                # 0x45ec09: stop the track and the preceding clip array slot.
+                best = None
+                if out:
+                    out.pop()
+                continue
             if not name or name not in timeline["clips"]:
                 continue
-            local = frame - ev_frame
-            if local < timeline["clips"][name]["frames"]:
-                if best is None or ev_frame >= best[0]:
-                    best = (ev_frame, name, local, kind)
+            length = max(1, timeline["clips"][name]["frames"])
+            delta = frame - ev_frame
+            local = delta % length if kind == 3 else delta
+            if kind != 3 and delta >= length:
+                continue
+            if best is None or ev_frame >= best[0]:
+                best = (ev_frame, name, local, kind)
         if best:
             out.append((track, best[1], best[2], best[3]))
     return out
@@ -267,11 +327,15 @@ def check_synthetic():
         for k in range(keys):
             b = bytearray(0xf8)
             b[0:4] = u32s([0x00010000])
-            b[4:20] = f32s([400.0 + 200.0 * k, 300.0, 0.0, 0.0])
-            b[0x14:0x1c] = f32s([1.0, 1.0])
-            b[0x2c:0x4c] = f32s([-128.0, -128.0, 128.0, -128.0,
-                                   -128.0, 128.0, 128.0, 128.0])
-            b[0x64:0x68] = u32s([255])
+            b[8:32] = f32s([400.0 + 200.0 * k, 300.0, 0.0, 1.0, 1.0, 0.0])
+            b[0x30:0x50] = f32s([-128.0, 128.0, -128.0, 128.0,
+                                  -128.0, -128.0, 128.0, 128.0])
+            b[0x50:0x54] = f32s([0.0001])
+            b[0x54:0x58] = u32s([0])
+            b[0x58:0x5c] = f32s([0.0025])
+            b[0x60:0x70] = f32s([255.0, 255.0, 255.0, 255.0])
+            b[0x7c:0x80] = u32s([65537])
+            b[0x88:0x8c] = f32s([0.5 if k == 0 else 0.0])
             b[0xf4:0xf8] = u32s([(k + 1) * 400])
             d += b
         return bytes(d)
@@ -289,8 +353,10 @@ def check_synthetic():
     assert transform_at(c, 600)["origin"] == (500.0, 300.0)
     assert transform_at(c, 800)["origin"] == (600.0, 300.0)
     assert transform_at(c, 900)["origin"] == (600.0, 300.0)
+    assert transform_at(c, 600)["scale"] == (1.0, 1.0)
     assert transform_at(c, 600)["quad"][0] == -128.0
     assert transform_at(c, 600)["alpha"] == 1.0
+    assert transform_at(c, 399)["frame"] == 399 and transform_at(c, 500)["frame"] == 500
     plain = vcm(["Light.png"], 1)
     masked = bytearray(plain)
     for i in range(8, len(masked)):
@@ -313,7 +379,8 @@ def check_synthetic():
     assert a[0][2] == 0 and a[0][3] == 3
     a = active(t, 2400)
     assert len(a) == 1 and a[0][1] == "g_002.vce" and a[0][2] == 1
-    assert active(t, 104 + 799) == []
+    looped = active(t, 104 + 799)
+    assert len(looped) == 1 and looped[0][1] == "bg_8_1.vce" and looped[0][2] == 0
     print("synthetic: VCQF/SCR0, bad input, VCM keys+cycle, XOR, timeline OK")
 
 
@@ -326,7 +393,7 @@ def check_hide_rule():
     import glob
     paks = []
     for p in sorted(glob.glob(os.path.join(HERE, "..", "tests", "fixtures", "**", "*.pak"), recursive=True)):
-        _, es, _ = V.open_pak(p)
+        _, es, _, _ = V.open_pak(p)
         paks.append((p, [e["name"].replace("\\", "/").lower() for e in es]))
     def has(tag):
         snd = "song/{}/snd/".format(tag.lower())
@@ -363,7 +430,7 @@ def check_fixtures():
 def check_pak(pak_path):
     sys.path.insert(0, HERE)
     import verify_real_pak as V
-    data, ents, _ = V.open_pak(pak_path)
+    data, ents, _, _ = V.open_pak(pak_path)
     names = {e["name"].replace("\\", "/").lower() for e in ents}
     index = {os.path.basename(n): (e, n) for e, n in zip(ents, names)}
     vcq_name = next(n for n in names if n.endswith("_org.vcq"))

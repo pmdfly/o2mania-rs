@@ -20,6 +20,7 @@ pub mod filter;
 pub mod judge;
 pub mod keys;
 pub mod library;
+pub mod midi;
 pub mod ojn;
 pub mod ojm;
 pub mod pak;

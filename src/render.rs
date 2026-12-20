@@ -1425,6 +1425,20 @@ fn draw_settings(
             Action::FieldPositionSet(i as u8), skin, mouse,
         );
     }
+    // MIDI 输出（VOS 谱面）：与「弹奏区位置」共用一行右半，端口名循环切换。
+    // 原版在设置对话框里枚举 DirectMusic 端口并保存 [Config] MidiPort。
+    let mut ports: Vec<&str> = vec!["系统默认"];
+    ports.extend(app.midi_devices.iter().map(String::as_str));
+    let current = if app.config.midi_port.is_empty() {
+        0
+    } else {
+        ports.iter().position(|&p| p == app.config.midi_port).unwrap_or(0)
+    };
+    label(out, "MIDI 输出", x + 360.0, baseline(y_field), 20.0, skin.text);
+    button(out, hits, "<", [x + 450.0, y_field, 40.0, SET_H], Action::MidiPrev, skin, mouse);
+    button(out, hits, ">", [x + 496.0, y_field, 40.0, SET_H], Action::MidiNext, skin, mouse);
+    label(out, ports[current], x + 546.0, baseline(y_field), 15.0, skin.accent);
+    label(out, "VOS 谱面经系统合成器发声，切换后下一首生效", x + 546.0, baseline(y_field) + 20.0, 13.0, skin.dim);
     label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, 14.0, skin.dim);
     if let Some(err) = &app.notice {
         center(out, err, h - 78.0, 16.0, skin.error);

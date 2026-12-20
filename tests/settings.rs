@@ -149,6 +149,19 @@ fn field_position_survives_a_restart() {
 }
 
 #[test]
+fn midi_port_survives_a_restart() {
+    assert!(Settings::default().midi_port.is_empty(), "空串表示系统默认端口");
+    for name in ["", "Microsoft GS Wavetable Synth", "外部合成器 A"] {
+        let s = Settings { midi_port: name.to_string(), ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains("midi_port = "));
+        assert_eq!(parse(&text), s);
+    }
+    assert_eq!(parse("midi_port = 端口 B\n").midi_port, "端口 B");
+    assert_eq!(parse("[设置]\n").midi_port, Settings::default().midi_port);
+}
+
+#[test]
 fn out_of_range_values_are_clamped_on_load() {
     let s = parse("[设置]\noffset_ms = 99999\nmaster_volume = 400%\nscroll_speed = 150\n");
     assert_eq!(s.offset_ms, 500.0);

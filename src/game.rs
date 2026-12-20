@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
 use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
 use crate::library::{browse, exe_dir, folder_name, is_abs_path, load as load_libraries, save as save_libraries, BrowseItem, Library};
+use crate::midi::MidiPlayer;
 use crate::ojm::{M30Mode, SampleBank};
 use crate::ojn::{Difficulty, OjnFile};
 use crate::draw::BgaImage;
@@ -997,6 +998,8 @@ pub struct App {
     pub keybind_open: bool,
     /// 正在等待用户按下某个键的槽位（0..SLOT_COUNT-1）；Some 时吞掉其它输入。
     pub keybind_capture: Option<u8>,
+    /// 启动时枚举到的系统 MIDI 输出端口名，供设置页循环选择。
+    pub midi_devices: Vec<String>,
     /// 音量拖动中只改内存/音频，松手后统一写一次 settings.ini，避免每个
     /// 1% 步长都做一次同步读盘+写盘。
     pub volume_dirty: bool,
@@ -1126,6 +1129,10 @@ impl App {
             .map(|s| pick_difficulty(s, difficulty).unwrap_or(Difficulty::Hard))
             .collect();
         let cover_size = CoverSize::from_u8(config.cover_size);
+        let midi_devices = crate::midi::devices()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
         let life_max = JudgeRule::new(config.judge_mode, config.judge_difficulty).life_max();
         App {
             config,
@@ -1135,6 +1142,7 @@ impl App {
             favorites: load_favorites(),
             cover_size,
             cover_cache_size: cover_size,
+            midi_devices,
             covers,
             cover_lru: Vec::new(),
             cover_big: None,
@@ -1521,9 +1529,10 @@ impl DjmaxBgaPlayer {
         }
         self.last_frame = Some(frame);
         // Snapshot the jobs first: the timeline is borrowed while sprites are
-        // loaded lazily through `&mut self`. `active()` walks VCQ tracks 0..9
-        // in order, so pushing in that order reproduces the original's ten
-        // layer buffers / z-order; each clip keeps its own alpha on blend.
+        // loaded lazily through `&mut self`. `active()` walks the ten VCQ
+        // segments in order, reproducing the original's flat clip array
+        // (`0x34c` in `CVCXBGA`) and its draw-record order; each job keeps
+        // its own keyframe colour / alpha on blend.
         let mut jobs: Vec<(String, djmax_bga::Transform)> = Vec::new();
         for (_, clip_name, local, _) in self.timeline.active(frame) {
             if let Some(clip) = self.timeline.clips.get(clip_name) {
@@ -1558,70 +1567,92 @@ const BGA_TILE: usize = 512;
 const BGA_SCALE: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_W;
 const BGA_PAD_Y: f32 = (BGA_TILE as f32 - djmax_bga::LOGICAL_H * BGA_SCALE) / 2.0;
 
-/// Composite one sprite onto the 512x512 tile (nearest sampling, source-over
-/// alpha). The original's 0xf8 keyframe holds four quad vertices relative to
-/// the logical 800x600 canvas origin; their winding / UV pairing is not
-/// recoverable from the shipped clips, so the bounding box is used rather
-/// than inventing a corner mapping. The canvas itself is letterboxed with
-/// one uniform scale, so no 4:3 script is squeezed into a square.
+/// Composite one sprite onto the 512x512 tile the way `0x45eb50` builds its
+/// D3D draw record: four 24-byte vertices (x,y,z,colour,u,v) from the
+/// keyframe quad, written in the order 0,1,3,2 so that the stored
+/// TL,TR,BL,BR corners become a TRIANGLESTRIP TL,TR,BR,BL. The quad is
+/// rotated by `deg/180*pi` around its origin, then letterboxed into the
+/// 800x600 logical canvas. Each of the two triangles is sampled by its
+/// barycentric UV, and the vertex colour multiplies the sprite before the
+/// source-over blend.
 fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transform) {
     const TILE: i32 = BGA_TILE as i32;
     if s.w == 0 || s.h == 0 {
         return;
     }
-    let mut min_x = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for i in 0..4 {
-        let x = t.quad[i * 2] * t.scale[0];
-        let y = t.quad[i * 2 + 1] * t.scale[1];
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
+    let rad = t.rotation as f64 / 180.0 * std::f64::consts::PI;
+    let (sin, cos) = (rad.sin() as f32, rad.cos() as f32);
+    // 0,1,3,2 -> triangle-strip order; UVs are the matching unit corners.
+    let corners = [0usize, 1, 3, 2];
+    let uv = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let mut vx = [0f32; 4];
+    let mut vy = [0f32; 4];
+    for (i, &c) in corners.iter().enumerate() {
+        let qx = t.quad[c * 2] * t.scale[0];
+        let qy = t.quad[c * 2 + 1] * t.scale[1];
+        vx[i] = (t.origin[0] + qx * cos - qy * sin) * BGA_SCALE;
+        vy[i] = (t.origin[1] + qx * sin + qy * cos) * BGA_SCALE + BGA_PAD_Y;
     }
-    if !min_x.is_finite() || !max_x.is_finite() || max_x <= min_x || max_y <= min_y {
+    let gain = [
+        (t.color[0] / 255.0).clamp(0.0, 1.0),
+        (t.color[1] / 255.0).clamp(0.0, 1.0),
+        (t.color[2] / 255.0).clamp(0.0, 1.0),
+    ];
+    let alpha = (t.alpha * t.color[3] / 255.0).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
         return;
     }
-    let to_tile_x = |v: f32| -> i32 {
-        (v * BGA_SCALE).round().clamp(0.0, (TILE - 1) as f32) as i32
-    };
-    let to_tile_y = |v: f32| -> i32 {
-        (v * BGA_SCALE + BGA_PAD_Y).round().clamp(0.0, (TILE - 1) as f32) as i32
-    };
-    let x0 = to_tile_x(t.origin[0] + min_x);
-    let x1 = to_tile_x(t.origin[0] + max_x);
-    let y0 = to_tile_y(t.origin[1] + min_y);
-    let y1 = to_tile_y(t.origin[1] + max_y);
-    let w = (x1 - x0).max(1);
-    let h = (y1 - y0).max(1);
-    for y in y0..y1 {
-        let sy = ((y - y0) as u32).saturating_mul(s.h) / h as u32;
-        if sy >= s.h {
+    // D3DPT_TRIANGLESTRIP: (v0,v1,v2) then (v1,v3,v2) -- the odd triangle
+    // swaps winding, so the diagonal runs TR-BL.
+    for tri in [[0usize, 1, 2], [1, 3, 2]] {
+        let (ax, ay) = (vx[tri[0]], vy[tri[0]]);
+        let (bx, by) = (vx[tri[1]], vy[tri[1]]);
+        let (cx, cy) = (vx[tri[2]], vy[tri[2]]);
+        let det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+        if det.abs() < 0.0001 {
             continue;
         }
-        for x in x0..x1 {
-            let sx = ((x - x0) as u32).saturating_mul(s.w) / w as u32;
-            if sx >= s.w {
-                continue;
-            }
-            let src = ((sy as usize) * s.w as usize + sx as usize) * 4;
-            if src + 4 > s.rgba.len() {
-                continue;
-            }
-            let a = (s.rgba[src + 3] as f32 / 255.0 * t.alpha).clamp(0.0, 1.0);
-            if a <= 0.0 {
-                continue;
-            }
-            let dst = ((y as usize) * TILE as usize + x as usize) * 4;
-            if dst + 4 > canvas.len() {
-                continue;
-            }
-            for c in 0..3 {
-                let sc = s.rgba[src + c] as f32;
-                let dc = canvas[dst + c] as f32;
-                canvas[dst + c] = (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8;
+        let (ua, va) = uv[tri[0]];
+        let (ub, vb) = uv[tri[1]];
+        let (uc, vc) = uv[tri[2]];
+        let x0 = ax.min(bx).min(cx).floor().max(0.0) as i32;
+        let x1 = (ax.max(bx).max(cx).ceil() as i32 + 1).min(TILE);
+        let y0 = ay.min(by).min(cy).floor().max(0.0) as i32;
+        let y1 = (ay.max(by).max(cy).ceil() as i32 + 1).min(TILE);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let wc = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) / det;
+                let wb = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) / det;
+                let wa = 1.0 - wb - wc;
+                if wa < 0.0 || wb < 0.0 || wc < 0.0 {
+                    continue;
+                }
+                let u = wa * ua + wb * ub + wc * uc;
+                let v = wa * va + wb * vb + wc * vc;
+                let sx = (u * s.w as f32) as u32;
+                let sy = (v * s.h as f32) as u32;
+                if sx >= s.w || sy >= s.h {
+                    continue;
+                }
+                let src = ((sy as usize) * s.w as usize + sx as usize) * 4;
+                if src + 4 > s.rgba.len() {
+                    continue;
+                }
+                let a = (s.rgba[src + 3] as f32 / 255.0 * alpha).clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    continue;
+                }
+                let dst = ((y as usize) * TILE as usize + x as usize) * 4;
+                if dst + 4 > canvas.len() {
+                    continue;
+                }
+                for c in 0..3 {
+                    let sc = s.rgba[src + c] as f32 * gain[c];
+                    let dc = canvas[dst + c] as f32;
+                    canvas[dst + c] = (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -1864,6 +1895,8 @@ pub struct Play {
     pub paused: bool,
     /// 玩家演奏 / 选区播放前的倒计时（秒，真实时间）；自动播放不倒计时。
     pub countdown_s: f32,
+    /// VOS 专用：把谱面事件发往系统 MIDI 合成器；其它格式为 None。
+    pub midi: Option<MidiPlayer>,
 }
 
 impl Play {
@@ -1901,6 +1934,7 @@ impl Play {
                 *f = 0.5 + (seed % 32768) as f32 / 32767.0;
             }
         }
+        let mut midi_player: Option<MidiPlayer> = None;
         let (chart, bga, bga_track, warning, bgm_ref): (
             Chart,
             Option<Arc<BgaImage>>,
@@ -2102,18 +2136,16 @@ impl Play {
                 (chart, bga, bga_track, warning, None)
             }
             SongFormat::Vos => {
-                // No waveform files exist in VOS: the 17 channels are MIDI
-                // note messages whose on/off times come from the chart clock.
-                // Synthesise one short WAV per distinct (instrument, pitch,
-                // length, velocity) and let the existing bank trigger them.
-                // set_pitch_locked keeps the gear from resampling those tones,
-                // so speed moves the event times without changing pitch.
+                // Like the original: VOS has no waveform files. The chart
+                // clock sends note-on / note-off to the MIDI port selected in
+                // the settings page; there is no bank and no resampling, so
+                // the music gear moves the event times without changing pitch.
                 let vos = VosFile::load(&song.path)?;
-                let (chart, bank) = vos.build()?;
-                audio.load_bank(&bank, mode);
-                let failed = audio.decode_failures();
-                let warning = (failed > 0)
-                    .then(|| format!("VOS 音源：{failed} 个解码失败"));
+                let (chart, events) = vos.build()?;
+                audio.clear_bank();
+                let player = MidiPlayer::open(Some(&config.midi_port), events);
+                let warning = player.warning.clone();
+                midi_player = Some(player);
                 (chart, None, None, warning, None)
             }
         };
@@ -2227,6 +2259,7 @@ impl Play {
             paused: false,
             // 自动演奏不倒计时；玩家演奏（含选区播放）先给 3 秒准备。
             countdown_s: if autoplay { 0.0 } else { 3.0 },
+            midi: midi_player,
         })
     }
 
@@ -2499,6 +2532,9 @@ impl Play {
             self.hit_fx[lane] = (-10_000.0, 0);
         }
         self.auto_event_cursor = self.auto_events.partition_point(|e| e.0 < t);
+        if let Some(midi) = &mut self.midi {
+            midi.seek(t);
+        }
         self.last_judge = None;
         self.last_judge_ms = -10_000.0;
         let rule = self.rule;
@@ -2536,6 +2572,11 @@ impl Play {
         if self.paused || self.countdown_s > 0.0 {
             let dt = self.clock.hold();
             audio.set_muted(true);
+            // A MIDI note keeps sounding until its note-off; freezing the
+            // chart clock therefore needs an explicit All Notes Off.
+            if let Some(midi) = &mut self.midi {
+                midi.all_off();
+            }
             if !self.paused {
                 self.countdown_s = (self.countdown_s - dt as f32 / 1000.0).max(0.0);
             }
@@ -2546,6 +2587,9 @@ impl Play {
         let before = self.now_ms;
         let now = self.clock.tick();
         self.now_ms = now;
+        if let Some(midi) = &mut self.midi {
+            midi.advance(now);
+        }
 
         // Speed Bat：原版 `0x455570` 每帧把速度对象 +0x90 的第二乘数在
         // 1.0 与 0.1 之间按 ±0.7·Δt 摆动；这里按真实帧时间做同样的事。
@@ -3170,6 +3214,7 @@ fn reset_settings(app: &mut App) {
     app.config.show_fps = d.show_fps;
     app.config.play_bga = d.play_bga;
     app.config.field_position = d.field_position;
+    app.config.midi_port = d.midi_port;
     // Default off: the confirmation panel's 「同时恢复默认键位」 toggle is
     // unchecked, so resetting the settings page leaves custom bindings alone.
     if app.reset_keybinds {
@@ -4388,6 +4433,21 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::FieldPositionSet(i) => {
             app.config.field_position = crate::settings::FieldPosition::from_index(i as usize);
             save_cfg(app);
+            None
+        }
+        Action::MidiPrev | Action::MidiNext => {
+            // 列表第 0 项「系统默认」对应空串；其余是启动时枚举到的端口名。
+            let mut ports: Vec<&str> = vec![""];
+            ports.extend(app.midi_devices.iter().map(String::as_str));
+            if ports.len() > 1 {
+                let cur = ports
+                    .iter()
+                    .position(|&p| p == app.config.midi_port)
+                    .unwrap_or(0);
+                let step = if a == Action::MidiPrev { ports.len() - 1 } else { 1 };
+                app.config.midi_port = ports[(cur + step) % ports.len()].to_string();
+                save_cfg(app);
+            }
             None
         }
         Action::ResetSettings => {

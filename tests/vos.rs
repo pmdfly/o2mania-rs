@@ -1,7 +1,7 @@
 //! VOS: four container generations (original, VOS1 rank, VOS022, VOS006),
-//! the trailing SMF tempo map, and the synthesised keysound bank. Fixtures
-//! come from `tools/make_vos_fixture.py`; expectations are cross-checked by
-//! `tools/verify_vos.py`.
+//! the trailing SMF tempo map, and the chart-time-stamped MIDI event queue.
+//! Fixtures come from `tools/make_vos_fixture.py`; expectations are
+//! cross-checked by `tools/verify_vos.py`.
 
 use o2mania_rs::chart::NoteKind;
 use o2mania_rs::songdb::{scan, SongFormat, FORMAT_IMPLEMENTED, FORMAT_NAMES};
@@ -21,7 +21,7 @@ fn close(a: f64, b: f64) -> bool {
 }
 
 fn assert_common(vos: &VosFile, chart: &o2mania_rs::chart::Chart,
-                 bank: &o2mania_rs::ojm::SampleBank) {
+                 events: &[o2mania_rs::midi::MidiEvent]) {
     assert_eq!(chart.artist, "Composer");
     assert_eq!(chart.base_bpm, 120.0);
     assert_eq!(chart.level, vos.level);
@@ -29,30 +29,20 @@ fn assert_common(vos: &VosFile, chart: &o2mania_rs::chart::Chart,
     assert_eq!(vos.genre, GENRES[3]);
     assert_eq!(vos.division, 120);
     assert_eq!(chart.notes.len(), 3);
-    assert_eq!(chart.auto.len(), 2);
+    assert!(chart.auto.is_empty(), "accompaniment comes from the MIDI port, not a bank");
     assert_eq!(chart.total_judgement_points, 4, "tap + hold(2) + tap");
-    assert_eq!(bank.len(), 5, "one WAV per distinct instrument/pitch/length/velocity");
-    assert!(bank.bgm_ref.is_none());
-    assert!(bank.warnings.is_empty());
-    assert_eq!(chart.auto[0].sample_ref, 0);
-    assert_eq!(chart.auto[1].sample_ref, 1);
-    assert_eq!(chart.notes[0].sample_ref, 2);
-    assert_eq!(chart.notes[1].sample_ref, 3);
-    assert_eq!(chart.notes[2].sample_ref, 4);
+    assert_eq!(events.len(), 14, "5 note-on + 5 note-off + 4 program changes");
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x9).count(), 5);
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x8).count(), 5);
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 4);
+    assert!(events.iter().all(|e| e.message() >> 24 == 0), "short MIDI messages only");
+    assert_eq!(chart.notes[0].sample_ref, u32::MAX, "no waveform bank");
+    assert_eq!(chart.notes[1].sample_ref, u32::MAX);
+    assert_eq!(chart.notes[2].sample_ref, u32::MAX);
     assert_eq!(chart.notes[0].lane, 0);
     assert_eq!(chart.notes[1].lane, 2);
     assert_eq!(chart.notes[2].lane, 6);
     assert!((chart.notes[0].volume - 100.0 / 127.0).abs() < 1e-6);
-    for id in 0..5 {
-        let s = bank.get(id).expect("sample present");
-        assert_eq!(s.ref_id, id);
-        assert_eq!(&s.data[0..4], b"RIFF");
-        assert_eq!(&s.data[8..12], b"WAVE");
-        assert!(s.data.len() > 44);
-    }
-    let rate = u32::from_le_bytes(bank.get(0).unwrap().data[24..28].try_into().unwrap());
-    assert_eq!(rate, 44_100);
-    assert!(bank.get(0).unwrap().data.len() > bank.get(2).unwrap().data.len());
 }
 
 #[test]
@@ -81,7 +71,7 @@ fn original_header_channels_and_tempo_map() {
     assert!(!play[0].hold);
     assert_eq!(vos.notes.iter().find(|n| n.channel == 0).unwrap().lane(), None);
 
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert_eq!(chart.timings.len(), 1);
     assert!(close(chart.timings[0].time_ms, 1500.0));
     assert_eq!(chart.timing_pos, vec![0.0]);
@@ -92,12 +82,13 @@ fn original_header_channels_and_tempo_map() {
         NoteKind::Hold { end_ms } => assert!(close(end_ms, 3000.0)),
         _ => panic!("second playable note must be a hold"),
     }
-    assert!(close(chart.auto[0].time_ms, 1500.0));
-    assert!(close(chart.auto[1].time_ms, 2500.0));
+    assert_eq!(events[0].status, 0xc0, "first channel gets its GM program");
+    assert_eq!(events[0].data1, 40);
+    assert!(close(events[0].time_ms, 1500.0));
     assert!(close(chart.notes[0].time_ms, 1500.0));
     assert!(close(chart.notes[2].time_ms, 3000.0));
     assert!((chart.notes[1].pan - (-6.5 / 7.5 * 0.4)).abs() < 1e-6);
-    assert_common(&vos, &chart, &bank);
+    assert_common(&vos, &chart, &events);
     for (q, ms) in [(0.0, 1500.0), (1.0, 2000.0), (2.0, 2500.0), (8.0, 5500.0)] {
         assert!(close(ms_at_quarter(q, &vos.tempos), ms), "quarter {q}");
     }
@@ -112,9 +103,9 @@ fn vos1_rank_header_is_accepted() {
     assert_eq!(vos.level, 6, "level byte 5 + 1");
     assert_eq!(vos.midi_addr, 1560);
     assert_eq!(vos.notes.len(), 5);
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert!(close(chart.duration_ms, 10000.0));
-    assert_common(&vos, &chart, &bank);
+    assert_common(&vos, &chart, &events);
 }
 
 #[test]
@@ -127,7 +118,7 @@ fn smf_tempo_changes_are_piecewise() {
     for (q, ms) in [(0.0, 1500.0), (1.0, 2000.0), (2.0, 3000.0), (4.0, 5000.0)] {
         assert!(close(ms_at_quarter(q, &vos.tempos), ms), "quarter {q}");
     }
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert_eq!(chart.timings.len(), 2);
     assert!(close(chart.timings[1].time_ms, 2000.0));
     assert_eq!(chart.timings[1].bpm, 60.0);
@@ -137,7 +128,7 @@ fn smf_tempo_changes_are_piecewise() {
         NoteKind::Hold { end_ms } => assert!(close(end_ms, 4000.0)),
         _ => panic!("hold expected"),
     }
-    assert_common(&vos, &chart, &bank);
+    assert_common(&vos, &chart, &events);
 }
 
 #[test]
@@ -159,7 +150,7 @@ fn vos022_playing_information_assigns_lanes() {
     assert_eq!(play[0].instrument, 0);
     assert_eq!(vos.notes.iter().find(|n| n.lane.is_none()).unwrap().instrument, 40);
 
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert_eq!(chart.timings.len(), 1);
     assert!(close(chart.duration_ms, 10000.0));
     assert!(close(chart.max_hold_ms, 1000.0));
@@ -170,7 +161,7 @@ fn vos022_playing_information_assigns_lanes() {
         _ => panic!("hold expected"),
     }
     assert!((chart.notes[0].pan - (-6.5 / 7.5 * 0.4)).abs() < 1e-6);
-    assert_common(&vos, &chart, &bank);
+    assert_common(&vos, &chart, &events);
 }
 
 #[test]
@@ -183,7 +174,7 @@ fn vos006_has_no_blank_and_keeps_tempo_changes() {
     assert_eq!(vos.midi_addr, 1295);
     assert_eq!(vos.tempos.len(), 2);
     assert_eq!(vos.tempos[1].bpm, 60.0);
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert_eq!(chart.timings.len(), 2);
     assert!(close(chart.timing_pos[1], 0.25));
     assert!(close(chart.notes[2].time_ms, 4000.0));
@@ -191,7 +182,7 @@ fn vos006_has_no_blank_and_keeps_tempo_changes() {
         NoteKind::Hold { end_ms } => assert!(close(end_ms, 4000.0)),
         _ => panic!("hold expected"),
     }
-    assert_common(&vos, &chart, &bank);
+    assert_common(&vos, &chart, &events);
 }
 
 #[test]
@@ -280,15 +271,16 @@ fn real_contra_is_fully_playable() {
     assert_eq!(lane_counts(&vos), [613, 472, 194, 455, 543, 585, 172]);
     assert_eq!(vos.notes.iter().filter(|n| n.hold).count(), 0);
 
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert_eq!(chart.notes.len(), 3034);
-    assert_eq!(chart.auto.len(), 25731);
-    assert_eq!(bank.len(), 958, "dedup by (instrument, pitch, 50ms length)");
+    assert!(chart.auto.is_empty());
+    assert_eq!(events.len(), 57538, "28765 note-on + 28765 note-off + 8 programs");
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 8);
     assert_eq!(chart.total_judgement_points, 3034);
     assert_eq!(chart.timings.len(), 14);
     assert!(chart.duration_ms > 643_000.0 && chart.duration_ms < 650_000.0);
     assert!(chart.notes.last().unwrap().time_ms > 643_000.0);
-    assert!(bank.get(0).unwrap().data.len() > 44);
+    assert!(events.iter().all(|e| e.data1 <= 127 && e.data2 <= 127));
 }
 
 #[test]
@@ -308,10 +300,11 @@ fn real_salamander_holds_and_tempo_changes() {
     assert_eq!(lane_counts(&vos), [729, 848, 839, 893, 909, 847, 730]);
     assert_eq!(vos.notes.iter().filter(|n| n.hold).count(), 1328);
 
-    let (chart, bank) = vos.build().unwrap();
+    let (chart, events) = vos.build().unwrap();
     assert_eq!(chart.notes.len(), 5795);
-    assert_eq!(chart.auto.len(), 18976);
-    assert_eq!(bank.len(), 1392);
+    assert!(chart.auto.is_empty());
+    assert_eq!(events.len(), 49555, "24771 note-on + 24771 note-off + 13 programs");
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 13);
     // tap = 1, hold = head + tail = 2
     assert_eq!(chart.total_judgement_points, 5795 + 664);
     assert_eq!(chart.timings.len(), 10);
@@ -322,7 +315,7 @@ fn real_salamander_holds_and_tempo_changes() {
 
 #[test]
 fn real_charts_scan_into_the_library() {
-    let songs = scan(&std::path::Path::new(REAL), "VOS");
+    let songs = scan(std::path::Path::new(REAL), "VOS");
     assert_eq!(songs.len(), 2);
     let mut titles: Vec<String> = songs.iter().map(|s| s.title.clone()).collect();
     titles.sort();

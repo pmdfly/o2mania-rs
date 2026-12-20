@@ -85,6 +85,9 @@ fn bad_vcq_is_rejected() {
     assert!(parse_vcq(&d).is_err(), "unknown record kind");
 }
 
+/// Build a VCMF clip with 0xf8 on-disk keyframe blocks laid out exactly
+/// like the original: 6 base words at +0x8, 8 quad coords at +0x30,
+/// 4 colour words at +0x60, slopes at +0x80 offset, frame stamp at +0xf4.
 fn vcm_of(images: &[&str], keys: usize) -> Vec<u8> {
     let mut d = b"VCMF".to_vec();
     d.extend(u32s(&[0x201, 0, 60, 800, 2]));
@@ -98,14 +101,24 @@ fn vcm_of(images: &[&str], keys: usize) -> Vec<u8> {
     for k in 0..keys {
         let mut block = vec![0u8; 0xf8];
         block[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-        // Each keyframe slides the origin 200px right, so interpolation
-        // between them is observable (the original moves its quad likewise).
-        block[4..20].copy_from_slice(&f32s(&[400.0 + 200.0 * k as f32, 300.0, 0.0, 0.0]));
-        block[0x14..0x1c].copy_from_slice(&f32s(&[1.0, 1.0]));
-        block[0x2c..0x4c].copy_from_slice(&f32s(&[
-            -128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0,
+        // Base channels: origin slides 200px right per key; the first
+        // keyframe also carries a 0.5 px/frame slope so `base + slope*delta`
+        // is observable (the original evaluates this, not a lerp).
+        block[8..32].copy_from_slice(&f32s(&[
+            400.0 + 200.0 * k as f32, 300.0, 0.0, 1.0, 1.0, 0.0,
         ]));
-        block[0x64..0x68].copy_from_slice(&255u32.to_le_bytes());
+        // Quad x array (+0x30) then quad y array (+0x40).
+        block[0x30..0x50].copy_from_slice(&f32s(&[
+            -128.0, 128.0, -128.0, 128.0,
+            -128.0, -128.0, 128.0, 128.0,
+        ]));
+        block[0x50..0x54].copy_from_slice(&0.0001f32.to_le_bytes());
+        block[0x54..0x58].copy_from_slice(&0u32.to_le_bytes()); // mode 0: clamp
+        block[0x58..0x5c].copy_from_slice(&0.0025f32.to_le_bytes()); // 2/800
+        block[0x60..0x70].copy_from_slice(&f32s(&[255.0, 255.0, 255.0, 255.0]));
+        block[0x7c..0x80].copy_from_slice(&65537u32.to_le_bytes()); // has slopes
+        let slope = if k == 0 { 0.5 } else { 0.0 };
+        block[0x88..0x8c].copy_from_slice(&slope.to_le_bytes());
         let frame = (k as u32 + 1) * 400;
         block[0xf4..0xf8].copy_from_slice(&frame.to_le_bytes());
         d.extend(block);
@@ -130,8 +143,8 @@ fn vcm_parse_images_keys_and_frame_lookup() {
     assert_eq!(v.image_at(400), Some("img-1-0002.png"));
     assert_eq!(v.transform_at(399).frame, 399);
     assert_eq!(v.transform_at(500).frame, 500);
-    // Keyframes at 400 (x=400) and 800 (x=600): held before/after,
-    // linearly interpolated between, with scale / quad / alpha carried.
+    // Keyframes at 400 (x=400, slope 0.5/frame) and 800 (x=600): the
+    // original evaluates base + slope*delta on the active key.
     assert_eq!(v.transform_at(399).origin, [400.0, 300.0]);
     assert_eq!(v.transform_at(400).origin, [400.0, 300.0]);
     assert_eq!(v.transform_at(600).origin, [500.0, 300.0]);
@@ -186,7 +199,12 @@ fn timeline_picks_the_running_clip_per_track() {
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].1, "g_002.vce");
     assert_eq!(a[0].2, 1);
-    assert!(t.active(104 + 799).is_empty());
+    // kind 3 is a looping clip: at frame 104+799 the local frame wraps to 0.
+    let looped = t.active(104 + 799);
+    assert_eq!(looped.len(), 1);
+    assert_eq!(looped[0].1, "bg_8_1.vce");
+    assert_eq!(looped[0].2, 0);
+    assert_eq!(looped[0].3, 3);
 }
 
 const REAL: &str = "tests/fixtures/real/";

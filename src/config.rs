@@ -56,6 +56,8 @@ pub struct Config {
     pub play_bga: bool,
     /// 播放界面弹奏区的水平位置（居左 / 居中 / 居右）。
     pub field_position: FieldPosition,
+    /// VOS 使用的系统 MIDI 输出端口名，空串为默认端口。
+    pub midi_port: String,
     /// 7 个轨道键与 7 个界面快捷键；由设置页「按键设置」修改。
     pub keybinds: KeyBindings,
 }
@@ -85,6 +87,7 @@ impl Config {
             show_fps: s.show_fps,
             play_bga: s.play_bga,
             field_position: s.field_position,
+            midi_port: s.midi_port,
             keybinds: s.keybinds,
         }
     }
@@ -104,6 +107,7 @@ impl Config {
             show_fps: self.show_fps,
             play_bga: self.play_bga,
             field_position: self.field_position,
+            midi_port: self.midi_port.clone(),
             keybinds: self.keybinds.clone(),
         })
     }
