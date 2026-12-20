@@ -8,6 +8,7 @@ use crate::bmson::BmsonFile;
 use crate::djmax::{eyecatch_path, find_pak_resources, parse_stem, pick_eyecatch, scan_paks, snd_dirs, DjmaxDb, DjmaxSong, PakRef, PtFile};
 use crate::pak::{PakArchive, PakEntry};
 use crate::ojn::{Difficulty, OjnFile, OjnHeader, GENRE_COUNT};
+use crate::vos::VosFile;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -55,20 +56,21 @@ pub fn bms_genre(raw: &str) -> &'static str {
 /// `.bme` / `.bml` are folded into `Bms` (same parser); `.bmson` has its own
 /// JSON parser but shares the "BMS" format checkbox and the single-chart UI.
 /// DJMAX Online uses `PTFF` charts with keysounds unpacked from XIP2 paks.
+/// VOS is a MIDI-derived chart whose keysounds are synthesised at load time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SongFormat {
     Ojn,
     Bms,
     Bmson,
     Djmax,
+    Vos,
 }
 
-/// Song-select format checkboxes, in display order. VOS has no parser yet,
-/// so its box stays disabled.
+/// Song-select format checkboxes, in display order.
 pub const FORMAT_COUNT: usize = 4;
 pub const FORMAT_NAMES: [&str; FORMAT_COUNT] = ["O2JAM", "BMS", "DJMAX", "VOS"];
 /// Index of the first format whose parser is not implemented.
-pub const FORMAT_IMPLEMENTED: usize = 3;
+pub const FORMAT_IMPLEMENTED: usize = 4;
 
 impl SongFormat {
     /// Index into `FORMAT_NAMES` / `SelectFilter::formats`.
@@ -77,6 +79,7 @@ impl SongFormat {
             SongFormat::Ojn => 0,
             SongFormat::Bms | SongFormat::Bmson => 1,
             SongFormat::Djmax => 2,
+            SongFormat::Vos => 3,
         }
     }
 
@@ -189,7 +192,7 @@ pub struct SongEntry {
     pub sections: [bool; 3],
     pub encrypted: bool,
     /// DJMAX Online only: tag, key count, difficulty and resource directories.
-    /// `None` for OJN / BMS / BMSON.
+    /// `None` for OJN / BMS / BMSON / VOS.
     pub djmax: Option<DjmaxSong>,
 }
 
@@ -233,7 +236,9 @@ impl SongEntry {
     /// Music 目录被整包并成一组。
     pub fn group_key(&self) -> Option<String> {
         match self.format {
-            SongFormat::Ojn => None,
+            // One file is one self-contained song for OJN and VOS; grouping
+            // either would flatten the library into one entry.
+            SongFormat::Ojn | SongFormat::Vos => None,
             SongFormat::Bms | SongFormat::Bmson => {
                 (!self.bgm_key.is_empty()).then(|| self.bgm_key.clone())
             }
@@ -403,9 +408,10 @@ fn from_bmson_file(path: &Path, library: &str) -> Option<SongEntry> {
 
 
 /// DJMAX Online: one `.pt` is one chart (one key count, one difficulty).
-/// Title / composer / genre / level come from `di.dat`, not from the chart:
-/// the original keeps them in a server-side database whose local mirror is
-/// `plus/di.dat`. Without it the tag is shown as the title and level is 0.
+/// Title / composer / genre / level come from the song table, not from the
+/// chart: the original keeps them in a server-side database whose client copy
+/// is `Song/DiscStock.csv` (trimmed and shipped as `plus/di.dat` here).
+/// Without it the tag is shown as the title and level is 0.
 fn from_pt_file(
     path: &Path,
     library: &str,
@@ -420,9 +426,12 @@ fn from_pt_file(
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = parse_stem(&file_stem);
     // Real packs (e.g. `ai.pak` + `ai_7k.pt`) keep the chart outside the
-    // archive and the keysounds / Eyecatch inside it.
+    // archive and the keysounds / Eyecatch inside it. A chart that no pak
+    // can supply resources for is a stray extraction: the client shipped
+    // charts and keysounds together, so it would play silently. Hide it.
     let (pak, eyecatch_pak) = find_pak_resources(paks, &stem.tag, &stem.difficulty);
-    make_pt_entry(path, file_stem, &pt, library, db, dir, pak, eyecatch_pak)
+    let pak = pak?;
+    make_pt_entry(path, file_stem, &pt, library, db, dir, Some(pak), eyecatch_pak)
 }
 
 /// Build one SongEntry from a parsed PTFF chart, whether the bytes came from
@@ -497,6 +506,7 @@ fn from_pak_pt(
     entry: &PakEntry,
     library: &str,
     db: &DjmaxDb,
+    paks: &[(PathBuf, PakArchive)],
 ) -> Option<SongEntry> {
     let bytes = pak.read(entry).ok()?;
     let pt = PtFile::from_bytes(&bytes).ok()?;
@@ -512,7 +522,17 @@ fn from_pak_pt(
         .join(&internal);
     let dir = virtual_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = parse_stem(&file_stem);
-    let eyecatch = pick_eyecatch(pak, &stem.tag, &stem.difficulty);
+    // A chart can live in one pak while its keysounds / artwork sit in a
+    // numbered sibling (`<tag>_0001.pak`). Collect those too, excluding the
+    // archive the chart itself came from.
+    let (siblings, eye_multi) = find_pak_resources(paks, &stem.tag, &stem.difficulty);
+    let mut extra: Vec<PathBuf> = siblings
+        .map(|r| std::iter::once(r.path).chain(r.extra).collect::<Vec<_>>())
+        .unwrap_or_default();
+    extra.retain(|p| p.as_path() != pak_path);
+    let mut seen = std::collections::HashSet::new();
+    extra.retain(|p| seen.insert(p.to_path_buf()));
+    let eyecatch = eye_multi.or_else(|| pick_eyecatch(pak, &stem.tag, &stem.difficulty));
     make_pt_entry(
         &virtual_path,
         file_stem,
@@ -520,9 +540,51 @@ fn from_pak_pt(
         library,
         db,
         dir,
-        Some(PakRef { path: pak_path.to_path_buf(), chart: Some(entry.name.clone()) }),
+        Some(PakRef {
+            path: pak_path.to_path_buf(),
+            chart: Some(entry.name.clone()),
+            extra,
+        }),
         eyecatch,
     )
+}
+
+/// VOS: one file carries its own metadata, 17 channels of notes and the SMF
+/// tempo map. Unlike DJMAX there is no external resource directory to match,
+/// so every `.vos` in a library is directly playable.
+fn from_vos_file(path: &Path, library: &str) -> Option<SongEntry> {
+    let vos = VosFile::load(path).ok()?;
+    let file_stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = if vos.title.is_empty() {
+        file_stem.clone()
+    } else {
+        vos.title.clone()
+    };
+    let duration_s = (vos.duration_ms() / 1000.0).ceil() as u32;
+    Some(SongEntry {
+        path: path.to_path_buf(),
+        ojm_path: PathBuf::new(),
+        format: SongFormat::Vos,
+        library: library.to_string(),
+        title_sort: pinyin_sort_key(&title).into_boxed_slice(),
+        file_sort: file_stem.chars().collect::<Vec<char>>().into_boxed_slice(),
+        file_stem,
+        title,
+        artist: vos.artist.clone(),
+        noter: vos.noter.clone(),
+        genre: bms_genre(&vos.genre).to_string(),
+        genre_display: vos.genre.clone(),
+        bgm_key: String::new(),
+        bpm: vos.bpm(),
+        levels: [vos.level, 0, 0],
+        durations_s: [duration_s, 0, 0],
+        sections: [true, false, false],
+        encrypted: false,
+        djmax: None,
+    })
 }
 
 fn walk(
@@ -558,6 +620,12 @@ fn walk(
                     from_bmson_file(&p, library)
                 } else if e.eq_ignore_ascii_case("pt") {
                     from_pt_file(&p, library, db, paks)
+                } else if e.eq_ignore_ascii_case("vos")
+                    || e.eq_ignore_ascii_case("vow")
+                {
+                    // `.vow` is VOS Creator's own output (VOS022 / VOS006);
+                    // the game reads both extensions from Album/.
+                    from_vos_file(&p, library)
                 } else {
                     None
                 }
@@ -578,7 +646,7 @@ pub fn scan(dir: &Path, library: &str) -> Vec<SongEntry> {
     for (pak_path, pak) in &paks {
         for e in &pak.entries {
             if e.name.to_ascii_lowercase().ends_with(".pt") {
-                if let Some(song) = from_pak_pt(pak_path, pak, e, library, &db) {
+                if let Some(song) = from_pak_pt(pak_path, pak, e, library, &db, &paks) {
                     songs.push(song);
                 }
             }

@@ -415,7 +415,7 @@ fn draw_select(
         Action::FocusLevelMax, skin,
     );
     fx += 50.0;
-    // 谱面格式复选紧接等级筛选右侧。DJMAX / VOS 还没有解析器，画成置灰且
+    // 谱面格式复选紧接等级筛选右侧。FORMAT_IMPLEMENTED 之后的格式画成置灰且
     // 不注册命中矩形，点击不会改变筛选状态。
     for (i, name) in FORMAT_NAMES.iter().enumerate() {
         let bw = filter_w(name);

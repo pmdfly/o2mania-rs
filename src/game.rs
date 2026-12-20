@@ -9,7 +9,8 @@ use crate::bms::{BgaTimeline, BmsFile};
 use crate::bmson::BmsonFile;
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
-use crate::djmax::{djmax_pak, PtFile};
+use crate::djmax::{djmax_paks, DjmaxSong, PtFile};
+use crate::djmax_bga;
 use crate::draw::{hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
@@ -22,6 +23,7 @@ use crate::gfx::FontBytes;
 use crate::settings::{FPS_MAX, FPS_MIN, FPS_STEP, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry, SongFormat, PINYIN_BOUNDS, PINYIN_INITIALS};
+use crate::vos::VosFile;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -216,11 +218,15 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
                     return Some(img);
                 }
             }
-            let pak = djmax_pak(dj)?;
             let name = dj.eyecatch_pak.as_ref()?;
-            let bytes = pak.read_named(name).ok()?;
-            decode_bga(&bytes)
+            // The cover may live in a numbered sibling archive, not the one
+            // the chart came from.
+            djmax_paks(dj)
+                .iter()
+                .find_map(|p| decode_bga(&p.read_named(name).ok()?))
         }
+        // VOS files carry no artwork; the play screen keeps its plain backdrop.
+        SongFormat::Vos => None,
     }
 }
 
@@ -479,7 +485,7 @@ fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<G
     for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
         let s = &app.songs[r.song];
         match s.format {
-            SongFormat::Ojn => {}
+            SongFormat::Ojn | SongFormat::Vos => {}
             SongFormat::Djmax => {
                 if let Some(k) = s.group_key() {
                     keys[i] = Some((group_root(s), k));
@@ -1275,6 +1281,9 @@ pub struct BgaTrack {
     #[cfg(windows)]
     video: Option<crate::video::VideoReader>,
     video_slot: Option<usize>,
+    /// VCQ/VCM script player for DJMAX Online BGA (pure Rust, all platforms).
+    djmax: Option<DjmaxBgaPlayer>,
+    djmax_slot: Option<usize>,
 }
 
 /// Find a BMS resource file: charts often omit the extension or declare a
@@ -1304,6 +1313,318 @@ fn decode_bms_image(path: &Path, crop: Option<[u32; 4]>) -> Option<Arc<BgaImage>
         rgba[dst..dst + (w * 4) as usize].copy_from_slice(&img.rgba[src..src + (w * 4) as usize]);
     }
     Some(Arc::new(BgaImage { w, h, rgba }))
+}
+
+/// One decoded DJMAX BGA sprite (PNG / JPEG -> RGBA8).
+struct DjmaxSprite {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+/// The original's DJMAX BGA is script-driven: `VCQF` schedules `VCMF` clips
+/// on ten tracks, and each clip cycles its sprites through quad keyframes.
+/// This player resolves sprites from `Song/<Tag>/BGA` or straight out of the
+/// XIP2 pak, and composes the active tracks into the 512x512 atlas tile.
+/// Composition only happens when the 60 fps frame number changes, so the
+/// per-render-frame cost stays at one Arc clone.
+struct DjmaxBgaPlayer {
+    timeline: djmax_bga::Timeline,
+    disk_bga: Option<PathBuf>,
+    /// All archives of the song; scripts and sprites may be split across them.
+    paks: Vec<crate::pak::PakArchive>,
+    /// Normalized `song/<tag>/bga/` prefix for exact pak lookups.
+    pak_bga: Option<String>,
+    sprites: HashMap<String, Option<Arc<DjmaxSprite>>>,
+    last_frame: Option<u32>,
+    last: Option<Arc<BgaImage>>,
+    /// Eyecatch cover used before the first clip / between clips.
+    cover: Option<Arc<BgaImage>>,
+}
+
+fn norm_path(s: &str) -> String {
+    s.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Look a BGA script / sprite up in every pak of the song. The original
+/// enumerates `<tag>.pak` then `<tag>_%04d.pak`, so a script's clips and
+/// sprites need not live in the same archive as the `.vcq` itself.
+fn read_pak_resource(
+    paks: &[crate::pak::PakArchive],
+    pak_bga: Option<&str>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    for p in paks {
+        if let Some(pre) = pak_bga {
+            if let Ok(b) = p.read_named(&format!("{pre}{name}")) {
+                return Some(b);
+            }
+        }
+        if let Ok(b) = p.read_named(name) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// Find a directory whose file name matches `want`, ignoring case.
+fn case_dir(base: &Path, want: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(base).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && p.file_name().and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(want))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn case_file(dir: &Path, want: &str) -> Option<PathBuf> {
+    let exact = dir.join(want);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() && p.file_name().and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(want))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+impl DjmaxBgaPlayer {
+    /// Look for `Song/<Tag>/BGA/<Tag>_ORG.vcq` (or the same inside the pak)
+    /// and load every `.vce` clip the timeline references.
+    fn open(
+        chart: &Path,
+        dj: &DjmaxSong,
+        paks: Vec<crate::pak::PakArchive>,
+        cover: Option<Arc<BgaImage>>,
+    ) -> Option<Self> {
+        let dir = chart.parent().unwrap_or_else(|| Path::new("."));
+        let mut disk_bga = None;
+        for base in [dir.to_path_buf(), dir.parent().unwrap_or(dir).to_path_buf()] {
+            if let Some(song) = case_dir(&base, "Song").or_else(|| Some(base.clone())) {
+                let tag_dir = case_dir(&song, &dj.tag).or_else(|| Some(song.clone()));
+                if let Some(t) = tag_dir {
+                    if let Some(bga) = case_dir(&t, "BGA") {
+                        disk_bga = Some(bga);
+                        break;
+                    }
+                }
+            }
+        }
+        let vcq_name = format!("{}_ORG.vcq", dj.tag);
+        let mut vcq_bytes = disk_bga.as_ref()
+            .and_then(|d| case_file(d, &vcq_name))
+            .and_then(|p| fs::read(p).ok());
+        // Otherwise find any `*_ORG.vcq` in the BGA directory.
+        if vcq_bytes.is_none() {
+            if let Some(d) = &disk_bga {
+                if let Ok(rd) = fs::read_dir(d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if n.ends_with("_org.vcq") {
+                            vcq_bytes = fs::read(p).ok();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut pak_bga = None;
+        if vcq_bytes.is_none() {
+            let folder = format!("song/{}/bga/", dj.tag.to_ascii_lowercase());
+            'outer: for p in &paks {
+                for e in &p.entries {
+                    let n = norm_path(&e.name);
+                    if n.contains(&folder) && n.ends_with("_org.vcq") {
+                        vcq_bytes = p.read_named(&e.name).ok();
+                        pak_bga = n.rsplit_once('/').map(|(pre, _)| format!("{pre}/"));
+                        if vcq_bytes.is_some() {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        let vcq = djmax_bga::parse_vcq(&vcq_bytes?).ok()?;
+        let mut clips = HashMap::new();
+        for t in &vcq.tracks {
+            for ev in &t.events {
+                let Some(name) = ev.clip.as_deref() else { continue };
+                if clips.contains_key(name) {
+                    continue;
+                }
+                let bytes = disk_bga.as_ref()
+                    .and_then(|d| case_file(d, name))
+                    .and_then(|p| fs::read(p).ok())
+                    .or_else(|| read_pak_resource(&paks, pak_bga.as_deref(), name));
+                if let Some(clip) = bytes.and_then(|b| djmax_bga::parse_vcm(&b).ok()) {
+                    clips.insert(name.to_string(), clip);
+                }
+            }
+        }
+        let timeline = djmax_bga::Timeline::new(vcq, clips);
+        if !timeline.has_events() || timeline.clips.is_empty() {
+            return None;
+        }
+        Some(Self {
+            timeline,
+            disk_bga,
+            paks,
+            pak_bga,
+            sprites: HashMap::new(),
+            last_frame: None,
+            last: None,
+            cover,
+        })
+    }
+
+    fn read_resource(&self, name: &str) -> Option<Vec<u8>> {
+        if let Some(d) = &self.disk_bga {
+            if let Some(p) = case_file(d, name) {
+                if let Ok(b) = fs::read(p) {
+                    return Some(b);
+                }
+            }
+        }
+        read_pak_resource(&self.paks, self.pak_bga.as_deref(), name)
+    }
+
+    fn sprite(&mut self, name: &str) -> Option<Arc<DjmaxSprite>> {
+        if let Some(v) = self.sprites.get(name) {
+            return v.clone();
+        }
+        let img = self.read_resource(name)
+            .and_then(|b| image::load_from_memory(&b).ok())
+            .map(|i| {
+                let r = i.to_rgba8();
+                Arc::new(DjmaxSprite { w: r.width(), h: r.height(), rgba: r.into_raw() })
+            });
+        self.sprites.insert(name.to_string(), img.clone());
+        img
+    }
+
+    /// Frame of the VCQ timeline (`1/60 s` from the first beat). `None`
+    /// means no clip is active, so the song cover stays as the backdrop.
+    fn frame_at(&mut self, frame: u32) -> Option<Arc<BgaImage>> {
+        if self.last_frame == Some(frame) {
+            return self.last.clone();
+        }
+        self.last_frame = Some(frame);
+        // Snapshot the jobs first: the timeline is borrowed while sprites are
+        // loaded lazily through `&mut self`. `active()` walks VCQ tracks 0..9
+        // in order, so pushing in that order reproduces the original's ten
+        // layer buffers / z-order; each clip keeps its own alpha on blend.
+        let mut jobs: Vec<(String, djmax_bga::Transform)> = Vec::new();
+        for (_, clip_name, local, _) in self.timeline.active(frame) {
+            if let Some(clip) = self.timeline.clips.get(clip_name) {
+                if let Some(img) = clip.image_at(local) {
+                    jobs.push((img.to_string(), clip.transform_at(local)));
+                }
+            }
+        }
+        if jobs.is_empty() {
+            self.last = None;
+            return self.cover.clone();
+        }
+        let mut canvas = vec![0u8; BGA_TILE * BGA_TILE * 4];
+        for px in canvas.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for (name, t) in jobs {
+            if let Some(s) = self.sprite(&name) {
+                draw_djmax_sprite(&mut canvas, &s, &t);
+            }
+        }
+        let img = Arc::new(BgaImage { w: BGA_TILE as u32, h: BGA_TILE as u32, rgba: canvas });
+        self.last = Some(img.clone());
+        Some(img)
+    }
+}
+
+/// The original's logical BGA canvas is 800x600; letterbox it into the
+/// 512x512 atlas quadrant with one uniform scale, so a 4:3 script is not
+/// squeezed into a square.
+const BGA_TILE: usize = 512;
+const BGA_SCALE: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_W;
+const BGA_PAD_Y: f32 = (BGA_TILE as f32 - djmax_bga::LOGICAL_H * BGA_SCALE) / 2.0;
+
+/// Composite one sprite onto the 512x512 tile (nearest sampling, source-over
+/// alpha). The original's 0xf8 keyframe holds four quad vertices relative to
+/// the logical 800x600 canvas origin; their winding / UV pairing is not
+/// recoverable from the shipped clips, so the bounding box is used rather
+/// than inventing a corner mapping. The canvas itself is letterboxed with
+/// one uniform scale, so no 4:3 script is squeezed into a square.
+fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transform) {
+    const TILE: i32 = BGA_TILE as i32;
+    if s.w == 0 || s.h == 0 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for i in 0..4 {
+        let x = t.quad[i * 2] * t.scale[0];
+        let y = t.quad[i * 2 + 1] * t.scale[1];
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        return;
+    }
+    let to_tile_x = |v: f32| -> i32 {
+        (v * BGA_SCALE).round().clamp(0.0, (TILE - 1) as f32) as i32
+    };
+    let to_tile_y = |v: f32| -> i32 {
+        (v * BGA_SCALE + BGA_PAD_Y).round().clamp(0.0, (TILE - 1) as f32) as i32
+    };
+    let x0 = to_tile_x(t.origin[0] + min_x);
+    let x1 = to_tile_x(t.origin[0] + max_x);
+    let y0 = to_tile_y(t.origin[1] + min_y);
+    let y1 = to_tile_y(t.origin[1] + max_y);
+    let w = (x1 - x0).max(1);
+    let h = (y1 - y0).max(1);
+    for y in y0..y1 {
+        let sy = ((y - y0) as u32).saturating_mul(s.h) / h as u32;
+        if sy >= s.h {
+            continue;
+        }
+        for x in x0..x1 {
+            let sx = ((x - x0) as u32).saturating_mul(s.w) / w as u32;
+            if sx >= s.w {
+                continue;
+            }
+            let src = ((sy as usize) * s.w as usize + sx as usize) * 4;
+            if src + 4 > s.rgba.len() {
+                continue;
+            }
+            let a = (s.rgba[src + 3] as f32 / 255.0 * t.alpha).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            let dst = ((y as usize) * TILE as usize + x as usize) * 4;
+            if dst + 4 > canvas.len() {
+                continue;
+            }
+            for c in 0..3 {
+                let sc = s.rgba[src + c] as f32;
+                let dc = canvas[dst + c] as f32;
+                canvas[dst + c] = (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 impl BgaTrack {
@@ -1382,6 +1703,26 @@ impl BgaTrack {
             #[cfg(windows)]
             video,
             video_slot,
+            djmax: None,
+            djmax_slot: None,
+        }
+    }
+
+    /// A DJMAX BGA uses one frame slot that the script player overwrites on
+    /// every 60 fps frame change; no static `#BMPxx` events are involved.
+    fn from_djmax(player: DjmaxBgaPlayer) -> Self {
+        let frames = vec![Arc::new(BgaImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255] })];
+        Self {
+            frames,
+            events: Vec::new(),
+            cursor: 0,
+            active: [None; 4],
+            opacity: [1.0; 4],
+            #[cfg(windows)]
+            video: None,
+            video_slot: None,
+            djmax: Some(player),
+            djmax_slot: Some(0),
         }
     }
 
@@ -1391,6 +1732,9 @@ impl BgaTrack {
     pub fn is_empty(&self) -> bool {
         #[cfg(windows)]
         if self.video.is_some() {
+            return false;
+        }
+        if self.djmax.is_some() {
             return false;
         }
         self.events.iter().all(|e| e.image.is_none())
@@ -1416,6 +1760,18 @@ impl BgaTrack {
             if let Some(img) = v.frame_at((now_ms - LEAD_IN_MS).max(0.0)) {
                 self.frames[slot] = img;
                 self.active[0] = Some(slot);
+            }
+        }
+        // VCQ frames are chart-time based (1/60 s), so the music-rate scaled
+        // `now_ms` keeps BGA, notes and keysounds on the same clock.
+        if let (Some(p), Some(slot)) = (&mut self.djmax, self.djmax_slot) {
+            let frame = ((now_ms - LEAD_IN_MS).max(0.0) / 1000.0 * djmax_bga::FPS) as u32;
+            if let Some(img) = p.frame_at(frame) {
+                self.frames[slot] = img;
+                self.active[0] = Some(slot);
+            } else {
+                // No active clip: fall back to the Eyecatch / cover backdrop.
+                self.active[0] = None;
             }
         }
     }
@@ -1528,7 +1884,9 @@ impl Play {
     ) -> Result<Self> {
         let mode = M30Mode::Auto;
         // 与原版 `0x455670 -> 0x45d880` 一样，倍率在开局就作用于音频对象；
-        // 已在响的声道也通过共享的 rate_bits 立即跟上。
+        // 已在响的声道也通过共享的 rate_bits 立即跟上。VOS 例外：原版只把
+        // 倍率乘在谱面时钟上，MIDI 消息按该时刻发出，合成器输出不变调。
+        audio.set_pitch_locked(song.format == SongFormat::Vos);
         audio.set_music_rate(music_rate(music_gear));
         audio.set_muted(false);
         // 4D Notes：载入时给 7 条轨各摇一个 0.5..1.5 的固定倍率，整曲不变。
@@ -1691,8 +2049,8 @@ impl Play {
             SongFormat::Djmax => {
                 // The .pt chart, its unpacked OGG keysounds and the di.dat
                 // metadata are three separate inputs, exactly as in the
-                // original client. `.vcq` BGA video has no decoder here, so
-                // the Eyecatch title image is used as the playing backdrop.
+                // original client. `.vcq` schedules `.vce` clips for the BGA
+                // player; the Eyecatch title image is the fallback backdrop.
                 let dj = song
                     .djmax
                     .as_ref()
@@ -1700,12 +2058,13 @@ impl Play {
                 // `0x412e40` / `0x4130e0` in the original: open the pak and
                 // decrypt the requested file block in place. Disk `.pt` and
                 // unpacked OGG trees remain supported as a fallback.
-                let pak = djmax_pak(dj);
-                let pt = match pak.as_ref().zip(dj.pak.as_ref().and_then(|r| r.chart.as_ref())) {
+                let paks = djmax_paks(dj);
+                let pak = paks.first();
+                let pt = match pak.zip(dj.pak.as_ref().and_then(|r| r.chart.as_ref())) {
                     Some((p, chart)) => PtFile::from_bytes(&p.read_named(chart)?)?,
                     None => PtFile::load(&song.path)?,
                 };
-                let bank = pt.sample_bank_with(&dj.snd_dirs, pak.as_ref());
+                let bank = pt.sample_bank_with(&dj.snd_dirs, &paks);
                 let missing = bank.warnings.len();
                 audio.load_bank(&bank, mode);
                 let failed = audio.decode_failures();
@@ -1735,11 +2094,27 @@ impl Play {
                     .and_then(|p| fs::read(p).ok())
                     .and_then(|bytes| decode_bga(&bytes))
                     .or_else(|| {
-                        let p = pak.as_ref()?;
                         let name = dj.eyecatch_pak.as_ref()?;
-                        decode_bga(&p.read_named(name).ok()?)
+                        paks.iter().find_map(|p| decode_bga(&p.read_named(name).ok()?))
                     });
-                (chart, bga, None, warning, None)
+                let bga_track = DjmaxBgaPlayer::open(&song.path, dj, paks, bga.clone())
+                    .map(BgaTrack::from_djmax);
+                (chart, bga, bga_track, warning, None)
+            }
+            SongFormat::Vos => {
+                // No waveform files exist in VOS: the 17 channels are MIDI
+                // note messages whose on/off times come from the chart clock.
+                // Synthesise one short WAV per distinct (instrument, pitch,
+                // length, velocity) and let the existing bank trigger them.
+                // set_pitch_locked keeps the gear from resampling those tones,
+                // so speed moves the event times without changing pitch.
+                let vos = VosFile::load(&song.path)?;
+                let (chart, bank) = vos.build()?;
+                audio.load_bank(&bank, mode);
+                let failed = audio.decode_failures();
+                let warning = (failed > 0)
+                    .then(|| format!("VOS 音源：{failed} 个解码失败"));
+                (chart, None, None, warning, None)
             }
         };
         if chart.notes.is_empty() {
@@ -3738,7 +4113,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ToggleFormat(i) => {
-            // 置灰的 DJMAX / VOS 不注册命中矩形，这里再挡一次越界索引。
+            // 置灰的格式不注册命中矩形，这里再挡一次越界索引。
             let i = i as usize;
             if i < crate::songdb::FORMAT_IMPLEMENTED {
                 app.filter.formats[i] = !app.filter.formats[i];
@@ -4646,7 +5021,7 @@ mod group_key_tests {
             difficulty: "hd".into(),
             snd_dirs: Vec::new(),
             eyecatch: None,
-            pak: pak.map(|p| PakRef { path: PathBuf::from(p), chart: None }),
+            pak: pak.map(|p| PakRef { path: PathBuf::from(p), chart: None, extra: Vec::new() }),
             eyecatch_pak: None,
         });
         s
@@ -4767,6 +5142,8 @@ mod bga_track_tests {
             #[cfg(windows)]
             video: None,
             video_slot: None,
+            djmax: None,
+            djmax_slot: None,
         }
     }
 

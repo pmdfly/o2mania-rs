@@ -104,11 +104,12 @@ fn unicode_di_dat_has_no_mojibake() {
     assert!(!text.contains('\u{fffd}'));
     let db = DjmaxDb::parse(DI_DAT);
     let m = db.get("Baram").expect("first row");
-    assert_eq!(m.title, "♪_바람에게_부탁해");
-    assert_eq!(m.title_display(), "♪ 바람에게 부탁해");
+    // The shipped table is trimmed from the Chinese DiscStock.csv (GBK), so
+    // this row is the localized title rather than the EUC-KR original.
+    assert_eq!(m.title, "微风祈愿");
+    assert_eq!(m.title_display(), "微风祈愿");
     assert_eq!(m.composer, "Forte_Escape");
     assert_eq!(m.levels_7, [2, 6, 0, 8, 0]);
-    // 164 data rows; `ElasticSTAR` appears twice (VersionTag ORG and rm1),
-    // so the tag-keyed map has 163 distinct entries.
-    assert_eq!(db.by_tag.len(), 163);
+    // 281 data rows; three tags appear twice, so the tag-keyed map has 278.
+    assert_eq!(db.by_tag.len(), 278);
 }

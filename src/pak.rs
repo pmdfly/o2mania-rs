@@ -21,18 +21,28 @@
 //!                  crc32, cryptKeyIndex
 //! ```
 //!
-//! The five key tables under `assets/xip2/` are byte-for-byte the ones the
+//! The key tables under `assets/xip2/` are byte-for-byte the ones the
 //! original loads from its PE resources at `0x412cf0`: resource 359 segments
 //! 1/2 are `key1a` / `key1b` (256 little-endian u64 each), resource 227 is the
 //! 256-byte Shift-JIS "Japanese text" XOR mask, resource 362 the permuted
 //! CRC32 table used for `.ini` / `.crc` text, and resource 366 the plain CRC32
 //! table. They are format constants, not executable code.
+//!
+//! Archives from the post-2008 private-server revival ("XIP2 alt") use the
+//! same modulus table and the same encryption exponent as the official one,
+//! but with the key roles swapped and the 256 entries permuted: for alt index
+//! `k`, `key1a_alt[k] = key1a[perm[k]]` and `key1b_alt[k] = key1b[perm[k]]^-1
+//! mod lambda(key1a[perm[k]])`. `alt_perm.bin` records the recovered
+//! permutation; `key1a_alt.bin` / `key1b_alt.bin` are the resulting tables.
+//! `PakVariant` is detected from secretA, so callers need no extra flags.
 
 use crate::error::{parse_err, Error, Result};
 use std::path::Path;
 
 const KEY1A: &[u8] = include_bytes!("../assets/xip2/key1a.bin");
 const KEY1B: &[u8] = include_bytes!("../assets/xip2/key1b.bin");
+const KEY1A_ALT: &[u8] = include_bytes!("../assets/xip2/key1a_alt.bin");
+const KEY1B_ALT: &[u8] = include_bytes!("../assets/xip2/key1b_alt.bin");
 const JAP_XOR: &[u8] = include_bytes!("../assets/xip2/jap_xor.bin");
 const TXT_KEY: &[u8] = include_bytes!("../assets/xip2/txt_key.bin");
 const CRC32_TABLE: &[u8] = include_bytes!("../assets/xip2/crc32.bin");
@@ -94,20 +104,39 @@ pub fn pow_mod(mut x: u64, mut k2: u64, k1: u64) -> u64 {
     out
 }
 
+/// Which of the two recovered key tables an archive uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PakVariant {
+    /// Official-era XIP2 (O2Mania 1.4.2's own resources).
+    Official,
+    /// Post-2008 revival / private-server XIP2 alt.
+    Alt,
+}
+
 /// Decrypt 8-byte input blocks into 4-byte output blocks. `key_index` walks
 /// the 256-entry key tables, wrapping exactly like the original (`0x412fe0`'s
 /// `add $1,%cl` on a byte).
 #[doc(hidden)]
 pub fn xip_rsa_decrypt(input: &[u8], key_index: u8) -> Result<Vec<u8>> {
+    xip_rsa_decrypt_variant(input, key_index, PakVariant::Official)
+}
+
+/// Same walk, with the table selected by variant (detected from secretA).
+#[doc(hidden)]
+pub fn xip_rsa_decrypt_variant(input: &[u8], key_index: u8, variant: PakVariant) -> Result<Vec<u8>> {
     if input.len() % 8 != 0 {
         return Err(parse_err("PAK RSA 块长度无效"));
     }
+    let (ka, kb) = match variant {
+        PakVariant::Official => (KEY1A, KEY1B),
+        PakVariant::Alt => (KEY1A_ALT, KEY1B_ALT),
+    };
     let mut out = Vec::with_capacity(input.len() / 2);
     let mut idx = key_index as usize;
     for i in 0..input.len() / 8 {
         let x = u64le(input, i * 8);
-        let k1 = u64le(KEY1A, idx * 8);
-        let k2 = u64le(KEY1B, idx * 8);
+        let k1 = u64le(ka, idx * 8);
+        let k2 = u64le(kb, idx * 8);
         let v = pow_mod(x, k2, k1) as u32;
         out.extend_from_slice(&v.to_le_bytes());
         idx = (idx + 1) % 256;
@@ -346,6 +375,7 @@ pub struct PakEntry {
 pub struct PakArchive {
     bytes: Vec<u8>,
     pub entries: Vec<PakEntry>,
+    pub variant: PakVariant,
 }
 
 impl PakArchive {
@@ -366,13 +396,23 @@ impl PakArchive {
         let secret_a_skip = (bytes[9] as u32) | ((bytes[7] as u32) << 8);
         let off = offset_secret_a as usize;
         let secret = slice(&bytes, off, 24)?.to_vec();
-        let plain = xip_rsa_decrypt(&secret, 0x0c)?;
+        let plausible = |p: &[u8]| {
+            u32le(p, 2) <= 0x3000 && u32le(p, 6) <= 10000 && u32le(p, 6) > 0
+        };
+        let official = xip_rsa_decrypt(&secret, 0x0c)?;
+        let (plain, variant) = if plausible(&official) {
+            (official, PakVariant::Official)
+        } else {
+            let alt = xip_rsa_decrypt_variant(&secret, 0x0c, PakVariant::Alt)?;
+            if plausible(&alt) {
+                (alt, PakVariant::Alt)
+            } else {
+                return Err(parse_err("PAK 密钥不匹配或目录损坏"));
+            }
+        };
         let file_offset = u32le(&plain, 2);
         let number_of_files = u32le(&plain, 6);
         let checksum = plain[10];
-        if file_offset > 0x3000 || number_of_files > 10000 {
-            return Err(parse_err("PAK 密钥不匹配或目录损坏"));
-        }
         // The original computes this byte but never rejects the archive on
         // it (real paks such as `ai.pak` legitimately carry a different
         // value). Keep it purely informational.
@@ -398,7 +438,7 @@ impl PakArchive {
             cur = cur.saturating_add(FILE_HEADER_LENGTH).saturating_add(e.block_size);
             entries.push(e);
         }
-        Ok(Self { bytes, entries })
+        Ok(Self { bytes, entries, variant })
     }
 
     /// Case- and separator-insensitive lookup. Accepts a full pak name, a
@@ -445,20 +485,30 @@ impl PakArchive {
         }
         let off1 = entry.base + FILE_HEADER_LENGTH + 8;
         let crypt = slice(&self.bytes, off1, rsa_decrypted_size.saturating_mul(2))?;
-        let mut compressed = xip_rsa_decrypt(crypt, entry.key_index)?;
+        let mut compressed = xip_rsa_decrypt_variant(crypt, entry.key_index, self.variant)?;
         let rest_off = off1.saturating_add(crypt_chunk_size);
         let rest_len = entry.block_size.saturating_sub(8).saturating_sub(crypt_chunk_size);
         compressed.extend_from_slice(slice(&self.bytes, rest_off, rest_len)?);
         let mut data = lzo1x_decompress(&compressed, entry.uncompressed_size)?;
-        // The descriptor CRC covers the decompressed bytes *before* the
-        // extension-specific unmasking (CRC of `.vce` is explicitly stored
-        // that way in the original).
+        let lower = entry.name.to_ascii_lowercase();
+        let masked_config = MASKED_CONFIG.iter().any(|e| lower.ends_with(e));
+        // Visual clips store the CRC before their XOR stream, but the real
+        // `.ini` / `.crc` entries in the revival system paks store it *after*
+        // the text unmask. Try that form first, then fall back to the older
+        // order (CRC of the raw decompressed bytes).
+        let mut unmasked = false;
+        if masked_config {
+            let mut plain = data.clone();
+            unmask_txt(&mut plain);
+            if crc32(&plain) == entry.crc32 {
+                data = plain;
+                unmasked = true;
+            }
+        }
         if crc32(&data) != entry.crc32 {
             return Err(parse_err(format!("PAK 条目 CRC 校验失败：{}", entry.name)));
         }
-
-        let lower = entry.name.to_ascii_lowercase();
-        if MASKED_CONFIG.iter().any(|e| lower.ends_with(e)) {
+        if masked_config && !unmasked {
             unmask_txt(&mut data);
         }
         if MASKED_VISUAL.iter().any(|e| lower.ends_with(e)) {

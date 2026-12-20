@@ -19,8 +19,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = os.path.join(HERE, "..", "assets", "xip2")
 K1A = open(os.path.join(KEYS, "key1a.bin"), "rb").read()
 K1B = open(os.path.join(KEYS, "key1b.bin"), "rb").read()
+K1A_ALT = open(os.path.join(KEYS, "key1a_alt.bin"), "rb").read()
+K1B_ALT = open(os.path.join(KEYS, "key1b_alt.bin"), "rb").read()
+# `open_pak` selects the table pair from secretA; `read_entry` uses ACTIVE.
+ACTIVE = [K1A, K1B]
 JAP = open(os.path.join(KEYS, "jap_xor.bin"), "rb").read()
 CRC_TAB = open(os.path.join(KEYS, "crc32.bin"), "rb").read()
+TXT_KEY = open(os.path.join(KEYS, "txt_key.bin"), "rb").read()
 FILE_HEADER_LENGTH = 0x11C
 
 
@@ -28,13 +33,14 @@ def u64(d, i):
     return struct.unpack_from("<Q", d, i * 8)[0]
 
 
-def rsa_decrypt(data, idx):
+def rsa_decrypt(data, idx, keys=None):
     """8 encrypted bytes -> 4 plain bytes, key index wraps at 256."""
+    ka, kb = ACTIVE if keys is None else keys
     out = bytearray()
     for i in range(len(data) // 8):
         x = struct.unpack_from("<Q", data, i * 8)[0]
         k = (idx + i) % 256
-        out += struct.pack("<I", pow(x, u64(K1B, k), u64(K1A, k)) & 0xFFFFFFFF)
+        out += struct.pack("<I", pow(x, u64(kb, k), u64(ka, k)) & 0xFFFFFFFF)
     return bytes(out)
 
 
@@ -157,8 +163,15 @@ def open_pak(path):
         raise ValueError("not an XIP2 pak")
     off = data[4] | data[6] << 8 | data[8] << 16 | data[11] << 24
     skip = data[9] | data[7] << 8
-    _, file_offset, count, _, _ = struct.unpack("<HIIBB", rsa_decrypt(data[off:off + 24], 0x0C))
-    if file_offset > 0x3000 or count > 10000:
+    ACTIVE[:] = [K1A, K1B]
+    secret = data[off:off + 24]
+    plain = rsa_decrypt(secret, 0x0C, (K1A, K1B))
+    _, file_offset, count, _, _ = struct.unpack("<HIIBB", plain)
+    if file_offset > 0x3000 or not 0 < count <= 10000:
+        plain = rsa_decrypt(secret, 0x0C, (K1A_ALT, K1B_ALT))
+        _, file_offset, count, _, _ = struct.unpack("<HIIBB", plain)
+        ACTIVE[:] = [K1A_ALT, K1B_ALT]
+    if file_offset > 0x3000 or not 0 < count <= 10000:
         raise ValueError("bad directory / wrong keys")
     entries = []
     cur = file_offset
@@ -174,7 +187,17 @@ def open_pak(path):
                             crc=struct.unpack_from("<I", d, 0x110)[0],
                             ki=d[0x118], crypt=crypt, rsa=rsa))
         cur += FILE_HEADER_LENGTH + block
-    return data, entries, cur
+    return data, entries, cur, skip
+
+
+def unmask_txt(data):
+    out = bytearray(data)
+    off = len(out) % 256
+    for i in range(len(out) // 4):
+        k = (off + i) & 255
+        v = (struct.unpack_from("<I", out, i * 4)[0] - struct.unpack_from("<I", TXT_KEY, k * 4)[0]) & 0xFFFFFFFF
+        struct.pack_into("<I", out, i * 4, v)
+    return bytes(out)
 
 
 def read_entry(data, e):
@@ -183,6 +206,12 @@ def read_entry(data, e):
     comp += data[o1 + e["crypt"]:o1 + e["crypt"] + e["block"] - 8 - e["crypt"]]
     out = lzo1x(comp, e["usize"])
     if crc32(out) != e["crc"]:
+        # `.ini` / `.crc` descriptors may store the CRC after the text unmask.
+        lower = e["name"].lower()
+        if any(lower.endswith(x) for x in (".ini", ".crc", ".cvs", ".vgi", ".gsi", ".txt", ".gds")):
+            plain = unmask_txt(out)
+            if crc32(plain) == e["crc"]:
+                return plain
         raise ValueError(f"CRC mismatch: {e['name']}")
     return out
 
@@ -204,10 +233,12 @@ def main():
     ap.add_argument("--di", help="di.dat to report the matching song row")
     a = ap.parse_args()
 
-    data, entries, end = open_pak(a.pak)
+    data, entries, end, skip = open_pak(a.pak)
     size = os.path.getsize(a.pak)
-    print(f"pak: {size} bytes, {len(entries)} entries, directory ends at 0x{end:x}")
-    assert end == size, "directory does not end at EOF"
+    variant = "alt" if ACTIVE[0] is K1A_ALT else "official"
+    print(f"pak: {size} bytes, {len(entries)} entries, directory ends at 0x{end:x}, keys: {variant}")
+    # secretA may sit at the very end of the directory stream.
+    assert end == size or end + skip == size, "directory does not end at EOF"
     by_tail = {}
     for e in entries:
         by_tail.setdefault(e["name"].replace("\\", "/").lower().rsplit("/", 1)[-1], e)

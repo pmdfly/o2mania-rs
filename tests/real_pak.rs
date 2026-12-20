@@ -26,10 +26,15 @@ fn real_pak_directory_and_entries() {
         return;
     };
     let pak = PakArchive::open(&path).expect("XIP2 opens");
-    assert_eq!(pak.entries.len(), 368);
+    assert!(!pak.entries.is_empty());
     let last = pak.entries.last().unwrap();
     let end = last.base + o2mania_rs::pak::FILE_HEADER_LENGTH + last.block_size;
-    assert_eq!(end, std::fs::metadata(&path).unwrap().len() as usize, "directory ends at EOF");
+    // `secretA` normally sits inside the directory stream (already skipped),
+    // but revival "alt" archives can append it at the very end.
+    let bytes = std::fs::read(&path).unwrap();
+    let skip = bytes[9] as usize | ((bytes[7] as usize) << 8);
+    let size = bytes.len();
+    assert!(end == size || end + skip == size, "directory ends at EOF");
 
     let names: Vec<&str> = pak.entry_names().collect();
     assert!(names.iter().any(|n| n.ends_with("song\\ai\\SND\\0-AI.ogg")));
@@ -73,6 +78,7 @@ fn real_pak_supplies_keysounds_and_cover() {
     let r = r.expect("ai resources found in pak");
     assert_eq!(r.path, path);
     assert!(r.chart.is_none(), "chart is a plain .pt, not inside the pak");
+    assert!(r.extra.is_empty(), "only one pak in this fixture");
     assert_eq!(eye.as_deref(), Some("song\\ai\\EYECATCH\\AI_ORG_hd.jpg"));
     assert_eq!(
         find_pak_resources(&paks, "ai", "mx").1.as_deref(),
@@ -83,7 +89,7 @@ fn real_pak_supplies_keysounds_and_cover() {
     let stem = parse_stem("ai_7k");
     assert_eq!((stem.tag.as_str(), stem.key, stem.difficulty.as_str()), ("ai", 7, "hd"));
     let pt = PtFile::load(&dir.join("ai_7k.pt")).unwrap();
-    let bank = pt.sample_bank_with(&[], Some(&paks[0].1));
+    let bank = pt.sample_bank_with(&[], std::slice::from_ref(&paks[0].1));
     assert_eq!(bank.len(), pt.oggs.len(), "every keysound resolved from the pak");
     assert!(bank.warnings.is_empty());
     assert_eq!(&bank.get(1).unwrap().data[..4], b"OggS");

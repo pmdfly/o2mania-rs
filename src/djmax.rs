@@ -3,10 +3,14 @@
 //! The original client has no single "song file". A chart is a `PTFF` file,
 //! its keysounds are separately downloaded OGGs, and title / composer / genre
 //! / difficulty live in a server-side song table. O2Mania 1.4.2 ships that
-//! table as `plus/di.dat` and reads the unpacked `Song/<Tag>SND/<name>.ogg`
-//! tree, while real song paks keep `song/<Tag>/SND/<name>.ogg` inside the
-//! XIP2 archive. This module reconstructs the same three-part layout from
-//! either source.
+//! table as a 24-column `plus/di.dat` mirror; the client itself ships the
+//! wider 29-column `Song/DiscStock.csv`. The table distributed here is that
+//! CSV trimmed to the columns the player uses and transcoded to UTF-8. It
+//! reads the unpacked `Song/<Tag>SND/<name>.ogg` tree, while real song paks
+//! keep `song/<Tag>/SND/<name>.ogg` inside the XIP2 archive. Some song paks
+//! also carry a one-row `Song/DiscStock.csv` for just their own tag; those
+//! rows are merged into the song table at load time. This module reconstructs
+//! the same three-part layout from either source.
 //!
 //! Byte layout of `.pt` (verified against PTfluffy and O2Mania 1.4.2's
 //! `0x45351e` `PTFF` check / `0x453536` header read):
@@ -325,14 +329,15 @@ impl PtFile {
     /// Resolve the OGG keysounds from the unpacked client tree. `Sample` keeps
     /// its real path so Media Foundation / rodio can pick the codec by bytes.
     pub fn sample_bank(&self, snd_dirs: &[PathBuf]) -> SampleBank {
-        self.sample_bank_with(snd_dirs, None)
+        self.sample_bank_with(snd_dirs, &[])
     }
 
-    /// Resolve OGG keysounds from disk first, then from the XIP2 pak the chart
-    /// itself came from. Pak-resident samples have no path: rodio / Media
-    /// Foundation pick the codec from the bytes, just like the original does
-    /// after `0x4130e0` returns the decompressed block.
-    pub fn sample_bank_with(&self, snd_dirs: &[PathBuf], pak: Option<&PakArchive>) -> SampleBank {
+    /// Resolve OGG keysounds from disk first, then across every XIP2 pak
+    /// belonging to the song (`<tag>.pak` plus `<tag>_0001.pak` and friends).
+    /// Pak-resident samples have no path: rodio / Media Foundation pick the
+    /// codec from the bytes, just like the original does after `0x4130e0`
+    /// returns the decompressed block.
+    pub fn sample_bank_with(&self, snd_dirs: &[PathBuf], paks: &[PakArchive]) -> SampleBank {
         let mut bank = SampleBank {
             format: OjmFormat::M30,
             encryption_flag: 0,
@@ -363,7 +368,7 @@ impl PtFile {
                 }
                 continue;
             }
-            let pak_data = pak.and_then(|p| {
+            let pak_data = paks.iter().find_map(|p| {
                 let e = p.find(name)?;
                 p.read(e).ok()
             });
@@ -484,37 +489,80 @@ pub struct PakRef {
     /// Entry name of the `.pt` inside the pak. `None` when the chart itself is
     /// a plain `.pt` on disk and the pak only supplies keysounds / artwork.
     pub chart: Option<String>,
+    /// Sibling archives of the same song (`<tag>_0001.pak`, ...). The original
+    /// enumerates `%s%s_%04d.pak` at `0x4135f0`; keysounds, Eyecatch and BGA
+    /// clips may be split across these, so all of them are searched.
+    pub extra: Vec<PathBuf>,
 }
 
-/// Find pak-supplied resources for a disk chart: prefer an archive containing
-/// `song/<tag>/SND`, then one with an Eyecatch image. Also pick the cover
-/// matching the chart's difficulty, since real paks ship one JPEG per pattern.
+/// Find pak-supplied resources for a disk chart. The original opens
+/// `%s%s.pak` then `%s%s_%04d.pak` (`0x4134c0` / `0x4135f0`) for one song,
+/// so a tag may own several archives; keysounds, Eyecatch and BGA clips can
+/// be split across them. Return the primary archive plus its siblings, and
+/// the cover matching the chart's difficulty from whichever pak has it.
 pub fn find_pak_resources(
     paks: &[(PathBuf, PakArchive)],
     tag: &str,
     difficulty: &str,
 ) -> (Option<PakRef>, Option<String>) {
     let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
-    let snd = format!("song/{tag}/snd/");
-    let mut best: Option<(&PathBuf, Option<String>)> = None;
+    let ts = tag.to_ascii_lowercase();
+    let snd = format!("song/{ts}/snd/");
+    let owned = format!("song/{ts}/");
+    let prefix = format!("{ts}_");
+    let mut candidates: Vec<(PathBuf, usize)> = Vec::new();
     for (path, pak) in paks {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let exact = stem == ts;
+        let numbered = stem.strip_prefix(&prefix)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
         let has_snd = pak.entries.iter().any(|e| norm(&e.name).contains(&snd));
-        let eye = pick_eyecatch(pak, tag, difficulty);
-        if has_snd {
-            return (Some(PakRef { path: path.clone(), chart: None }), eye);
-        }
-        if eye.is_some() && best.is_none() {
-            best = Some((path, eye));
+        let has_dir = pak.entries.iter().any(|e| norm(&e.name).contains(&owned));
+        let rank = match (exact, has_snd, numbered, has_dir) {
+            (true, true, _, _) => 0,
+            (true, _, _, _) => 1,
+            (_, true, _, _) => 2,
+            (_, _, true, _) => 3,
+            (_, _, _, true) => 4,
+            _ => continue,
+        };
+        candidates.push((path.clone(), rank));
+    }
+    // Stable by rank, then by filename so _0001 precedes _0002 regardless of
+    // the order read_dir happened to return.
+    candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut best_eye: Option<(usize, String)> = None;
+    for (path, _) in &candidates {
+        let Some((_, pak)) = paks.iter().find(|(p, _)| p == path) else { continue };
+        for (rank, name) in eyecatch_candidates(pak, tag, difficulty) {
+            if best_eye.as_ref().map_or(true, |(r, _)| rank < *r) {
+                best_eye = Some((rank, name));
+            }
         }
     }
-    if let Some((path, eye)) = best {
-        (Some(PakRef { path: path.clone(), chart: None }), eye)
-    } else {
-        (None, None)
-    }
+    let mut it = candidates.into_iter();
+    let Some((primary, _)) = it.next() else {
+        return (None, None);
+    };
+    let extra: Vec<PathBuf> = it.map(|(p, _)| p).collect();
+    (
+        Some(PakRef { path: primary, chart: None, extra }),
+        best_eye.map(|(_, n)| n),
+    )
 }
 
 pub fn pick_eyecatch(pak: &PakArchive, tag: &str, difficulty: &str) -> Option<String> {
+    eyecatch_candidates(pak, tag, difficulty)
+        .into_iter()
+        .next()
+        .map(|x| x.1)
+}
+
+fn eyecatch_candidates(pak: &PakArchive, tag: &str, difficulty: &str) -> Vec<(usize, String)> {
     // Real paks ship `song/ai/EYECATCH/AI_ORG_<ez|nm|hd|mx|sc>.jpg` plus a
     // separate `MiniEyecatch` tree. Match the tag folder and the pattern
     // suffix on the file stem so `hd` cannot match an unrelated path part.
@@ -539,14 +587,24 @@ pub fn pick_eyecatch(pak: &PakArchive, tag: &str, difficulty: &str) -> Option<St
         })
         .collect();
     imgs.sort_by_key(|x| x.0); // stable: ties keep pak order
-    imgs.into_iter().next().map(|x| x.1)
+    imgs
 }
 
-/// Open the pak a song came from, so charts, keysounds and cover art can all
-/// be read without unpacking the archive to disk.
+/// Open the primary pak a song came from (charts, keysounds and cover art are
+/// read without unpacking). Multi-pak songs use `djmax_paks` instead.
 pub fn djmax_pak(dj: &DjmaxSong) -> Option<PakArchive> {
     let r = dj.pak.as_ref()?;
     PakArchive::open(&r.path).ok()
+}
+
+/// All archives of a song, in search order: primary first, then numbered
+/// siblings. Mirrors the original's `%s%s.pak` / `%s%s_%04d.pak` enumeration.
+pub fn djmax_paks(dj: &DjmaxSong) -> Vec<PakArchive> {
+    let Some(r) = dj.pak.as_ref() else { return Vec::new() };
+    std::iter::once(&r.path)
+        .chain(r.extra.iter())
+        .filter_map(|p| PakArchive::open(p).ok())
+        .collect()
 }
 
 /// `*.pak` files in (or just above) a song library. The original loads
@@ -648,10 +706,9 @@ pub fn diff_index(d: &str) -> usize {
     DIFFS.iter().position(|&x| x == d.to_ascii_lowercase().as_str()).unwrap_or(2)
 }
 
-/// One row of `plus/di.dat`, i.e. the local mirror of the server's songinfo
-/// and levelinfo tables. The original file is EUC-KR and the repaired copy
-/// shipped here is UTF-8; titles carry the only non-ASCII text (e.g.
-/// `♪_바람에게_부탁해`), every other column is ASCII.
+/// One row of the client's songinfo / levelinfo table. The GBK `DiscStock.csv`
+/// and the older EUC-KR `di.dat` both carry non-ASCII titles (e.g. `微风祈愿`
+/// and `♪_바람에게_부탁해`); the trimmed file shipped here is UTF-8.
 #[derive(Debug, Clone)]
 pub struct DjmaxMeta {
     pub title: String,
@@ -685,98 +742,165 @@ pub struct DjmaxDb {
     pub by_tag: HashMap<String, DjmaxMeta>,
 }
 
+/// Column positions for one of the three CSV layouts we accept, located by
+/// header name rather than hard-coded offsets:
+///   * `Song/DiscStock.csv` from the client (29 columns, GBK),
+///   * the older `plus/di.dat` mirror (24 columns, EUC-KR or UTF-8),
+///   * the trimmed table shipped with this project (11 columns, UTF-8).
+/// Only columns the player consumes are kept; DiscStock's fee / billing /
+/// version / user-level / reference-speed fields are deliberately dropped.
+#[derive(Debug, Clone, Copy)]
+struct CsvLayout {
+    tag: usize,
+    title: usize,
+    subtitle: usize,
+    genre: usize,
+    composer: usize,
+    artist: usize,
+    bpm: usize,
+    play_time: usize,
+    own_bg: usize,
+    levels_5: usize,
+    levels_7: usize,
+}
+
+fn col_name(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .trim()
+        .trim_matches('\u{feff}')
+        .trim_matches('"')
+        .to_ascii_lowercase()
+}
+
+fn csv_layout(header: &[&[u8]]) -> Option<CsvLayout> {
+    let at = |name: &str| -> Option<usize> {
+        header.iter().position(|h| col_name(h) == name)
+    };
+    // The two DiscLevel columns share a name in the original tables; the
+    // first is 5K and the second 7K, matching the server's key order.
+    let disc: Vec<usize> = header
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| col_name(h).starts_with("disclevel"))
+        .map(|(i, _)| i)
+        .collect();
+    let (levels_5, levels_7) = match (at("disclevel_5k"), at("disclevel_7k")) {
+        (Some(a), Some(b)) => (a, b),
+        _ if disc.len() >= 2 => (disc[0], disc[1]),
+        _ => return None,
+    };
+    Some(CsvLayout {
+        tag: at("tag")?,
+        title: at("title")?,
+        subtitle: at("subtitle")?,
+        genre: at("genre")?,
+        composer: at("composer")?,
+        artist: at("artist")?,
+        bpm: at("bpm")?,
+        play_time: at("playtime")?,
+        own_bg: at("ownbg")?,
+        levels_5,
+        levels_7,
+    })
+}
+
 impl DjmaxDb {
     pub fn parse(bytes: &[u8]) -> Self {
         let mut db = Self::default();
-        // The original `plus/di.dat` is EUC-KR; the repaired copy is saved as
-        // UTF-8 (optionally with a BOM). Detect the whole-file encoding once
-        // so mixed-script titles never turn into mojibake.
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf][..]).unwrap_or(bytes);
+        // Choose one encoding for the whole file so mixed-script titles never
+        // turn into mojibake. DiscStock.csv is the GBK Chinese table (its
+        // MVFee column distinguishes it); the older di.dat is EUC-KR.
         let utf8 = std::str::from_utf8(bytes).is_ok();
-        for line in bytes.split(|&b| b == b'\n') {
+        let mut lines = bytes.split(|&b| b == b'\n');
+        let Some(first) = lines.next() else { return db };
+        let first = first.strip_suffix(&b"\r"[..]).unwrap_or(first);
+        let header: Vec<&[u8]> = first.split(|&b| b == b',').collect();
+        let non_utf8 = if header.iter().any(|h| col_name(h) == "mvfee") {
+            TextEncoding::Gbk
+        } else {
+            TextEncoding::EucKr
+        };
+        let encoding = if utf8 { TextEncoding::Utf8 } else { non_utf8 };
+        let Some(layout) = csv_layout(&header) else { return db };
+        for line in lines {
             let line = line.strip_suffix(&b"\r"[..]).unwrap_or(line);
             if line.is_empty() {
                 continue;
             }
             let cols: Vec<&[u8]> = line.split(|&b| b == b',').collect();
-            if cols.len() < 24 || cols[0] == b"ID_".as_slice() {
-                continue;
-            }
+            let get = |i: usize| -> Option<&[u8]> { cols.get(i).copied() };
             let text = |i: usize| -> String {
-                let raw = cols[i];
-                if utf8 {
-                    String::from_utf8_lossy(raw).trim().trim_matches('\u{feff}').to_string()
-                } else {
-                    String::from_utf8_lossy(raw).trim().to_string()
-                }
+                get(i).map(|r| decode_text_with(r, encoding)).unwrap_or_default()
             };
-            let title = if utf8 {
-                String::from_utf8_lossy(cols[1]).trim().trim_matches('\u{feff}').to_string()
-            } else {
-                decode_text_with(cols[1], TextEncoding::EucKr)
-                    .trim_matches('"')
-                    .trim()
-                    .to_string()
-            };
-            let tag = text(13);
+            let Some(tag_raw) = get(layout.tag) else { continue };
+            let tag = decode_text_with(tag_raw, encoding);
             if tag.is_empty() {
                 continue;
             }
             let meta = DjmaxMeta {
-                title,
-                subtitle: text(2),
-                genre: text(4),
-                composer: text(7),
-                artist: text(10),
-                bpm: text(6).parse().unwrap_or(0.0),
-                play_time_s: text(12).parse().unwrap_or(0),
+                title: text(layout.title).trim_matches('"').trim().to_string(),
+                subtitle: text(layout.subtitle),
+                genre: text(layout.genre),
+                composer: text(layout.composer),
+                artist: text(layout.artist),
+                bpm: text(layout.bpm).parse().unwrap_or(0.0),
+                play_time_s: text(layout.play_time).parse().unwrap_or(0),
                 tag: tag.clone(),
-                own_bg: cols[15] == b"own".as_slice(),
-                // di.dat flattens the 5K and 7K levelinfo rows in key order.
-                levels_5: levels(cols[19]),
-                levels_7: levels(cols[21]),
+                own_bg: get(layout.own_bg)
+                    .is_some_and(|r| r.eq_ignore_ascii_case(b"own")),
+                levels_5: get(layout.levels_5).map(levels).unwrap_or([0; 5]),
+                levels_7: get(layout.levels_7).map(levels).unwrap_or([0; 5]),
             };
             db.by_tag.insert(tag.to_ascii_lowercase(), meta);
         }
         db
     }
 
-    /// Look for `di.dat` near a song library and beside the exe (`plus/`),
-    /// which is where O2Mania ships it.
+    /// Fold another song table into this one. Later sources win for the same
+    /// tag, matching `parse`'s own last-row-wins behaviour.
+    pub fn merge(&mut self, other: Self) {
+        self.by_tag.extend(other.by_tag);
+    }
+
+    /// Look for `DiscStock.csv` (the client's song table) or the trimmed
+    /// `di.dat` near a song library / beside the exe, then inside every pak.
+    /// Song paks often carry their own `Song/DiscStock.csv`: the same 29
+    /// columns but only the one row for that song. Disk keeps the original
+    /// "first non-empty table wins" rule (DiscStock.csv over di.dat); every
+    /// pak table is then merged by tag, so one-row song tables supplement and
+    /// refresh the base instead of replacing it.
     pub fn load_near(dir: &Path) -> Self {
         Self::load_near_with(dir, &scan_paks(dir))
     }
 
     /// Same as `load_near`, reusing already-opened XIP2 archives.
     pub fn load_near_with(dir: &Path, paks: &[(PathBuf, PakArchive)]) -> Self {
+        let mut db = Self::default();
         let exe = crate::library::exe_dir();
         let parent = dir.parent().unwrap_or_else(|| Path::new("."));
-        for p in [
-            dir.join("di.dat"),
-            dir.join("plus").join("di.dat"),
-            parent.join("di.dat"),
-            parent.join("plus").join("di.dat"),
-            exe.join("plus").join("di.dat"),
-            exe.join("di.dat"),
-        ] {
-            if let Ok(bytes) = std::fs::read(&p) {
-                let db = Self::parse(&bytes);
-                if !db.by_tag.is_empty() {
-                    return db;
-                }
-            }
-        }
-        for (_, pak) in paks {
-            if let Some(e) = pak.find("di.dat") {
-                if let Ok(data) = pak.read(e) {
-                    let db = Self::parse(&data);
-                    if !db.by_tag.is_empty() {
-                        return db;
+        let dirs = [dir.to_path_buf(), dir.join("plus"), parent.to_path_buf(), parent.join("plus"), exe.join("plus"), exe.clone()];
+        'disk: for d in dirs {
+            for name in ["DiscStock.csv", "di.dat"] {
+                if let Ok(bytes) = std::fs::read(d.join(name)) {
+                    let parsed = Self::parse(&bytes);
+                    if !parsed.by_tag.is_empty() {
+                        db = parsed;
+                        break 'disk;
                     }
                 }
             }
         }
-        Self::default()
+        for (_, pak) in paks {
+            for name in ["DiscStock.csv", "di.dat"] {
+                if let Some(e) = pak.find(name) {
+                    if let Ok(data) = pak.read(e) {
+                        db.merge(Self::parse(&data));
+                    }
+                }
+            }
+        }
+        db
     }
 
     pub fn get(&self, tag: &str) -> Option<&DjmaxMeta> {

@@ -1,6 +1,8 @@
 //! Regression tests against the four real DJMAX Online charts for `A.I`
 //! (tag `ai`, Forte Escape). These are genuine PTFF files -- 249 / 207 OGG
 //! references, 63 note tracks, BPM 138, ~3000 events -- not synthesised ones.
+//! `ai_resources.pak` beside them is a small synthetic XIP2 archive that
+//! supplies the tag's SND directory, so the charts are not hidden as strays.
 
 use o2mania_rs::djmax::{DjmaxDb, PtFile};
 use o2mania_rs::songdb::{scan, SongFormat};
@@ -92,14 +94,14 @@ fn real_di_dat_row_for_ai() {
     let bytes = include_bytes!("../plus/di.dat");
     let db = DjmaxDb::parse(bytes);
     let m = db.get("ai").expect("tag AI in di.dat");
-    assert_eq!(m.title, "♪_A_．I");
-    // di.dat 原表里就是全角句点 U+FF0E，title_display 只把下划线换成空格。
-    assert_eq!(m.title_display(), "♪ A ．I");
+    assert_eq!(m.title, "A_．I");
+    // DiscStock.csv 里就是全角句点 U+FF0E，title_display 只把下划线换成空格。
+    assert_eq!(m.title_display(), "A ．I");
     assert_eq!(m.composer, "Forte_Escape");
     assert_eq!(m.genre, "Techno");
     assert_eq!(m.bpm, 138.0);
     assert_eq!(m.play_time_s, 146);
-    assert_eq!(m.levels_7, [3, 7, 11, 11, 0]);
+    assert_eq!(m.levels_7, [3, 7, 11, 11, 18]);
     assert_eq!(m.level(7, "mx"), 11);
     assert_eq!(m.level(5, "hd"), 11);
 }

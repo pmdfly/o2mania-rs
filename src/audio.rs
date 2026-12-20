@@ -86,6 +86,9 @@ pub struct AudioEngine {
     lane_next: RefCell<[usize; 7]>,
     /// 播放→速度的倍率，按 f32 位模式共享给所有在响的 Source。
     rate_bits: RateBits,
+    /// VOS: 倍率只作用于谱面时钟（事件时刻），合成器输出的 PCM 不重采样。
+    /// 原版直接向 MIDI 端口发 note-on/note-off，没有可拉伸的音频流。
+    pitch_locked: Cell<bool>,
     silent: SilentFlag,
     /// Volume of the currently running BGM sink, kept for live volume edits.
     bgm_volume: Cell<f32>,
@@ -363,6 +366,7 @@ impl AudioEngine {
             lane_slots: RefCell::new(std::array::from_fn(|_| Vec::with_capacity(3))),
             lane_next: RefCell::new([0usize; 7]),
             rate_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            pitch_locked: Cell::new(false),
             silent: Arc::new(AtomicBool::new(false)),
             bgm_volume: Cell::new(1.0),
             misses: Vec::new(),
@@ -379,8 +383,23 @@ impl AudioEngine {
 
     /// 播放→速度：与原版 `setFrequency = default_freq x rate` 等价。倍率
     /// 立即作用于所有已在响的 keysound / 自动音 / 整曲 BGM，且伴随变调。
+    /// VOS 走 `set_pitch_locked(true)`：原版没有可拉伸的音频流，倍率只改
+    /// 谱面时钟，故这里的 PCM 保持 1.0 倍，避免音色被重采样变调。
     pub fn set_music_rate(&self, rate: f32) {
-        self.rate_bits.store(rate.clamp(0.05, 8.0).to_bits(), Ordering::Relaxed);
+        let value = if self.pitch_locked.get() {
+            1.0
+        } else {
+            rate.clamp(0.05, 8.0)
+        };
+        self.rate_bits.store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_pitch_locked(&self, locked: bool) {
+        self.pitch_locked.set(locked);
+        // 上一首歌若停在非 1.0 档，进 VOS 前先清掉遗留的倍率。
+        if locked {
+            self.rate_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn rate(&self) -> RateBits {

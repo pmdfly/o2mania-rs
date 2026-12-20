@@ -1,0 +1,230 @@
+//! VCQ / VCMF script parsing and timeline scheduling (headless core).
+
+use o2mania_rs::djmax_bga::{parse_vcm, parse_vcq, unmask_vce, Timeline, Transform, Vcm, FPS, TRACKS};
+use std::collections::HashMap;
+
+fn u32s(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn f32s(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn name_field(s: &str) -> Vec<u8> {
+    let mut f = vec![0u8; 0x80];
+    f[..s.len()].copy_from_slice(s.as_bytes());
+    f
+}
+
+/// VCQF: one leading u32, ten (param, count) segments, then records.
+fn vcq_of(magic: &[u8; 4], head2: bool) -> Vec<u8> {
+    let mut d = magic.to_vec();
+    d.extend(u32s(&[512]));
+    if head2 {
+        d.extend(u32s(&[0]));
+    }
+    for seg in 0..TRACKS {
+        let count = if seg == 0 { 3 } else { 0 };
+        d.extend(u32s(&[3272, count]));
+        if seg == 0 {
+            // Real timelines keep events in frame order (`active` stops on
+            // the first future event), so the fixture does too.
+            d.extend(u32s(&[104, 3]));
+            d.extend(name_field("BG_8_1.vce"));
+            d.extend(u32s(&[2399, 2]));
+            d.extend(name_field("G_002.vce"));
+            d.extend(u32s(&[8699, 1]));
+        }
+    }
+    d
+}
+
+#[test]
+fn vcqf_timeline_consumes_the_whole_file() {
+    let d = vcq_of(b"VCQF", false);
+    let v = parse_vcq(&d).unwrap();
+    assert_eq!(v.magic, *b"VCQF");
+    assert_eq!(v.header, 512);
+    assert_eq!(v.header2, 0);
+    assert_eq!(v.tracks.len(), TRACKS);
+    let t = &v.tracks[0];
+    assert_eq!(t.param, 3272);
+    assert_eq!(t.events.len(), 3);
+    assert_eq!(t.events[0].frame, 104);
+    assert_eq!(t.events[0].kind, 3);
+    assert_eq!(t.events[0].clip.as_deref(), Some("bg_8_1.vce"));
+    assert_eq!(t.events[1].kind, 2);
+    assert_eq!(t.events[1].clip.as_deref(), Some("g_002.vce"));
+    assert_eq!(t.events[2].kind, 1);
+    assert_eq!(t.events[2].clip, None);
+    assert!(v.tracks[1..].iter().all(|t| t.events.is_empty()));
+}
+
+#[test]
+fn scr0_reads_two_header_words() {
+    let d = vcq_of(b"SCR0", true);
+    let v = parse_vcq(&d).unwrap();
+    assert_eq!(v.header, 512);
+    assert_eq!(v.header2, 0);
+    assert_eq!(v.tracks[0].events.len(), 3);
+}
+
+#[test]
+fn bad_vcq_is_rejected() {
+    assert!(parse_vcq(&vcq_of(b"NOPE", false)).is_err());
+    let mut d = vcq_of(b"VCQF", false);
+    d.push(0);
+    assert!(parse_vcq(&d).is_err(), "trailing bytes");
+    let mut d = vcq_of(b"VCQF", false);
+    d.truncate(d.len() - 0x80);
+    assert!(parse_vcq(&d).is_err(), "truncated record");
+    let mut d = vcq_of(b"VCQF", false);
+    // First record's kind (offset 8 + 8 segment header + 4 frame).
+    d[8 + 8 + 4..8 + 8 + 8].copy_from_slice(&9u32.to_le_bytes());
+    assert!(parse_vcq(&d).is_err(), "unknown record kind");
+}
+
+fn vcm_of(images: &[&str], keys: usize) -> Vec<u8> {
+    let mut d = b"VCMF".to_vec();
+    d.extend(u32s(&[0x201, 0, 60, 800, 2]));
+    d.extend(vec![0u8; 0x2c - d.len()]);
+    d.extend(u32s(&[images.len() as u32]));
+    for s in images {
+        d.extend(name_field(s));
+        d.extend(u32s(&[u32::MAX, u32::MAX, 1]));
+    }
+    d.extend(u32s(&[keys as u32, 0])); // block count, then first frame
+    for k in 0..keys {
+        let mut block = vec![0u8; 0xf8];
+        block[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        // Each keyframe slides the origin 200px right, so interpolation
+        // between them is observable (the original moves its quad likewise).
+        block[4..20].copy_from_slice(&f32s(&[400.0 + 200.0 * k as f32, 300.0, 0.0, 0.0]));
+        block[0x14..0x1c].copy_from_slice(&f32s(&[1.0, 1.0]));
+        block[0x2c..0x4c].copy_from_slice(&f32s(&[
+            -128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0,
+        ]));
+        block[0x64..0x68].copy_from_slice(&255u32.to_le_bytes());
+        let frame = (k as u32 + 1) * 400;
+        block[0xf4..0xf8].copy_from_slice(&frame.to_le_bytes());
+        d.extend(block);
+    }
+    d
+}
+
+#[test]
+fn vcm_parse_images_keys_and_frame_lookup() {
+    let d = vcm_of(&["img-1-0001.png", "img-1-0002.png"], 2);
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.fps, 60.0);
+    assert_eq!(v.frames, 800);
+    assert_eq!(v.images, ["img-1-0001.png", "img-1-0002.png"]);
+    assert_eq!(v.keys.len(), 2);
+    assert_eq!(v.keys[0].frame, 400);
+    assert_eq!(v.keys[0].origin, [400.0, 300.0]);
+    assert_eq!(v.keys[0].quad[0], -128.0);
+    assert_eq!(v.keys[0].alpha, 1.0);
+    assert_eq!(v.image_at(0), Some("img-1-0001.png"));
+    assert_eq!(v.image_at(399), Some("img-1-0001.png"));
+    assert_eq!(v.image_at(400), Some("img-1-0002.png"));
+    assert_eq!(v.transform_at(399).frame, 399);
+    assert_eq!(v.transform_at(500).frame, 500);
+    // Keyframes at 400 (x=400) and 800 (x=600): held before/after,
+    // linearly interpolated between, with scale / quad / alpha carried.
+    assert_eq!(v.transform_at(399).origin, [400.0, 300.0]);
+    assert_eq!(v.transform_at(400).origin, [400.0, 300.0]);
+    assert_eq!(v.transform_at(600).origin, [500.0, 300.0]);
+    assert_eq!(v.transform_at(800).origin, [600.0, 300.0]);
+    assert_eq!(v.transform_at(900).origin, [600.0, 300.0]);
+    assert_eq!(v.transform_at(600).scale, [1.0, 1.0]);
+    assert_eq!(v.transform_at(600).quad[0], -128.0);
+    assert_eq!(v.transform_at(600).alpha, 1.0);
+}
+
+#[test]
+fn vcm_xor_stream_is_reversed_before_parsing() {
+    let plain = vcm_of(&["Light.png"], 1);
+    let mut masked = plain.clone();
+    let tab = include_bytes!("../assets/xip2/crc32.bin");
+    for i in 8..masked.len() {
+        masked[i] ^= tab[((0xed + i - 8) & 255) * 4];
+    }
+    assert_ne!(masked[8..12], plain[8..12]);
+    assert_eq!(unmask_vce(&masked), plain);
+    let v = parse_vcm(&masked).unwrap();
+    assert_eq!(v.images, ["light.png"]);
+    assert_eq!(v.keys.len(), 1);
+}
+
+fn clip(images: &[&str], frames: u32) -> Vcm {
+    Vcm {
+        fps: FPS,
+        frames,
+        images: images.iter().map(|s| s.to_string()).collect(),
+        keys: vec![Transform::default_at(0)],
+    }
+}
+
+#[test]
+fn timeline_picks_the_running_clip_per_track() {
+    let vcq = parse_vcq(&vcq_of(b"VCQF", false)).unwrap();
+    let mut clips = HashMap::new();
+    clips.insert("bg_8_1.vce".to_string(), clip(&["a.png", "b.png"], 799));
+    clips.insert("g_002.vce".to_string(), clip(&["c.png"], 400));
+    let t = Timeline::new(vcq, clips);
+    assert!(t.has_events());
+    assert!(t.active(103).is_empty());
+    let a = t.active(104);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].0, 0);
+    assert_eq!(a[0].1, "bg_8_1.vce");
+    assert_eq!(a[0].2, 0);
+    assert_eq!(a[0].3, 3);
+    // Later event on the same track takes over while its clip runs.
+    let a = t.active(2400);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].1, "g_002.vce");
+    assert_eq!(a[0].2, 1);
+    assert!(t.active(104 + 799).is_empty());
+}
+
+const REAL: &str = "tests/fixtures/real/";
+
+#[test]
+fn real_vcq_layout_matches_the_original() {
+    let d = std::fs::read(format!("{REAL}AI_ORG.vcq")).unwrap();
+    let v = parse_vcq(&d).unwrap();
+    assert_eq!(v.magic, *b"VCQF");
+    assert_eq!(v.header, 512);
+    assert_eq!(v.tracks.len(), TRACKS);
+    assert_eq!(v.tracks[0].param, 3272);
+    assert_eq!(v.tracks[0].events.len(), 25);
+    assert_eq!(v.tracks[1].events.len(), 19);
+    assert_eq!(v.tracks[7].events.len(), 1);
+    assert_eq!(v.tracks[9].events.len(), 3);
+    assert_eq!(v.tracks[0].events[0].frame, 104);
+    assert_eq!(v.tracks[0].events[0].clip.as_deref(), Some("bg_8_1.vce"));
+    assert_eq!(v.tracks[0].events[24].frame, 8699);
+    assert_eq!(v.tracks[0].events[24].kind, 1);
+    assert_eq!(v.tracks[1].events[0].clip.as_deref(), Some("light.vce"));
+    // Last event frame ~= song length (8699 / 60 = 145 s for A.I).
+    assert!((8699.0 / 60.0 - 145.0).abs() < 0.1);
+}
+
+#[test]
+fn real_vce_clips_decode_to_sprite_cycles() {
+    for (file, first, count) in [
+        ("Light.vce", "img-8-0001.png", 1),
+        ("BG_8_1.vce", "img-10-0001.png", 4),
+    ] {
+        let d = std::fs::read(format!("{REAL}{file}")).unwrap();
+        let v = parse_vcm(&d).unwrap();
+        assert_eq!(v.fps, 60.0);
+        assert!(!v.images.is_empty());
+        assert_eq!(v.images[0], first);
+        assert!(v.images.len() >= count);
+        assert!(!v.keys.is_empty(), "{file} has no key blocks");
+        assert!(v.image_at(0).is_some());
+    }
+}

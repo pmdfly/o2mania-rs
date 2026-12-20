@@ -13,6 +13,10 @@ use o2mania_rs::filter::{song_matches, SelectFilter};
 use o2mania_rs::songdb::{scan, SongFormat, FORMAT_IMPLEMENTED, FORMAT_NAMES};
 use std::path::{Path, PathBuf};
 
+/// Synthetic XIP2 pak whose single entry is `Song\TestTag\SND\a.ogg`, so
+/// `find_pak_resources` can pair it with `TestTag_7hd.pt`.
+const RESOURCES: &[u8] = include_bytes!("fixtures/testtag_resources.pak");
+
 fn ogg_record(id: u8, name: &str) -> Vec<u8> {
     let mut v = vec![0u8; OGG_RECORD];
     v[0] = id;
@@ -254,6 +258,9 @@ fn scan_adds_djmax_entry_and_filter() {
     let dir = temp_dir("scan");
     std::fs::write(dir.join("di.dat"), di_bytes()).unwrap();
     std::fs::write(dir.join("TestTag_7hd.pt"), sample_pt()).unwrap();
+    // Charts and keysounds ship together: without a .pak carrying this
+    // tag's resources, the stray .pt is hidden from the song list.
+    std::fs::write(dir.join("testtag_resources.pak"), RESOURCES).unwrap();
     let snd = dir.join("Song").join("TestTagSND");
     std::fs::create_dir_all(&snd).unwrap();
     std::fs::write(snd.join("a.ogg"), b"OggSdemo").unwrap();
@@ -264,7 +271,7 @@ fn scan_adds_djmax_entry_and_filter() {
     assert_eq!(s.format, SongFormat::Djmax);
     assert_eq!(s.format.index(), 2);
     assert_eq!(FORMAT_NAMES[2], "DJMAX");
-    assert_eq!(FORMAT_IMPLEMENTED, 3);
+    assert_eq!(FORMAT_IMPLEMENTED, 4);
     assert_eq!(s.title, "♪ 바람에게 부탁해");
     assert_eq!(s.artist, "Forte_Escape");
     assert_eq!(s.genre_display, "R&B_Fantasy");
@@ -292,17 +299,21 @@ fn scan_adds_djmax_entry_and_filter() {
 }
 
 #[test]
-fn scan_without_di_dat_still_lists_chart() {
+fn stray_pt_without_pak_is_hidden() {
     let dir = temp_dir("nodb");
     std::fs::write(dir.join("MyTag_5nm.pt"), sample_pt()).unwrap();
+    assert!(scan(&dir, "DJMAX").is_empty(), "no .pak -> no playable keysounds");
+
+    // Tag-matched pak restores the chart, still without a di.dat row.
+    std::fs::write(dir.join("testtag_resources.pak"), RESOURCES).unwrap();
+    std::fs::write(dir.join("TestTag_5nm.pt"), sample_pt()).unwrap();
     let songs = scan(&dir, "DJMAX");
-    assert_eq!(songs.len(), 1);
-    assert_eq!(songs[0].title, "MyTag");
+    assert_eq!(songs.len(), 1, "only the pak-backed chart appears");
+    assert_eq!(songs[0].title, "TestTag");
     assert_eq!(songs[0].levels, [0, 0, 0]);
     assert_eq!(songs[0].bpm, 150.0, "falls back to the .pt BPM track");
     assert_eq!(songs[0].djmax.as_ref().unwrap().key, 5);
     assert!(songs[0].durations_s[0] > 0);
-    assert_eq!(songs[0].djmax.as_ref().unwrap().snd_dirs, vec![dir.clone()]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -333,4 +344,55 @@ fn real_stem_names() {
         assert_eq!(s.key, key, "{stem}");
         assert_eq!(s.difficulty, diff, "{stem}");
     }
+}
+
+/// One row of the client's 29-column GBK `Song/DiscStock.csv`, with the
+/// billing / version / user-level / reference-speed fields intact so the
+/// parser has to locate columns by header name and drop what it cannot use.
+fn discstock_bytes() -> Vec<u8> {
+    let mut v = b"ID_,Title,Subtitle,Version,Genre,Genre2,BPM,Composer,Writer,Arranger,Artist,Singer,PlayTime,Tag,VersionTag,OwnBG,MVFee,License,Status,Remark,DiscLevel_EZ_NM_HD_MX_SC,UserLevel_EZ_NM_HD_MX_SC,DiscLevel_EZ_NM_HD_MX_SC,UserLevel_EZ_NM_HD_MX_SC,PlayFeeSingle,PlayFeeMultiple,Premium,RefSpeed_5K,RefSpeed_7K\n".to_vec();
+    v.extend_from_slice(b"2,A_");
+    v.extend_from_slice(&[0xa3, 0xae]); // GBK fullwidth full stop in A_．I
+    v.extend_from_slice(b"I,_,Original,Techno,te,138,Forte_Escape,none,Forte_Escape,Kinys,none,146,AI,ORG,own,0,Pentavision,onair,_,3_7_11_11_14,1_7_11_15_3,3_7_11_11_18,1_7_11_15_3,0_0_0_50_50,0_0_0_50_50,0,3.5_3.5_3.5_3.5_3.5,4_4_4_4_4\n");
+    v
+}
+
+#[test]
+fn discstock_csv_layout_matches_the_trimmed_table() {
+    let db = DjmaxDb::parse(&discstock_bytes());
+    let m = db.get("ai").expect("tag AI");
+    assert_eq!(m.title_display(), "A ．I");
+    assert_eq!(m.composer, "Forte_Escape");
+    assert_eq!(m.genre, "Techno");
+    assert_eq!(m.artist, "Kinys");
+    assert_eq!(m.bpm, 138.0);
+    assert_eq!(m.play_time_s, 146);
+    assert!(m.own_bg);
+    assert_eq!(m.levels_5, [3, 7, 11, 11, 14]);
+    assert_eq!(m.levels_7, [3, 7, 11, 11, 18]);
+
+    // The shipped `plus/di.dat` is this table with unused columns removed and
+    // transcoded to UTF-8; both layouts must produce the same metadata.
+    let shipped = DjmaxDb::parse(include_bytes!("../plus/di.dat"));
+    let s = shipped.get("ai").unwrap();
+    assert_eq!(s.title_display(), m.title_display());
+    assert_eq!(s.levels_5, m.levels_5);
+    assert_eq!(s.levels_7, m.levels_7);
+    assert_eq!(s.composer, m.composer);
+    assert_eq!(s.genre, m.genre);
+    assert_eq!(s.bpm, m.bpm);
+    assert_eq!(s.play_time_s, m.play_time_s);
+    assert_eq!(s.own_bg, m.own_bg);
+    assert_eq!(shipped.by_tag.len(), 278);
+}
+
+#[test]
+fn load_near_prefers_discstock_csv() {
+    let dir = temp_dir("discstock");
+    std::fs::write(dir.join("DiscStock.csv"), discstock_bytes()).unwrap();
+    std::fs::write(dir.join("di.dat"), di_bytes()).unwrap();
+    let db = DjmaxDb::load_near(&dir);
+    assert!(db.get("ai").is_some(), "DiscStock.csv wins over di.dat");
+    assert!(db.get("testtag").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }

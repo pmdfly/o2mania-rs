@@ -14,6 +14,7 @@ pub mod bmson;
 pub mod chart;
 pub mod config;
 pub mod djmax;
+pub mod djmax_bga;
 pub mod error;
 pub mod filter;
 pub mod judge;
@@ -25,6 +26,7 @@ pub mod pak;
 pub mod rearrange;
 pub mod settings;
 pub mod songdb;
+pub mod vos;
 
 #[cfg(feature = "game")]
 pub mod color;
