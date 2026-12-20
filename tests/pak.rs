@@ -1,4 +1,4 @@
-//! XIP2 pak reading + the repaired Unicode di.dat.
+//! XIP2 pak reading + the repaired Unicode di.csv.
 //!
 //! `fixtures/djmax_sample.pak` and `fixtures/djmax_chart.pak` are synthesised
 //! with the original's own key tables: their secretA and crypt chunks are
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 const SAMPLE: &[u8] = include_bytes!("fixtures/djmax_sample.pak");
 const CHART: &[u8] = include_bytes!("fixtures/djmax_chart.pak");
-const DI_DAT: &[u8] = include_bytes!("../plus/di.dat");
+const DI_CSV: &[u8] = include_bytes!("../assets/di.csv");
 
 fn temp_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("o2mania_pak_{}_{}", std::process::id(), name));
@@ -98,11 +98,11 @@ fn pak_charts_appear_in_song_scan() {
 }
 
 #[test]
-fn unicode_di_dat_has_no_mojibake() {
-    assert!(DI_DAT.starts_with(&[0xef, 0xbb, 0xbf]), "UTF-8 BOM");
-    let text = std::str::from_utf8(&DI_DAT[3..]).unwrap();
+fn unicode_di_csv_has_no_mojibake() {
+    assert!(DI_CSV.starts_with(&[0xef, 0xbb, 0xbf]), "UTF-8 BOM");
+    let text = std::str::from_utf8(&DI_CSV[3..]).unwrap();
     assert!(!text.contains('\u{fffd}'));
-    let db = DjmaxDb::parse(DI_DAT);
+    let db = DjmaxDb::parse(DI_CSV);
     let m = db.get("Baram").expect("first row");
     // The shipped table is trimmed from the Chinese DiscStock.csv (GBK), so
     // this row is the localized title rather than the EUC-KR original.

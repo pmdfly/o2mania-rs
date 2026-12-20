@@ -48,7 +48,7 @@ struct DecodedSample {
 /// channels, including ones already sounding; our `Source` resamples itself
 /// so a mid-song rate change reaches old and new voices alike.
 type RateBits = Arc<AtomicU32>;
-/// 暂停 / 倒计时：所有在响的声道输出静音帧且不推进读指针，恢复后接着走。
+/// 暂停：所有在响的声道输出静音帧且不推进读指针，恢复后接着走。
 type SilentFlag = Arc<AtomicBool>;
 
 /// Per-trigger state shared with the audio thread. `Relaxed` is enough: these
@@ -410,7 +410,7 @@ impl AudioEngine {
         Arc::clone(&self.silent)
     }
 
-    /// 暂停 / 倒计时期间冻结音频；恢复用 `set_muted(false)`。
+    /// 暂停期间冻结音频；恢复用 `set_muted(false)`。
     pub fn set_muted(&self, muted: bool) {
         self.silent.store(muted, Ordering::Relaxed);
     }
@@ -596,7 +596,7 @@ impl AudioEngine {
         self.stop_bgm();
         self.clear_lane_slots();
         self.clear_auto();
-        // 暂停 / 倒计时中退出会把静音标志留在 true；清库时一并复位，
+        // 暂停中退出会把静音标志留在 true；清库时一并复位，
         // 免得下一首歌开播前音频对象仍处于冻结态。
         self.silent.store(false, Ordering::Relaxed);
         self.bgm_ref = None;

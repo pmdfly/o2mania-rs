@@ -1672,7 +1672,10 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
         (t.color[1] / 255.0).clamp(0.0, 1.0),
         (t.color[2] / 255.0).clamp(0.0, 1.0),
     ];
-    let alpha = (t.alpha * t.color[3] / 255.0).clamp(0.0, 1.0);
+    // `Transform::alpha` is already normalised from the vertex colour; scaling
+    // by `color[3]/255` a second time squared every fade and washed the
+    // composite out to near-black for clips with real modulation.
+    let alpha = t.alpha;
     if alpha <= 0.0 {
         return;
     }
@@ -1825,7 +1828,10 @@ impl BgaTrack {
             frames,
             events: Vec::new(),
             cursor: 0,
-            active: [None; 4],
+            // The scene is built before game::update calls advance(); light
+            // the cover slot now so the first rendered frame already goes
+            // through the BGAFrame upload path instead of showing no layer.
+            active: [Some(0), None, None, None],
             opacity: [1.0; 4],
             #[cfg(windows)]
             video: None,
@@ -1971,8 +1977,6 @@ pub struct Play {
     pub sel_once: bool,
     /// F7 暂停。
     pub paused: bool,
-    /// 玩家演奏 / 选区播放前的倒计时（秒，真实时间）；自动播放不倒计时。
-    pub countdown_s: f32,
     /// VOS 专用：把谱面事件发往系统 MIDI 合成器；其它格式为 None。
     pub midi: Option<MidiPlayer>,
 }
@@ -2200,6 +2204,9 @@ impl Play {
                     &song.artist,
                     song.duration_s(Difficulty::Easy),
                 )?;
+                // The play-screen backdrop uses the EYECATCH tree (never
+                // MiniEyecatch), cropped to its top-left 800x600 region just
+                // like the large cover slot in the song list.
                 let bga = dj
                     .eyecatch
                     .as_ref()
@@ -2208,7 +2215,8 @@ impl Play {
                     .or_else(|| {
                         let name = dj.eyecatch_pak.as_ref()?;
                         paks.iter().find_map(|p| decode_bga(&p.read_named(name).ok()?))
-                    });
+                    })
+                    .map(|i| crop_bga(&i, 0, 0, 800, 600).unwrap_or(i));
                 let bga_track = DjmaxBgaPlayer::open(&song.path, dj, paks, bga.clone())
                     .map(BgaTrack::from_djmax);
                 (chart, bga, bga_track, warning, None)
@@ -2335,8 +2343,6 @@ impl Play {
             seg_end: None,
             sel_once: false,
             paused: false,
-            // 自动演奏不倒计时；玩家演奏（含选区播放）先给 3 秒准备。
-            countdown_s: if autoplay { 0.0 } else { 3.0 },
             midi: midi_player,
         })
     }
@@ -2633,7 +2639,6 @@ impl Play {
         self.seek(start, audio);
         self.sel_once = true;
         self.paused = false;
-        self.countdown_s = if autoplay { 0.0 } else { 3.0 };
         true
     }
 
@@ -2645,18 +2650,15 @@ impl Play {
             let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
             self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
         }
-        // F7 暂停 / 3 秒倒计时期间谱面时间不推进；已在响的样本由
-        // AudioEngine 的共享静音标志冻结，恢复后接着播放。
-        if self.paused || self.countdown_s > 0.0 {
-            let dt = self.clock.hold();
+        // F7 暂停期间谱面时间不推进；已在响的样本由 AudioEngine 的共享
+        // 静音标志冻结，恢复后接着播放。开局只保留谱面自带的「准备」段。
+        if self.paused {
+            self.clock.hold();
             audio.set_muted(true);
             // A MIDI note keeps sounding until its note-off; freezing the
             // chart clock therefore needs an explicit All Notes Off.
             if let Some(midi) = &mut self.midi {
                 midi.all_off();
-            }
-            if !self.paused {
-                self.countdown_s = (self.countdown_s - dt as f32 / 1000.0).max(0.0);
             }
             self.now_ms = self.clock.peek();
             return;
@@ -5438,8 +5440,10 @@ mod djmax_bga_player_tests {
         assert_eq!((img.w, img.h), (512, 512));
         assert!(img.rgba.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
             "sprite must actually be drawn onto the tile");
-        // The BGA layer stays lit during a gap before the first clip.
+        // The BGA layer is lit from the first rendered frame (before update's
+        // advance()), and stays lit during a gap before the first clip.
         let mut track = BgaTrack::from_djmax(player);
+        assert_eq!(track.layer(0).map(|(i, _)| i), Some(0));
         track.advance(LEAD_IN_MS);
         assert_eq!(track.layer(0).map(|(i, _)| i), Some(0));
         std::fs::remove_dir_all(&base).unwrap();

@@ -91,9 +91,9 @@ fn real_chart_lanes_and_counts() {
 
 #[test]
 fn real_di_dat_row_for_ai() {
-    let bytes = include_bytes!("../plus/di.dat");
+    let bytes = include_bytes!("../assets/di.csv");
     let db = DjmaxDb::parse(bytes);
-    let m = db.get("ai").expect("tag AI in di.dat");
+    let m = db.get("ai").expect("tag AI in di.csv");
     assert_eq!(m.title, "A_．I");
     // DiscStock.csv 里就是全角句点 U+FF0E，title_display 只把下划线换成空格。
     assert_eq!(m.title_display(), "A ．I");
@@ -142,8 +142,8 @@ fn real_charts_scan_as_djmax_songs() {
     assert_eq!(ai.len(), 4, "four real A.I charts");
     for s in ai {
         assert_eq!(s.format, SongFormat::Djmax);
-        // No disk table next to the fixtures: the trimmed plus/di.dat embedded
-        // in the binary supplies the metadata, so the title is the real song
+        // No disk table next to the fixtures: the trimmed assets/di.csv
+        // embedded in the binary supplies the metadata, so the title is the
         // name rather than a bare tag fallback.
         assert_eq!(s.title, "A ．I");
         assert_eq!(s.artist, "Forte_Escape");

@@ -133,9 +133,12 @@ def sync(k):
     """Re-derive friendly fields from the 18 base channels."""
     b = k["base"]
     color = [b[14 + i] for i in range(4)]
+    # The fourth channel is a packed D3DCOLOR word read as f32; real clips
+    # carry denormal bit patterns there ("no modulation"), which the original
+    # forces to 0xff. Anything below a plausible 0..255 byte is that case.
     if all(v <= 0 for v in color):
         color = [255.0] * 4
-    elif color[3] <= 0:
+    elif color[3] < 1.0:
         color[3] = 255.0
     k.update(origin=(b[0], b[1]), scale=(b[3], b[4]), rotation=b[5],
              quad=tuple(b[6 + j] if i % 2 == 0 else b[10 + j]
@@ -493,6 +496,19 @@ def check_pak(pak_path):
     return timeline
 
 
+def check_real_clip_visibility():
+    """Real VCMF keys hold denormal D3DCOLOR words in the alpha channel.
+    Compositing those as a normalised alpha produced an all-black BGA tile."""
+    fix = os.path.join(HERE, "..", "tests", "fixtures", "real")
+    for file in ("Light.vce", "BG_8_1.vce"):
+        d = unmask_vce(open(os.path.join(fix, file), "rb").read())
+        c = vcm_fields(d)
+        assert c["keys"]
+        assert all(abs(k["alpha"] - 1.0) < 1e-9 for k in c["keys"]), file
+        assert abs(transform_at(c, c["frames"] // 2)["alpha"] - 1.0) < 1e-9
+    print("  real clip keyframes stay fully opaque")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--pak", default=os.path.join(HERE, "..", "..", "real_djmax", "ai.pak"))
@@ -500,6 +516,7 @@ if __name__ == "__main__":
     print("DJMAX BGA replication check")
     check_synthetic()
     check_hide_rule()
+    check_real_clip_visibility()
     vcq = check_fixtures()
     if os.path.isfile(a.pak):
         check_pak(a.pak)

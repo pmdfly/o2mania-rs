@@ -203,7 +203,7 @@ impl MidiPlayer {
         }
     }
 
-    /// Pause / countdown / seek: kill the sounding notes once. Unlike an audio
+    /// Pause / seek: kill the sounding notes once. Unlike an audio
     /// stream, a MIDI note that already started keeps sounding until its
     /// note-off, so holding the clock still needs an explicit All Notes Off.
     pub fn all_off(&mut self) {

@@ -1369,9 +1369,9 @@ fn draw_settings(
     let y_desc = y_judge + 50.0;
     label_wrap(out, &desc, x, y_desc, w - x - 28.0, 13.5, 19.0, skin.dim, 3);
 
-    // 帧率 / 垂直同步：同一行；开启垂直同步时帧率不可调。
+    // 帧率 / 垂直同步：同一行；垂直同步与帧率上限同时生效。
     // 「-30  [数值]  +30」：+30 按钮与帧率值互换，数值落到中间槽位；
-    // 垂直同步开启时同一槽位直接显示「跟随显示器」，不再另画说明文字。
+    // 上限达到刷新率时由 present() 负责对齐，不再叠加软件 gate。
     let y_fps = y_desc + SET_GAP;
     label(out, "帧率上限", x, baseline(y_fps), 20.0, skin.text);
     let fps_down = [x + 100.0, y_fps, 64.0, SET_H];
@@ -2168,10 +2168,7 @@ fn draw_play(
         );
     }
 
-    if play.countdown_s > 0.0 {
-        let n = play.countdown_s.ceil().max(1.0) as i32;
-        field_center(out, &format!("倒计时 {}", n), l.judge_y - 210.0, 54.0, skin.accent);
-    } else if now < crate::chart::LEAD_IN_MS {
+    if now < crate::chart::LEAD_IN_MS {
         let n = ((crate::chart::LEAD_IN_MS - now) / 500.0).ceil() as i32;
         field_center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 42.0, skin.accent);
     }

@@ -43,12 +43,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item 'target\release\o2mania-rs.exe' $dist
           Copy-Item 'target\release\ojninfo.exe' $dist
+          # assets/di.csv is the editable DJMAX song table (artist / genre /
+          # level / BPM); the same bytes are embedded in the exe as a fallback.
           Copy-Item -Recurse -Force 'assets' "$dist\assets"
           # XIP2 key tables are compiled into the exe by include_bytes! in
           # src/pak.rs and src/djmax_bga.rs; no runtime copy is shipped.
           Remove-Item -Recurse -Force "$dist\assets\xip2"
-          # Song metadata table for DJMAX (artist / genre / level / BPM).
-          Copy-Item -Recurse -Force 'plus' "$dist\plus"
           # License texts and third-party notices must travel with the binaries;
           # keep them together in a LICENSE folder so the zip root stays clean.
           $lic = Join-Path $dist 'LICENSE'

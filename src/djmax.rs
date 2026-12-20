@@ -4,8 +4,8 @@
 //! its keysounds are separately downloaded OGGs, and title / composer / genre
 //! / difficulty live in a server-side song table. O2Mania 1.4.2 ships that
 //! table as a 24-column `plus/di.dat` mirror; the client itself ships the
-//! wider 29-column `Song/DiscStock.csv`. The table distributed here is that
-//! CSV trimmed to the columns the player uses and transcoded to UTF-8. It
+//! wider 29-column `Song/DiscStock.csv`. The rebuild ships that CSV trimmed to
+//! the columns the player uses and transcoded to UTF-8 as `assets/di.csv`. It
 //! reads the unpacked `Song/<Tag>SND/<name>.ogg` tree, while real song paks
 //! keep `song/<Tag>/SND/<name>.ogg` inside the XIP2 archive. Some song paks
 //! also carry a one-row `Song/DiscStock.csv` for just their own tag; those
@@ -762,7 +762,7 @@ pub struct DjmaxDb {
 /// header name rather than hard-coded offsets:
 ///   * `Song/DiscStock.csv` from the client (29 columns, GBK),
 ///   * the older `plus/di.dat` mirror (24 columns, EUC-KR or UTF-8),
-///   * the trimmed table shipped with this project (11 columns, UTF-8).
+///   * `assets/di.csv` shipped with this project (11 columns, UTF-8).
 /// Only columns the player consumes are kept; DiscStock's fee / billing /
 /// version / user-level / reference-speed fields are deliberately dropped.
 #[derive(Debug, Clone, Copy)]
@@ -879,14 +879,15 @@ impl DjmaxDb {
         self.by_tag.extend(other.by_tag);
     }
 
-    /// Look for `DiscStock.csv` (the client's song table) or the trimmed
-    /// `di.dat` near a song library / beside the exe, then inside every pak.
-    /// Song paks often carry their own `Song/DiscStock.csv`: the same 29
-    /// columns but only the one row for that song. Disk keeps the original
-    /// "first non-empty table wins" rule (DiscStock.csv over di.dat); every
-    /// pak table is then merged by tag, so one-row song tables supplement and
-    /// refresh the base instead of replacing it. When no disk table exists the
-    /// trimmed `plus/di.dat` embedded in the binary is used as the base.
+    /// Look for `DiscStock.csv` (the client's song table), `di.csv` or the
+    /// older `di.dat` near a song library / beside the exe (including
+    /// `assets/`), then inside every pak. Song paks often carry their own
+    /// `Song/DiscStock.csv`: the same 29 columns but only the one row for that
+    /// song. Disk keeps the original "first non-empty table wins" rule
+    /// (DiscStock.csv over di.csv); every pak table is then merged by tag, so
+    /// one-row song tables supplement and refresh the base instead of replacing
+    /// it. When no disk table exists the trimmed `assets/di.csv` embedded in
+    /// the binary is used as the base.
     pub fn load_near(dir: &Path) -> Self {
         Self::load_near_with(dir, &scan_paks(dir))
     }
@@ -896,9 +897,9 @@ impl DjmaxDb {
         let mut db = Self::default();
         let exe = crate::library::exe_dir();
         let parent = dir.parent().unwrap_or_else(|| Path::new("."));
-        let dirs = [dir.to_path_buf(), dir.join("plus"), parent.to_path_buf(), parent.join("plus"), exe.join("plus"), exe.clone()];
+        let dirs = [dir.to_path_buf(), dir.join("assets"), parent.to_path_buf(), parent.join("assets"), exe.join("assets"), exe.clone()];
         'disk: for d in dirs {
-            for name in ["DiscStock.csv", "di.dat"] {
+            for name in ["DiscStock.csv", "di.csv", "di.dat"] {
                 if let Ok(bytes) = std::fs::read(d.join(name)) {
                     let parsed = Self::parse(&bytes);
                     if !parsed.by_tag.is_empty() {
@@ -908,15 +909,15 @@ impl DjmaxDb {
                 }
             }
         }
-        // No disk table (e.g. a portable exe moved away from its `plus/`
+        // No disk table (e.g. a portable exe moved away from its `assets/`
         // folder): fall back to the trimmed table compiled into the binary so
         // DJMAX songs still get artist / genre / level / BPM. Pak tables then
         // merge on top by tag, letting a song's own row refresh its entry.
         if db.is_empty() {
-            db = Self::parse(include_bytes!("../plus/di.dat"));
+            db = Self::parse(include_bytes!("../assets/di.csv"));
         }
         for (_, pak) in paks {
-            for name in ["DiscStock.csv", "di.dat"] {
+            for name in ["DiscStock.csv", "di.csv", "di.dat"] {
                 if let Some(e) = pak.find(name) {
                     if let Ok(data) = pak.read(e) {
                         db.merge(Self::parse(&data));

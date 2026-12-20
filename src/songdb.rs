@@ -410,7 +410,7 @@ fn from_bmson_file(path: &Path, library: &str) -> Option<SongEntry> {
 /// DJMAX Online: one `.pt` is one chart (one key count, one difficulty).
 /// Title / composer / genre / level come from the song table, not from the
 /// chart: the original keeps them in a server-side database whose client copy
-/// is `Song/DiscStock.csv` (trimmed and shipped as `plus/di.dat` here).
+/// is `Song/DiscStock.csv` (trimmed and shipped as `assets/di.csv` here).
 /// Without it the tag is shown as the title and level is 0.
 fn from_pt_file(
     path: &Path,

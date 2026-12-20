@@ -222,7 +222,7 @@ fn di_dat_decodes_metadata_and_levels() {
 fn di_dat_utf8_and_euckr_parse_the_same() {
     let euc = di_bytes();
     // Replace the EUC-KR title with its UTF-8 form, as in the repaired
-    // `plus/di.dat` shipped with this project.
+    // `assets/di.csv` shipped with this project.
     let utf8_title = "♪_바람에게_부탁해".as_bytes();
     let pos = euc.windows(DI_ROW_TITLE.len()).position(|w| w == DI_ROW_TITLE).unwrap();
     let mut uni = Vec::new();
@@ -378,9 +378,9 @@ fn discstock_csv_layout_matches_the_trimmed_table() {
     assert_eq!(m.levels_5, [3, 7, 11, 11, 14]);
     assert_eq!(m.levels_7, [3, 7, 11, 11, 18]);
 
-    // The shipped `plus/di.dat` is this table with unused columns removed and
-    // transcoded to UTF-8; both layouts must produce the same metadata.
-    let shipped = DjmaxDb::parse(include_bytes!("../plus/di.dat"));
+    // The shipped `assets/di.csv` is this table with unused columns removed
+    // and transcoded to UTF-8; both layouts must produce the same metadata.
+    let shipped = DjmaxDb::parse(include_bytes!("../assets/di.csv"));
     let s = shipped.get("ai").unwrap();
     assert_eq!(s.title_display(), m.title_display());
     assert_eq!(s.levels_5, m.levels_5);
@@ -406,7 +406,7 @@ fn load_near_prefers_discstock_csv() {
 
 #[test]
 fn embedded_song_table_supplies_djmax_metadata() {
-    // A portable exe moved away from its `plus/` folder still has the
+    // A portable exe moved away from its `assets/` folder still has the
     // embedded table as the base for artist / genre / level / BPM.
     let db = o2mania_rs::djmax::DjmaxDb::load_near_with(
         Path::new("/does/not/exist/o2mania-rs-embedded-table"),

@@ -40,15 +40,47 @@ const THUMB_COLS: u32 = 6;
 // Matches `App::COVER_CACHE_MAX`: `thumbs` holds an Arc to each decoded image,
 // so it too must be bounded or evicted covers would stay resident anyway.
 const THUMB_SLOTS: u32 = 24;
-/// Draws without a cold glyph rasterisation before the parsed-font pool is
-/// dropped. `fontdue::Font` expands every outline in the font, so the pool is
-/// only worth keeping while characters are actually being added.
-const FONT_POOL_IDLE_FRAMES: u32 = 180;
+/// Parsed `fontdue::Font`s are kept for the lifetime of the renderer. They
+/// expand every outline in a CJK face, so both parsing and dropping them are
+/// multi-megabyte jobs; a timed idle eviction showed up as periodic frame drops
+/// during long O2Jam songs even though audio playback was unaffected.
 const WHITE_UV: [f32; 4] = {
     let u = 0.5 / ATLAS_W as f32;
     let v = 0.5 / ATLAS_H as f32;
     [u, v, u, v]
 };
+
+/// Glyph cache key size, quantised to 4px steps. Play-screen text animates
+/// its size every frame (judgement pop, COMBO pulse), so rounding to 1px
+/// creates a fresh `(char, px)` key almost every frame. Once the 2048x1024
+/// glyph half fills up, `draw` resets the whole cache and replays the Draw
+/// list -- a periodic multi-millisecond stall unrelated to note count, which
+/// is exactly the O2JAM stutter. Coarser buckets bound the key set to a few
+/// hundred glyphs so the atlas never fills during a song.
+fn glyph_px(size: f32) -> u16 {
+    let s = size.round().max(6.0).min(96.0) as u32;
+    ((s / 4) * 4).max(6) as u16
+}
+
+/// Choose a concrete present mode from the surface capabilities. AutoNoVsync
+/// silently falls back to Fifo when the backend has no no-vsync mode, which
+/// makes the GUI switch look like a no-op; pick Immediate / Mailbox explicitly
+/// when available. FifoRelaxed is still refresh-aligned, but avoids a strict
+/// queue on backends that expose no Immediate mode.
+fn choose_present_mode(caps: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
+    use wgpu::PresentMode as P;
+    let want: &[P] = if vsync {
+        &[P::Fifo, P::FifoRelaxed, P::AutoVsync]
+    } else {
+        &[P::Immediate, P::Mailbox, P::FifoRelaxed, P::AutoNoVsync, P::Fifo]
+    };
+    for &m in want {
+        if caps.contains(&m) || matches!(m, P::AutoVsync | P::AutoNoVsync) {
+            return m;
+        }
+    }
+    if vsync { P::AutoVsync } else { P::AutoNoVsync }
+}
 
 const SHADER: &str = r#"
 struct Uniforms { screen: vec2<f32>, };
@@ -118,6 +150,9 @@ pub struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// Present modes actually exposed by the surface, so runtime vsync
+    /// toggles can pick a concrete no-vsync mode instead of an Auto fallback.
+    present_modes: Vec<wgpu::PresentMode>,
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform_buf: wgpu::Buffer,
@@ -128,7 +163,7 @@ pub struct Gfx {
     glyphs: HashMap<(char, u16), Glyph>,
     /// Parsed `fontdue::Font`s, indexed like the font chain. Font outlines are
     /// expensive to expand (tens of MB for a CJK face), so the pool is kept
-    /// across frames and across cache resets.
+    /// for the renderer's lifetime and survives glyph-cache resets.
     font_pool: Vec<Option<fontdue::Font>>,
     /// Glyphs that no font covers. Without this, every frame would retry the
     /// expensive cold path for the same char. Only "no font has this glyph"
@@ -148,10 +183,6 @@ pub struct Gfx {
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
-    /// True when this draw rasterised at least one cold glyph. The parsed-font
-    /// pool is released after this many draws without one.
-    font_cold: bool,
-    font_idle: u32,
     /// Last uploaded cover (pointer-compared) and its rect inside the atlas.
     bga: Option<(Arc<BgaImage>, (u32, u32, u32, u32))>,
     /// BMS BGA layers: one fixed 512x512 quadrant of the left lower atlas
@@ -241,12 +272,13 @@ impl Gfx {
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "surface exposes no texture format".to_string())?;
         let size = window.inner_size();
+        let present_modes = caps.present_modes.clone();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: choose_present_mode(&present_modes, true),
             alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Opaque),
             color_space: wgpu::SurfaceColorSpace::Auto,
             desired_maximum_frame_latency: 2,
@@ -450,6 +482,7 @@ impl Gfx {
             device,
             queue,
             config,
+            present_modes,
             pipeline,
             bind_group,
             uniform_buf,
@@ -466,8 +499,6 @@ impl Gfx {
             cursor_x: 2,
             cursor_y: 2,
             row_h: 0,
-            font_cold: false,
-            font_idle: 0,
             bga: None,
             bga_layers: [None, None, None, None],
             bga_scaled: HashMap::new(),
@@ -488,14 +519,11 @@ impl Gfx {
         );
     }
 
-    /// AutoVsync / AutoNoVsync fall back on every backend, so no capability
-    /// probing is needed when the player flips the switch at runtime.
+    /// Pick the best concrete mode the surface actually reports. AutoNoVsync
+    /// can fall back to Fifo, which made the switch appear to do nothing on
+    /// backends that expose Immediate or Mailbox.
     pub fn set_vsync(&mut self, on: bool) {
-        let mode = if on {
-            wgpu::PresentMode::AutoVsync
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        };
+        let mode = choose_present_mode(&self.present_modes, on);
         if self.config.present_mode != mode {
             self.config.present_mode = mode;
             self.surface.configure(&self.device, &self.config);
@@ -634,7 +662,6 @@ impl Gfx {
         px: u16,
         pool: &mut Vec<Option<fontdue::Font>>,
     ) -> Option<Glyph> {
-        self.font_cold = true;
         if pool.len() != fonts.len() {
             pool.clear();
             pool.resize_with(fonts.len(), || None);
@@ -888,7 +915,7 @@ impl Gfx {
         scroll: bool,
         fonts: &[FontBytes],
     ) {
-        let px = (size.round().max(6.0).min(96.0)) as u16;
+        let px = glyph_px(size);
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         for ch in text.chars() {
@@ -936,7 +963,7 @@ impl Gfx {
         box_w: f32,
         fonts: &[FontBytes],
     ) {
-        let px = (size.round().max(6.0).min(96.0)) as u16;
+        let px = glyph_px(size);
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         for ch in text.chars() {
@@ -980,7 +1007,7 @@ impl Gfx {
         right: bool,
         fonts: &[FontBytes],
     ) {
-        let px = (size.round().max(6.0).min(96.0)) as u16;
+        let px = glyph_px(size);
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         let mut above = 0.0f32; // highest ink above the baseline
@@ -1252,15 +1279,9 @@ impl Gfx {
             return Err("queue.submit failed".to_string());
         }
         self.queue.present(output);
-        if self.font_cold {
-            self.font_cold = false;
-            self.font_idle = 0;
-        } else {
-            self.font_idle = self.font_idle.saturating_add(1);
-            if self.font_idle >= FONT_POOL_IDLE_FRAMES {
-                self.font_pool.clear();
-            }
-        }
+        // The parsed-font pool is deliberately not evicted here: dropping a
+        // CJK fontdue::Font frees tens of MB on the render thread, and doing
+        // it on an idle timer produced a regular frame-rate dip during play.
         Ok(self.animating)
     }
 }

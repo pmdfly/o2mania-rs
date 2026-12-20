@@ -248,6 +248,24 @@ fn real_vce_clips_decode_to_sprite_cycles() {
 }
 
 #[test]
+fn real_clip_keyframes_keep_sprites_visible() {
+    // The fourth colour channel in real VCMF keys is a D3DCOLOR word whose
+    // bit pattern reads back as a denormal f32. Treating that as a normalised
+    // alpha made the composed BGA tile black, i.e. the BGA never appeared.
+    for file in ["Light.vce", "BG_8_1.vce"] {
+        let d = std::fs::read(format!("{REAL}{file}")).unwrap();
+        let v = parse_vcm(&d).unwrap();
+        assert!(!v.keys.is_empty());
+        for k in &v.keys {
+            assert_eq!(k.alpha, 1.0, "{file} key {} faded out", k.frame);
+            assert!(k.color[0..3].iter().all(|&c| c >= 0.0));
+        }
+        // A mid-clip transform must still be fully opaque.
+        assert_eq!(v.transform_at(v.frames / 2).alpha, 1.0);
+    }
+}
+
+#[test]
 fn bga_resource_lookup_keys_cover_every_layout() {
     use o2mania_rs::djmax_bga::{entry_dir, is_vcq_name, norm_bga_name, resource_keys};
 

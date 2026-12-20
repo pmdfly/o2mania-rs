@@ -137,6 +137,9 @@ struct State {
     last_click: Option<(Instant, f32, f32)>,
     left_held: bool,
     applied_vsync: bool,
+    /// Current monitor refresh in Hz, used to decide when vsync can do the
+    /// pacing on its own. Zero when the platform cannot report it.
+    refresh_hz: u32,
     /// Frames presented in the current fps measurement window.
     fps_frames: u32,
     fps_window: Instant,
@@ -158,6 +161,7 @@ impl State {
             gfx: None,
             window: None,
             applied_vsync: app.config.vsync,
+            refresh_hz: 0,
             app,
             held: HashSet::new(),
             just: Vec::new(),
@@ -239,15 +243,20 @@ impl State {
         }
     }
 
-    /// Software pacing deadline, always active. `fps_limit` is a *cap*: with
-    /// vsync on, `present()` still aligns the frame to the nearest refresh, so
-    /// on a 240 Hz display a 60 fps limit presents every 4th refresh while a
-    /// 300 fps limit is naturally clamped to 240. Dropping the gate whenever
-    /// vsync is on made the setting a no-op and let a high-refresh monitor
-    /// drive the whole render loop as fast as the CPU could build frames.
+    /// Software pacing deadline. `fps_limit` is a *cap*; with vsync on and a
+    /// cap at or above the monitor's refresh rate, `present()` already paces
+    /// the loop, so the software gate must stand down. Keeping it active in
+    /// that case adds one whole gate interval after every draw and quantises
+    /// a 240 Hz display down to roughly 70 fps. When the limit is below the
+    /// refresh rate, the gate still caps it (60 fps on 240 Hz presents every
+    /// 4th refresh).
     fn frame_interval(&self) -> Option<Duration> {
+        let limit = self.app.config.fps_limit.max(1);
+        if self.app.config.vsync && self.refresh_hz > 0 && limit >= self.refresh_hz {
+            return None;
+        }
         Some(Duration::from_micros(
-            (1_000_000.0 / self.app.config.fps_limit.max(1) as f64) as u64,
+            (1_000_000.0 / limit as f64) as u64,
         ))
     }
 
@@ -280,6 +289,11 @@ impl ApplicationHandler for State {
                 return;
             }
         };
+        if let Some(m) = window.current_monitor() {
+            if let Some(mhz) = m.refresh_rate_millihertz() {
+                self.refresh_hz = (mhz / 1000).max(1);
+            }
+        }
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
         // only leave ASCII keys and committed text never reaches the input box.
         window.set_ime_allowed(true);
@@ -644,8 +658,14 @@ impl ApplicationHandler for State {
                 // between ~64 and ~32 fps. Sleep most of the wait and yield
                 // for the last fraction of a millisecond under Poll instead.
                 let now = Instant::now();
-                if self.next_frame <= now || self.next_frame > now + f {
-                    self.next_frame = now + f; // lost the anchor: re-anchor once
+                if self.next_frame <= now {
+                    // Behind schedule (draw + vsync cost exceeded one gate):
+                    // resume immediately instead of paying another whole
+                    // interval. The deadline still advances absolutely below.
+                    self.next_frame = now;
+                } else if self.next_frame > now + f {
+                    // Only a wildly stale deadline needs re-anchoring.
+                    self.next_frame = now + f;
                 }
                 let wait = self.next_frame.saturating_duration_since(now);
                 if wait > Duration::from_micros(700) {
@@ -656,11 +676,10 @@ impl ApplicationHandler for State {
                 }
                 self.next_frame += f;
             }
-            // The software gate above caps the cadence; with vsync on,
-            // present() additionally aligns it to the nearest refresh. The
-            // gate never tries to predict that phase, so a limit that is not
-            // an exact multiple of the refresh interval simply settles on the
-            // nearest achievable rate instead of dropping to a fraction.
+            // When present, the software gate caps the cadence; with vsync on,
+            // present() aligns it to the nearest refresh. At caps >= refresh
+            // frame_interval() already returned None, so present() is the only
+            // pacer and no extra interval is folded into the period.
             self.dirty = false;
             if let Some(window) = &self.window {
                 window.request_redraw();

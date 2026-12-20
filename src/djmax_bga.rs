@@ -229,12 +229,15 @@ impl Transform {
         for i in 0..4 {
             self.color[i] = self.base[14 + i];
         }
-        // A zero D3DCOLOR means the clip does not modulate its vertices
-        // (the other draw path forces alpha to 0xff); keep the sprite
-        // visible instead of blending it away entirely.
+        // The fourth channel is a packed D3DCOLOR word read back as f32, not a
+        // normalised alpha. Real clips carry denormal bit patterns there
+        // (e.g. 2.8e-45 from 0x00000002), i.e. "no vertex modulation": the
+        // original forces alpha to 0xff on that draw path. Treat anything
+        // outside a plausible 0..255 byte value as that case; otherwise the
+        // composite alpha is ~1e-47 and every BGA frame comes out black.
         if self.color.iter().all(|v| *v <= 0.0) {
             self.color = [255.0; 4];
-        } else if self.color[3] <= 0.0 {
+        } else if self.color[3] < 1.0 {
             self.color[3] = 255.0;
         }
         self.alpha = (self.color[3] / 255.0).clamp(0.0, 1.0);
