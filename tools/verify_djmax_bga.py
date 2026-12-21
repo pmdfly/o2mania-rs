@@ -80,6 +80,18 @@ def unmask_vce(d):
     return bytes(out)
 
 
+def blend_factors(blend, sc, a, da=0.0):
+    """D3DBLEND_* pair from key +0x70/+0x74 -> (fs, fd) in
+    out = src*fs + dst*fd. `0x45ed7e`/`0x45ed92` copy the words into the
+    draw record, `0x410fdb`/`0x410ff2` install them as D3DRS_SRCBLEND /
+    D3DRS_DESTBLEND. `da` is the backbuffer alpha (0 in the original);
+    with da=1 the (9,8) preset evaluates to (0,0) and paints black."""
+    def f(v):
+        return {1: 0.0, 2: 1.0, 3: sc, 4: 1.0 - sc, 5: a, 6: 1.0 - a,
+                7: da, 8: 1.0 - da, 9: min(a, 1.0 - da), 10: a}.get(v, 0.0)
+    return f(blend[0]), f(blend[1])
+
+
 def key_at(d, b, paired=False):
     """0x463f80 copies one 0x7c key block to the front of a 0xfc record,
     then a 4-byte flag, then an optional 0x7c slope block. In-memory offsets
@@ -103,7 +115,7 @@ def key_at(d, b, paired=False):
     step, mode, ibase = f32(d, m(0x58)), u32(d, m(0x54)), f32(d, m(0x50))
     rot = f32(d, m(0x5c))
     rs = f32(d, b + 0x7c + 0x5c) if has_slopes else 0.0
-    blend = "add" if (u32(d, m(0x70)), u32(d, m(0x74))) == (2, 2) else "alpha"
+    blend = (u32(d, m(0x70)), u32(d, m(0x74)))
     return sync(dict(frame=frame, base=base, slopes=slopes, has_slopes=has_slopes,
                      rotation=rot, rotation_slope=rs, blend=blend, hidden=hidden,
                      image_base=ibase, image_mode=mode, image_step=step))
@@ -282,7 +294,7 @@ def transform_at(clip, frame):
                     uv=(0.0, 0.0, 1.0, 1.0),
                     quad=(-128.0, -128.0, 128.0, -128.0, 128.0, 128.0, -128.0, 128.0),
                     color=(255.0,) * 4, alpha=1.0, rotation=0.0, rotation_slope=0.0,
-                    blend="alpha")
+                    blend=(5, 6))
     t = eval_key(k, max(0, frame - k["frame"]))
     t["frame"] = frame
     return t
@@ -467,7 +479,7 @@ def check_synthetic():
     flat = dict(fps=FPS, frames=800, images=["a.png", "b.png", "c.png"],
                 keys=[sync(dict(frame=0, base=base, slopes=[0.0] * 18,
                                 has_slopes=False, rotation=0.0,
-                                rotation_slope=0.0, blend="add",
+                                rotation_slope=0.0, blend=(2, 2),
                                 image_base=0.0, image_mode=3,
                                 image_step=1.0))])
     assert [image_at(flat, f) for f in (0, 400, 799)] == ["a.png"] * 3
@@ -483,11 +495,11 @@ def check_synthetic():
                 + [-128.0] * 4 + [0.0] * 4 + [255.0] * 4)
         key = sync(dict(frame=0, base=base, slopes=[0.0] * 18,
                         has_slopes=False, rotation=0.0, rotation_slope=0.0,
-                        blend="add", image_base=0.0, image_mode=0,
+                        blend=(2, 2), image_base=0.0, image_mode=0,
                         image_step=0.0))
         end = sync(dict(frame=frames, base=base, slopes=[0.0] * 18,
                         has_slopes=False, rotation=0.0, rotation_slope=0.0,
-                        blend="add", image_base=0.0, image_mode=0,
+                        blend=(2, 2), image_base=0.0, image_mode=0,
                         image_step=0.0))
         return dict(fps=FPS, frames=frames, images=list(imgs), keys=[key, end],
                     groups=[dict(images=list(imgs), keys=[key, end])])
@@ -554,7 +566,7 @@ def check_synthetic():
     # key's stamp. With >=2 keys 0x45ed01 scans for the last key at/before.
     one_key = sync(dict(frame=0, base=base, slopes=[0.0] * 18,
                         has_slopes=False, rotation=0.0, rotation_slope=0.0,
-                        blend="add", image_base=0.0, image_mode=0,
+                        blend=(2, 2), image_base=0.0, image_mode=0,
                         image_step=0.0))
     one = dict(images=["a.png"], keys=[one_key])
     assert group_key_for(one, 0) is one["keys"][0]
@@ -662,7 +674,7 @@ def check_pak(pak_path):
     # imageless clips use the fixed 800x600 rectangle. So the per-frame
     # animation lives in the rotation / rotation slope and quad slopes.
     drawn = hidden = 0
-    blends = {"add": 0, "alpha": 0}
+    blends = {}
     rotating = 0
     for c in clips.values():
         for g in c["groups"]:
@@ -689,7 +701,7 @@ def check_pak(pak_path):
     # All shipped sprite clips use (2,2) = ONE/ONE; the (5,6) alpha preset
     # in 0x410190 belongs to the imageless/general-script draw path. Hidden
     # keys are end-of-clip sentinels whose frame stamp equals clip.frames.
-    assert blends["add"] > 0
+    assert blends.get((2, 2), 0) > 0
     return timeline
 
 
@@ -704,7 +716,7 @@ def check_real_clip_visibility():
         c = vcm_fields(d)
         assert c["keys"]
         assert all(k["alpha"] in (0.0, 1.0) for k in c["keys"]), file
-        assert all(k["blend"] == "add" for k in c["keys"]), file
+        assert all(k["blend"] == (2, 2) for k in c["keys"]), file
         # On the ONE/ONE path vertex alpha does not modulate RGB, so a
         # truncated zero alpha must not turn the whole draw invisible.
         assert transform_at(c, c["frames"] // 2)["origin"] == (400.0, 300.0)
@@ -802,6 +814,7 @@ def check_shapes_match_the_original(songs_dir):
         paks += sorted(glob.glob(os.path.join(extra, "*.pak")))
     n = dict(clips=0, groups=0, keys=0, paired=0, single=0, multi_group=0,
              dup_stamp_groups=0, nan_slope_keys=0)
+    blends = {}
     for path in paks:
         data, ents, _, _ = RP.open_pak(path)
         for e in ents:
@@ -840,6 +853,7 @@ def check_shapes_match_the_original(songs_dir):
                     n["nan_slope_keys"] += any(v != v for v in k["slopes"])
                     assert k["image_mode"] <= 5
                     assert k["rotation"] == k["rotation"] and abs(k["rotation"]) <= 8192
+                    blends[k["blend"]] = blends.get(k["blend"], 0) + 1
     assert n["clips"] >= 200 and n["groups"] > n["clips"], n
     assert (n["paired"] > 0 and n["multi_group"] > 0
             and n["dup_stamp_groups"] > 0 and n["nan_slope_keys"] > 0), n
@@ -848,6 +862,16 @@ def check_shapes_match_the_original(songs_dir):
     print(f"  {n['dup_stamp_groups']} groups keep duplicate stamps, "
           f"{n['nan_slope_keys']} unreachable sentinel keys keep NaN slopes "
           "(no dedup, no clamps)")
+    # (5,2) SRCALPHA/ONE and (9,8) SRCALPHASAT/INVDESTALPHA are the
+    # black-backed light layers. Collapsing them into SRCALPHA/INVSRCALPHA
+    # turns their black JPEG background into an opaque rectangle.
+    assert blends.get((5, 2), 0) > 0 and blends.get((9, 8), 0) > 0, blends
+    assert blend_factors((5, 2), 1.0, 1.0) == (1.0, 1.0)
+    assert blend_factors((5, 2), 0.0, 0.0) == (0.0, 1.0)
+    assert blend_factors((9, 8), 0.0, 0.5) == (0.5, 1.0)
+    print(f"  blend pairs: {len(blends)} distinct, "
+          f"(5,2)={blends[(5, 2)]} light keys, (9,8)={blends[(9, 8)]} "
+          "SRCALPHASAT keys (additive, no black rectangle)")
 
 
 if __name__ == "__main__":

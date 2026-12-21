@@ -1729,16 +1729,15 @@ const BGA_SCALE_Y: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_H;
 /// D3DCOLOR packs the three truncated vertex colour bytes and forces the
 /// alpha byte to 0xff (`or ecx,0xffffff00` at `0x45f23f`).
 fn draw_djmax_color_quad(canvas: &mut [u8], t: &djmax_bga::Transform) {
-    let additive = t.blend == djmax_bga::BlendMode::Add;
+    // `0x45f23f` forces the imageless record's D3DCOLOR alpha byte to 0xff,
+    // so the source alpha is 1 here. The D3DBLEND words still come from the
+    // key's +0x70 / +0x74 and are evaluated per channel (SRCCOLOR etc.).
     for px in canvas.chunks_exact_mut(4) {
         for c in 0..3 {
             let sc = t.color[c];
             let dc = px[c] as f32;
-            px[c] = if additive {
-                (dc + sc).clamp(0.0, 255.0) as u8
-            } else {
-                sc.clamp(0.0, 255.0) as u8 // SRCALPHA=1 / INVSRCALPHA=0
-            };
+            let (fs, fd) = t.blend.factors(sc / 255.0, 1.0, 0.0);
+            px[c] = (sc * fs + dc * fd).clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -1770,9 +1769,10 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
     let uv = [
         (u0, v0), (u0 + du, v0), (u0, v0 + dv), (u0 + du, v0 + dv),
     ];
-    // 0x4101f0 installs ONE/ONE (additive), 0x410190 SRCALPHA/INVSRCALPHA.
-    // The clip's +0x70 word selects which one each draw record uses.
-    let additive = t.blend == djmax_bga::BlendMode::Add;
+    // Each record carries its own SRCBLEND / DESTBLEND words (+0x70 / +0x74
+    // -> draw record +0xe4 / +0xe8); `0x410fdb` / `0x410ff2` install them.
+    // `0x410fd4` leaves ALPHATESTENABLE off, so alpha=0 texels with colour
+    // still reach the blend equation.
     let gain = [
         (t.color[0] / 255.0).clamp(0.0, 1.0),
         (t.color[1] / 255.0).clamp(0.0, 1.0),
@@ -1782,12 +1782,10 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
     // by `color[3]/255` a second time squared every fade and washed the
     // composite out to near-black for clips with real modulation.
     // `0x45f098` truncates the alpha word into the D3DCOLOR's high byte.
-    // With SRCBLEND=ONE / DESTBLEND=ONE that byte never modulates RGB, so a
-    // truncated zero alpha must not suppress the whole additive draw.
+    // Whether it modulates RGB is decided by the record's own SRCBLEND /
+    // DESTBLEND words, so a truncated zero alpha must not suppress the
+    // whole draw here.
     let alpha = t.alpha;
-    if alpha <= 0.0 && !additive {
-        return;
-    }
     // D3DPT_TRIANGLESTRIP: (v0,v1,v2) then (v1,v3,v2) -- the odd triangle
     // swaps winding, so the diagonal runs TR-BL.
     for tri in [[0usize, 1, 2], [1, 3, 2]] {
@@ -1826,10 +1824,9 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                 if src + 4 > s.rgba.len() {
                     continue;
                 }
+                // D3DTSS_COLOROP / ALPHAOP MODULATE: the pipeline's source
+                // is texRGB * diffuseRGB, its alpha texA * diffuseA.
                 let a = (s.rgba[src + 3] as f32 / 255.0 * alpha).clamp(0.0, 1.0);
-                if a <= 0.0 && !additive {
-                    continue;
-                }
                 let dst = ((y as usize) * TILE as usize + x as usize) * 4;
                 if dst + 4 > canvas.len() {
                     continue;
@@ -1837,16 +1834,12 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                 for c in 0..3 {
                     let sc = s.rgba[src + c] as f32 * gain[c];
                     let dc = canvas[dst + c] as f32;
-                    // SRCBLEND=ONE / DESTBLEND=ONE: alpha does not take part.
-                    // `0x410fd4` also leaves ALPHATESTENABLE off, so texels
-                    // with alpha=0 but non-zero RGB still add their colour.
-                    // Scaling by the texel alpha here made the additive
-                    // mesh/light layers much dimmer than the original.
-                    canvas[dst + c] = if additive {
-                        (sc + dc).clamp(0.0, 255.0) as u8
-                    } else {
-                        (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8
-                    };
+                    // D3D backbuffer alpha is 0 (see BlendMode::factors);
+                    // (5,2) SRCALPHA/ONE and (9,8) SRCALPHASAT/INVDESTALPHA
+                    // therefore add only the bright texels of a black-backed
+                    // JPEG instead of erasing the backdrop to black.
+                    let (fs, fd) = t.blend.factors(sc / 255.0, a, 0.0);
+                    canvas[dst + c] = (sc * fs + dc * fd).clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -5111,9 +5104,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     favorite_path = Some(p.song.path.clone());
                 }
                 p.update(&app.audio, &app.config, &input);
-                // BGA 关掉时连视频帧都不再解码：advance() 里的
-                // frame_at 才是视频路径的主要 CPU 开销。
-                if app.config.play_bga {
+                // 两个开关任一关闭时都不再解码：advance() 里的
+                // frame_at 才是视频 / DJMAX 合成路径的主要 CPU 开销。
+                // 与 main.rs 选 bga_frames、render.rs 发 BgaFrame 的条件
+                // 保持一致，否则 show_bga=0 会白解码出没人引用的帧。
+                if app.config.play_bga && app.skin.show_bga {
                     if let Some(track) = &mut p.bga_track {
                         track.advance(p.now_ms);
                     }
@@ -5711,7 +5706,7 @@ mod djmax_bga_player_tests {
         let mut alpha_canvas = grey();
         super::draw_djmax_sprite(&mut alpha_canvas, &sprite, &t2);
         assert_eq!(at(&alpha_canvas, 20, 20), [200, 0, 0], "alpha preset replaces");
-        t2.blend = crate::djmax_bga::BlendMode::Add;
+        t2.blend = crate::djmax_bga::BlendMode::ADD;
         let mut add_canvas = grey();
         super::draw_djmax_sprite(&mut add_canvas, &sprite, &t2);
         assert_eq!(at(&add_canvas, 20, 20), [255, 100, 100], "additive preset adds");
@@ -5727,7 +5722,7 @@ mod djmax_bga_player_tests {
         };
         let mut t3 = Transform::default_at(0);
         t3.quad = full;
-        t3.blend = crate::djmax_bga::BlendMode::Add;
+        t3.blend = crate::djmax_bga::BlendMode::ADD;
         let mut c3 = grey();
         super::draw_djmax_sprite(&mut c3, &hidden, &t3);
         assert_eq!(at(&c3, 256, 256), [200, 150, 100], "ONE/ONE ignores texel alpha");

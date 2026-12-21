@@ -9,7 +9,7 @@
 //! call, with all blending done by the GPU in submission order.
 
 use crate::color::Color;
-use crate::draw::{BgaImage, CoverState, Draw, Viewport};
+use crate::draw::{BgaImage, CoverState, Draw, Viewport, TXT_LARGE};
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -50,18 +50,10 @@ const WHITE_UV: [f32; 4] = {
     [u, v, u, v]
 };
 
-/// Glyph cache key size, quantised to 4px steps. Play-screen text animates
-/// its size every frame (judgement pop, COMBO pulse), so rounding to 1px
-/// creates a fresh `(char, px)` key almost every frame. Once the 2048x1024
-/// glyph half fills up, `draw` resets the whole cache and replays the Draw
-/// list -- a periodic multi-millisecond stall unrelated to note count, which
-/// is exactly the O2JAM stutter. Coarser buckets bound the key set to a few
-/// hundred glyphs so the atlas never fills during a song.
-fn glyph_px(size: f32) -> u16 {
-    let s = size.round().max(6.0).min(96.0) as u32;
-    ((s / 4) * 4).max(6) as u16
-}
-
+/// One glyph bitmap per character, rasterised once at `TXT_LARGE` in physical
+/// pixels (`TXT_LARGE * scale`). `TXT_SMALL` draws the same UVs with logically
+/// scaled metrics, so the cache key is just `char`: no per-size bitmaps, no
+/// 4px quantisation, and no multi-size replay stall when the atlas fills.
 /// Choose a concrete present mode from the surface capabilities. AutoNoVsync
 /// silently falls back to Fifo when the backend has no no-vsync mode, which
 /// makes the GUI switch look like a no-op; pick Immediate / Mailbox explicitly
@@ -150,7 +142,23 @@ struct Glyph {
     advance: f32,
 }
 
+fn scale_glyph(g: Glyph, k: f32) -> Glyph {
+    Glyph {
+        uv: g.uv,
+        w: g.w * k,
+        h: g.h * k,
+        xmin: g.xmin * k,
+        ymin: g.ymin * k,
+        advance: g.advance * k,
+    }
+}
+
 pub struct Gfx {
+    /// System scale factor captured once at startup. Quads, hit regions and
+    /// the uniform are in logical units; glyph bitmaps are physical.
+    scale: f32,
+    /// Physical rasterisation size of the single glyph set.
+    glyph_px: u16,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -165,7 +173,7 @@ pub struct Gfx {
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
     quads: Vec<Quad>,
-    glyphs: HashMap<(char, u16), Glyph>,
+    glyphs: HashMap<char, Glyph>,
     /// Parsed `fontdue::Font`s, indexed like the font chain. Font outlines are
     /// expensive to expand (tens of MB for a CJK face), so the pool is kept
     /// for the renderer's lifetime and survives glyph-cache resets.
@@ -174,7 +182,7 @@ pub struct Gfx {
     /// expensive cold path for the same char. Only "no font has this glyph"
     /// lands here; atlas exhaustion is tracked separately (`glyph_full`) and
     /// never blacklists a character.
-    glyph_misses: HashSet<(char, u16)>,
+    glyph_misses: HashSet<char>,
     /// Glyph half of the atlas ran out mid-frame: skip the rest of this frame's
     /// cold rasterisations and trigger one replay of the Draw list. Cleared at
     /// the start of every draw and by `reset_glyph_cache`.
@@ -211,6 +219,7 @@ pub struct Gfx {
 
 impl Gfx {
     pub fn new(window: &Window) -> Result<Self, String> {
+        let scale = (window.scale_factor() as f32).max(1.0);
         // Let wgpu pick among the compiled-in backends. The D3D12 backend
         // keeps large shader-visible descriptor heaps and gpu-allocator upload
         // heaps alive for the whole run; on machines with a Vulkan driver the
@@ -483,6 +492,8 @@ impl Gfx {
         });
 
         let gfx = Gfx {
+            scale,
+            glyph_px: (TXT_LARGE * scale).round().max(6.0) as u16,
             surface,
             device,
             queue,
@@ -512,7 +523,7 @@ impl Gfx {
             phase: 0,
             animating: false,
         };
-        gfx.write_uniforms(size.width.max(1) as f32, size.height.max(1) as f32);
+        gfx.write_uniforms(size.width.max(1) as f32 / scale, size.height.max(1) as f32 / scale);
         Ok(gfx)
     }
 
@@ -549,7 +560,7 @@ impl Gfx {
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
-        self.write_uniforms(w as f32, h as f32);
+        self.write_uniforms(w as f32 / self.scale, h as f32 / self.scale);
     }
 
     fn write_region(&self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
@@ -646,8 +657,9 @@ impl Gfx {
         self.write_region(0, y0, w, h, &pixels);
     }
 
-    fn ensure_glyph(&mut self, fonts: &[FontBytes], ch: char, px: u16) -> Option<Glyph> {
-        let key = (ch, px);
+    fn ensure_glyph(&mut self, fonts: &[FontBytes], ch: char) -> Option<Glyph> {
+        let key = ch;
+        let px = self.glyph_px;
         if let Some(g) = self.glyphs.get(&key) {
             return Some(*g);
         }
@@ -711,9 +723,9 @@ impl Gfx {
                 h: 0.0,
                 xmin: 0.0,
                 ymin: 0.0,
-                advance: metrics.advance_width,
+                advance: metrics.advance_width / self.scale,
             };
-            self.glyphs.insert((ch, px), g);
+            self.glyphs.insert(ch, g);
             return Some(g);
         }
         let (x, y) = match self.alloc(w, h) {
@@ -736,11 +748,11 @@ impl Gfx {
                 (x as f32 + w as f32 - 0.5) / ATLAS_W as f32,
                 (y as f32 + h as f32 - 0.5) / ATLAS_H as f32,
             ],
-            w: w as f32,
-            h: h as f32,
-            xmin: metrics.xmin as f32,
-            ymin: metrics.ymin as f32,
-            advance: metrics.advance_width,
+            w: w as f32 / self.scale,
+            h: h as f32 / self.scale,
+            xmin: metrics.xmin as f32 / self.scale,
+            ymin: metrics.ymin as f32 / self.scale,
+            advance: metrics.advance_width / self.scale,
         };
         self.glyphs.insert((ch, px), g);
         Some(g)
@@ -945,15 +957,15 @@ impl Gfx {
         scroll: bool,
         fonts: &[FontBytes],
     ) {
-        let px = glyph_px(size);
+        let k = size / TXT_LARGE;
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         for ch in text.chars() {
-            if let Some(g) = self.ensure_glyph(fonts, ch, px) {
+            if let Some(g) = self.ensure_glyph(fonts, ch).map(|g| scale_glyph(g, k)) {
                 total += g.advance;
                 glyphs.push(Some(g));
             } else {
-                total += px as f32 * 0.5;
+                total += TXT_LARGE * 0.5 * k;
                 glyphs.push(None);
             }
         }
@@ -976,7 +988,7 @@ impl Gfx {
                         }
                         cx += g.advance;
                     }
-                    None => cx += px as f32 * 0.5,
+                    None => cx += TXT_LARGE * 0.5 * k,
                 }
             }
         }
@@ -993,17 +1005,17 @@ impl Gfx {
         box_w: f32,
         fonts: &[FontBytes],
     ) {
-        let px = glyph_px(size);
+        let k = size / TXT_LARGE;
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         for ch in text.chars() {
-            if let Some(g) = self.ensure_glyph(fonts, ch, px) {
+            if let Some(g) = self.ensure_glyph(fonts, ch).map(|g| scale_glyph(g, k)) {
                 total += g.advance;
                 glyphs.push(Some(g));
             } else {
                 // No font covers it: advance by one em so the rest of the line
                 // keeps its alignment instead of collapsing.
-                total += px as f32 * 0.5;
+                total += TXT_LARGE * 0.5 * k;
                 glyphs.push(None);
             }
         }
@@ -1017,7 +1029,7 @@ impl Gfx {
                     }
                     cx += g.advance;
                 }
-                None => cx += px as f32 * 0.5,
+                None => cx += TXT_LARGE * 0.5 * k,
             }
         }
     }
@@ -1037,13 +1049,13 @@ impl Gfx {
         right: bool,
         fonts: &[FontBytes],
     ) {
-        let px = glyph_px(size);
+        let k = size / TXT_LARGE;
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total = 0.0f32;
         let mut above = 0.0f32; // highest ink above the baseline
         let mut below = 0.0f32; // lowest ink below the baseline (negative)
         for ch in text.chars() {
-            match self.ensure_glyph(fonts, ch, px) {
+            match self.ensure_glyph(fonts, ch).map(|g| scale_glyph(g, k)) {
                 Some(g) => {
                     total += g.advance;
                     if g.w > 0.0 && g.h > 0.0 {
@@ -1053,7 +1065,7 @@ impl Gfx {
                     glyphs.push(Some(g));
                 }
                 None => {
-                    total += px as f32 * 0.5;
+                    total += TXT_LARGE * 0.5 * k;
                     glyphs.push(None);
                 }
             }
@@ -1062,8 +1074,8 @@ impl Gfx {
         // approximate line box is enough to keep the baseline finite. Parsing
         // a whole font just for its metrics would defeat the byte-only source.
         if above == 0.0 && below == 0.0 {
-            above = px as f32 * 0.8;
-            below = -(px as f32) * 0.2;
+            above = TXT_LARGE * 0.8 * k;
+            below = -(TXT_LARGE * 0.2) * k;
         }
         let ink_h = above - below;
         let baseline = y + (h - ink_h) * 0.5 + above;
@@ -1082,7 +1094,7 @@ impl Gfx {
                     }
                     cx += g.advance;
                 }
-                None => cx += px as f32 * 0.5,
+                None => cx += TXT_LARGE * 0.5 * k,
             }
         }
     }

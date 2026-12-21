@@ -482,12 +482,23 @@ fn key_blend_preset_comes_from_0x70() {
     let p = 0xc0; // first 0x7c key block
     d[p + 0x70..p + 0x78].copy_from_slice(&u32s(&[2, 2]));
     let v = parse_vcm(&d).unwrap();
-    assert_eq!(v.keys[0].blend, BlendMode::Add);
-    assert_eq!(v.transform_at(500).blend, BlendMode::Add, "eval_at keeps the preset");
+    assert_eq!(v.keys[0].blend, BlendMode::ADD);
+    assert_eq!(v.transform_at(500).blend, BlendMode::ADD, "eval_at keeps the preset");
     d[p + 0x70..p + 0x78].copy_from_slice(&u32s(&[5, 6]));
     let v = parse_vcm(&d).unwrap();
-    assert_eq!(v.keys[0].blend, BlendMode::Alpha);
-    assert_eq!(v.transform_at(500).blend, BlendMode::Alpha);
+    assert_eq!(v.keys[0].blend, BlendMode::ALPHA);
+    assert_eq!(v.transform_at(500).blend, BlendMode::ALPHA);
+    // scene02.vce of the shipped Hypersonic library uses (5,2) =
+    // SRCALPHA/ONE for its black-backed light sprite. Treating it as
+    // (5,6) painted the black backdrop as an opaque rectangle.
+    d[p + 0x70..p + 0x78].copy_from_slice(&u32s(&[5, 2]));
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.keys[0].blend, BlendMode { src: 5, dest: 2 });
+    // a=1 bright texel: src + dst (additive); a=0 black texel: dst
+    // unchanged (no black rectangle).
+    assert_eq!(v.keys[0].blend.factors(1.0, 1.0, 0.0), (1.0, 1.0));
+    assert_eq!(v.keys[0].blend.factors(0.0, 0.0, 0.0), (0.0, 1.0));
+    assert_eq!(v.keys[0].blend.factors(0.0, 0.5, 0.0), (0.5, 1.0));
 }
 
 #[test]

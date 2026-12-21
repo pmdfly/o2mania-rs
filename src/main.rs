@@ -150,6 +150,9 @@ struct State {
     animating: bool,
     focused: bool,
     pending_size: Option<(u32, u32)>,
+    /// System scale factor captured once at startup. Runtime changes are
+    /// deliberately ignored: all layout and input stay in logical units.
+    scale: f32,
     list_cache: o2mania_rs::game::ListCache,
     clipboard: Option<arboard::Clipboard>,
 }
@@ -187,6 +190,7 @@ impl State {
             animating: false,
             focused: true,
             pending_size: None,
+            scale: 1.0,
             list_cache: o2mania_rs::game::ListCache::default(),
             clipboard: arboard::Clipboard::new().ok(),
         }
@@ -308,6 +312,7 @@ impl ApplicationHandler for State {
                 return;
             }
         };
+        self.scale = (window.scale_factor() as f32).max(1.0);
         self.sync_monitor(&window);
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
         // only leave ASCII keys and committed text never reaches the input box.
@@ -418,9 +423,9 @@ impl ApplicationHandler for State {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                // CursorMoved and inner_size() are both physical pixels on
-                // winit 0.30, matching the render viewport.
-                self.mouse = (position.x as f32, position.y as f32);
+                // winit reports physical pixels; the viewport and hit regions
+                // are logical, so divide by the startup scale factor.
+                self.mouse = (position.x as f32 / self.scale, position.y as f32 / self.scale);
             }
             WindowEvent::MouseInput { state, button, .. } => match button {
                 MouseButton::Left => {
@@ -455,7 +460,7 @@ impl ApplicationHandler for State {
                 // practice and must move the list. Positive = scroll up.
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / (40.0 * self.scale as f64)) as f32,
                 };
                 self.wheel += if d > 0.0 { -1 } else if d < 0.0 { 1 } else { 0 };
             }
@@ -512,8 +517,9 @@ impl ApplicationHandler for State {
                 };
                 let size = window.inner_size();
                 let vp = Viewport {
-                    w: size.width.max(1) as f32,
-                    h: size.height.max(1) as f32,
+                    w: size.width.max(1) as f32 / self.scale,
+                    h: size.height.max(1) as f32 / self.scale,
+                    scale: self.scale,
                 };
                 // Hits come from the SAME layout pass that draws the scene.
                 // If a click changed the layout or switched screen, rebuild

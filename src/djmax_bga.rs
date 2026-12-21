@@ -178,16 +178,54 @@ pub fn unmask_vce(d: &[u8]) -> Vec<u8> {
 
 /// D3D blend preset carried by a keyframe. `0x45ed7e` / `0x45ed92` copy the
 /// key's +0x70 (SRCBLEND) and +0x74 (DESTBLEND) words into the draw record;
-/// `0x410fe9` / `0x411000` feed them to `SetRenderState` (0x13 / 0x14).
-/// Shipped clips use (5,6) = SRCALPHA/INVSRCALPHA and (2,2) = ONE/ONE.
+/// `0x410fdb` / `0x410ff2` feed them from +0xe4 / +0xe8 to `SetRenderState`
+/// (0x13 / 0x14). The two device helpers only install (5,6) at `0x410190`
+/// and (2,2) at `0x4101f0`, but the records carry their own words: the
+/// shipped libraries also use (2,1) ONE/ZERO for opaque backdrops, (5,2)
+/// SRCALPHA/ONE and (9,8) SRCALPHASAT/INVDESTALPHA for light effects, plus
+/// a few (10,4), (4,2), (9,6), (5,5), (5,1). Collapsing all of those into
+/// "additive vs alpha" made (5,2) erase its black JPEG backdrop into a
+/// visible black rectangle instead of adding only the bright pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlendMode {
-    Alpha,
-    Add,
+pub struct BlendMode {
+    pub src: u32,
+    pub dest: u32,
+}
+
+impl BlendMode {
+    pub const ALPHA: Self = Self { src: 5, dest: 6 };
+    pub const ADD: Self = Self { src: 2, dest: 2 };
+
+    /// `out = src * fs + dst * fd`. `sc` is the source colour channel in
+    /// 0..1, `a` the source alpha, `da` the destination alpha. D3DBLEND:
+    /// ZERO=1, ONE=2, SRCCOLOR=3, INVSRCCOLOR=4, SRCALPHA=5,
+    /// INVSRCALPHA=6, DESTALPHA=7, INVDESTALPHA=8, SRCALPHASAT=9,
+    /// BOTHSRCALPHA=10 (obsolete, applied as SRCALPHA here).
+    /// `da` is 0 as in the original's backbuffer: with da=1 the (9,8)
+    /// preset would evaluate to (0,0) and paint a black rectangle, which
+    /// the original does not show.
+    pub fn factors(self, sc: f32, a: f32, da: f32) -> (f32, f32) {
+        (Self::factor(self.src, sc, a, da), Self::factor(self.dest, sc, a, da))
+    }
+
+    fn factor(v: u32, sc: f32, a: f32, da: f32) -> f32 {
+        match v {
+            1 => 0.0,
+            2 => 1.0,
+            3 => sc,
+            4 => 1.0 - sc,
+            5 | 10 => a,
+            6 => 1.0 - a,
+            7 => da,
+            8 => 1.0 - da,
+            9 => a.min(1.0 - da),
+            _ => 0.0, // (0,0): end-of-clip sentinel, never drawn
+        }
+    }
 }
 
 pub fn blend_from(src: u32, dest: u32) -> BlendMode {
-    if src == 2 && dest == 2 { BlendMode::Add } else { BlendMode::Alpha }
+    BlendMode { src, dest }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -226,8 +264,9 @@ pub struct Transform {
     /// Per-frame rotation slope at key +0xdc; `0x45eeea` evaluates
     /// `rotation + slope * (frame - key.frame)`.
     pub rotation_slope: f32,
-    /// Per-draw blend preset from the key's +0x70 word (see `BlendMode`).
-    /// Discrete: `eval_at` keeps the active key's preset for its whole span.
+    /// Per-draw SRCBLEND / DESTBLEND from the key's +0x70 / +0x74 words
+    /// (see `BlendMode`). Discrete: `eval_at` keeps the active key's pair
+    /// for its whole span.
     pub blend: BlendMode,
     /// `0x45ed34` tests bit 0 of the in-memory key record's +0x6 byte and
     /// skips the draw when it is clear. On disk that is byte +6 of the 0x7c
@@ -267,7 +306,7 @@ impl Transform {
             color: [255.0, 255.0, 255.0, 255.0],
             rotation: 0.0,
             rotation_slope: 0.0,
-            blend: BlendMode::Alpha,
+            blend: BlendMode::ALPHA,
             hidden: false,
             image_base: 0.0,
             image_mode: 0,
@@ -465,9 +504,9 @@ fn key_at(d: &[u8], b: usize, paired: bool) -> Option<Transform> {
         f32le(d, b + VCM_KEY_BLOCK / 2 + (0xdc - 0x80)).unwrap_or(0.0)
     } else { 0.0 };
     // 0x45ed7e / 0x45ed92 copy in-memory +0x70 (SRCBLEND) and +0x74
-    // (DESTBLEND) into the draw record; 0x410fe9 / 0x411000 feed them to
-    // SetRenderState. Real clips use (5,6) = SRCALPHA/INVSRCALPHA and
-    // (2,2) = ONE/ONE.
+    // (DESTBLEND) into the draw record; 0x410fdb / 0x410ff2 feed them from
+    // +0xe4 / +0xe8 to SetRenderState. Real clips carry several D3DBLEND
+    // pairs, not just the two device presets; see `BlendMode`.
     t.blend = blend_from(u32le(d, m(0x70)).unwrap_or(5), u32le(d, m(0x74)).unwrap_or(6));
     // `0x45ed34` tests bit 0 of key record +0x6 and skips the draw if clear.
     t.hidden = d.get(b + 6).copied().unwrap_or(1) & 1 == 0;

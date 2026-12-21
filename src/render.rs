@@ -4,7 +4,7 @@
 
 use crate::chart::{NoteKind, LANE_COUNT};
 use crate::color::Color;
-use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport};
+use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport, TXT_LARGE, TXT_SMALL};
 use crate::game::{
     jump_items, App, ContextMenu, DisplayRow, EditField, ListCache, NoteState, Play, Screen, SortKey,
     LANE_LABELS,
@@ -85,7 +85,7 @@ fn button(
     skin: &Skin,
     mouse: Mouse,
 ) {
-    button_sized(out, hits, text, r, 15.0, action, skin, mouse);
+    button_sized(out, hits, text, r, TXT_SMALL, action, skin, mouse);
 }
 
 /// Same as `button` with an explicit caption size (large play buttons).
@@ -186,14 +186,7 @@ fn edit_box(
     } else {
         text.to_string()
     };
-    box_text(
-        out,
-        &format!("{}{}", shown, if focused { "_" } else { "" }),
-        r,
-        15.0,
-        if text.is_empty() { skin.dim } else { skin.text },
-        false,
-    );
+    box_text(out, &format!("{}{}", shown, if focused { "_" } else { "" }), r, TXT_SMALL, if text.is_empty() { skin.dim } else { skin.text }, false);
     hits.push(Hit { rect: r, action });
 }
 
@@ -327,7 +320,7 @@ fn edit_text(app: &App, field: EditField) -> Option<&str> {
 }
 
 /// 筛选行统一字号，与 `edit_box` 的占位符「搜索歌曲」一致（15.0）。
-const FILTER_FS: f32 = 15.0;
+const FILTER_FS: f32 = TXT_SMALL;
 
 /// 按 15px 估筛选按钮宽：CJK 全角≈字号，ASCII≈半个字号，左右各留 5px。
 /// 流派与格式复选共用一份，避免两处估宽系数漂移。
@@ -353,17 +346,14 @@ fn draw_select(
     let h = vp.h;
 
     // ---------- 第一行：标题 / 曲库 / 设置 ----------
-    label(out, "O2MANIA-RS", 24.0, 48.0, 32.0, skin.accent);
-    label(out, "O2Jam / O2Mania 七键 · Rust 重制", 24.0, 68.0, 14.0, skin.dim);
+    label(out, "o2mania-rs", 24.0, 48.0, TXT_LARGE, skin.accent);
+    label(out, "O2Mania Rust重制", 24.0, 68.0, TXT_SMALL, skin.dim);
     let top_bw = 108.0;
     let lib_x = w - 28.0 - 2.0 * (top_bw + 8.0);
     // 帧率与两个顶栏按钮同 y、同高、同字号、同 8px 间距，像第三格一样
     // 排在「曲库管理」左侧；只在设置里打开帧率显示时出现。
     if app.config.show_fps {
-        box_text(
-            out, &format!("帧率 {:.0}", app.fps),
-            [lib_x - 8.0 - top_bw, 28.0, top_bw, 36.0], 15.0, skin.accent, true,
-        );
+        box_text(out, &format!("帧率 {:.0}", app.fps), [lib_x - 8.0 - top_bw, 28.0, top_bw, 36.0], TXT_SMALL, skin.accent, true);
     }
     button(
         out, hits, "曲库管理",
@@ -507,25 +497,15 @@ fn draw_select(
     for (i, name) in heads.iter().enumerate() {
         // 难度复选紧跟在「等级」排序按钮右侧，只在按等级排序时出现。
         if i == 3 && app.sort == SortKey::Level {
-            label(out, "难度", hx, hy + 20.0, 14.0, skin.dim);
+            label(out, "难度", hx, hy + 20.0, TXT_SMALL, skin.dim);
             for (j, d) in Difficulty::ALL.iter().enumerate() {
-                toggle_button(
-                    out, hits, d.short(),
-                    [hx + 36.0 + j as f32 * 48.0, hy + 3.0, 44.0, 24.0],
-                    13.0, f.difficulties[j],
-                    Action::ToggleDifficulty(j as u8), skin, mouse,
-                );
+                toggle_button(out, hits, d.short(), [hx + 36.0 + j as f32 * 48.0, hy + 3.0, 44.0, 24.0], TXT_SMALL, f.difficulties[j], Action::ToggleDifficulty(j as u8), skin, mouse);
             }
             hx += 36.0 + 3.0 * 48.0 + 8.0;
         }
         let bw = 112.0f32.min((cover_x - hx).max(48.0));
         let hr = [hx, hy, bw, hh];
-        center_in(
-            out,
-            &format!("{}{}", name, sort_arrow(app, SortKey::from_index(i as u8))),
-            hr, 15.0,
-            if app.sort == SortKey::from_index(i as u8) { skin.accent } else { skin.text },
-        );
+        center_in(out, &format!("{}{}", name, sort_arrow(app, SortKey::from_index(i as u8))), hr, TXT_SMALL, if app.sort == SortKey::from_index(i as u8) { skin.accent } else { skin.text });
         hits.push(Hit { rect: hr, action: Action::SortBy(i as u8) });
         hx += bw;
     }
@@ -556,16 +536,12 @@ fn draw_select(
     let sb_x = w - 20.0 - sb_w;
 
     if app.songs.is_empty() {
-        label(out, "没有找到 .ojn 谱面。", 28.0, list_top + 30.0, 22.0, skin.text);
-        label(out, "点右上角「曲库管理」添加歌曲文件夹。", 28.0, list_top + 62.0, 18.0, skin.accent);
-        label(
-            out,
-            &format!("默认目录：{}", app.config.songs_dir.display()),
-            28.0, list_top + 92.0, 14.0, skin.dim,
-        );
+        label(out, "没有找到 .ojn 谱面。", 28.0, list_top + 30.0, TXT_LARGE, skin.text);
+        label(out, "点右上角「曲库管理」添加歌曲文件夹。", 28.0, list_top + 62.0, TXT_SMALL, skin.accent);
+        label(out, &format!("默认目录：{}", app.config.songs_dir.display()), 28.0, list_top + 92.0, TXT_SMALL, skin.dim);
     } else if vis.is_empty() {
-        label(out, "没有曲目符合当前筛选条件。", 28.0, list_top + 30.0, 22.0, skin.text);
-        label(out, "点「重置」清空筛选，或调整等级 / 流派 / 搜索词。", 28.0, list_top + 60.0, 16.0, skin.dim);
+        label(out, "没有曲目符合当前筛选条件。", 28.0, list_top + 30.0, TXT_LARGE, skin.text);
+        label(out, "点「重置」清空筛选，或调整等级 / 流派 / 搜索词。", 28.0, list_top + 60.0, TXT_SMALL, skin.dim);
     } else {
         for (pos, item) in cache.display.iter().enumerate().skip(start).take(max_rows) {
             let group = match item {
@@ -623,7 +599,7 @@ fn draw_select(
                     }
                 }
                 // 右上角标出张数，堆叠看不清时仍能分辨是聚合行。
-                center_in(out, &g.songs.len().to_string(), [cx + cw - 22.0, cy + 4.0, 20.0, 18.0], 13.0, skin.text);
+                center_in(out, &g.songs.len().to_string(), [cx + cw - 22.0, cy + 4.0, 20.0, 18.0], TXT_SMALL, skin.text);
             } else {
                 match app.covers.get(row.song) {
                     Some(CoverState::Ready(_)) => {
@@ -632,7 +608,7 @@ fn draw_select(
                     Some(CoverState::Missing) => {
                         rect(out, cx, cy, cw, ch, skin.key_cap);
                         if ch >= 80.0 {
-                            label(out, "无封面", cx + 8.0, cy + ch * 0.5, 13.0, skin.dim);
+                            label(out, "无封面", cx + 8.0, cy + ch * 0.5, TXT_SMALL, skin.dim);
                         }
                     }
                     _ => rect(out, cx, cy, cw, ch, skin.field),
@@ -640,8 +616,8 @@ fn draw_select(
             }
             if group.is_none() && is_favorite(app, row.song) {
                 // 深色偏移 1px 的投影代替实心背景块，封面亮部也不糊成一团。
-                label(out, "♥", cx + 4.0, cy + 18.0, 16.0, Color::new(0.0, 0.0, 0.0, 0.75));
-                label(out, "♥", cx + 3.0, cy + 17.0, 16.0, Color::new(1.0, 0.28, 0.38, 1.0));
+                label(out, "♥", cx + 4.0, cy + 18.0, TXT_SMALL, Color::new(0.0, 0.0, 0.0, 0.75));
+                label(out, "♥", cx + 3.0, cy + 17.0, TXT_SMALL, Color::new(1.0, 0.28, 0.38, 1.0));
             }
 
             // 按等级排序时每行已是一个难度段，去掉行内难度按钮；BMS 一个
@@ -702,16 +678,16 @@ fn draw_select(
             let sub = if checked { skin.text } else { skin.dim };
             let scroll = hovered(r, mouse);
             match lines {
-                1 => row_line(out, &fields.join(" | "), tx, y + ch * 0.5 + 5.0, tw, 18.0, color, scroll),
+                1 => row_line(out, &fields.join(" | "), tx, y + ch * 0.5 + 5.0, tw, TXT_SMALL, color, scroll),
                 2 => {
-                    row_line(out, &fields[..4].join(" | "), tx, y + 32.0, tw, 20.0, color, scroll);
-                    row_line(out, &fields[4..].join(" | "), tx, y + 62.0, tw, 14.0, sub, scroll);
+                    row_line(out, &fields[..4].join(" | "), tx, y + 32.0, tw, TXT_SMALL, color, scroll);
+                    row_line(out, &fields[4..].join(" | "), tx, y + 62.0, tw, TXT_SMALL, sub, scroll);
                 }
                 _ => {
                     // 160x120 slot: three evenly spaced lines inside row_h=128.
-                    row_line(out, &fields[0], tx, y + 34.0, tw, 24.0, color, scroll);
-                    row_line(out, &fields[1..4].join(" | "), tx, y + 72.0, tw, 16.0, sub, scroll);
-                    row_line(out, &fields[4..].join(" | "), tx, y + 110.0, tw, 14.0, skin.dim, scroll);
+                    row_line(out, &fields[0], tx, y + 34.0, tw, TXT_LARGE, color, scroll);
+                    row_line(out, &fields[1..4].join(" | "), tx, y + 72.0, tw, TXT_SMALL, sub, scroll);
+                    row_line(out, &fields[4..].join(" | "), tx, y + 110.0, tw, TXT_SMALL, skin.dim, scroll);
                 }
             }
 
@@ -769,10 +745,7 @@ fn draw_select(
                         .copied()
                         .unwrap_or(di)
                         == di;
-                    toggle_button(
-                        out, hits, di.short(), br, 13.0, selected,
-                        Action::SetSongDifficulty(row.song, i as u8), skin, mouse,
-                    );
+                    toggle_button(out, hits, di.short(), br, TXT_SMALL, selected, Action::SetSongDifficulty(row.song, i as u8), skin, mouse);
                 }
             }
         }
@@ -854,7 +827,7 @@ fn draw_select(
             skin.dim
         };
         rect(out, jr[0], jr[1], jr[2], jr[3], bg);
-        center_in(out, &it.label, jr, if it.level == 0 { 18.0 } else { 15.0 }, fg);
+        center_in(out, &it.label, jr, TXT_SMALL, fg);
         hits.push(Hit { rect: jr, action: it.action });
     }
 
@@ -864,11 +837,11 @@ fn draw_select(
     // 下方这一排按钮统一规格（播放 / 自动播放是单独放大的主按钮，不在此列）。
     const BB_W: f32 = 68.0;
     const BB_H: f32 = 34.0;
-    const BB_FS: f32 = 15.0;
+    const BB_FS: f32 = TXT_SMALL;
     let bh = BB_H;
-    label(out, "速度", 24.0, by + 24.0, 15.0, skin.dim);
+    label(out, "速度", 24.0, by + 24.0, TXT_SMALL, skin.dim);
     button(out, hits, "-", [62.0, by, 30.0, bh], Action::SpeedDown, skin, mouse);
-    label(out, &format!("x{:.2}", app.config.scroll_speed), 98.0, by + 24.0, 16.0, skin.text);
+    label(out, &format!("x{:.2}", app.config.scroll_speed), 98.0, by + 24.0, TXT_SMALL, skin.text);
     button(out, hits, "+", [162.0, by, 30.0, bh], Action::SpeedUp, skin, mouse);
     button_sized(out, hits, "自定义", [200.0, by, BB_W, BB_H], BB_FS, Action::SpeedCustom, skin, mouse);
 
@@ -976,28 +949,22 @@ fn draw_select(
         x: info_x,
         y: by + 26.0,
         w: info_w,
-        size: 16.0,
+        size: TXT_SMALL,
         color: skin.accent,
         scroll: bulk,
     });
-    button_colored(
-        out, hits, "播放", [play_x, py, main_w, ph], 20.0,
-        Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse,
-    );
-    button_colored(
-        out, hits, "自动播放", [auto_x, py, main_w, ph], 20.0,
-        Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse,
-    );
+    button_colored(out, hits, "播放", [play_x, py, main_w, ph], TXT_LARGE, Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse);
+    button_colored(out, hits, "自动播放", [auto_x, py, main_w, ph], TXT_LARGE, Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse);
 
     // 状态提示。
     if let Some(err) = &app.select.error {
-        label(out, err, 24.0, h - 44.0, 15.0, skin.error);
+        label(out, err, 24.0, h - 44.0, TXT_SMALL, skin.error);
     }
     if let Some(msg) = &app.notice {
-        label(out, msg, 24.0, h - 24.0, 14.0, skin.warn);
+        label(out, msg, 24.0, h - 24.0, TXT_SMALL, skin.warn);
     }
     if app.audio.is_silent() {
-        label(out, "[静音：没有音频设备]", w - 200.0, 68.0, 13.0, skin.dim);
+        label(out, "[静音：没有音频设备]", w - 200.0, 68.0, TXT_SMALL, skin.dim);
     }
 
     // ---------- 自定义速度输入（模态） ----------
@@ -1008,10 +975,10 @@ fn draw_select(
             let px = (vp.w - pw) * 0.5;
             let py = vp.h * 0.34;
             rect(out, px - 20.0, py, pw + 40.0, 176.0, skin.key_cap);
-            label(out, "自定义下落速度", px, py + 36.0, 22.0, skin.accent);
-            label(out, "范围 0.5 ~ 99.0，可输入小数（如 3.25）。", px, py + 62.0, 15.0, skin.dim);
+            label(out, "自定义下落速度", px, py + 36.0, TXT_LARGE, skin.accent);
+            label(out, "范围 0.5 ~ 99.0，可输入小数（如 3.25）。", px, py + 62.0, TXT_SMALL, skin.dim);
             rect(out, px, py + 76.0, pw, 38.0, skin.select_hi);
-            label(out, &format!("{}_", text), px + 12.0, py + 102.0, 22.0, skin.text);
+            label(out, &format!("{}_", text), px + 12.0, py + 102.0, TXT_LARGE, skin.text);
             button(out, hits, "确定", [px, py + 126.0, 110.0, 36.0], Action::EditConfirm, skin, mouse);
             button(out, hits, "取消", [px + 122.0, py + 126.0, 110.0, 36.0], Action::EditCancel, skin, mouse);
         }
@@ -1046,8 +1013,8 @@ fn draw_select(
         rect(out, x - 2.0, y - 2.0, dw + 4.0, dh + 4.0, skin.divider);
         out.push(Draw::CoverBig { x, y, w: dw, h: dh });
         let title = app.songs.get(*song).map(|s| s.title.as_str()).unwrap_or("");
-        center(out, title, 42.0, 22.0, skin.text);
-        center(out, "点击任意处或按 Esc 关闭", h - 26.0, 15.0, skin.dim);
+        center(out, title, 42.0, TXT_LARGE, skin.text);
+        center(out, "点击任意处或按 Esc 关闭", h - 26.0, TXT_SMALL, skin.dim);
     }
 
     (start, max_rows)
@@ -1081,15 +1048,15 @@ fn draw_context(
         .get(m.song)
         .map(|s| s.title.as_str())
         .unwrap_or("");
-    label(out, &format!("{:.14}", title), x + 10.0, y + 24.0, 14.0, skin.dim);
+    label(out, &format!("{:.14}", title), x + 10.0, y + 24.0, TXT_SMALL, skin.dim);
     if m.confirm_delete {
-        label(out, "确认删除 .ojn 和 .ojm？", x + 10.0, y + 52.0, 15.0, skin.error);
-        label(out, "此操作不可恢复", x + 10.0, y + 72.0, 13.0, skin.dim);
+        label(out, "确认删除 .ojn 和 .ojm？", x + 10.0, y + 52.0, TXT_SMALL, skin.error);
+        label(out, "此操作不可恢复", x + 10.0, y + 72.0, TXT_SMALL, skin.dim);
         button(out, hits, "确认删除", [x + 10.0, y + 84.0, 76.0, 34.0], Action::ContextDeleteConfirm, skin, mouse);
         button(out, hits, "取消", [x + 94.0, y + 84.0, 76.0, 34.0], Action::CloseContext, skin, mouse);
     } else if m.confirm_bulk_delete {
-        label(out, &format!("确认删除已选 {} 首？", app.selected.len()), x + 10.0, y + 52.0, 15.0, skin.error);
-        label(out, "此操作不可恢复", x + 10.0, y + 72.0, 13.0, skin.dim);
+        label(out, &format!("确认删除已选 {} 首？", app.selected.len()), x + 10.0, y + 52.0, TXT_SMALL, skin.error);
+        label(out, "此操作不可恢复", x + 10.0, y + 72.0, TXT_SMALL, skin.dim);
         button(out, hits, "确认删除", [x + 10.0, y + 84.0, 76.0, 34.0], Action::ContextDeleteSelectedConfirm, skin, mouse);
         button(out, hits, "取消", [x + 94.0, y + 84.0, 76.0, 34.0], Action::CloseContext, skin, mouse);
     } else {
@@ -1108,7 +1075,7 @@ fn draw_context(
         );
         if bulk {
             // 多选态额外给出已选数量与两个批量操作，与单选的收藏/删除分开。
-            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 146.0, 14.0, skin.dim);
+            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 146.0, TXT_SMALL, skin.dim);
             // 混合或全未收藏时是「收藏已选」（补齐未收藏的）；全部已收藏
             // 时改成「取消收藏已选」，判定与动作同源，不会各判各的。
             let fav_caption = if app.selected_all_favorited() {
@@ -1143,8 +1110,8 @@ fn draw_libraries(
     let h = vp.h;
     let ui = &app.lib_ui;
 
-    label(out, "曲库管理", 28.0, 52.0, 36.0, skin.accent);
-    label(out, "每个曲库是一个文件夹，递归扫描其中的 .ojn / .ojm。", 30.0, 78.0, 17.0, skin.dim);
+    label(out, "曲库管理", 28.0, 52.0, TXT_LARGE, skin.accent);
+    label(out, "每个曲库是一个文件夹，递归扫描其中的 .ojn / .ojm。", 30.0, 78.0, TXT_SMALL, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     // 添加文件夹界面把操作按钮放在这一行，不再画「< 返回」。
     if ui.browse.is_none() {
@@ -1156,10 +1123,10 @@ fn draw_libraries(
         let px = 40.0;
         let pw = w - 80.0;
         rect(out, px - 12.0, 128.0, pw + 24.0, 190.0, skin.key_cap);
-        label(out, "给曲库起个名字：", px, 168.0, 22.0, skin.text);
+        label(out, "给曲库起个名字：", px, 168.0, TXT_LARGE, skin.text);
         rect(out, px, 182.0, pw, 42.0, skin.select_hi);
-        label(out, &format!("{}_", text), px + 12.0, 210.0, 24.0, skin.accent);
-        label(out, "留空则使用文件夹名。", px, 252.0, 16.0, skin.dim);
+        label(out, &format!("{}_", text), px + 12.0, 210.0, TXT_LARGE, skin.accent);
+        label(out, "留空则使用文件夹名。", px, 252.0, TXT_SMALL, skin.dim);
         button(out, hits, "确定", [px, 268.0, 120.0, 38.0], Action::RenameConfirm, skin, mouse);
         button(out, hits, "取消", [px + 132.0, 268.0, 120.0, 38.0], Action::RenameCancel, skin, mouse);
     } else if let Some(b) = &ui.browse {
@@ -1178,7 +1145,7 @@ fn draw_libraries(
             } else {
                 format!("点击此处直接输入  -  {}", b.dir.display())
             };
-            label(out, &shown, 30.0, 122.0, 19.0, skin.accent);
+            label(out, &shown, 30.0, 122.0, TXT_SMALL, skin.accent);
             hits.push(Hit { rect: path_rect, action: Action::FocusBrowsePath });
         }
         // 文件夹列表第一行已经是「（返回上级）」，操作按钮放在原返回按钮那一行。
@@ -1206,11 +1173,11 @@ fn draw_libraries(
                         .unwrap_or_else(|| p.to_string_lossy().into_owned())
                 ),
             };
-            label(out, &text, 26.0, y, 17.0, if k == b.cursor { skin.text } else { skin.dim });
+            label(out, &text, 26.0, y, TXT_SMALL, if k == b.cursor { skin.text } else { skin.dim });
             hits.push(Hit { rect: row, action: Action::BrowseSelect(k) });
             y += 28.0;
         }
-        label(out, "点击文件夹进入，滚轮翻页，右键返回。", 28.0, h - 46.0, 16.0, skin.dim);
+        label(out, "点击文件夹进入，滚轮翻页，右键返回。", 28.0, h - 46.0, TXT_SMALL, skin.dim);
     } else {
         button(out, hits, "+ 添加文件夹", [30.0, 134.0, 150.0, 36.0], Action::AddLibrary, skin, mouse);
         let max_rows = ((h - 290.0) / 54.0).max(2.0) as usize;
@@ -1220,7 +1187,7 @@ fn draw_libraries(
             .min(app.libraries.len().saturating_sub(max_rows));
         let mut y = 206.0;
         if app.libraries.is_empty() {
-            label(out, "还没有曲库，点「+ 添加文件夹」。", 30.0, y, 20.0, skin.text);
+            label(out, "还没有曲库，点「+ 添加文件夹」。", 30.0, y, TXT_SMALL, skin.text);
         }
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
@@ -1230,18 +1197,14 @@ fn draw_libraries(
                 rect(out, row[0], row[1], row[2], row[3], skin.hover);
             }
             let count = app.songs.iter().filter(|s| s.path.starts_with(&l.path)).count();
-            label(
-                out,
-                &format!(
+            label(out, &format!(
                     "{} {}    [{}]    {} 首",
                     if k == ui.cursor { ">" } else { " " },
                     l.name,
                     if l.enabled { "启用" } else { "停用" },
                     count
-                ),
-                26.0, y, 20.0, if k == ui.cursor { skin.text } else { skin.dim },
-            );
-            label(out, &format!("    {}", l.path.display()), 26.0, y + 23.0, 15.0, skin.dim);
+                ), 26.0, y, TXT_SMALL, if k == ui.cursor { skin.text } else { skin.dim });
+            label(out, &format!("    {}", l.path.display()), 26.0, y + 23.0, TXT_SMALL, skin.dim);
             hits.push(Hit { rect: [20.0, row[1], w - 400.0, 50.0], action: Action::SelectLibrary(k) });
             let bw = 108.0;
             let bx = w - 28.0 - 3.0 * (bw + 8.0);
@@ -1259,10 +1222,10 @@ fn draw_libraries(
             );
             y += 54.0;
         }
-        label(out, "点击曲库选中，滚轮翻页，右键返回。", 28.0, h - 46.0, 16.0, skin.dim);
+        label(out, "点击曲库选中，滚轮翻页，右键返回。", 28.0, h - 46.0, TXT_SMALL, skin.dim);
     }
     if let Some(err) = &ui.error {
-        center(out, err, h - 78.0, 16.0, skin.error);
+        center(out, err, h - 78.0, TXT_SMALL, skin.error);
     }
 }
 
@@ -1282,8 +1245,8 @@ fn draw_settings(
     out.push(Draw::Clear(skin.bg));
     let w = vp.w;
     let h = vp.h;
-    label(out, "设置", 28.0, 52.0, 38.0, skin.accent);
-    label(out, "拖动滑块或点击选项，改动立即保存。", 30.0, 78.0, 17.0, skin.dim);
+    label(out, "设置", 28.0, 52.0, TXT_LARGE, skin.accent);
+    label(out, "拖动滑块或点击选项，改动立即保存。", 30.0, 78.0, TXT_SMALL, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     button(out, hits, "返回", [w - 140.0, 98.0, 112.0, SET_H], Action::ClosePanel, skin, mouse);
     button(
@@ -1316,33 +1279,24 @@ fn draw_settings(
     let offset_text = format!("{:+.0}", app.config.offset_ms);
     let off_shown = edit_text(app, EditField::Offset).unwrap_or(offset_text.as_str());
     let off_focused = matches!(&app.edit, Some((EditField::Offset, _)));
-    label(out, "判定偏移", x, baseline(y_offset), 20.0, skin.text);
+    label(out, "判定偏移", x, baseline(y_offset), TXT_SMALL, skin.text);
     edit_box(
         out, hits, [x + 160.0, y_offset, 160.0, SET_H], off_shown, "-500 ~ 500",
         off_focused, Action::FocusOffset, skin,
     );
-    label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, baseline(y_offset), 15.0, skin.dim);
+    label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, baseline(y_offset), TXT_SMALL, skin.dim);
 
     // 判定方式 / 判定难度：同一行，各自互斥单选。
     let y_judge = ry(4.0);
     let rule = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty);
-    label(out, "判定方式", x, baseline(y_judge), 20.0, skin.text);
+    label(out, "判定方式", x, baseline(y_judge), TXT_SMALL, skin.text);
     for (i, m) in JudgeMode::ALL.iter().enumerate() {
-        toggle_button(
-            out, hits, &format!("{} 判定", m.label()),
-            [x + 120.0 + i as f32 * 116.0, y_judge, 108.0, SET_H],
-            15.0, app.config.judge_mode == *m, Action::JudgeModeSet(i as u8), skin, mouse,
-        );
+        toggle_button(out, hits, &format!("{} 判定", m.label()), [x + 120.0 + i as f32 * 116.0, y_judge, 108.0, SET_H], TXT_SMALL, app.config.judge_mode == *m, Action::JudgeModeSet(i as u8), skin, mouse);
     }
-    label(out, "判定难度", x + 420.0, baseline(y_judge), 20.0, skin.text);
+    label(out, "判定难度", x + 420.0, baseline(y_judge), TXT_SMALL, skin.text);
     let jd_names = ["简单", "普通", "困难"];
     for (i, name) in jd_names.iter().enumerate() {
-        toggle_button(
-            out, hits, name,
-            [x + 520.0 + i as f32 * 84.0, y_judge, 76.0, SET_H],
-            15.0, app.config.judge_difficulty.index() == i,
-            Action::JudgeDifficultySet(i as u8), skin, mouse,
-        );
+        toggle_button(out, hits, name, [x + 520.0 + i as f32 * 84.0, y_judge, 76.0, SET_H], TXT_SMALL, app.config.judge_difficulty.index() == i, Action::JudgeDifficultySet(i as u8), skin, mouse);
     }
 
     // 按上一行的选择介绍当前判定规则：窗口、血量、扣/回血、连击条口径。
@@ -1374,89 +1328,60 @@ fn draw_settings(
     };
     // 唯一的例外：介绍紧贴判定方式下方，其余行都走 SET_GAP。
     let y_desc = y_judge + 50.0;
-    label_wrap(out, &desc, x, y_desc, w - x - 28.0, 13.5, 19.0, skin.dim, 3);
+    label_wrap(out, &desc, x, y_desc, w - x - 28.0, TXT_SMALL, 19.0, skin.dim, 3);
 
     // 帧率 / 垂直同步：同一行。垂直同步开启时帧率上限跟随显示器刷新率，
     // 「-30 / 数值 / +30」整组置灰且不再产生命中区。
     // 「-30  [数值]  +30」：+30 按钮与帧率值互换，数值落到中间槽位。
     let y_fps = y_desc + SET_GAP;
-    label(out, "帧率上限", x, baseline(y_fps), 20.0, skin.text);
+    label(out, "帧率上限", x, baseline(y_fps), TXT_SMALL, skin.text);
     let fps_down = [x + 100.0, y_fps, 64.0, SET_H];
     let fps_up = [x + 252.0, y_fps, 64.0, SET_H];
     let fps_value_x = x + 172.0;
     let vsync = app.config.vsync;
     if vsync {
-        disabled_button(out, "-30", fps_down, 15.0, skin);
-        disabled_button(out, "+30", fps_up, 15.0, skin);
+        disabled_button(out, "-30", fps_down, TXT_SMALL, skin);
+        disabled_button(out, "+30", fps_up, TXT_SMALL, skin);
         // 与显示器刷新率对齐：显示实测刷新率而不是被忽略的 fps_limit。
         let hz = if app.refresh_hz > 0 {
             format!("{} fps", app.refresh_hz)
         } else {
             "跟随".to_string()
         };
-        label(out, &hz, fps_value_x, baseline(y_fps), 20.0, skin.dim);
-        label(out, "跟随显示器刷新率", x + 330.0, baseline(y_fps), 16.0, skin.dim);
+        label(out, &hz, fps_value_x, baseline(y_fps), TXT_SMALL, skin.dim);
+        label(out, "跟随显示器刷新率", x + 330.0, baseline(y_fps), TXT_SMALL, skin.dim);
     } else {
         button(out, hits, "-30", fps_down, Action::FpsDown, skin, mouse);
         button(out, hits, "+30", fps_up, Action::FpsUp, skin, mouse);
-        label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), 20.0, skin.accent);
+        label(out, &format!("{} fps", app.config.fps_limit), fps_value_x, baseline(y_fps), TXT_SMALL, skin.accent);
     }
-    label(out, "垂直同步", x + 560.0, baseline(y_fps), 20.0, skin.text);
-    toggle_button(
-        out, hits, if app.config.vsync { "开" } else { "关" },
-        [x + 660.0, y_fps, 96.0, SET_H], 15.0, app.config.vsync,
-        Action::VsyncToggle, skin, mouse,
-    );
+    label(out, "垂直同步", x + 560.0, baseline(y_fps), TXT_SMALL, skin.text);
+    toggle_button(out, hits, if app.config.vsync { "开" } else { "关" }, [x + 660.0, y_fps, 96.0, SET_H], TXT_SMALL, app.config.vsync, Action::VsyncToggle, skin, mouse);
 
     // 帧率显示开关：标签与按钮都左移到上方各行同一列（警告信息固定显示，
     // 不再有开关），字号同为 20.0。
     let y_show = y_fps + SET_GAP;
-    label(out, "帧率显示", x, baseline(y_show), 20.0, skin.text);
-    toggle_button(
-        out, hits, if app.config.show_fps { "显示" } else { "隐藏" },
-        [x + 120.0, y_show, 96.0, SET_H], 15.0, app.config.show_fps,
-        Action::ToggleShowFps, skin, mouse,
-    );
-    // 原版设置对话框里「余响(Reverb)」与端口选择在同一页，改动在下次
-    // 重新播放时生效。这里占帧率显示行的中段，不新增行高。
-    label(out, "余响", x + 250.0, baseline(y_show), 20.0, skin.text);
-    toggle_button(
-        out, hits, if app.config.midi_reverb { "开" } else { "关" },
-        [x + 306.0, y_show, 88.0, SET_H], 15.0, app.config.midi_reverb,
-        Action::ToggleMidiReverb, skin, mouse,
-    );
-    label(out, "合唱", x + 404.0, baseline(y_show), 20.0, skin.text);
-    toggle_button(
-        out, hits, if app.config.midi_chorus { "开" } else { "关" },
-        [x + 460.0, y_show, 88.0, SET_H], 15.0, app.config.midi_chorus,
-        Action::ToggleMidiChorus, skin, mouse,
-    );
-    label(out, "端口效果，切换后下一首生效", x + 250.0, baseline(y_show) + 20.0, 13.0, skin.dim);
+    label(out, "帧率显示", x, baseline(y_show), TXT_SMALL, skin.text);
+    toggle_button(out, hits, if app.config.show_fps { "显示" } else { "隐藏" }, [x + 120.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.show_fps, Action::ToggleShowFps, skin, mouse);
     // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。
-    label(out, "播放 BGA", x + 560.0, baseline(y_show), 20.0, skin.text);
-    toggle_button(
-        out, hits, if app.config.play_bga { "开" } else { "关" },
-        [x + 660.0, y_show, 96.0, SET_H], 15.0, app.config.play_bga,
-        Action::TogglePlayBga, skin, mouse,
-    );
+    label(out, "播放 BGA", x + 560.0, baseline(y_show), TXT_SMALL, skin.text);
+    toggle_button(out, hits, if app.config.play_bga { "开" } else { "关" }, [x + 660.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.play_bga, Action::TogglePlayBga, skin, mouse);
     // 弹奏区位置独占下一行：标签左端与上方各行对齐，字号同为 20.0。
     let y_field = y_show + SET_GAP;
-    label(out, "弹奏区位置", x, baseline(y_field), 20.0, skin.text);
+    label(out, "弹奏区位置", x, baseline(y_field), TXT_SMALL, skin.text);
     for (i, p) in [
         FieldPosition::Left, FieldPosition::Center, FieldPosition::Right,
     ]
     .iter()
     .enumerate()
     {
-        toggle_button(
-            out, hits, p.label(),
-            [x + 120.0 + i as f32 * 66.0, y_field, 62.0, SET_H],
-            15.0, app.config.field_position == *p,
-            Action::FieldPositionSet(i as u8), skin, mouse,
-        );
+        toggle_button(out, hits, p.label(), [x + 120.0 + i as f32 * 66.0, y_field, 62.0, SET_H], TXT_SMALL, app.config.field_position == *p, Action::FieldPositionSet(i as u8), skin, mouse);
     }
-    // MIDI 输出（VOS 谱面）：与「弹奏区位置」共用一行右半，端口名循环切换。
-    // 原版在设置对话框里枚举 DirectMusic 端口并保存 [Config] MidiPort。
+    // MIDI 输出（VOS 谱面）独占「弹奏区位置」下一行，标签与上方各行同列；
+    // 余响 / 合唱接在其右侧，合唱按钮落在垂直同步、播放 BGA 的同一列。
+    // 原版设置对话框里端口选择与「余响(Reverb)」在同一页，改动在下次
+    // 重新播放时生效，这里两处小字说明也保持同一基线。
+    let y_midi = y_field + SET_GAP;
     let mut ports: Vec<&str> = vec!["系统默认"];
     ports.extend(app.midi_devices.iter().map(|d| d.name.as_str()));
     let current = if app.config.midi_port.is_empty() {
@@ -1464,10 +1389,19 @@ fn draw_settings(
     } else {
         ports.iter().position(|&p| p == app.config.midi_port).unwrap_or(0)
     };
-    label(out, "MIDI 输出", x + 360.0, baseline(y_field), 20.0, skin.text);
-    button(out, hits, "<", [x + 450.0, y_field, 40.0, SET_H], Action::MidiPrev, skin, mouse);
-    button(out, hits, ">", [x + 496.0, y_field, 40.0, SET_H], Action::MidiNext, skin, mouse);
-    label(out, ports[current], x + 546.0, baseline(y_field), 15.0, skin.accent);
+    label(out, "MIDI 输出", x, baseline(y_midi), TXT_SMALL, skin.text);
+    button(out, hits, "<", [x + 120.0, y_midi, 40.0, SET_H], Action::MidiPrev, skin, mouse);
+    button(out, hits, ">", [x + 166.0, y_midi, 40.0, SET_H], Action::MidiNext, skin, mouse);
+    // 端口名可能很长，裁到余响标签之前，避免压到右侧的效果开关。
+    out.push(Draw::TextClip {
+        text: ports[current].to_string(),
+        x: x + 216.0,
+        y: baseline(y_midi),
+        w: 216.0,
+        size: TXT_SMALL,
+        color: skin.accent,
+        scroll: false,
+    });
     // The original builds this line from DMUS_PORTCAPS.dwFlags (XG / GS /
     // DLS2 / user-mode synth); WinMM reports technology + polyphony instead.
     let caps = if current == 0 {
@@ -1475,10 +1409,15 @@ fn draw_settings(
     } else {
         app.midi_devices[current - 1].caps.clone()
     };
-    label(out, &format!("{caps} · 切换后下一首生效"), x + 546.0, baseline(y_field) + 20.0, 13.0, skin.dim);
-    label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, 14.0, skin.dim);
+    label(out, &format!("{caps} · 切换后下一首生效"), x + 216.0, baseline(y_midi) + 20.0, TXT_SMALL, skin.dim);
+    label(out, "余响", x + 440.0, baseline(y_midi), TXT_SMALL, skin.text);
+    toggle_button(out, hits, if app.config.midi_reverb { "开" } else { "关" }, [x + 500.0, y_midi, 88.0, SET_H], TXT_SMALL, app.config.midi_reverb, Action::ToggleMidiReverb, skin, mouse);
+    label(out, "合唱", x + 596.0, baseline(y_midi), TXT_SMALL, skin.text);
+    toggle_button(out, hits, if app.config.midi_chorus { "开" } else { "关" }, [x + 660.0, y_midi, 96.0, SET_H], TXT_SMALL, app.config.midi_chorus, Action::ToggleMidiChorus, skin, mouse);
+    label(out, "端口效果，切换后下一首生效", x + 440.0, baseline(y_midi) + 20.0, TXT_SMALL, skin.dim);
+    label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, TXT_SMALL, skin.dim);
     if let Some(err) = &app.notice {
-        center(out, err, h - 78.0, 16.0, skin.error);
+        center(out, err, h - 78.0, TXT_SMALL, skin.error);
     }
 
     // 「重置为默认」的二次确认：背板吞掉背景点击，面板内有「同时恢复默认键位」
@@ -1495,15 +1434,12 @@ fn draw_settings(
         let iw = pw - 2.0 * PAD;
         let cx = px + pw * 0.5;
         rect(out, px, py, pw, ph, skin.key_cap);
-        label(out, "重置为默认值", lx, py + 46.0, 24.0, skin.accent);
-        label(out, "将设置页选项恢复为默认值，并立即保存。", lx, py + 78.0, 16.0, skin.dim);
-        label(out, "下落速度、封面尺寸与曲库列表不受影响。", lx, py + 102.0, 16.0, skin.dim);
+        label(out, "重置为默认值", lx, py + 46.0, TXT_LARGE, skin.accent);
+        label(out, "将设置页选项恢复为默认值，并立即保存。", lx, py + 78.0, TXT_SMALL, skin.dim);
+        label(out, "下落速度、封面尺寸与曲库列表不受影响。", lx, py + 102.0, TXT_SMALL, skin.dim);
         line(out, lx, py + 120.0, lx + iw, py + 120.0, 1.0, skin.divider);
         let toggle_w = 256.0;
-        toggle_button(
-            out, hits, "同时恢复默认键位", [cx - toggle_w * 0.5, py + 136.0, toggle_w, SET_H], 15.0,
-            app.reset_keybinds, Action::ToggleResetKeybinds, skin, mouse,
-        );
+        toggle_button(out, hits, "同时恢复默认键位", [cx - toggle_w * 0.5, py + 136.0, toggle_w, SET_H], TXT_SMALL, app.reset_keybinds, Action::ToggleResetKeybinds, skin, mouse);
         let btn_w = 120.0;
         let gap = 16.0;
         let bx = cx - btn_w - gap * 0.5;
@@ -1533,14 +1469,11 @@ fn draw_keybinds(
     let px = (vp.w - pw) * 0.5;
     let py = ((vp.h - ph) * 0.5).max(20.0);
     rect(out, px, py, pw, ph, skin.key_cap);
-    label(out, "按键设置", px + 30.0, py + 42.0, 26.0, skin.accent);
-    label(
-        out, "点选一项后按下新键；若该键已绑定其它功能，两者自动交换。",
-        px + 30.0, py + 72.0, 15.0, skin.dim,
-    );
+    label(out, "按键设置", px + 30.0, py + 42.0, TXT_LARGE, skin.accent);
+    label(out, "点选一项后按下新键；若该键已绑定其它功能，两者自动交换。", px + 30.0, py + 72.0, TXT_SMALL, skin.dim);
     line(out, px + 30.0, py + 88.0, px + pw - 30.0, py + 88.0, 1.0, skin.divider);
-    label(out, "轨道按键", px + 30.0, py + 100.0, 15.0, skin.dim);
-    label(out, "快捷键", px + 410.0, py + 100.0, 15.0, skin.dim);
+    label(out, "轨道按键", px + 30.0, py + 100.0, TXT_SMALL, skin.dim);
+    label(out, "快捷键", px + 410.0, py + 100.0, TXT_SMALL, skin.dim);
 
     let y0 = py + 124.0;
     for i in 0..LANES {
@@ -1555,9 +1488,9 @@ fn draw_keybinds(
 
     let by = py + ph - 56.0;
     if app.keybind_capture.is_some() {
-        label(out, "请按下要绑定的键，按 Esc 取消", px + 220.0, by + 23.0, 16.0, skin.accent);
+        label(out, "请按下要绑定的键，按 Esc 取消", px + 220.0, by + 23.0, TXT_SMALL, skin.accent);
     } else {
-        label(out, "改动立即保存。", px + 220.0, by + 23.0, 15.0, skin.dim);
+        label(out, "改动立即保存。", px + 220.0, by + 23.0, TXT_SMALL, skin.dim);
     }
     button(out, hits, "恢复默认键位", [px + 30.0, by, 160.0, SET_H], Action::KeybindReset, skin, mouse);
     button(out, hits, "关闭", [px + pw - 150.0, by, 120.0, SET_H], Action::CloseKeybinds, skin, mouse);
@@ -1579,7 +1512,7 @@ fn keybind_row(
     } else {
         KeyBindings::display(app.config.keybinds.name_at(slot))
     };
-    label(out, &KeyBindings::slot_label(slot), x, y + 21.0, 16.0, skin.text);
+    label(out, &KeyBindings::slot_label(slot), x, y + 21.0, TXT_SMALL, skin.text);
     let action = if capturing {
         Action::KeybindCaptureCancel
     } else {
@@ -1607,16 +1540,13 @@ fn volume_row(
     // 按字形墨迹居中对齐。按钮/输入框仍是 SET_H 高，不受影响。
     let vol_h = 18.0;
     let vol_y = y + (SET_H - vol_h) * 0.5;
-    box_text(out, title, [x - 8.0, vol_y, 158.0, vol_h], 20.0, skin.text, false);
+    box_text(out, title, [x - 8.0, vol_y, 158.0, vol_h], TXT_SMALL, skin.text, false);
     let bar_x = x + 160.0;
     let value_w = 68.0;
     let value_x = x + row_w - value_w;
     let bar_w = value_x - 16.0 - bar_x;
     volume_slider(out, hits, [bar_x, vol_y, bar_w, vol_h], value, kind, skin);
-    center_in(
-        out, &format!("{:.0}%", value * 100.0),
-        [value_x, vol_y, value_w, vol_h], 20.0, skin.accent,
-    );
+    center_in(out, &format!("{:.0}%", value * 100.0), [value_x, vol_y, value_w, vol_h], TXT_SMALL, skin.accent);
 }
 
 /// 按估算字形宽度自动换行的多行标签；返回实际画了几行。
@@ -1884,7 +1814,7 @@ fn draw_play(
     const STATS_STEP: f32 = 42.0;
     // 4 行固定信息 + 4 行档位（O2Jam 三档一失误；Mania 按结算表并成三组一失误）。
     const STATS_ROWS: usize = 8;
-    const STATS_FS: f32 = 22.0;
+    const STATS_FS: f32 = TXT_SMALL;
     let stats_x = if field_pos == FieldPosition::Right {
         l.x0 - 20.0 - 12.0 - 16.0 - STATS_W
     } else {
@@ -2004,11 +1934,7 @@ fn draw_play(
             if play.down[lane] { skin.accent } else { cap },
         );
         let text = LANE_LABELS[lane];
-        label(
-            out, text,
-            x + (l.lane_w - text.len() as f32 * 9.5) * 0.5,
-            l.judge_y + 29.0, 19.0, skin.bg,
-        );
+        label(out, text, x + (l.lane_w - text.len() as f32 * 9.5) * 0.5, l.judge_y + 29.0, TXT_SMALL, skin.bg);
     }
 
     // 按下反馈：与触发反馈分开。按住时从 0 渐入，松开后从当时的亮度渐出，
@@ -2071,7 +1997,7 @@ fn draw_play(
     }
 
     // HUD：播放界面文字统一放大。
-    label(out, &play.chart.title, 24.0, 30.0, 28.0, skin.text);
+    label(out, &play.chart.title, 24.0, 30.0, TXT_LARGE, skin.text);
     // 居左时轨道从 x=56 起，左上文字会压在轨道顶部；把难度行、判定
     // 规则、警告三行按原顺序移到右上按钮行下方，右端与退出按钮右端
     // （vp.w-24）对齐。right_text 自带 8px 内边距，所以盒右端取 vp.w-16。
@@ -2088,33 +2014,40 @@ fn draw_play(
             play.chart.difficulty.label(), play.chart.level, play.chart.base_bpm
         )
     };
+    let dim_text = format!(
+        "{}{}",
+        dim_text,
+        if play.autoplay { "  自动演奏" } else { "  玩家演奏" }
+    );
     if right_hud {
-        right_text(out, &dim_text, [rh_x, btn_y + btn_h + 10.0, rh_w, 28.0], 19.0, skin.dim);
+        right_text(out, &dim_text, [rh_x, btn_y + btn_h + 10.0, rh_w, 28.0], TXT_SMALL, skin.dim);
     } else {
-        label(out, &dim_text, 24.0, 56.0, 19.0, skin.dim);
+        label(out, &dim_text, 24.0, 56.0, TXT_SMALL, skin.dim);
     }
     // 判定规则：居中/居右时跟在难度行下一行，左端同为 24；居左时
     // 与难度行/警告一起右移，排在三行中间。
-    let rule_text = format!("{} 判定 / {}", play.rule.mode.label(), play.rule.difficulty.label());
+    let rule_text = format!(
+        "{} 判定 / {}  {}",
+        play.rule.mode.label(),
+        play.rule.difficulty.label(),
+        crate::game::note_fx_label(play.note_fx)
+    );
     if right_hud {
-        right_text(out, &rule_text, [rh_x, btn_y + btn_h + 40.0, rh_w, 28.0], 18.0, skin.dim);
+        right_text(out, &rule_text, [rh_x, btn_y + btn_h + 40.0, rh_w, 28.0], TXT_SMALL, skin.dim);
     } else {
-        label(out, &rule_text, 24.0, 80.0, 18.0, skin.dim);
+        label(out, &rule_text, 24.0, 80.0, TXT_SMALL, skin.dim);
     }
     // 帧率在重新开始按钮左侧，与按钮同高同盒，墨迹垂直居中。
     if show_fps {
-        box_text(
-            out, &format!("帧率 {:.0}", fps),
-            [fps_x, btn_y, fps_w, btn_h], 18.0, skin.accent, false,
-        );
+        box_text(out, &format!("帧率 {:.0}", fps), [fps_x, btn_y, fps_w, btn_h], TXT_SMALL, skin.accent, false);
     }
     // 警告跟在判定规则下一行，左端同为 24；居左时排到右上三行最下。
     // 警告固定显示：OJM 不可用，或 BMS 按键音未找到 / 解码失败；细节走诊断输出。
     if let Some(w) = &play.warning {
         if right_hud {
-            right_text(out, w, [rh_x, btn_y + btn_h + 70.0, rh_w, 28.0], 18.0, skin.warn);
+            right_text(out, w, [rh_x, btn_y + btn_h + 70.0, rh_w, 28.0], TXT_SMALL, skin.warn);
         } else {
-            label(out, w, 24.0, 104.0, 18.0, skin.warn);
+            label(out, w, 24.0, 104.0, TXT_SMALL, skin.warn);
         }
     }
 
@@ -2207,9 +2140,10 @@ fn draw_play(
             let t = (age / 420.0) as f32;
             let pop = 1.0 - (t * 3.0).min(1.0);
             let j = play.rule.display_judgement(g);
+            // 动画改为对同一套大字号位图做缩放，不产生新字号 / 新缓存键。
             field_center(
                 out, &play.rule.grade_label(g), fx_y,
-                54.0 + 12.0 * pop,
+                TXT_LARGE * (1.0 + 0.22 * pop),
                 skin.judge_color(j).with_alpha(1.0 - t * t),
             );
         }
@@ -2219,16 +2153,16 @@ fn draw_play(
         let pulse = 0.5 + 0.5 * (now as f64 / 620.0 * std::f64::consts::TAU).sin() as f32;
         field_center(
             out, &format!("{} COMBO", play.score.combo), fx_y - 104.0,
-            30.0 + 6.0 * bump + 2.0 * pulse, skin.combo,
+            TXT_LARGE * (1.0 + 0.2 * bump + 0.067 * pulse), skin.combo,
         );
     }
 
     if now < crate::chart::LEAD_IN_MS {
         let n = ((crate::chart::LEAD_IN_MS - now) / 500.0).ceil() as i32;
-        field_center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, 42.0, skin.accent);
+        field_center(out, &format!("准备 {}", n.max(1)), l.judge_y - 210.0, TXT_LARGE, skin.accent);
     }
     if play.paused {
-        field_center(out, "已暂停 · F7 继续", l.judge_y - 280.0, 36.0, skin.warn);
+        field_center(out, "已暂停 · F7 继续", l.judge_y - 280.0, TXT_LARGE, skin.warn);
     }
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
@@ -2249,65 +2183,41 @@ fn draw_play(
         format!("{} / {}", played, total)
     };
     let cw = clock.chars().count() as f32 * 10.5;
-    label(out, &clock, vp.w - 24.0 - cw, vp.h - 30.0, 19.0, skin.text);
-    let set = if play.set_total > 1 {
-        format!("   第 {}/{} 首", play.set_index, play.set_total)
+    label(out, &clock, vp.w - 24.0 - cw, vp.h - 30.0, TXT_SMALL, skin.text);
+    // 区间练习只提示下一步该按哪个键：1 起点 -> 2 终点 -> 3 取消。
+    let seg_hint = if play.segment().is_some() {
+        "区间练习：按3取消选区"
+    } else if play.seg_start.is_some() {
+        "区间练习：按2设置终点"
     } else {
-        String::new()
-    };
-    let seg = match play.segment() {
-        Some((a, b)) => format!("   选区 {:.1}-{:.1}s（1 起点 / 2 终点 / 3 取消）", a / 1000.0, b / 1000.0),
-        None => "   1 起点 / 2 终点 / 3 取消".to_string(),
+        "区间练习：按1设置起点"
     };
     let info = format!(
-        "速度 x{:.2}（-/=）  音乐 x{:.1}（←/→/↓）  {}{}{}{}",
+        "音符下落速度：{:.2}（按-减速，按=加速） 音乐播放速度：{:.1}（按←减速，按→加速，按↓恢复）{}",
         play.speed,
         crate::game::music_rate(play.music_gear),
-        crate::game::note_fx_label(play.note_fx),
-        if play.autoplay { "   自动演奏" } else { "   玩家演奏" },
-        set,
-        seg
+        seg_hint
     );
-    label(out, &info, 24.0, vp.h - 30.0, 17.0, skin.dim);
-    // 上一首 / 下一首移到「第 i/N 首」右侧，与底部信息同一行。
+    label(out, &info, 24.0, vp.h - 30.0, TXT_SMALL, skin.dim);
+    // 上一首 / 下一首与底部信息同一行，排在文字右侧。
     let info_w: f32 = info
         .chars()
         .map(|c| if (c as u32) > 0x2e80 { 17.0 } else { 9.5 })
         .sum();
     let mut bx = 24.0 + info_w + 12.0;
     if play.set_total > 1 && play.set_index > 1 {
-        button_sized(
-            out, hits, "上一首", [bx, vp.h - 50.0, 84.0, 30.0],
-            17.0, Action::PrevSong, skin, mouse,
-        );
+        button_sized(out, hits, "上一首", [bx, vp.h - 50.0, 84.0, 30.0], TXT_SMALL, Action::PrevSong, skin, mouse);
         bx += 90.0;
     }
     if play.set_total > 1 && play.set_index < play.set_total {
-        button_sized(
-            out, hits, "下一首", [bx, vp.h - 50.0, 84.0, 30.0],
-            17.0, Action::NextSong, skin, mouse,
-        );
+        button_sized(out, hits, "下一首", [bx, vp.h - 50.0, 84.0, 30.0], TXT_SMALL, Action::NextSong, skin, mouse);
     }
 
     // 重新开始左侧依次是「加入收藏」「暂停」，最右仍是退出。
-    button_sized(
-        out, hits, if play.paused { "继续" } else { "暂停" },
-        [vp.w - 482.0, btn_y, 110.0, btn_h], 18.0,
-        Action::TogglePause, skin, mouse,
-    );
-    button_sized(
-        out, hits, if favorited { "取消收藏" } else { "加入收藏" },
-        [vp.w - 366.0, btn_y, 110.0, btn_h], 18.0,
-        Action::TogglePlayFavorite, skin, mouse,
-    );
-    button_sized(
-        out, hits, "重新开始", [vp.w - 250.0, btn_y, 110.0, btn_h],
-        18.0, Action::RestartSong, skin, mouse,
-    );
-    button_sized(
-        out, hits, "退出", [vp.w - 134.0, btn_y, 110.0, btn_h],
-        18.0, Action::BackToSelect, skin, mouse,
-    );
+    button_sized(out, hits, if play.paused { "继续" } else { "暂停" }, [vp.w - 482.0, btn_y, 110.0, btn_h], TXT_SMALL, Action::TogglePause, skin, mouse);
+    button_sized(out, hits, if favorited { "取消收藏" } else { "加入收藏" }, [vp.w - 366.0, btn_y, 110.0, btn_h], TXT_SMALL, Action::TogglePlayFavorite, skin, mouse);
+    button_sized(out, hits, "重新开始", [vp.w - 250.0, btn_y, 110.0, btn_h], TXT_SMALL, Action::RestartSong, skin, mouse);
+    button_sized(out, hits, "退出", [vp.w - 134.0, btn_y, 110.0, btn_h], TXT_SMALL, Action::BackToSelect, skin, mouse);
 }
 
 fn draw_results(
@@ -2326,10 +2236,7 @@ fn draw_results(
     }
     // 右上角：与选曲页顶栏同一规格（右端 28px、y=28、36 高、15 号字）。
     if app.config.show_fps {
-        box_text(
-            out, &format!("帧率 {:.0}", app.fps),
-            [vp.w - 28.0 - 108.0, 28.0, 108.0, 36.0], 15.0, skin.accent, true,
-        );
+        box_text(out, &format!("帧率 {:.0}", app.fps), [vp.w - 28.0 - 108.0, 28.0, 108.0, 36.0], TXT_SMALL, skin.accent, true);
     }
     let bx = vp.w * 0.5 - 130.0;
     button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
@@ -2340,7 +2247,7 @@ fn draw_results(
 /// 重试覆盖槽位后表里自然就是新成绩。滚轮翻页。
 fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
     let total = app.set_total;
-    center(out, &format!("共 {} 首 · 滚轮翻页", total), 124.0, 20.0, skin.dim);
+    center(out, &format!("共 {} 首 · 滚轮翻页", total), 124.0, TXT_SMALL, skin.dim);
 
     // 表头与每行共用同一组列坐标；数值列按可用宽度整体缩放，窄窗口也不越界。
     let name_w = (vp.w * 0.22).max(140.0);
@@ -2375,7 +2282,7 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
     let hy = 168.0;
     rect(out, 28.0, hy - 26.0, vp.w - 56.0, 26.0, skin.field);
     for (i, name) in heads.iter().enumerate() {
-        label(out, name, cols[i], hy - 8.0, 14.0, skin.dim);
+        label(out, name, cols[i], hy - 8.0, TXT_SMALL, skin.dim);
     }
 
     let step = 26.0;
@@ -2389,16 +2296,12 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
         let title = song.map(|s| s.title.as_str()).unwrap_or("");
         let res = app.set_results.get(i).and_then(|o| o.as_ref());
         let col = if res.is_some() { skin.text } else { skin.dim };
-        label(out, &format!("{}", i + 1), cols[0], y, 14.0, col);
-        row_line(
-            out,
-            &if song.is_some_and(|s| s.format.is_single_chart()) {
+        label(out, &format!("{}", i + 1), cols[0], y, TXT_SMALL, col);
+        row_line(out, &if song.is_some_and(|s| s.format.is_single_chart()) {
                 title.to_string()
             } else {
                 format!("{} [{}]", title, row.difficulty.label())
-            },
-            cols[1], y, name_w - 8.0, 14.0, col, false,
-        );
+            }, cols[1], y, name_w - 8.0, TXT_SMALL, col, false);
         let mut vals: Vec<String> = vec![
             song.map(|s| s.level(row.difficulty).to_string()).unwrap_or_default(),
             res.map(|r| r.score.to_string()).unwrap_or_default(),
@@ -2428,45 +2331,29 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
             let txt = if v.is_empty() { "—" } else { v.as_str() };
             if j == 1 {
                 // 分数在本列内居中，其余数值列保持左对齐。
-                center_in(out, txt, [cols[j + 2], y - 12.0, widths[1] * scale, 18.0], 14.0, col);
+                center_in(out, txt, [cols[j + 2], y - 12.0, widths[1] * scale, 18.0], TXT_SMALL, col);
             } else {
-                label(out, txt, cols[j + 2], y, 14.0, col);
+                label(out, txt, cols[j + 2], y, TXT_SMALL, col);
             }
         }
     }
-    center(
-        out,
-        &format!("{} - {} / {}", start + 1, (start + max_rows).min(total), total),
-        vp.h - 118.0, 14.0, skin.dim,
-    );
+    center(out, &format!("{} - {} / {}", start + 1, (start + max_rows).min(total), total), vp.h - 118.0, TXT_SMALL, skin.dim);
 }
 
 fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin) {
-    center(out, &r.title, 124.0, 26.0, skin.text);
-    center(
-        out,
-        &if r.format.is_single_chart() {
+    center(out, &r.title, 124.0, TXT_LARGE, skin.text);
+    center(out, &if r.format.is_single_chart() {
             format!("等级 {}", r.level)
         } else {
             format!("谱面 {}   等级 {}", r.difficulty.label(), r.level)
-        },
-        152.0, 18.0, skin.dim,
-    );
-    center(
-        out,
-        &format!("{} 判定   /   {}", r.judge_mode.label(), r.judge_difficulty.label()),
-        178.0, 16.0, skin.dim,
-    );
+        }, 152.0, TXT_SMALL, skin.dim);
+    center(out, &format!("{} 判定   /   {}", r.judge_mode.label(), r.judge_difficulty.label()), 178.0, TXT_SMALL, skin.dim);
 
-    center(out, &format!("{:>9}", r.score), 224.0, 48.0, skin.text);
-    center(
-        out,
-        &format!(
+    center(out, &format!("{:>9}", r.score), 224.0, TXT_LARGE, skin.text);
+    center(out, &format!(
             "准确率 {:.2}%    最大连击 {}    / {} 个判定点",
             r.accuracy * 100.0, r.max_combo, r.total_points
-        ),
-        262.0, 20.0, skin.accent,
-    );
+        ), 262.0, TXT_SMALL, skin.accent);
 
     let rule = JudgeRule::new(r.judge_mode, r.judge_difficulty);
     let mut rows: Vec<(String, u32, Judgement)> = Vec::new();
@@ -2490,7 +2377,7 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
     for (text_label, n, j) in &rows {
         let pad = 12usize.saturating_sub(dispw(text_label));
         let line = format!("{}{} {:>5}", text_label, " ".repeat(pad), n);
-        center(out, &line, y, 18.0, skin.judge_color(*j));
+        center(out, &line, y, TXT_SMALL, skin.judge_color(*j));
         y += step;
     }
 }
