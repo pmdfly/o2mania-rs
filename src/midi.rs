@@ -211,9 +211,6 @@ mod sys {
             }
         }
 
-        pub fn reset(&self) {
-            unsafe { midiOutReset(self.0) };
-        }
     }
 
     impl Drop for Out {
@@ -243,7 +240,6 @@ mod sys {
         pub fn short(&self, _msg: u32) {}
         pub fn init_port(&self, _master: f32, _reverb: bool, _chorus: bool) {}
         pub fn set_master(&self, _master: f32) {}
-        pub fn reset(&self) {}
     }
 }
 

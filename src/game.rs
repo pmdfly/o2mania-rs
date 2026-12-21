@@ -1396,6 +1396,8 @@ struct DjmaxBgaPlayer {
     /// Normalized `song/<tag>/bga/` prefix for exact pak lookups.
     pak_bga: Option<String>,
     sprites: HashMap<String, Option<Arc<DjmaxSprite>>>,
+    /// `CVCXBGA`'s stateful clip array (`0x34c`), advanced once per BGA frame.
+    clip_array: djmax_bga::ClipArray,
     last_frame: Option<u32>,
     last: Option<Arc<BgaImage>>,
     /// Eyecatch cover used before the first clip / between clips.
@@ -1591,8 +1593,10 @@ impl DjmaxBgaPlayer {
             eprintln!("[djmax-bga] {}: no usable clip events ({} clips)", dj.tag, timeline.clips.len());
             return None;
         }
+        let clip_array = timeline.clip_array();
         Some(Self {
             timeline,
+            clip_array,
             disk_bga,
             paks,
             pak_bga,
@@ -1634,17 +1638,29 @@ impl DjmaxBgaPlayer {
         if self.last_frame == Some(frame) {
             return self.last.clone();
         }
+        // `0x45eb50` advances a stateful clip array one frame at a time.
+        // Rebuild and replay only on seek / backwards jumps; normal playback
+        // (including a few skipped BGA frames at high render fps) fast-
+        // forwards from the previous frame instead.
+        let from = match self.last_frame {
+            Some(prev) if frame > prev && frame - prev <= 64 => prev + 1,
+            _ => 0,
+        };
+        if from == 0 {
+            self.clip_array = self.timeline.clip_array();
+        }
+        for f in from..frame {
+            self.timeline.records_at(&mut self.clip_array, f);
+        }
         self.last_frame = Some(frame);
-        // Snapshot the jobs first: the timeline is borrowed while sprites are
-        // loaded lazily through `&mut self`. `active()` walks the ten VCQ
-        // segments in order, reproducing the original's flat clip array
-        // (`0x34c` in `CVCXBGA`) and its draw-record order; each job keeps
-        // its own keyframe colour / alpha on blend.
+        let t_records = self.timeline.records_at(&mut self.clip_array, frame);
+        // Resolve each draw record's sprite through the active keyframe, in
+        // the array order `0x460da0` pushes records in.
         let mut jobs: Vec<(String, djmax_bga::Transform)> = Vec::new();
-        for (_, clip_name, local, _) in self.timeline.active(frame) {
-            if let Some(clip) = self.timeline.clips.get(clip_name) {
-                if let Some(img) = clip.image_at(local) {
-                    jobs.push((img.to_string(), clip.transform_at(local)));
+        for (clip_name, t) in t_records {
+            if let Some(clip) = self.timeline.clips.get(&clip_name) {
+                if let Some(img) = clip.image_at(t.frame) {
+                    jobs.push((img.to_string(), t));
                 }
             }
         }
@@ -1683,44 +1699,50 @@ const BGA_SCALE_X: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_W;
 const BGA_SCALE_Y: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_H;
 
 /// Composite one sprite onto the 512x512 tile the way `0x45eb50` builds its
-/// D3D draw record. `0x45f04a` tests the clip object's first dword:
-/// `cmp [ebx],0; jbe 0x45f1d4` -- for every VCMF clip in the shipped DJMAX
-/// libraries this is zero, so the original takes the fixed-rectangle path:
-/// `0x45f1e2` / `0x45f1ff` load the 800.0 / 600.0 constants and the four
-/// 24-byte vertices become (0,0),(800,0),(0,600),(800,600), a
-/// TRIANGLESTRIP covering the whole logical canvas. The rotated-quad path
-/// (`0x45f06a`..`0x45f1cd`, sin/cos from the +0x5c word) is a different
-/// mode and is NOT taken by these clips; applying it produced a tilted quad
-/// with black triangles at the corners and a blown-up crop of the sprite.
+/// D3D draw record. `0x45f04a` tests the clip object's first dword, which is
+/// the image count (`[ebx]` is used as the loop bound at `0x45ef61` and as
+/// the array pointer check at `0x45eff5`): clips with sprites take the
+/// rotated-quad path at `0x45f06a`; only imageless clips fall through to the
+/// fixed 800x600 rectangle at `0x45f1d4`. The quad path converts +0x5c
+/// degrees to radians, takes sin/cos, and writes four 24-byte vertices in
+/// slot order 0,1,3,2 (esi -> `eax` at `0x45f15b`):
+///   x = origin.x + cos*qx - sin*qy
+///   y = origin.y + sin*qx + cos*qy
+/// with qx/qy from the 8 evaluated quad channels. This rotation is the
+/// per-frame animation; dropping it reduced the BGA to a slide show.
 ///
-/// UVs come from the four base words (+0x10..+0x1c) as two corners
-/// (u0,v0),(u1,v1); `0x45f33e`..`0x45f3d1` writes them by vertex slot:
-/// (u0,v0),(u1,v0),(u0,v1),(u1,v1). Real clips carry (0,1,1,0), i.e. the
-/// usual v-flipped full texture, not deltas (du,dv). Each of the two
-/// triangles is sampled by its barycentric UV, and the vertex colour
-/// multiplies the sprite before the source-over blend.
+/// UVs come from the four base words (+0x10..+0x1c) as (u0,v0,du,dv);
+/// `0x45f33e`..`0x45f3d1` writes (u0,v0),(u0+du,v0),(u0,v0+dv),
+/// (u0+du,v0+dv) by vertex slot. Each triangle is sampled by its
+/// barycentric UV, and the vertex colour multiplies the sprite before the
+/// D3D blend selected by +0x70/+0x74.
 fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transform) {
     const TILE: i32 = BGA_TILE as i32;
     if s.w == 0 || s.h == 0 {
         return;
     }
-    // Fixed 800x600 rectangle scaled onto the whole 512² atlas quadrant.
-    // Vertex slots are TL,TR,BL,BR; the strip's two triangles are
-    // (0,1,2) and (1,3,2), diagonal TR-BL as in D3DPT_TRIANGLESTRIP.
-    let right = djmax_bga::LOGICAL_W * BGA_SCALE_X;
-    let bottom = djmax_bga::LOGICAL_H * BGA_SCALE_Y;
-    let vx = [0.0, right, 0.0, right];
-    let vy = [0.0, 0.0, bottom, bottom];
-    let (u0, v0, u1, v1) = (t.uv[0], t.uv[1], t.uv[2], t.uv[3]);
-    // Some keys hold non-UV words here (packed colour / noise); keep those
-    // from sampling outside the sprite. The 0x9c image-record UV fixups at
-    // `0x45f2e3` are all zero in the shipped libraries.
-    let sane = [u0, v0, u1, v1].iter().all(|x| x.is_finite())
-        && (-0.001..=1.001).contains(&u0) && (-0.001..=1.001).contains(&v0)
-        && (-0.001..=1.001).contains(&u1) && (-0.001..=1.001).contains(&v1)
-        && (u1 - u0).abs() > 0.001 && (v1 - v0).abs() > 0.001;
-    let (u0, v0, u1, v1) = if sane { (u0, v0, u1, v1) } else { (0.0, 0.0, 1.0, 1.0) };
-    let uv = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)];
+    // `0x45f06a`..`0x45f1cd`: rotate the keyframe quad about its origin.
+    let rad = t.rotation.to_radians();
+    let (c, sn) = (rad.cos(), rad.sin());
+    let mut vx = [0.0f32; 4];
+    let mut vy = [0.0f32; 4];
+    for esi in 0..4usize {
+        let slot = [0usize, 1, 3, 2][esi];
+        let qx = t.quad[esi * 2];
+        let qy = t.quad[esi * 2 + 1];
+        vx[slot] = (t.origin[0] + c * qx - sn * qy) * BGA_SCALE_X;
+        vy[slot] = (t.origin[1] + sn * qx + c * qy) * BGA_SCALE_Y;
+    }
+    let (u0, v0, du, dv) = (t.uv[0], t.uv[1], t.uv[2], t.uv[3]);
+    // `0x45f33e` expands the key's (u0,v0,du,dv) into four vertex UVs, then
+    // `0x45f2e3` adds the 0x9c image-record fixups (identity in the shipped
+    // libraries). Keep the values as they are instead of replacing a
+    // non-unit span with a unit square: `0x411017`/`0x41102a` install
+    // D3DTADDRESS_WRAP on stage 0 for each draw record, so a UV outside
+    // [0,1) tiles the texture rather than being clipped or dropped.
+    let uv = [
+        (u0, v0), (u0 + du, v0), (u0, v0 + dv), (u0 + du, v0 + dv),
+    ];
     // 0x4101f0 installs ONE/ONE (additive), 0x410190 SRCALPHA/INVSRCALPHA.
     // The clip's +0x70 word selects which one each draw record uses.
     let additive = t.blend == djmax_bga::BlendMode::Add;
@@ -1765,11 +1787,11 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                 }
                 let u = wa * ua + wb * ub + wc * uc;
                 let v = wa * va + wb * vb + wc * vc;
-                let sx = (u * s.w as f32) as u32;
-                let sy = (v * s.h as f32) as u32;
-                if sx >= s.w || sy >= s.h {
-                    continue;
-                }
+                // D3DTADDRESS_WRAP / D3DTADDRESS_WRAP during the draw
+                // (`0x411017`, `0x41102a`); CLAMP is restored afterwards
+                // at `0x411063` / `0x411074` for the imageless draw paths.
+                let sx = ((u.rem_euclid(1.0) * s.w as f32) as u32).min(s.w - 1);
+                let sy = ((v.rem_euclid(1.0) * s.h as f32) as u32).min(s.h - 1);
                 let src = ((sy as usize) * s.w as usize + sx as usize) * 4;
                 if src + 4 > s.rgba.len() {
                     continue;
@@ -1785,11 +1807,13 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                 for c in 0..3 {
                     let sc = s.rgba[src + c] as f32 * gain[c];
                     let dc = canvas[dst + c] as f32;
-                    // Premultiplied additive: ONE/ONE over a texture whose
-                    // transparent pixels still carry colour bytes, so the
-                    // sprite alpha stays as the coverage term.
+                    // SRCBLEND=ONE / DESTBLEND=ONE: alpha does not take part.
+                    // `0x410fd4` also leaves ALPHATESTENABLE off, so texels
+                    // with alpha=0 but non-zero RGB still add their colour.
+                    // Scaling by the texel alpha here made the additive
+                    // mesh/light layers much dimmer than the original.
                     canvas[dst + c] = if additive {
-                        (sc * a + dc).clamp(0.0, 255.0) as u8
+                        (sc + dc).clamp(0.0, 255.0) as u8
                     } else {
                         (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8
                     };
@@ -5576,15 +5600,12 @@ mod djmax_bga_player_tests {
     }
 
     #[test]
-    fn sprite_fills_the_canvas_with_the_original_uv_order() {
+    fn sprite_uses_the_original_rotating_quad_and_uv_order() {
         use crate::djmax_bga::Transform;
-        // 0x45f04a -> 0x45f1d4: the clip object's first dword is zero, so
-        // the original draws the fixed 800x600 rectangle (0,0),(800,0),
-        // (0,600),(800,600) and never uses the rotated-quad path. Keyframe
-        // quad / rotation must not tilt the sprite or leave black corners.
-        let mut t = Transform::default_at(0);
-        t.quad = [-500.0, -500.0, 500.0, -500.0, 500.0, 500.0, -500.0, 500.0];
-        t.rotation = 212.0;
+        // `0x45f04a` branches on the clip's image count: clips with sprites
+        // take `0x45f06a`, building four vertices from origin + rotated quad,
+        // in esi -> slot order 0,1,3,2. `0x45f33e` expands the UV rect
+        // (u0,v0,du,dv) into (u0,v0),(u0+du,v0),(u0,v0+dv),(u0+du,v0+dv).
         let sprite = super::DjmaxSprite {
             w: 2,
             h: 2,
@@ -5593,32 +5614,55 @@ mod djmax_bga_player_tests {
                 0, 0, 200, 255, 255, 255, 255, 255, // BL blue, BR white
             ],
         };
-        let mut canvas = vec![0u8; super::BGA_TILE * super::BGA_TILE * 4];
-        for px in canvas.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let at = |x: usize, y: usize| -> [u8; 3] {
-            let i = (y * super::BGA_TILE + x) * 4;
-            [canvas[i], canvas[i + 1], canvas[i + 2]]
+        let black = || -> Vec<u8> {
+            let mut c = vec![0u8; super::BGA_TILE * super::BGA_TILE * 4];
+            for px in c.chunks_exact_mut(4) { px[3] = 255; }
+            c
         };
-        super::draw_djmax_sprite(&mut canvas, &sprite, &t);
-        // Four corners of the *whole* 512² tile are covered, in vertex-slot
-        // UV order (u0,v0),(u1,v0),(u0,v1),(u1,v1).
-        assert_eq!(at(20, 20), [200, 0, 0], "TL red");
-        assert_eq!(at(492, 20), [0, 200, 0], "TR green");
-        assert_eq!(at(20, 492), [0, 0, 200], "BL blue");
-        assert_eq!(at(492, 492), [255, 255, 255], "BR white");
-        assert_eq!(at(256, 256), [255, 255, 255], "centre is drawn too");
+        let at = |c: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * super::BGA_TILE + x) * 4;
+            [c[i], c[i + 1], c[i + 2]]
+        };
+        // Default key: a 256x256 quad centred at (400,300), not a full
+        // canvas. The tile corners must stay untouched.
+        let mut canvas = black();
+        super::draw_djmax_sprite(&mut canvas, &sprite, &Transform::default_at(0));
+        assert_eq!(at(&canvas, 20, 20), [0, 0, 0], "quad is not full-screen");
+        assert_ne!(at(&canvas, 256, 256), [0, 0, 0], "centre of the quad is drawn");
 
-        // Real clips carry (0,1,1,0): two UV corners with v flipped, which
-        // is NOT (du,dv) = (1,0). Treating it as deltas or clamping it to a
-        // unit square loses the flip and samples a single texel row.
-        t.uv = [0.0, 1.0, 1.0, 0.0];
+        // Quad covering the logical 800x600 canvas, in esi order TL,TR,BR,BL.
+        // Quad coords are relative to the origin (400,300), like the key's
+        // +0x30/+0x40 arrays.
+        let full = [-400.0, -300.0, 400.0, -300.0, 400.0, 300.0, -400.0, 300.0];
+        let mut t = Transform::default_at(0);
+        t.quad = full;
+        let mut canvas = black();
         super::draw_djmax_sprite(&mut canvas, &sprite, &t);
-        assert_eq!(at(20, 20), [0, 0, 200], "v-flipped TL");
-        assert_eq!(at(492, 20), [255, 255, 255], "v-flipped TR");
-        assert_eq!(at(20, 492), [200, 0, 0], "v-flipped BL");
-        assert_eq!(at(492, 492), [0, 200, 0], "v-flipped BR");
+        assert_eq!(at(&canvas, 20, 20), [200, 0, 0], "TL red");
+        assert_eq!(at(&canvas, 492, 20), [0, 200, 0], "TR green");
+        assert_eq!(at(&canvas, 20, 492), [0, 0, 200], "BL blue");
+        assert_eq!(at(&canvas, 492, 492), [255, 255, 255], "BR white");
+
+        // dv = -1 flips v; the four corners swap top/bottom as in the UV
+        // expansion. Real keys use (0,0,1,1), so this is the flipped case.
+        t.uv = [0.0, 1.0, 1.0, -1.0];
+        super::draw_djmax_sprite(&mut canvas, &sprite, &t);
+        assert_eq!(at(&canvas, 20, 20), [0, 0, 200], "v-flipped TL");
+        assert_eq!(at(&canvas, 492, 20), [255, 255, 255], "v-flipped TR");
+        assert_eq!(at(&canvas, 20, 492), [200, 0, 0], "v-flipped BL");
+        assert_eq!(at(&canvas, 492, 492), [0, 200, 0], "v-flipped BR");
+
+        // Rotation is the per-frame animation (0x45f15b). A 600x400 quad
+        // rotated 90 degrees swaps its axes; (140,20) is inside only then.
+        t.uv = [0.0, 0.0, 1.0, 1.0];
+        t.quad = [-300.0, -200.0, 300.0, -200.0, 300.0, 200.0, -300.0, 200.0];
+        let mut flat = black();
+        super::draw_djmax_sprite(&mut flat, &sprite, &t);
+        assert_eq!(at(&flat, 140, 20), [0, 0, 0], "unrotated quad leaves the top strip");
+        t.rotation = 90.0;
+        let mut turned = black();
+        super::draw_djmax_sprite(&mut turned, &sprite, &t);
+        assert_ne!(at(&turned, 140, 20), [0, 0, 0], "rotated quad covers it");
 
         // 0x4101f0 (ONE/ONE) vs 0x410190 (SRCALPHA/INVSRCALPHA): over a
         // grey backdrop, red TL replaces the pixel for alpha but adds to
@@ -5630,18 +5674,42 @@ mod djmax_bga_player_tests {
             }
             c
         };
-        let at2 = |c: &[u8], x: usize, y: usize| -> [u8; 3] {
-            let i = (y * super::BGA_TILE + x) * 4;
-            [c[i], c[i + 1], c[i + 2]]
-        };
         let mut t2 = Transform::default_at(0);
-        t2.uv = [0.0, 0.0, 1.0, 1.0];
+        t2.quad = full;
         let mut alpha_canvas = grey();
         super::draw_djmax_sprite(&mut alpha_canvas, &sprite, &t2);
-        assert_eq!(at2(&alpha_canvas, 20, 20), [200, 0, 0], "alpha preset replaces");
+        assert_eq!(at(&alpha_canvas, 20, 20), [200, 0, 0], "alpha preset replaces");
         t2.blend = crate::djmax_bga::BlendMode::Add;
         let mut add_canvas = grey();
         super::draw_djmax_sprite(&mut add_canvas, &sprite, &t2);
-        assert_eq!(at2(&add_canvas, 20, 20), [255, 100, 100], "additive preset adds");
+        assert_eq!(at(&add_canvas, 20, 20), [255, 100, 100], "additive preset adds");
+
+        // SRCBLEND=ONE / DESTBLEND=ONE with ALPHATESTENABLE off: texel alpha
+        // is not part of the operation, so half-transparent and even
+        // alpha=0-but-coloured pixels add their full RGB. Real DJMAX sprites
+        // are 26% semi-transparent with an extra 13% of hidden RGB.
+        let hidden = super::DjmaxSprite {
+            w: 1,
+            h: 1,
+            rgba: vec![100, 50, 0, 0],
+        };
+        let mut t3 = Transform::default_at(0);
+        t3.quad = full;
+        t3.blend = crate::djmax_bga::BlendMode::Add;
+        let mut c3 = grey();
+        super::draw_djmax_sprite(&mut c3, &hidden, &t3);
+        assert_eq!(at(&c3, 256, 256), [200, 150, 100], "ONE/ONE ignores texel alpha");
+
+        // D3DTADDRESS_WRAP: a non-unit UV span tiles the sprite instead of
+        // being clipped to a unit square or leaving black pixels. du=2 means
+        // the 2x2 sprite repeats twice across the canvas.
+        let mut t4 = Transform::default_at(0);
+        t4.quad = full;
+        t4.uv = [0.0, 0.0, 2.0, 1.0];
+        let mut c4 = black();
+        super::draw_djmax_sprite(&mut c4, &sprite, &t4);
+        assert_eq!(at(&c4, 20, 20), [200, 0, 0], "first tile starts red");
+        assert_eq!(at(&c4, 492, 20), [0, 200, 0], "first tile ends green");
+        assert_eq!(at(&c4, 300, 20), [200, 0, 0], "second tile wraps back to red");
     }
 }
