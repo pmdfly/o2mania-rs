@@ -145,8 +145,9 @@ def sync(k):
         color = [255.0] * 4
     elif color[3] < 1.0:
         color[3] = 255.0
-    # The original has no quad scale: +0x10..+0x1c are the UV base
-    # (u0, v0, du, dv). Rotation lives outside the 18 channels at +0x5c.
+    # Two UV corners (u0, v0, u1, v1) at +0x10..+0x1c; real clips hold
+    # (0, 1, 1, 0), the v-flipped full texture, not (du, dv) deltas.
+    # Rotation lives outside the 18 channels at +0x5c.
     k.update(origin=(b[0], b[1]), scale=(1.0, 1.0), uv=(b[2], b[3], b[4], b[5]),
              quad=tuple(b[6 + j] if i % 2 == 0 else b[10 + j]
                         for i in range(8) for j in [i // 2]),
@@ -474,34 +475,25 @@ def check_pak(pak_path):
     # Every scheduled clip must resolve at least one sprite from the pak.
     bad = [n for n, c in clips.items() if not c["images"]]
     assert not bad, f"clips with no image table: {bad}"
-    # Logical 800x600 canvas letterboxed into the 512x512 BGA quadrant with
-    # one uniform scale: 0.64 with 64px top/bottom padding. Every keyframe
-    # quad maps to four tile vertices, as in draw_djmax_sprite.
-    scale, pad_y = 512.0 / 800.0, (512.0 - 600.0 * (512.0 / 800.0)) / 2
-    rects = clipped = skipped = 0
-    clamp = lambda v: max(0.0, min(511.0, round(v)))
+    # 0x45f04a -> 0x45f1d4: the clip object's first dword is zero, so the
+    # original paints the fixed 800x600 rectangle (0,0),(800,0),(0,600),
+    # (800,600) over the whole 512² tile. The rotated-quad path is unused
+    # for shipped clips; visibility now depends on the UV corner pair,
+    # vertex alpha and resolved sprite, not on quad cropping.
+    drawn = hidden = 0
     for c in clips.values():
         for k in c["keys"]:
-            xs = [k["quad"][i * 2] * k["scale"][0] for i in range(4)]
-            ys = [k["quad"][i * 2 + 1] * k["scale"][1] for i in range(4)]
-            if not all(v == v and abs(v) != float("inf") for v in xs + ys):
-                skipped += 1
-                continue
-            if max(xs) <= min(xs) or max(ys) <= min(ys):
-                skipped += 1  # degenerate quad, renderer returns
-                continue
-            x0, x1 = clamp((k["origin"][0] + min(xs)) * scale), clamp((k["origin"][0] + max(xs)) * scale)
-            y0, y1 = clamp((k["origin"][1] + min(ys)) * scale + pad_y), clamp((k["origin"][1] + max(ys)) * scale + pad_y)
-            if x1 <= x0 or y1 <= y0:
-                skipped += 1  # clamped to zero width / height
-                continue
-            if (k["origin"][0] + min(xs)) * scale < 0 or (k["origin"][0] + max(xs)) * scale > 512 \
-               or (k["origin"][1] + min(ys)) * scale + pad_y < 0 \
-               or (k["origin"][1] + max(ys)) * scale + pad_y > 512:
-                clipped += 1
-            rects += 1
-    assert rects > 0 and clipped + skipped > 0
-    print(f"  {rects + skipped} keyframes: {rects} drawn, {clipped} cropped, {skipped} hidden/empty")
+            u = k["uv"]
+            ok = all(v == v and abs(v) != float("inf") and -0.001 <= v <= 1.001 for v in u)
+            ok = ok and abs(u[2] - u[0]) > 0.001 and abs(u[3] - u[1]) > 0.001
+            ok = ok and k["alpha"] > 0.0
+            ok = ok and image_at(c, min(k["frame"], c["frames"] - 1)) is not None
+            if ok:
+                drawn += 1
+            else:
+                hidden += 1
+    assert drawn > 0
+    print(f"  {drawn + hidden} keyframes: {drawn} full-canvas draws, {hidden} hidden/empty")
     return timeline
 
 

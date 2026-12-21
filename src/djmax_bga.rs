@@ -180,9 +180,10 @@ pub struct Transform {
     /// with no extra scale: the four words at +0x10..+0x1c are UV base
     /// values, not a scale factor. Always [1, 1].
     pub scale: [f32; 2],
-    /// Texture-coordinate base (u0, v0, du, dv) from the first six base
-    /// words (+0x10..+0x1c). `0x45f33e`..`0x45f3d1` builds the four vertex
-    /// UVs as (u0,v0), (u0+du,v0), (u0,v0+dv), (u0+du,v0+dv).
+    /// Two UV corners (u0, v0, u1, v1) from the four base words
+    /// (+0x10..+0x1c). `0x45f33e`..`0x45f3d1` expands them into the four
+    /// vertex slots as (u0,v0), (u1,v0), (u0,v1), (u1,v1). Real clips hold
+    /// (0,1,1,0): the v-flipped full texture, not (du,dv) deltas.
     pub uv: [f32; 4],
     /// Four (x,y) corners relative to `origin`, as D3D vertices. The
     /// original writes them in the order 0,1,3,2 (`0x45f15b`), so the
