@@ -166,6 +166,25 @@ pub fn unmask_vce(d: &[u8]) -> Vec<u8> {
     out
 }
 
+/// D3D blend preset carried by a keyframe. `0x45ed87` copies the key's
+/// +0x70 word into the draw record at +0xe4; `0x410f60` feeds that field to
+/// `SetRenderState(D3DRS_SRCBLEND)` / `D3DRS_DESTBLEND`. The two presets the
+/// original installs are `0x4101f0` (ONE, ONE = additive) and `0x410190`
+/// (SRCALPHA, INVSRCALPHA = normal alpha); shipped clips encode them as the
+/// DESTBLEND-side values 2 and 6 respectively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    Alpha,
+    Add,
+}
+
+pub fn blend_from(raw: u32) -> BlendMode {
+    match raw {
+        2 => BlendMode::Add,
+        _ => BlendMode::Alpha,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Transform {
     pub frame: u32,
@@ -200,6 +219,9 @@ pub struct Transform {
     /// Per-frame rotation slope at key +0xdc; `0x45eeea` evaluates
     /// `rotation + slope * (frame - key.frame)`.
     pub rotation_slope: f32,
+    /// Per-draw blend preset from the key's +0x70 word (see `BlendMode`).
+    /// Discrete: `eval_at` keeps the active key's preset for its whole span.
+    pub blend: BlendMode,
     /// Image-index driver: `raw = local_frame * step + base`, mode selects
     /// one of the six cases in the `0x45f42c` jump table.
     pub image_base: f32,
@@ -231,6 +253,7 @@ impl Transform {
             color: [255.0, 255.0, 255.0, 255.0],
             rotation: 0.0,
             rotation_slope: 0.0,
+            blend: BlendMode::Alpha,
             image_base: 0.0,
             image_mode: 0,
             image_step: 0.0,
@@ -429,6 +452,10 @@ fn key_at(d: &[u8], p: usize, frames: u32, fallback: u32) -> Option<Transform> {
     t.rotation = if rot.is_finite() && rot.abs() <= 8192.0 { rot } else { 0.0 };
     let rot_slope = if has_slopes { f32le(d, p + 0xdc).unwrap_or(0.0) } else { 0.0 };
     t.rotation_slope = if rot_slope.is_finite() && rot_slope.abs() <= 8192.0 { rot_slope } else { 0.0 };
+    // 0x45ed87 -> draw record +0xe4 -> 0x410f60's SRCBLEND/DESTBLEND.
+    // Real clips use 2 (additive) or 6 (alpha); anything else falls back
+    // to plain alpha like the original's default preset.
+    t.blend = blend_from(u32le(d, p + 0x70).unwrap_or(6));
     t.image_base = f32le(d, p + 0x50).unwrap_or(0.0);
     t.image_mode = u32le(d, p + 0x54).unwrap_or(0);
     t.image_step = f32le(d, p + 0x58).unwrap_or(0.0);

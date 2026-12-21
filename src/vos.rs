@@ -112,6 +112,18 @@ pub struct VosTempo {
     pub bpm: f32,
 }
 
+/// A short channel message from the trailing SMF (program change, controller,
+/// aftertouch, ...), with its absolute SMF tick. The original feeds the whole
+/// `.\Tmp.mid` to DirectMusic's loader, so these events configure the port's
+/// instruments and controllers; parsing only `FF 51` discarded them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmfMsg {
+    pub tick: u32,
+    pub status: u8,
+    pub data1: u8,
+    pub data2: u8,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VosNote {
     /// MTIME tick of the note-on.
@@ -157,6 +169,9 @@ pub struct VosFile {
     /// Division (ticks per quarter) of the trailing SMF.
     pub division: u16,
     pub tempos: Vec<VosTempo>,
+    /// Non-tempo SMF channel messages, replayed to the MIDI port on the
+    /// chart clock (the DirectMusic loader's job in the original).
+    pub smf_msgs: Vec<SmfMsg>,
     pub notes: Vec<VosNote>,
 }
 
@@ -351,7 +366,7 @@ fn vlq(data: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 /// Read `MThd` + every `MTrk` for `FF 51 03` (set tempo) events.
-fn smf(data: &[u8], start: usize) -> Result<(u16, Vec<VosTempo>)> {
+fn smf(data: &[u8], start: usize) -> Result<(u16, Vec<VosTempo>, Vec<SmfMsg>)> {
     let end = data.len();
     if start + 14 > end || &data[start..start + 4] != &b"MThd"[..] {
         return Err(parse_err("VOS 尾部缺少 MThd"));
@@ -363,6 +378,7 @@ fn smf(data: &[u8], start: usize) -> Result<(u16, Vec<VosTempo>)> {
     }
     let mut pos = start + 8 + hlen;
     let mut tempos: Vec<(u32, f32)> = Vec::new();
+    let mut msgs: Vec<SmfMsg> = Vec::new();
     let mut tracks = 0;
     while pos + 8 <= end && tracks < 64 {
         if &data[pos..pos + 4] != &b"MTrk"[..] {
@@ -409,6 +425,17 @@ fn smf(data: &[u8], start: usize) -> Result<(u16, Vec<VosTempo>)> {
                     0xc0 | 0xd0 => 1,
                     _ => 2,
                 };
+                // Channel voice messages (0x80..=0xEF), including running
+                // status. DirectMusic's loader consumes these to set up
+                // PChannel instruments, volume, pan and effects.
+                if (0x80..0xf0).contains(&status) && p + data_bytes <= stop {
+                    msgs.push(SmfMsg {
+                        tick,
+                        status,
+                        data1: data[p],
+                        data2: if data_bytes == 2 { data[p + 1] } else { 0 },
+                    });
+                }
                 p += data_bytes;
             }
             if p > stop {
@@ -427,7 +454,7 @@ fn smf(data: &[u8], start: usize) -> Result<(u16, Vec<VosTempo>)> {
             bpm,
         })
         .collect();
-    Ok((division, out))
+    Ok((division, out, msgs))
 }
 
 /// Absolute chart time of a quarter-note position, integrating the SMF tempo
@@ -517,22 +544,44 @@ impl VosFile {
     /// There is no waveform bank: like the original, the play clock decides
     /// when each note-on / note-off is sent to the system synthesizer, so the
     /// music gear moves the events in time without resampling any sound.
-    pub fn build(&self) -> Result<(Chart, Vec<MidiEvent>)> {
+    ///
+    /// `key_volume` / `bg_volume` come from the settings sliders: the original
+    /// has one master volume on its DirectMusic performance, while this port
+    /// keeps the waveform chain's playable/accompaniment split by scaling the
+    /// two groups' note velocities (master volume goes to the port as CC7).
+    pub fn build(&self, key_volume: f32, bg_volume: f32) -> Result<(Chart, Vec<MidiEvent>)> {
         let timings = timing_points(&self.tempos);
         let time_of = |tick: u32| ms_at_quarter(tick as f64 / TICKS_PER_QUARTER, &self.tempos);
         let mut notes: Vec<Note> = Vec::new();
-        let mut events: Vec<MidiEvent> = Vec::with_capacity(self.notes.len() * 2 + 16);
+        let mut events: Vec<MidiEvent> = Vec::with_capacity(
+            self.notes.len() * 2 + self.smf_msgs.len() + 16,
+        );
+        // DirectMusic's loader applies the SMF's program/controller events
+        // before the segment plays. Emit them first at their own chart times;
+        // a stable sort in MidiPlayer keeps their file order within a tick.
+        for m in &self.smf_msgs {
+            events.push(MidiEvent {
+                time_ms: ms_at_quarter(m.tick as f64 / self.division as f64, &self.tempos),
+                status: m.status,
+                data1: m.data1,
+                data2: m.data2,
+            });
+        }
+        // When the SMF carries program changes it is authoritative; the
+        // fallback below would otherwise overwrite its instruments.
+        let smf_programs = self.smf_msgs.iter().any(|m| m.status & 0xf0 == 0xc0);
         let mut assigned: HashSet<(u8, u32)> = HashSet::new();
         for n in &self.notes {
             let ch = n.track & 0x0f;
             let start = time_of(n.tick);
             let end = time_of(n.tick.saturating_add(n.length)).max(start);
-            let velocity = n.velocity.min(127);
+            let group = if n.lane().is_some() { key_volume } else { bg_volume };
+            let velocity = (n.velocity as f32 * group.clamp(0.0, 1.0)).round().min(127.0) as u8;
             // The original loads `.\Tmp.mid` into DirectMusic so every PChannel
             // gets its GM program. Send one program change per (MIDI channel,
             // instrument) pair at that pair's first note: several VOS channels
             // can share a MIDI channel yet use different instruments.
-            if assigned.insert((ch, n.instrument)) {
+            if !smf_programs && assigned.insert((ch, n.instrument)) {
                 events.push(MidiEvent {
                     time_ms: start,
                     status: 0xc0 | ch,
@@ -614,7 +663,7 @@ fn parse_original(data: &[u8], format: VosFormat) -> Result<VosFile> {
     }
     let (fields, meta_end, genre_code, total_ms, level) = metadata_v1(data, 0x40)?;
     let text = decode_fields(&fields);
-    let (division, tempos) = smf(data, find_smf(data, midi_addr)?)?;
+    let (division, tempos, smf_msgs) = smf(data, find_smf(data, midi_addr)?)?;
     let notes = locate_channels_v1(data, meta_end + 1022, midi_addr)?;
     if notes.is_empty() {
         return Err(parse_err("VOS 谱面没有音符"));
@@ -630,6 +679,7 @@ fn parse_original(data: &[u8], format: VosFormat) -> Result<VosFile> {
         midi_addr,
         division,
         tempos,
+        smf_msgs,
         notes,
     })
 }
@@ -746,7 +796,7 @@ fn parse_creator(data: &[u8], format: VosFormat) -> Result<VosFile> {
 
     // `VOSCTEMP.mid` wrapper then the SMF; only MThd matters for the tempo.
     let midi_addr = find_smf(data, q)?;
-    let (division, tempos) = smf(data, midi_addr)?;
+    let (division, tempos, smf_msgs) = smf(data, midi_addr)?;
 
     let notes: Vec<VosNote> = raw
         .iter()
@@ -776,6 +826,7 @@ fn parse_creator(data: &[u8], format: VosFormat) -> Result<VosFile> {
         midi_addr,
         division,
         tempos,
+        smf_msgs,
         notes,
     })
 }

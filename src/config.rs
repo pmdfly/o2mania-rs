@@ -58,6 +58,9 @@ pub struct Config {
     pub field_position: FieldPosition,
     /// VOS 使用的系统 MIDI 输出端口名，空串为默认端口。
     pub midi_port: String,
+    /// 端口效果：余响 / 合唱，与原版设置对话框的复选框对应。
+    pub midi_reverb: bool,
+    pub midi_chorus: bool,
     /// 7 个轨道键与 7 个界面快捷键；由设置页「按键设置」修改。
     pub keybinds: KeyBindings,
 }
@@ -88,6 +91,8 @@ impl Config {
             play_bga: s.play_bga,
             field_position: s.field_position,
             midi_port: s.midi_port,
+            midi_reverb: s.midi_reverb,
+            midi_chorus: s.midi_chorus,
             keybinds: s.keybinds,
         }
     }
@@ -108,6 +113,8 @@ impl Config {
             play_bga: self.play_bga,
             field_position: self.field_position,
             midi_port: self.midi_port.clone(),
+            midi_reverb: self.midi_reverb,
+            midi_chorus: self.midi_chorus,
             keybinds: self.keybinds.clone(),
         })
     }

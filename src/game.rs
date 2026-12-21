@@ -1029,7 +1029,7 @@ pub struct App {
     pub random_chart: bool,
     /// 选曲页三态特效：0 正常下落 / 1 4D Notes / 2 Speed Bat。
     pub note_fx: u8,
-    /// 播放→速度档位（1..20 对应 0.2x..4.0x，5 = 正常 1.0x）。纯会话
+    /// 播放→速度档位（1..20 对应 0.3x..4.0x，5 = 正常 1.0x）。纯会话
     /// 状态：多选连播跨曲目保留，不写 settings.ini。
     pub music_gear: u8,
     /// 手动演奏轨道数（3 / 5 / 7），默认 7。少于 7 时保留中间轨道，
@@ -1055,8 +1055,8 @@ pub struct App {
     pub keybind_open: bool,
     /// 正在等待用户按下某个键的槽位（0..SLOT_COUNT-1）；Some 时吞掉其它输入。
     pub keybind_capture: Option<u8>,
-    /// 启动时枚举到的系统 MIDI 输出端口名，供设置页循环选择。
-    pub midi_devices: Vec<String>,
+    /// 启动时枚举到的系统 MIDI 输出端口，供设置页循环选择与能力展示。
+    pub midi_devices: Vec<crate::midi::MidiDevice>,
     /// 音量拖动中只改内存/音频，松手后统一写一次 settings.ini，避免每个
     /// 1% 步长都做一次同步读盘+写盘。
     pub volume_dirty: bool,
@@ -1126,9 +1126,10 @@ fn save_favorites(set: &HashSet<PathBuf>) -> std::io::Result<()> {
 }
 
 /// 播放→速度：原版 `0xa0368` 是 0.2 步进的全局 float，0.3 下限保护、
-/// 4.0 上限，正常档 1.0。用整数档位（1..20）表达，避免浮点累积漂移。
+/// 4.0 上限，正常档 1.0。用整数档位（1..20）表达，避免浮点累积漂移；
+/// 下两档被 0.3 钳住，正好对应原版的下限保护。
 pub fn music_rate(gear: u8) -> f32 {
-    0.2 * gear.clamp(1, 20) as f32
+    (0.2 * gear.clamp(1, 20) as f32).max(0.3)
 }
 
 /// 正常速度对应的档位（1.0x）。
@@ -1191,10 +1192,7 @@ impl App {
             .map(|s| pick_difficulty(s, difficulty).unwrap_or(Difficulty::Hard))
             .collect();
         let cover_size = CoverSize::from_u8(config.cover_size);
-        let midi_devices = crate::midi::devices()
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
+        let midi_devices = crate::midi::devices();
         let life_max = JudgeRule::new(config.judge_mode, config.judge_difficulty).life_max();
         App {
             config,
@@ -1723,6 +1721,9 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
         && (u1 - u0).abs() > 0.001 && (v1 - v0).abs() > 0.001;
     let (u0, v0, u1, v1) = if sane { (u0, v0, u1, v1) } else { (0.0, 0.0, 1.0, 1.0) };
     let uv = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)];
+    // 0x4101f0 installs ONE/ONE (additive), 0x410190 SRCALPHA/INVSRCALPHA.
+    // The clip's +0x70 word selects which one each draw record uses.
+    let additive = t.blend == djmax_bga::BlendMode::Add;
     let gain = [
         (t.color[0] / 255.0).clamp(0.0, 1.0),
         (t.color[1] / 255.0).clamp(0.0, 1.0),
@@ -1774,7 +1775,7 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                     continue;
                 }
                 let a = (s.rgba[src + 3] as f32 / 255.0 * alpha).clamp(0.0, 1.0);
-                if a <= 0.0 {
+                if a <= 0.0 && !additive {
                     continue;
                 }
                 let dst = ((y as usize) * TILE as usize + x as usize) * 4;
@@ -1784,7 +1785,14 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                 for c in 0..3 {
                     let sc = s.rgba[src + c] as f32 * gain[c];
                     let dc = canvas[dst + c] as f32;
-                    canvas[dst + c] = (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8;
+                    // Premultiplied additive: ONE/ONE over a texture whose
+                    // transparent pixels still carry colour bytes, so the
+                    // sprite alpha stays as the coverage term.
+                    canvas[dst + c] = if additive {
+                        (sc * a + dc).clamp(0.0, 255.0) as u8
+                    } else {
+                        (sc * a + dc * (1.0 - a)).clamp(0.0, 255.0) as u8
+                    };
                 }
             }
         }
@@ -2286,9 +2294,12 @@ impl Play {
                 // the settings page; there is no bank and no resampling, so
                 // the music gear moves the event times without changing pitch.
                 let vos = VosFile::load(&song.path)?;
-                let (chart, events) = vos.build()?;
+                let (chart, events) = vos.build(config.key_volume, config.bg_volume)?;
                 audio.clear_bank();
-                let player = MidiPlayer::open(Some(&config.midi_port), events);
+                let player = MidiPlayer::open(
+                    Some(&config.midi_port), events, config.master_volume,
+                    config.midi_reverb, config.midi_chorus,
+                );
                 let warning = player.warning.clone();
                 midi_player = Some(player);
                 (chart, None, None, warning, None)
@@ -2730,11 +2741,9 @@ impl Play {
         if self.paused {
             self.clock.hold();
             audio.set_muted(true);
-            // A MIDI note keeps sounding until its note-off; freezing the
-            // chart clock therefore needs an explicit All Notes Off.
-            if let Some(midi) = &mut self.midi {
-                midi.all_off();
-            }
+            // Like `0x45e560`: the note-off slots are stamped with chart time,
+            // so freezing the clock also freezes their delivery and sounding
+            // notes keep ringing until resume. No All Notes Off here.
             self.now_ms = self.clock.peek();
             return;
         }
@@ -4589,6 +4598,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             save_cfg(app);
             None
         }
+        Action::ToggleMidiReverb => {
+            app.config.midi_reverb = !app.config.midi_reverb;
+            save_cfg(app);
+            None
+        }
+        Action::ToggleMidiChorus => {
+            app.config.midi_chorus = !app.config.midi_chorus;
+            save_cfg(app);
+            None
+        }
         Action::FieldPositionSet(i) => {
             app.config.field_position = crate::settings::FieldPosition::from_index(i as usize);
             save_cfg(app);
@@ -4597,7 +4616,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::MidiPrev | Action::MidiNext => {
             // 列表第 0 项「系统默认」对应空串；其余是启动时枚举到的端口名。
             let mut ports: Vec<&str> = vec![""];
-            ports.extend(app.midi_devices.iter().map(String::as_str));
+            ports.extend(app.midi_devices.iter().map(|d| d.name.as_str()));
             if ports.len() > 1 {
                 let cur = ports
                     .iter()
@@ -5600,5 +5619,29 @@ mod djmax_bga_player_tests {
         assert_eq!(at(492, 20), [255, 255, 255], "v-flipped TR");
         assert_eq!(at(20, 492), [200, 0, 0], "v-flipped BL");
         assert_eq!(at(492, 492), [0, 200, 0], "v-flipped BR");
+
+        // 0x4101f0 (ONE/ONE) vs 0x410190 (SRCALPHA/INVSRCALPHA): over a
+        // grey backdrop, red TL replaces the pixel for alpha but adds to
+        // (255,100,100) for additive.
+        let grey = || -> Vec<u8> {
+            let mut c = vec![0u8; super::BGA_TILE * super::BGA_TILE * 4];
+            for px in c.chunks_exact_mut(4) {
+                px.copy_from_slice(&[100, 100, 100, 255]);
+            }
+            c
+        };
+        let at2 = |c: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * super::BGA_TILE + x) * 4;
+            [c[i], c[i + 1], c[i + 2]]
+        };
+        let mut t2 = Transform::default_at(0);
+        t2.uv = [0.0, 0.0, 1.0, 1.0];
+        let mut alpha_canvas = grey();
+        super::draw_djmax_sprite(&mut alpha_canvas, &sprite, &t2);
+        assert_eq!(at2(&alpha_canvas, 20, 20), [200, 0, 0], "alpha preset replaces");
+        t2.blend = crate::djmax_bga::BlendMode::Add;
+        let mut add_canvas = grey();
+        super::draw_djmax_sprite(&mut add_canvas, &sprite, &t2);
+        assert_eq!(at2(&add_canvas, 20, 20), [255, 100, 100], "additive preset adds");
     }
 }

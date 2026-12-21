@@ -71,7 +71,7 @@ fn original_header_channels_and_tempo_map() {
     assert!(!play[0].hold);
     assert_eq!(vos.notes.iter().find(|n| n.channel == 0).unwrap().lane(), None);
 
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.timings.len(), 1);
     assert!(close(chart.timings[0].time_ms, 1500.0));
     assert_eq!(chart.timing_pos, vec![0.0]);
@@ -103,7 +103,7 @@ fn vos1_rank_header_is_accepted() {
     assert_eq!(vos.level, 6, "level byte 5 + 1");
     assert_eq!(vos.midi_addr, 1560);
     assert_eq!(vos.notes.len(), 5);
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert!(close(chart.duration_ms, 10000.0));
     assert_common(&vos, &chart, &events);
 }
@@ -118,7 +118,7 @@ fn smf_tempo_changes_are_piecewise() {
     for (q, ms) in [(0.0, 1500.0), (1.0, 2000.0), (2.0, 3000.0), (4.0, 5000.0)] {
         assert!(close(ms_at_quarter(q, &vos.tempos), ms), "quarter {q}");
     }
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.timings.len(), 2);
     assert!(close(chart.timings[1].time_ms, 2000.0));
     assert_eq!(chart.timings[1].bpm, 60.0);
@@ -150,7 +150,7 @@ fn vos022_playing_information_assigns_lanes() {
     assert_eq!(play[0].instrument, 0);
     assert_eq!(vos.notes.iter().find(|n| n.lane.is_none()).unwrap().instrument, 40);
 
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.timings.len(), 1);
     assert!(close(chart.duration_ms, 10000.0));
     assert!(close(chart.max_hold_ms, 1000.0));
@@ -174,7 +174,7 @@ fn vos006_has_no_blank_and_keeps_tempo_changes() {
     assert_eq!(vos.midi_addr, 1295);
     assert_eq!(vos.tempos.len(), 2);
     assert_eq!(vos.tempos[1].bpm, 60.0);
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.timings.len(), 2);
     assert!(close(chart.timing_pos[1], 0.25));
     assert!(close(chart.notes[2].time_ms, 4000.0));
@@ -271,11 +271,14 @@ fn real_contra_is_fully_playable() {
     assert_eq!(lane_counts(&vos), [613, 472, 194, 455, 543, 585, 172]);
     assert_eq!(vos.notes.iter().filter(|n| n.hold).count(), 0);
 
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.notes.len(), 3034);
     assert!(chart.auto.is_empty());
-    assert_eq!(events.len(), 57538, "28765 note-on + 28765 note-off + 8 programs");
-    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 8);
+    // 95 = 89 controller + 6 program events from the trailing SMF. With SMF
+    // programs present the inferred-instrument fallback is disabled.
+    assert_eq!(events.len(), 57625, "28765 note-on + 28765 note-off + 95 SMF events");
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 6);
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xb).count(), 89);
     assert_eq!(chart.total_judgement_points, 3034);
     assert_eq!(chart.timings.len(), 14);
     assert!(chart.duration_ms > 643_000.0 && chart.duration_ms < 650_000.0);
@@ -300,11 +303,12 @@ fn real_salamander_holds_and_tempo_changes() {
     assert_eq!(lane_counts(&vos), [729, 848, 839, 893, 909, 847, 730]);
     assert_eq!(vos.notes.iter().filter(|n| n.hold).count(), 1328);
 
-    let (chart, events) = vos.build().unwrap();
+    let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.notes.len(), 5795);
     assert!(chart.auto.is_empty());
-    assert_eq!(events.len(), 49555, "24771 note-on + 24771 note-off + 13 programs");
-    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 13);
+    assert_eq!(events.len(), 49845, "24771 note-on + 24771 note-off + 303 SMF events");
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 42);
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xb).count(), 261);
     // tap = 1, hold = head + tail = 2
     assert_eq!(chart.total_judgement_points, 5795 + 664);
     assert_eq!(chart.timings.len(), 10);
@@ -366,4 +370,20 @@ fn damaged_files_are_rejected() {
     assert!(VosFile::from_bytes(&bad_divider).is_err());
 
     assert!(VosFile::from_bytes(&good[..100]).is_err());
+}
+
+#[test]
+fn volume_sliders_scale_the_two_note_groups() {
+    // The original has one performance master volume; this port keeps the
+    // playable / accompaniment split by scaling each group's velocity.
+    let vos = VosFile::load(fixture("example.vos")).unwrap();
+    let note_ons = |events: &[o2mania_rs::midi::MidiEvent]| -> Vec<u8> {
+        events.iter().filter(|e| e.status >> 4 == 0x9).map(|e| e.data2).collect()
+    };
+    let (_, full) = vos.build(1.0, 1.0).unwrap();
+    assert_eq!(note_ons(&full), [80, 70, 100, 110, 90]);
+    let (_, half_key) = vos.build(0.5, 1.0).unwrap();
+    assert_eq!(note_ons(&half_key), [80, 70, 50, 55, 45], "key slider hits playable notes");
+    let (_, half_bg) = vos.build(1.0, 0.5).unwrap();
+    assert_eq!(note_ons(&half_bg), [40, 35, 100, 110, 90], "bg slider hits accompaniment");
 }

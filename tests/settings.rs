@@ -162,6 +162,22 @@ fn midi_port_survives_a_restart() {
 }
 
 #[test]
+fn midi_effects_survive_a_restart() {
+    assert!(Settings::default().midi_reverb);
+    assert!(!Settings::default().midi_chorus);
+    for (rv, cv) in [(true, true), (false, false), (true, false), (false, true)] {
+        let s = Settings { midi_reverb: rv, midi_chorus: cv, ..Settings::default() };
+        let text = serialize(&s);
+        assert!(text.contains("midi_reverb = "));
+        assert!(text.contains("midi_chorus = "));
+        assert_eq!(parse(&text), s);
+    }
+    let s = parse("[设置]\nmidi_reverb = 0\nmidi_chorus = 1\n");
+    assert!(!s.midi_reverb);
+    assert!(s.midi_chorus);
+}
+
+#[test]
 fn out_of_range_values_are_clamped_on_load() {
     let s = parse("[设置]\noffset_ms = 99999\nmaster_volume = 400%\nscroll_speed = 150\n");
     assert_eq!(s.offset_ms, 500.0);

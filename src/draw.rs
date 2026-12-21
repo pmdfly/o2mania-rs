@@ -219,6 +219,9 @@ pub enum Action {
     /// 设置页「MIDI 输出」：在系统 MIDI 端口列表里前 / 后循环切换。
     MidiPrev,
     MidiNext,
+    /// 端口余响(Reverb) / 合唱(Chorus)开关，下一次打开端口时生效。
+    ToggleMidiReverb,
+    ToggleMidiChorus,
     /// 设置页「重置为默认」：先弹二次确认，确认后把设置页选项复位。
     ResetSettings,
     ResetSettingsConfirm,

@@ -1417,6 +1417,21 @@ fn draw_settings(
         [x + 120.0, y_show, 96.0, SET_H], 15.0, app.config.show_fps,
         Action::ToggleShowFps, skin, mouse,
     );
+    // 原版设置对话框里「余响(Reverb)」与端口选择在同一页，改动在下次
+    // 重新播放时生效。这里占帧率显示行的中段，不新增行高。
+    label(out, "余响", x + 250.0, baseline(y_show), 20.0, skin.text);
+    toggle_button(
+        out, hits, if app.config.midi_reverb { "开" } else { "关" },
+        [x + 306.0, y_show, 88.0, SET_H], 15.0, app.config.midi_reverb,
+        Action::ToggleMidiReverb, skin, mouse,
+    );
+    label(out, "合唱", x + 404.0, baseline(y_show), 20.0, skin.text);
+    toggle_button(
+        out, hits, if app.config.midi_chorus { "开" } else { "关" },
+        [x + 460.0, y_show, 88.0, SET_H], 15.0, app.config.midi_chorus,
+        Action::ToggleMidiChorus, skin, mouse,
+    );
+    label(out, "端口效果，切换后下一首生效", x + 250.0, baseline(y_show) + 20.0, 13.0, skin.dim);
     // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。
     label(out, "播放 BGA", x + 560.0, baseline(y_show), 20.0, skin.text);
     toggle_button(
@@ -1443,7 +1458,7 @@ fn draw_settings(
     // MIDI 输出（VOS 谱面）：与「弹奏区位置」共用一行右半，端口名循环切换。
     // 原版在设置对话框里枚举 DirectMusic 端口并保存 [Config] MidiPort。
     let mut ports: Vec<&str> = vec!["系统默认"];
-    ports.extend(app.midi_devices.iter().map(String::as_str));
+    ports.extend(app.midi_devices.iter().map(|d| d.name.as_str()));
     let current = if app.config.midi_port.is_empty() {
         0
     } else {
@@ -1453,7 +1468,14 @@ fn draw_settings(
     button(out, hits, "<", [x + 450.0, y_field, 40.0, SET_H], Action::MidiPrev, skin, mouse);
     button(out, hits, ">", [x + 496.0, y_field, 40.0, SET_H], Action::MidiNext, skin, mouse);
     label(out, ports[current], x + 546.0, baseline(y_field), 15.0, skin.accent);
-    label(out, "VOS 谱面经系统合成器发声，切换后下一首生效", x + 546.0, baseline(y_field) + 20.0, 13.0, skin.dim);
+    // The original builds this line from DMUS_PORTCAPS.dwFlags (XG / GS /
+    // DLS2 / user-mode synth); WinMM reports technology + polyphony instead.
+    let caps = if current == 0 {
+        "跟随系统默认端口".to_string()
+    } else {
+        app.midi_devices[current - 1].caps.clone()
+    };
+    label(out, &format!("{caps} · 切换后下一首生效"), x + 546.0, baseline(y_field) + 20.0, 13.0, skin.dim);
     label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, 14.0, skin.dim);
     if let Some(err) = &app.notice {
         center(out, err, h - 78.0, 16.0, skin.error);
@@ -1774,16 +1796,21 @@ fn draw_play(
         if let Some(track) = track {
             // BASE / POOR / LAYER / LAYER2 in that order; each samples its own
             // atlas quadrant. Video occupies the base layer.
+            let djmax_bga = play.song.format == crate::songdb::SongFormat::Djmax;
             for layer in 0..4 {
                 if let Some((image, opacity)) = track.layer(layer) {
                     out.push(Draw::BgaFrame {
                         image,
                         layer,
-                        alpha: skin.bga_alpha * opacity,
+                        // The original draws its BGA records straight onto
+                        // the 800x600 canvas; the 30% skin backdrop alpha is
+                        // only for cover art / BMS layers. Layer opacity for
+                        // DJMAX is always 1.0 (from_djmax).
+                        alpha: if djmax_bga { opacity } else { skin.bga_alpha * opacity },
                         // DJMAX composes the 800x600 D3D canvas into the
                         // whole quadrant; BMS layers/video keep the aspect
                         // crop used for square #BMPxx / video frames.
-                        stretch: play.song.format == crate::songdb::SongFormat::Djmax,
+                        stretch: djmax_bga,
                     });
                 }
             }

@@ -13,6 +13,16 @@
 //! can build without a windowing stack. The OS bindings are only compiled for
 //! `game` on Windows; every other target gets an empty device list and a clear
 //! warning, matching the original being a Windows-only DirectMusic client.
+//!
+//! Port setup mirrors the original's `0x43e350` init sequence and `0x43e664`
+//! master volume as WinMM short messages, while the trailing SMF's program /
+//! controller events (parsed in `vos.rs`) take over instrument configuration
+//! on the chart clock -- the DirectMusic loader's role for `.\Tmp.mid`.
+//!
+//! The settings dialog's reverb / chorus checkboxes correspond to
+//! `DMUS_PORTPARAMS.dwEffectFlags`; WinMM has no such parameter, so they are
+//! realised as GS effect sends (CC91 / CC93) plus a GS SysEx reverb type,
+//! applied when the port is opened for the next song.
 
 /// One short MIDI message, stamped with chart time (ms).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,10 +49,13 @@ pub struct MidiDevice {
     pub caps: String,
 }
 
-/// Sorted order within one timestamp: instrument setup, note-off, note-on.
+/// Sorted order within one timestamp: port setup (program / controller),
+/// note-off, note-on, then the remaining channel messages. The original's
+/// DirectMusic loader applies SMF program and controller events before the
+/// segment plays, so at tick 0 they must precede the first note-on.
 fn order(status: u8) -> u8 {
     match status >> 4 {
-        0xc => 0,
+        0xb | 0xc => 0,
         0x8 => 1,
         0x9 => 2,
         _ => 3,
@@ -55,9 +68,12 @@ mod sys {
     // The Win32 metadata puts mmeapi.h's MIDI output APIs under
     // `Win32::Media::Audio` (the `Win32_Media_Audio` feature), not
     // `Win32::Media::Multimedia` (AVI / MCI / mmio).
+    use windows::core::PSTR;
     use windows::Win32::Media::Audio::{
-        midiOutClose, midiOutGetDevCapsW, midiOutGetNumDevs, midiOutOpen,
-        midiOutReset, midiOutShortMsg, HMIDIOUT, MIDI_WAVE_OPEN_TYPE, MIDIOUTCAPSW,
+        midiOutClose, midiOutGetDevCapsW, midiOutGetNumDevs, midiOutLongMsg,
+        midiOutOpen, midiOutPrepareHeader, midiOutReset, midiOutShortMsg,
+        midiOutUnprepareHeader, HMIDIOUT, MHDR_DONE, MIDI_WAVE_OPEN_TYPE,
+        MIDIHDR, MIDIOUTCAPSW,
     };
 
     pub fn devices() -> Vec<MidiDevice> {
@@ -116,6 +132,85 @@ mod sys {
             unsafe { midiOutShortMsg(self.0, msg) };
         }
 
+        /// GS SysEx via `midiOutLongMsg`. The header and buffer live on this
+        /// stack frame, so poll MHDR_DONE before unpreparing/freeing them.
+        pub fn sysex(&self, data: &[u8]) {
+            let mut buf = data.to_vec();
+            let mut hdr = unsafe { std::mem::zeroed::<MIDIHDR>() };
+            let size = std::mem::size_of::<MIDIHDR>() as u32;
+            hdr.lpData = PSTR(buf.as_mut_ptr());
+            hdr.dwBufferLength = buf.len() as u32;
+            if unsafe { midiOutPrepareHeader(self.0, &mut hdr, size) } != 0 {
+                return;
+            }
+            if unsafe { midiOutLongMsg(self.0, &hdr, size) } == 0 {
+                for _ in 0..1000 {
+                    let flags = hdr.dwFlags; // packed(1): read by value only
+                    if flags & MHDR_DONE != 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            unsafe { midiOutUnprepareHeader(self.0, &mut hdr, size) };
+        }
+
+        /// Roland GS DT1: set the reverb type to Hall 2 (`40 01 30`). The
+        /// original gets the same choice from `DMUS_PORTPARAMS.dwEffectFlags`
+        /// and `DMUS_WAVES_REVERB_PARAMS`; WinMM has no such parameter, so the
+        /// port's GS synth is configured directly.
+        fn gs_reverb_type(&self) {
+            let body = [0x40, 0x01, 0x30, 0x04]; // address 40 01 30, Hall 2
+            let sum: u32 = body.iter().map(|&b| b as u32).sum();
+            let checksum = (0x100u32 - sum) & 0x7f;
+            self.sysex(&[
+                0xf0, 0x41, 0x10, 0x42, 0x12,
+                body[0], body[1], body[2], body[3],
+                checksum as u8, 0xf7,
+            ]);
+        }
+
+        /// `0x43e350` reads up to 0x85 hexadecimal short messages from a
+        /// config file and sends each through `0x43dd60` with `Sleep(10)`:
+        /// a GS/DLS init sequence that puts every PChannel in a known GM
+        /// state. This is the same shape over WinMM short messages, with the
+        /// master volume left as CC7 so the settings slider can move it.
+        pub fn init_port(&self, master: f32, reverb: bool, chorus: bool) {
+            let v = (master.clamp(0.0, 1.0) * 127.0).round() as u32;
+            // DMUS_EFFECT_REVERB / DMUS_EFFECT_CHORUS become the GS effect
+            // sends CC91 / CC93 on every channel; 0 switches the effect off.
+            let rv = if reverb { 0x7f } else { 0 };
+            let cv = if chorus { 0x7f } else { 0 };
+            if reverb {
+                self.gs_reverb_type();
+            }
+            for ch in 0..16u32 {
+                self.short(0xb0 | ch | (0x79 << 8)); // Reset All Controllers
+                self.short(0xb0 | ch | (0x07 << 8) | (v << 16)); // volume
+                self.short(0xb0 | ch | (0x0a << 8) | (0x40 << 16)); // pan centre
+                // After CC121: it resets the effect sends too, so re-apply.
+                self.short(0xb0 | ch | (0x5b << 8) | (rv << 16)); // CC91 reverb
+                self.short(0xb0 | ch | (0x5d << 8) | (cv << 16)); // CC93 chorus
+                self.short(0xb0 | ch | (0x65 << 8) | (0x00 << 16)); // RPN = 0
+                self.short(0xb0 | ch | (0x64 << 8) | (0x00 << 16));
+                self.short(0xb0 | ch | (0x06 << 8) | (0x0c << 16)); // bend range 12
+                self.short(0xb0 | ch | (0x26 << 8) | (0x00 << 16));
+                // GM reserves channel 9 for percussion; real VOS SMFs never
+                // send a program there (only RPN setup), so leave the kit.
+                if ch != 9 {
+                    self.short(0xc0 | ch); // GM program 0
+                }
+            }
+        }
+
+        /// `GUID_PerfMasterVolume` in `0x43e664`, reachable at runtime too.
+        pub fn set_master(&self, master: f32) {
+            let v = (master.clamp(0.0, 1.0) * 127.0).round() as u32;
+            for ch in 0..16u32 {
+                self.short(0xb0 | ch | (0x07 << 8) | (v << 16));
+            }
+        }
+
         pub fn reset(&self) {
             unsafe { midiOutReset(self.0) };
         }
@@ -146,6 +241,8 @@ mod sys {
             None
         }
         pub fn short(&self, _msg: u32) {}
+        pub fn init_port(&self, _master: f32, _reverb: bool, _chorus: bool) {}
+        pub fn set_master(&self, _master: f32) {}
         pub fn reset(&self) {}
     }
 }
@@ -162,14 +259,29 @@ pub struct MidiPlayer {
     pub events: Vec<MidiEvent>,
     cursor: usize,
     silenced: bool,
+    master_volume: f32,
     pub warning: Option<String>,
 }
 
 impl MidiPlayer {
     /// Open the port whose name matches `name`, or the first one when it is
     /// absent (the original restores its saved `MidiPort` by comparing port
-    /// descriptions, then falls back to enumeration).
-    pub fn open(name: Option<&str>, mut events: Vec<MidiEvent>) -> Self {
+    /// descriptions, then falls back to enumeration). `master_volume` is the
+    /// settings slider, applied as CC7 just like `GUID_PerfMasterVolume`.
+    /// `reverb` / `chorus` are the settings page's port-effect checkboxes.
+    pub fn open(
+        name: Option<&str>, mut events: Vec<MidiEvent>, master_volume: f32,
+        reverb: bool, chorus: bool,
+    ) -> Self {
+        // Real VOS SMFs carry CC91 (reverb send) on their own timeline. If the
+        // checkbox is off they would silently re-enable the effect, so force
+        // that send to 0 instead of dropping the event and changing timing.
+        for e in &mut events {
+            if e.status & 0xf0 == 0xb0 {
+                if e.data1 == 0x5b && !reverb { e.data2 = 0; }
+                if e.data1 == 0x5d && !chorus { e.data2 = 0; }
+            }
+        }
         events.sort_by(|a, b| {
             a.time_ms
                 .total_cmp(&b.time_ms)
@@ -187,9 +299,25 @@ impl MidiPlayer {
                 None => (None, Some(format!("MIDI 端口 {} 打开失败", d.name))),
             },
         };
-        let mut player = Self { out, events, cursor: 0, silenced: false, warning };
+        let mut player = Self {
+            out, events, cursor: 0, silenced: false,
+            master_volume: master_volume.clamp(0.0, 1.0), warning,
+        };
         player.all_off();
+        // After the reset: the init sequence is what leaves the port in GM
+        // state and applies the master volume, like `0x43e350` + `0x43e664`.
+        if let Some(o) = &player.out {
+            o.init_port(player.master_volume, reverb, chorus);
+        }
         player
+    }
+
+    /// Live master-volume change from the settings sliders.
+    pub fn set_master_volume(&mut self, v: f32) {
+        self.master_volume = v.clamp(0.0, 1.0);
+        if let Some(out) = &self.out {
+            out.set_master(self.master_volume);
+        }
     }
 
     /// Send every message up to `now_ms`. The clock is already scaled by the
@@ -203,9 +331,11 @@ impl MidiPlayer {
         }
     }
 
-    /// Pause / seek: kill the sounding notes once. Unlike an audio
-    /// stream, a MIDI note that already started keeps sounding until its
-    /// note-off, so holding the clock still needs an explicit All Notes Off.
+    /// Stop / seek: kill the sounding notes once. Unlike an audio stream,
+    /// a MIDI note that already started keeps sounding until its note-off,
+    /// so repositioning the clock needs an explicit All Notes Off (`0x43e260`).
+    /// No `midiOutReset` here: it would also drop the port's controller and
+    /// program state set up by `init_port`, so seeking would change timbre.
     pub fn all_off(&mut self) {
         if self.silenced {
             return;
@@ -214,7 +344,6 @@ impl MidiPlayer {
             for ch in 0..16u32 {
                 out.short(0xb0 | ch | (0x7b << 8)); // Bn 7B 00, All Notes Off
             }
-            out.reset();
         }
         self.silenced = true;
     }

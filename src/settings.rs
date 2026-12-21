@@ -83,6 +83,10 @@ pub struct Settings {
     /// 系统 MIDI 输出端口名（原版 `[Config] MidiPort`）：VOS 谱面用它发声。
     /// 空串表示使用枚举到的第一个端口。
     pub midi_port: String,
+    /// 原版设置对话框「余响(Reverb)」：端口输出级混响，切换后下一首生效。
+    pub midi_reverb: bool,
+    /// 同一个对话框的「合唱(Chorus)」效果。
+    pub midi_chorus: bool,
     /// 7 个轨道键与 7 个界面快捷键的自定义绑定。
     pub keybinds: KeyBindings,
 }
@@ -105,6 +109,10 @@ impl Default for Settings {
             play_bga: true,
             field_position: FieldPosition::Center,
             midi_port: String::new(),
+            // Microsoft GS Wavetable Synth 支持混响，原版默认开启余响；
+            // 合唱保持关闭，谱面自身的 CC93 仍由 SMF 事件流控制。
+            midi_reverb: true,
+            midi_chorus: false,
             keybinds: KeyBindings::default(),
         }
     }
@@ -187,7 +195,10 @@ pub fn serialize(s: &Settings) -> String {
          ; 弹奏区位置：0 居左 / 1 居中 / 2 居右\n\
          field_position = {}\n\
          ; VOS 使用的系统 MIDI 输出端口名，留空为第一个端口\n\
-         midi_port = {}\n",
+         midi_port = {}\n\
+         ; MIDI 端口余响(Reverb) / 合唱(Chorus)效果，下一首生效\n\
+         midi_reverb = {}\n\
+         midi_chorus = {}\n",
         s.offset_ms,
         s.master_volume * 100.0,
         s.key_volume * 100.0,
@@ -202,6 +213,8 @@ pub fn serialize(s: &Settings) -> String {
         if s.play_bga { 1 } else { 0 },
         s.field_position.index(),
         s.midi_port,
+        if s.midi_reverb { 1 } else { 0 },
+        if s.midi_chorus { 1 } else { 0 },
     );
     text.push_str("; 自定义按键：键名见设置页「按键设置」\n");
     for i in 0..LANES {
@@ -270,6 +283,8 @@ pub fn parse(text: &str) -> Settings {
                 }
             }
             "midi_port" => s.midi_port = v.trim().to_string(),
+            "midi_reverb" => s.midi_reverb = flag(v, s.midi_reverb),
+            "midi_chorus" => s.midi_chorus = flag(v, s.midi_chorus),
             k if k.starts_with("key_lane_") => {
                 if let Some(i) = k
                     .strip_prefix("key_lane_")

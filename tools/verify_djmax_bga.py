@@ -129,8 +129,12 @@ def key_at(d, p, frames, fallback):
     rot = rot if rot == rot and abs(rot) != float("inf") and abs(rot) <= 8192 else 0.0
     rs = f32(d, p + 0xdc) if u32(d, p + 0x7c) != 0 and p + 0xe0 <= len(d) else 0.0
     rs = rs if rs == rs and abs(rs) != float("inf") and abs(rs) <= 8192 else 0.0
+    # 0x45ed87 copies +0x70 into the draw record's +0xe4; 0x410f60 uses it
+    # for SRCBLEND/DESTBLEND. 2 = 0x4101f0's ONE/ONE additive preset,
+    # 6 = 0x410190's SRCALPHA/INVSRCALPHA.
+    blend = "add" if u32(d, p + 0x70) == 2 else "alpha"
     return sync(dict(frame=frame, base=base, slopes=slopes,
-                     rotation=rot, rotation_slope=rs,
+                     rotation=rot, rotation_slope=rs, blend=blend,
                      image_base=ibase, image_mode=mode, image_step=step))
 
 
@@ -242,7 +246,8 @@ def transform_at(clip, frame):
         return dict(frame=frame, origin=(400.0, 300.0), scale=(1.0, 1.0),
                     uv=(0.0, 0.0, 1.0, 1.0),
                     quad=(-128.0, -128.0, 128.0, -128.0, -128.0, 128.0, 128.0, 128.0),
-                    color=(255.0,) * 4, alpha=1.0, rotation=0.0, rotation_slope=0.0)
+                    color=(255.0,) * 4, alpha=1.0, rotation=0.0, rotation_slope=0.0,
+                    blend="alpha")
     t = eval_key(k, max(0, frame - k["frame"]))
     t["frame"] = frame
     return t
@@ -481,8 +486,10 @@ def check_pak(pak_path):
     # for shipped clips; visibility now depends on the UV corner pair,
     # vertex alpha and resolved sprite, not on quad cropping.
     drawn = hidden = 0
+    blends = {"add": 0, "alpha": 0}
     for c in clips.values():
         for k in c["keys"]:
+            blends[k["blend"]] = blends.get(k["blend"], 0) + 1
             u = k["uv"]
             ok = all(v == v and abs(v) != float("inf") and -0.001 <= v <= 1.001 for v in u)
             ok = ok and abs(u[2] - u[0]) > 0.001 and abs(u[3] - u[1]) > 0.001
@@ -494,6 +501,8 @@ def check_pak(pak_path):
                 hidden += 1
     assert drawn > 0
     print(f"  {drawn + hidden} keyframes: {drawn} full-canvas draws, {hidden} hidden/empty")
+    print(f"  blend presets: {blends}")
+    assert blends["add"] > 0 and blends["alpha"] > 0, "both D3D blend presets must be present"
     return timeline
 
 
@@ -507,7 +516,10 @@ def check_real_clip_visibility():
         assert c["keys"]
         assert all(abs(k["alpha"] - 1.0) < 1e-9 for k in c["keys"]), file
         assert abs(transform_at(c, c["frames"] // 2)["alpha"] - 1.0) < 1e-9
-    print("  real clip keyframes stay fully opaque")
+        # +0x70 selects ONE/ONE for these clips; a uniform source-over
+        # composite would mute the additive light/mesh layers.
+        assert all(k["blend"] == "add" for k in c["keys"]), file
+    print("  real clip keyframes stay fully opaque and additive")
 
 
 if __name__ == "__main__":

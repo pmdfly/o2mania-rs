@@ -287,6 +287,23 @@ fn key_rotation_comes_from_0x5c_with_a_slope() {
 }
 
 #[test]
+fn key_blend_preset_comes_from_0x70() {
+    use o2mania_rs::djmax_bga::BlendMode;
+    // 0x45ed87 -> draw record +0xe4 -> 0x410f60's SRCBLEND/DESTBLEND.
+    // 2 selects ONE/ONE (0x4101f0), 6 SRCALPHA/INVSRCALPHA (0x410190).
+    let mut d = vcm_of(&["a.png"], 1);
+    let p = 0xc4;
+    d[p + 0x70..p + 0x74].copy_from_slice(&2u32.to_le_bytes());
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.keys[0].blend, BlendMode::Add);
+    assert_eq!(v.transform_at(500).blend, BlendMode::Add, "eval_at keeps the preset");
+    d[p + 0x70..p + 0x74].copy_from_slice(&6u32.to_le_bytes());
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.keys[0].blend, BlendMode::Alpha);
+    assert_eq!(v.transform_at(500).blend, BlendMode::Alpha);
+}
+
+#[test]
 fn bga_resource_lookup_keys_cover_every_layout() {
     use o2mania_rs::djmax_bga::{entry_dir, is_vcq_name, norm_bga_name, resource_keys};
 
