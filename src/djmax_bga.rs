@@ -10,8 +10,13 @@
 //! leading u32s, `VCQF` one, then exactly ten segments of `(u32, count)`,
 //! each followed by `count` records.  A record is an 8-byte `(frame, kind)`
 //! header; kind 1 has no payload, kinds 2/3 carry a 0x80-byte clip name.
-//! Frames are 1/60 s from the first beat (`8699` frames for the 145 s real
-//! pack), and the ten segments are the BGA tracks.
+//! The timeline's frame axis is 60 frames per second of chart time, independent
+//! of BPM: `0x45eb93` multiplies `0x4558b0`'s half-second position by
+//! `[ebx+0x340]` (30.0, set by `0x45ea83`), and `0x4558b0` divides by the
+//! music-rate word so the rate-scaled chart clock drives BGA, notes and
+//! keysounds together. All nine shipped VCQ scripts end within a few seconds
+//! of `60 * PlayTime` from `assets/di.csv` (BPM 108..155), which rules out a
+//! per-beat frame axis. The `8699` frames / 146 s of the A.I pack is one.
 
 use crate::error::{parse_err, Error, Result};
 use std::collections::HashMap;
@@ -31,6 +36,11 @@ const VCM_KEY_BLOCK: usize = 0xf8;
 fn u32le(d: &[u8], p: usize) -> Result<u32> {
     let b = d.get(p..p + 4).ok_or_else(|| parse_err("DJMAX BGA 脚本被截断"))?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn u16le(d: &[u8], p: usize) -> Result<u16> {
+    let b = d.get(p..p + 2).ok_or_else(|| parse_err("DJMAX BGA 脚本被截断"))?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn f32le(d: &[u8], p: usize) -> Result<f32> {
@@ -168,8 +178,8 @@ pub fn unmask_vce(d: &[u8]) -> Vec<u8> {
 
 /// D3D blend preset carried by a keyframe. `0x45ed7e` / `0x45ed92` copy the
 /// key's +0x70 (SRCBLEND) and +0x74 (DESTBLEND) words into the draw record;
-/// `0x410f60` feeds them to `SetRenderState`. Shipped clips use (5,6) =
-/// SRCALPHA/INVSRCALPHA and (2,2) = ONE/ONE.
+/// `0x410fe9` / `0x411000` feed them to `SetRenderState` (0x13 / 0x14).
+/// Shipped clips use (5,6) = SRCALPHA/INVSRCALPHA and (2,2) = ONE/ONE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlendMode {
     Alpha,
@@ -192,9 +202,9 @@ pub struct Transform {
     pub slopes: [f32; 18],
     pub has_slopes: bool,
     pub origin: [f32; 2],
-    /// Kept for API compatibility. `0x45f15b` transforms the quad corners
-    /// with no extra scale: the four words at +0x10..+0x1c are UV base
-    /// values, not a scale factor. Always [1, 1].
+    /// `0x45f15b` transforms the quad corners with no extra scale: the four
+    /// words at +0x10..+0x1c are UV base values, not a scale factor. The
+    /// field stays at [1, 1] because the original has no such channel.
     pub scale: [f32; 2],
     /// UV rect (u0, v0, du, dv) from the four base words (+0x10..+0x1c).
     /// `0x45f33e`..`0x45f3d1` expands them into the four vertex slots as
@@ -219,6 +229,10 @@ pub struct Transform {
     /// Per-draw blend preset from the key's +0x70 word (see `BlendMode`).
     /// Discrete: `eval_at` keeps the active key's preset for its whole span.
     pub blend: BlendMode,
+    /// `0x45ed34` tests bit 0 of the in-memory key record's +0x6 byte and
+    /// skips the draw when it is clear. On disk that is byte +6 of the 0x7c
+    /// key block (the third byte of its +4 u32).
+    pub hidden: bool,
     /// Image-index driver: `raw = local_frame * step + base`, mode selects
     /// one of the six cases in the `0x45f42c` jump table.
     pub image_base: f32,
@@ -254,6 +268,7 @@ impl Transform {
             rotation: 0.0,
             rotation_slope: 0.0,
             blend: BlendMode::Alpha,
+            hidden: false,
             image_base: 0.0,
             image_mode: 0,
             image_step: 0.0,
@@ -274,21 +289,17 @@ impl Transform {
             self.quad[i * 2] = self.base[6 + i];
             self.quad[i * 2 + 1] = self.base[10 + i];
         }
+        // `0x45f098`..`0x45f13e` convert each of the four colour words with
+        // `fistp` (rounding control set to truncate at `0x45f21c`/`0x45f233`)
+        // and pack them as A<<24|R<<16|G<<8|B. So 0.0 and denormal values
+        // become byte 0, not 0xff: an all-zero colour word is a black draw,
+        // and a zero alpha word is a transparent one. Both occur in the
+        // shipped libraries.
         for i in 0..4 {
-            self.color[i] = self.base[14 + i];
+            let v = self.base[14 + i];
+            self.color[i] = if v.is_finite() { v.trunc().clamp(0.0, 255.0) } else { 0.0 };
         }
-        // The fourth channel is a packed D3DCOLOR word read back as f32, not a
-        // normalised alpha. Real clips carry denormal bit patterns there
-        // (e.g. 2.8e-45 from 0x00000002), i.e. "no vertex modulation": the
-        // original forces alpha to 0xff on that draw path. Treat anything
-        // outside a plausible 0..255 byte value as that case; otherwise the
-        // composite alpha is ~1e-47 and every BGA frame comes out black.
-        if self.color.iter().all(|v| *v <= 0.0) {
-            self.color = [255.0; 4];
-        } else if self.color[3] < 1.0 {
-            self.color[3] = 255.0;
-        }
-        self.alpha = (self.color[3] / 255.0).clamp(0.0, 1.0);
+        self.alpha = self.color[3] / 255.0;
     }
 
     /// Original evaluation: `value = base + slope * delta` on the active
@@ -298,18 +309,20 @@ impl Transform {
         for j in 0..18 {
             t.base[j] = self.base[j] + self.slopes[j] * delta;
         }
-        let rot = self.rotation + self.rotation_slope * delta;
-        t.rotation = if rot.is_finite() { rot } else { self.rotation };
+        // `0x45eeea` / `0x45eef0` are plain `fmul [eax+0xdc]` / `fadd
+        // [eax+0x5c]` / `fstp`: NaN propagates, with no finite-value guard.
+        t.rotation = self.rotation + self.rotation_slope * delta;
         t.sync_from_base();
         t
     }
 }
 
-/// The original's six image-index loop modes (`0x45f42c` jump table):
-/// 0/2 clamp to the last sprite, 3/4/5 wrap modulo the sprite count,
-/// 1 uses the raw value and drops the frame when it leaves the table.
-/// `0x45effa` compares the index against 0 before `0x45f024` uses it, so a
-/// negative index becomes 0 rather than being dropped.
+/// The `0x45f42c` jump table read from the PE is, by mode,
+/// [0x45ef61, 0x45eff3, 0x45ef61, 0x45ef8f, 0x45ef8f, 0x45ef8f].
+/// 0/2 -> 0x45ef61 (`0x45ef80` clamps to count-1), 3/4/5 -> 0x45ef8f
+/// (`0x45efce` takes the remainder modulo count), 1 -> 0x45eff3, which
+/// only pops the FPU stack and keeps the raw index with no upper check.
+/// `0x45effa` clamps a negative index to 0 before `0x45f024` uses it.
 pub fn image_index(raw: f32, count: usize, mode: u32) -> Option<usize> {
     if count == 0 || !raw.is_finite() {
         return None;
@@ -318,17 +331,38 @@ pub fn image_index(raw: f32, count: usize, mode: u32) -> Option<usize> {
     match mode {
         0 | 2 => Some(i.min(count - 1)),
         3 | 4 | 5 => Some(i % count),
-        1 => (i < count).then_some(i),
+        1 => Some(i), // no upper check in the original; caller bounds-checks
         _ => None,
     }
+}
+
+/// One `0x463e00` segment of a `.vce`: `0x466430` appends each of them as a
+/// 0x10-byte group on the clip object, and `0x45ec60` walks the group vector
+/// every frame, drawing each group independently. A file with 10 segments
+/// therefore produces up to 10 quads on the same frame.
+#[derive(Debug, Clone)]
+pub struct VcmGroup {
+    pub images: Vec<String>,
+    pub keys: Vec<Transform>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Vcm {
     pub fps: f64,
     pub frames: u32,
+    /// Mirror of the first non-empty group, kept for direct clip inspection.
     pub images: Vec<String>,
     pub keys: Vec<Transform>,
+    /// Every segment in file order, including empty ones.
+    pub groups: Vec<VcmGroup>,
+}
+
+/// One record pushed by `0x460da0`, in clip-array order then group order.
+#[derive(Debug, Clone)]
+pub struct DrawRecord {
+    pub clip: String,
+    pub image: String,
+    pub transform: Transform,
 }
 
 impl Vcm {
@@ -344,7 +378,10 @@ impl Vcm {
         if n == 0 {
             return None;
         }
-        let f = frame.min(self.frames.saturating_sub(1)) as f32;
+        // `0x45ef14` does `fild ebp` on the clip's local frame (already
+        // reduced by start, and by the kind-3 loop length at `0x45eca0`).
+        // There is no clamp to `frames - 1` here.
+        let f = frame as f32;
         let Some(k) = self.key_for(frame) else {
             return None;
         };
@@ -354,12 +391,13 @@ impl Vcm {
             k.image_base
         };
         let idx = image_index(raw, n, if k.has_slopes { k.image_mode } else { 0 })?;
-        Some(&self.images[idx])
+        self.images.get(idx).map(String::as_str)
     }
 
-    /// Active keyframe: the last one whose frame stamp is <= `frame`
-    /// (`0x45ecd9`..`0x45ed2e` binary search over the 0xfc key array).
-    /// Before the first key the original skips the draw entirely.
+    /// Last key at or before `frame` in the first non-empty group. This is a
+    /// convenience view of a clip's key span; the original's per-frame
+    /// schedule (including its `0x45ece9` upper bound) is `group_key_for`,
+    /// used by `Timeline::records_at`.
     pub fn key_for(&self, frame: u32) -> Option<&Transform> {
         let i = self.keys.partition_point(|k| k.frame <= frame);
         if i == 0 { None } else { self.keys.get(i - 1) }
@@ -378,70 +416,26 @@ impl Vcm {
     }
 }
 
-/// A sprite name lives at the start of a 0x8c-byte image-table record.
-fn is_name_at(d: &[u8], p: usize) -> bool {
-    if p + 0x80 > d.len() || p % 4 != 0 {
-        return false;
-    }
-    let f = &d[p..p + 0x80];
-    let end = match f.iter().position(|&b| b == 0) {
-        Some(e) if (4..64).contains(&e) => e,
-        _ => return false,
-    };
-    let s = String::from_utf8_lossy(&f[..end]).to_ascii_lowercase();
-    (s.ends_with(".png") || s.ends_with(".jpg") || s.ends_with(".jpeg") || s.ends_with(".bmp"))
-        && f[..end].iter().all(|&b| b == b' ' || (0x21..=0x7e).contains(&b))
-}
-
-fn image_table(d: &[u8]) -> (usize, Vec<String>) {
-    let mut starts: Vec<usize> = (0x30..d.len().saturating_sub(0x80))
-        .step_by(4)
-        .filter(|&p| is_name_at(d, p))
-        .collect();
-    starts.sort_unstable();
-    // Prefer the longest chain of 0x8c-spaced names; tie-break to the
-    // earliest (the header-adjacent table, as in real clips).
-    let mut best: (usize, usize) = (0, 0);
-    for &s in &starts {
-        let mut n = 0;
-        while is_name_at(d, s + n * VCM_NAME_RECORD) {
-            n += 1;
-        }
-        if n > best.1 {
-            best = (s, n);
-        }
-    }
-    let (start, count) = best;
-    let images = (0..count)
-        .map(|i| field_name(&d[start + i * VCM_NAME_RECORD..start + i * VCM_NAME_RECORD + 0x80]))
-        .collect();
-    (start, images)
-}
-
-/// A 0xf8 on-disk keyframe block. The in-memory record is 0xfc
-/// (`imul $0xfc` at `0x45ecd9`): a leading frame stamp (copied from the
-/// block's +0xf4 tail) plus this whole block. So an in-memory offset `X`
-/// lives on disk at `X - 4`; the disassembly's `+0x8`, `+0x30`, `+0x60` etc.
-/// must all be shifted by 4 when reading the file.
-fn key_at(d: &[u8], p: usize, frames: u32, fallback: u32, paired: bool) -> Option<Transform> {
-    if p + 0x7c > d.len() || (paired && p + VCM_KEY_BLOCK > d.len()) {
+/// The loader (`0x463f80`) copies one 0x7c key block into the front of a
+/// 0xfc in-memory record, then a 4-byte flag, then an optional 0x7c slope
+/// block. So an in-memory offset below +0x7c is exactly the key block's
+/// offset, and one at or above +0x80 is the slope block's `off - 0x80`.
+/// `0x45ecd9` indexes those records with `imul $0xfc`.
+fn key_at(d: &[u8], b: usize, paired: bool) -> Option<Transform> {
+    if b + 0x7c > d.len() || (paired && b + VCM_KEY_BLOCK > d.len()) {
         return None;
     }
-    // In-memory offset -> disk offset.
-    let m = |off: usize| p + off - 4;
+    let m = |off: usize| b + off;
     let mut base = [0f32; 18];
     // 6 words at +0x8, 8 quad coords at +0x30, 4 colours at +0x60.
     for i in 0..6 { base[i] = f32le(d, m(0x8) + i * 4).ok()?; }
     for i in 0..8 { base[6 + i] = f32le(d, m(0x30) + i * 4).ok()?; }
     for i in 0..4 { base[14 + i] = f32le(d, m(0x60) + i * 4).ok()?; }
-    if !base.iter().all(|v| v.is_finite() && v.abs() <= 8192.0) {
-        return None;
-    }
-    // The frame stamp lives in the tail of the slopes block; a lone key
-    // block carries its own at +0x78 instead.
-    let tail_at = if paired { p + VCM_KEY_BLOCK - 4 } else { p + 0x78 };
-    let tail = u32le(d, tail_at).ok()?;
-    let frame = if tail > 0 && tail <= frames.saturating_add(1) { tail } else { fallback };
+    // The block's first u32 is its frame stamp (0,1,2,... in the shipped
+    // one-key-per-frame libraries); `0x463f99` uses the *next* block's
+    // +4 u16 == 1 to decide whether a slope block follows.
+    let stamp = u32le(d, b).ok()?;
+    let frame = stamp;
     // The in-memory record inserts a 4-byte +0x7c flag between the key
     // block and the slope block; `0x463f75` sets it to 0 and `0x463fa3`
     // to 1 exactly when a slope block was appended. It is not a field in
@@ -450,12 +444,11 @@ fn key_at(d: &[u8], p: usize, frames: u32, fallback: u32, paired: bool) -> Optio
     let has_slopes = paired;
     let mut slopes = [0f32; 18];
     if has_slopes {
-        for i in 0..6 { slopes[i] = f32le(d, m(0x88) + i * 4).unwrap_or(0.0); }
-        for i in 0..8 { slopes[6 + i] = f32le(d, m(0xb0) + i * 4).unwrap_or(0.0); }
-        for i in 0..4 { slopes[14 + i] = f32le(d, m(0xe0) + i * 4).unwrap_or(0.0); }
-        if !slopes.iter().all(|v| v.is_finite() && v.abs() <= 8192.0) {
-            return None;
-        }
+        // In-memory +0x88 etc. live in the slope block at `off - 0x80`.
+        let s = |off: usize| b + VCM_KEY_BLOCK / 2 + (off - 0x80);
+        for i in 0..6 { slopes[i] = f32le(d, s(0x88) + i * 4).unwrap_or(0.0); }
+        for i in 0..8 { slopes[6 + i] = f32le(d, s(0xb0) + i * 4).unwrap_or(0.0); }
+        for i in 0..4 { slopes[14 + i] = f32le(d, s(0xe0) + i * 4).unwrap_or(0.0); }
     }
     let mut t = Transform::default_at(frame);
     t.base = base;
@@ -465,68 +458,136 @@ fn key_at(d: &[u8], p: usize, frames: u32, fallback: u32, paired: bool) -> Optio
     // +0x5c is the rotation in degrees (0x45f04a -> /180*pi -> sin/cos),
     // +0xdc its per-frame slope (0x45eeea). It is not one of the 18 base
     // channels and must survive sync_from_base() untouched.
-    let rot = f32le(d, m(0x5c)).unwrap_or(0.0);
-    t.rotation = if rot.is_finite() && rot.abs() <= 8192.0 { rot } else { 0.0 };
-    let rot_slope = if has_slopes { f32le(d, m(0xdc)).unwrap_or(0.0) } else { 0.0 };
-    t.rotation_slope = if rot_slope.is_finite() && rot_slope.abs() <= 8192.0 { rot_slope } else { 0.0 };
+    // `0x45f04a` divides +0x5c by 180 and multiplies by pi; `0x45eeea`
+    // evaluates it as base + slope(+0xdc) * delta. No magnitude guard.
+    t.rotation = f32le(d, m(0x5c)).unwrap_or(0.0);
+    t.rotation_slope = if has_slopes {
+        f32le(d, b + VCM_KEY_BLOCK / 2 + (0xdc - 0x80)).unwrap_or(0.0)
+    } else { 0.0 };
     // 0x45ed7e / 0x45ed92 copy in-memory +0x70 (SRCBLEND) and +0x74
-    // (DESTBLEND) into the draw record; 0x410f60 feeds them to
+    // (DESTBLEND) into the draw record; 0x410fe9 / 0x411000 feed them to
     // SetRenderState. Real clips use (5,6) = SRCALPHA/INVSRCALPHA and
     // (2,2) = ONE/ONE.
     t.blend = blend_from(u32le(d, m(0x70)).unwrap_or(5), u32le(d, m(0x74)).unwrap_or(6));
+    // `0x45ed34` tests bit 0 of key record +0x6 and skips the draw if clear.
+    t.hidden = d.get(b + 6).copied().unwrap_or(1) & 1 == 0;
     // +0x50 image base, +0x54 loop mode, +0x58 per-frame step.
     t.image_base = f32le(d, m(0x50)).unwrap_or(0.0);
     t.image_mode = u32le(d, m(0x54)).unwrap_or(0);
     t.image_step = f32le(d, m(0x58)).unwrap_or(0.0);
-    if !t.image_step.is_finite() || t.image_mode > 5 {
-        t.image_step = 0.0;
-        t.image_mode = 0;
-    }
     Some(t)
 }
 
-/// Parse a `VCMF` clip. The XOR stream only touches byte 8 onward, so the
-/// first 8 bytes of a masked clip already read `VCMF <version>`; header
-/// sanity (fps / frame count) is what tells masked and plain clips apart.
+/// Parse an already-decrypted `VCMF` clip. `0x413300` decides the XOR stream
+/// from the resource name (`.vce` / `.vci` -> `0x412ac0`, starting at table
+/// index 0xed from byte 8; `.vc` starts 9 indices later), and `0x413341`
+/// applies it in the resource-loading layer before `0x463da0` ever sees the
+/// bytes. So decryption is not part of parsing and there is no second,
+/// header-sanity guess at which form a clip is in.
 pub fn parse_vcm(raw: &[u8]) -> Result<Vcm> {
-    let masked = unmask_vce(raw);
-    match vcm_fields(&masked) {
-        Ok(v) => Ok(v),
-        Err(_) => vcm_fields(raw),
-    }
+    vcm_fields(raw)
 }
 
 fn vcm_fields(d: &[u8]) -> Result<Vcm> {
     if d.get(0..4) != Some(&b"VCMF"[..]) {
         return Err(Error::Unsupported("不是 VCMF 视觉剪辑".into()));
     }
+    // `0x463da0` copies the first 0x18 bytes into the clip object without
+    // validating them; `0x45ec21` / `0x45eca0` use the +0x10 word as the
+    // kind-2 span and kind-3 loop modulus. The +0x0c fps word is metadata
+    // only: `0x45eb93` uses its own 30.0 constant instead.
     let fps = u32le(d, 0x0c)? as f64;
     let frames = u32le(d, 0x10)?;
-    if fps < 1.0 || fps > 240.0 || frames == 0 || frames > 1_000_000 {
-        return Err(parse_err("VCMF 头部异常"));
-    }
-    let (table_start, images) = image_table(d);
-    let table_end = table_start + images.len() * VCM_NAME_RECORD;
-    // `0x463ede` reads the 0x7c-block count right after the image table,
-    // then `0x463f80` copies each block into a 0xfc in-memory keyframe
-    // record (frame stamp + key block + slope block). So the pairs are on a
-    // 0xf8 grid starting 8 bytes past the count; scanning to EOF picked up
-    // unrelated trailing data as phantom keyframes.
-    let start = table_end + 8;
-    let blocks = (u32le(d, table_end).unwrap_or(0) as usize)
-        .min(d.len().saturating_sub(start) / 0x7c + 1);
-    let mut keys = Vec::new();
-    for index in 0..(blocks + 1) / 2 {
-        let p = start + index * VCM_KEY_BLOCK;
-        let paired = 2 * index + 1 < blocks && p + VCM_KEY_BLOCK <= d.len();
-        let fallback = (index as u64 * frames as u64 / 8).min(frames as u64) as u32;
-        if let Some(k) = key_at(d, p, frames, fallback, paired) {
-            keys.push(k);
+    // `0x463da0` copies the first 0x18 bytes into the clip object and starts
+    // `ebx` at `data + 0x18`; `0x46400d` loops while `ebx - data < size`.
+    // Each `0x463e00` iteration is one group: `0x463e02` reads the image
+    // count (0 -> skip 0xc bytes, else 0x8c-byte name records), then
+    // `0x463ede` reads the 0x7c key-block count. `0x463ff5` appends the
+    // group to the clip's vector even when both counts are zero.
+    let mut groups = Vec::new();
+    let mut p = 0x18;
+    while p < d.len() {
+        let declared = u32le(d, p).unwrap_or(0) as usize;
+        p += 4;
+        let images = if declared == 0 {
+            p += 0xc;
+            Vec::new()
+        } else {
+            let count = declared.min(d.len().saturating_sub(p) / VCM_NAME_RECORD);
+            let names = (0..count)
+                .map(|i| field_name(&d[p + i * VCM_NAME_RECORD..p + i * VCM_NAME_RECORD + 0x80]))
+                .collect::<Vec<_>>();
+            p += count * VCM_NAME_RECORD;
+            names
+        };
+        if p + 4 > d.len() {
+            break;
         }
+        let nblocks = u32le(d, p).unwrap_or(0) as usize;
+        p += 4;
+        let blocks = nblocks.min(d.len().saturating_sub(p) / 0x7c);
+        let mut keys = Vec::new();
+        let mut block = 0usize;
+        while block < blocks {
+            let b = p + block * 0x7c;
+            // `0x463f82` only looks at the next block while there is one;
+            // `0x463f99` pairs it when its +4 u16 == 1.
+            let paired = block + 1 < blocks && b + VCM_KEY_BLOCK <= d.len()
+                && u16le(d, b + 0x7c + 4).unwrap_or(0) == 1;
+            if let Some(k) = key_at(d, b, paired) {
+                keys.push(k);
+            }
+            block += if paired { 2 } else { 1 };
+        }
+        // `0x463f80` pushes records in file order into the group's vector;
+        // `0x45ed01` scans that vector linearly. No sort or dedup happens.
+        p += blocks * 0x7c;
+        groups.push(VcmGroup { images, keys });
     }
-    keys.sort_by_key(|k| k.frame);
-    keys.dedup_by_key(|k| k.frame);
-    Ok(Vcm { fps: if fps > 0.0 { fps } else { FPS }, frames, images, keys })
+    let first = groups.iter().find(|g| !g.images.is_empty() || !g.keys.is_empty());
+    let images = first.map(|g| g.images.clone()).unwrap_or_default();
+    let keys = first.map(|g| g.keys.clone()).unwrap_or_default();
+    Ok(Vcm { fps: if fps > 0.0 { fps } else { FPS }, frames, images, keys, groups })
+}
+
+/// The active key inside one group: `0x45ecc5` gives a one-key group its own
+/// branch (`0x45eccd`) that draws only on the exact stamp; with two or more
+/// keys `0x45ecd9`..`0x45ed2e` scan linearly for the last key at or before
+/// `frame` and `0x45ece9` skips past the last stamp.
+fn group_key_for(g: &VcmGroup, frame: u32) -> Option<&Transform> {
+    let keys = &g.keys;
+    if keys.is_empty() {
+        return None; // 0x45ecba
+    }
+    if keys.len() == 1 {
+        return (keys[0].frame == frame).then_some(&keys[0]); // 0x45eccd
+    }
+    if frame < keys[0].frame || frame > keys.last()?.frame {
+        return None; // 0x45ecd9 / 0x45ece9
+    }
+    // `0x45ed01` scans adjacent stamps for the first i with
+    // `keys[i].frame <= frame < keys[i+1].frame`, else uses the last key.
+    // On the loader's file order (non-decreasing stamps, duplicates kept)
+    // that is exactly "the last key at or before frame".
+    let i = keys.partition_point(|k| k.frame <= frame);
+    if i == 0 { None } else { keys.get(i - 1) }
+}
+
+fn group_transform_at(g: &VcmGroup, frame: u32) -> Option<Transform> {
+    let k = group_key_for(g, frame)?;
+    let mut t = k.eval_at(frame.saturating_sub(k.frame) as f32);
+    t.frame = frame;
+    Some(t)
+}
+
+/// `0x45ef06`..`0x45f024`: the active key's +0x7c flag gates the image cycle;
+/// when clear the still-live +0x50 image base is used directly. The raw index
+/// is clamped at >= 0 by `0x45effa` and fed through `0x45f42c`'s loop modes.
+fn group_image_at(g: &VcmGroup, frame: u32) -> Option<&str> {
+    let k = group_key_for(g, frame)?;
+    let raw = if k.has_slopes { frame as f32 * k.image_step + k.image_base } else { k.image_base };
+    let idx = image_index(raw, g.images.len(), if k.has_slopes { k.image_mode } else { 0 })?;
+    g.images.get(idx).map(String::as_str)
 }
 
 /// VCQ timeline plus the clips it references, resolved by lower-case name.
@@ -549,6 +610,11 @@ impl Timeline {
     /// order then event order. `0x45eb50` walks this array *every frame* and
     /// clears entries' active bytes in place -- the schedule is stateful, not
     /// a pure "last event per track wins" query.
+    ///
+    /// `0x463da0` copies the VCE's first 0x18 header bytes into the clip
+    /// object at `entry+4`, so `entry+0x14` is exactly the VCE's +0x10
+    /// `frames` word -- the length `0x45ec21` uses for kind 2 and the
+    /// modulus `0x45eca0` uses for kind 3.
     pub fn clip_array(&self) -> ClipArray {
         let mut entries = Vec::new();
         for (track, t) in self.vcq.tracks.iter().enumerate() {
@@ -564,15 +630,18 @@ impl Timeline {
     }
 
     /// Advance the clip array by one frame and return the draw records
-    /// `0x460da0` would push, in array order. Mirrors `0x45eb50`:
+    /// `0x460da0` would push, in clip-array order then group order.
+    /// Mirrors `0x45eb50`:
     /// - kind 1 clears itself and the preceding entry (`0x45ebfd`), when the
     ///   preceding entry started earlier (`cmp [eax+0x34],ecx; jae`);
     /// - kind 2/3 need `frame >= start`, `kind 2` also `frame < start+len`;
-    /// - a clip without an active keyframe (`0x45ec54`) is skipped;
-    /// - the first drawn key clears the preceding array entry if that one is
-    ///   an active kind-2/3 clip (`0x45ec8c`). So a newly scheduled clip does
-    ///   NOT preempt the running one until it actually starts drawing.
-    pub fn records_at(&self, arr: &mut ClipArray, frame: u32) -> Vec<(String, Transform)> {
+    ///   `[esi+0x14]` is the clip object's VCE-header `frames` word;
+    /// - `0x45ec52` skips an entry whose group vector is empty;
+    /// - `0x45ec60` walks every group, pushing one quad per group that has an
+    ///   active, non-hidden key (`0x45ed34` tests key +0x6 bit 0);
+    /// - `0x45ec8c` clears the preceding array entry as soon as the group
+    ///   loop starts, not only after a successful draw.
+    pub fn records_at(&self, arr: &mut ClipArray, frame: u32) -> Vec<DrawRecord> {
         let mut out = Vec::new();
         for i in 0..arr.entries.len() {
             if !arr.entries[i].active {
@@ -598,14 +667,24 @@ impl Timeline {
             let Some(clip) = self.clips.get(&name) else { continue };
             let delta = frame - start;
             let local = if kind == 3 { delta % clip.frames.max(1) } else { delta };
-            if clip.key_for(local).is_none() {
+            if clip.groups.is_empty() {
                 continue;
             }
-            out.push((name, clip.transform_at(local)));
             if i > 0 && arr.entries[i - 1].active
                 && (2..=3).contains(&arr.entries[i - 1].kind)
             {
                 arr.entries[i - 1].active = false;
+            }
+            for g in &clip.groups {
+                let Some(key) = group_key_for(g, local) else { continue };
+                if key.hidden {
+                    continue;
+                }
+                let Some(t) = group_transform_at(g, local) else { continue };
+                // `0x45f042` still draws the quad when the group has no image;
+                // only the texture slot stays empty.
+                let image = group_image_at(g, local).unwrap_or("").to_string();
+                out.push(DrawRecord { clip: name.clone(), image, transform: t });
             }
         }
         out

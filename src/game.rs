@@ -1578,9 +1578,14 @@ impl DjmaxBgaPlayer {
                 if clips.contains_key(name) {
                     continue;
                 }
+                // `0x413300` / `0x413341`: every `.vce` / `.vci` resource
+                // gets the `0x412ac0` XOR stream in the resource layer,
+                // whether it came from a pak or from disk. `PakArchive::read`
+                // already does it for pak entries; disk files need it here.
                 let bytes = disk_bga.as_ref()
                     .and_then(|d| case_file(d, name))
                     .and_then(|p| fs::read(p).ok())
+                    .map(|b| djmax_bga::unmask_vce(&b))
                     .or_else(|| read_pak_resource(&paks, pak_bga.as_deref(), name));
                 match bytes.and_then(|b| djmax_bga::parse_vcm(&b).ok()) {
                     Some(clip) => { clips.insert(name.to_string(), clip); }
@@ -1632,8 +1637,9 @@ impl DjmaxBgaPlayer {
         img
     }
 
-    /// Frame of the VCQ timeline (`1/60 s` from the first beat). `None`
-    /// means no clip is active, so the song cover stays as the backdrop.
+    /// Frame of the VCQ timeline (1/60 s of rate-scaled chart time after the
+    /// lead-in). `None` means no clip is active, so the cover stays as the
+    /// backdrop.
     fn frame_at(&mut self, frame: u32) -> Option<Arc<BgaImage>> {
         if self.last_frame == Some(frame) {
             return self.last.clone();
@@ -1654,21 +1660,18 @@ impl DjmaxBgaPlayer {
         }
         self.last_frame = Some(frame);
         let t_records = self.timeline.records_at(&mut self.clip_array, frame);
-        // Resolve each draw record's sprite through the active keyframe, in
-        // the array order `0x460da0` pushes records in.
-        let mut jobs: Vec<(String, djmax_bga::Transform)> = Vec::new();
-        for (clip_name, t) in t_records {
-            if let Some(clip) = self.timeline.clips.get(&clip_name) {
-                if let Some(img) = clip.image_at(t.frame) {
-                    jobs.push((img.to_string(), t));
-                }
-            }
-        }
+        // `0x45f024` resolves each group's sprite from its active keyframe
+        // before `0x460da0` pushes the record, so the name is already part of
+        // the draw record. Records arrive in clip-array then group order.
+        let jobs: Vec<(String, djmax_bga::Transform)> = t_records
+            .into_iter().map(|r| (r.image, r.transform)).collect();
         if jobs.is_empty() {
-            // Between clips the original holds the last composed frame (or
-            // the Eyecatch before the first clip). Clearing the layer here
-            // made the whole BGA panel go blank for a frame, which reads as
-            // the BGA not playing at all.
+            // `0x460d40` draws the record array and clears it; no Clear()
+            // was found in that path. With no records this returns the last
+            // composed frame (or the Eyecatch cover before the first clip),
+            // which keeps the BGA panel from blinking. That hold is a
+            // presentation choice, not a proven original behaviour: the
+            // strict equivalent would be an empty/cleared tile.
             let hold = self.last.clone().or_else(|| self.cover.clone());
             self.last = hold.clone();
             return hold;
@@ -1678,7 +1681,12 @@ impl DjmaxBgaPlayer {
             px[3] = 255;
         }
         for (name, t) in jobs {
-            if let Some(s) = self.sprite(&name) {
+            if name.is_empty() {
+                // `0x45f042`: an imageless group still pushes a draw record.
+                // `0x45f1d4` builds a fixed 800x600 quad whose vertex colour
+                // is packed with alpha forced to 0xff (`0x45f23f`).
+                draw_djmax_color_quad(&mut canvas, &t);
+            } else if let Some(s) = self.sprite(&name) {
                 draw_djmax_sprite(&mut canvas, &s, &t);
             }
         }
@@ -1716,6 +1724,25 @@ const BGA_SCALE_Y: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_H;
 /// (u0+du,v0+dv) by vertex slot. Each triangle is sampled by its
 /// barycentric UV, and the vertex colour multiplies the sprite before the
 /// D3D blend selected by +0x70/+0x74.
+/// `0x45f042` / `0x45f1d4`: a group with no image record still produces a
+/// draw record, rendered as the fixed 800x600 rectangle with no texture. Its
+/// D3DCOLOR packs the three truncated vertex colour bytes and forces the
+/// alpha byte to 0xff (`or ecx,0xffffff00` at `0x45f23f`).
+fn draw_djmax_color_quad(canvas: &mut [u8], t: &djmax_bga::Transform) {
+    let additive = t.blend == djmax_bga::BlendMode::Add;
+    for px in canvas.chunks_exact_mut(4) {
+        for c in 0..3 {
+            let sc = t.color[c];
+            let dc = px[c] as f32;
+            px[c] = if additive {
+                (dc + sc).clamp(0.0, 255.0) as u8
+            } else {
+                sc.clamp(0.0, 255.0) as u8 // SRCALPHA=1 / INVSRCALPHA=0
+            };
+        }
+    }
+}
+
 fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transform) {
     const TILE: i32 = BGA_TILE as i32;
     if s.w == 0 || s.h == 0 {
@@ -1754,8 +1781,11 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
     // `Transform::alpha` is already normalised from the vertex colour; scaling
     // by `color[3]/255` a second time squared every fade and washed the
     // composite out to near-black for clips with real modulation.
+    // `0x45f098` truncates the alpha word into the D3DCOLOR's high byte.
+    // With SRCBLEND=ONE / DESTBLEND=ONE that byte never modulates RGB, so a
+    // truncated zero alpha must not suppress the whole additive draw.
     let alpha = t.alpha;
-    if alpha <= 0.0 {
+    if alpha <= 0.0 && !additive {
         return;
     }
     // D3DPT_TRIANGLESTRIP: (v0,v1,v2) then (v1,v3,v2) -- the odd triangle
@@ -1965,8 +1995,10 @@ impl BgaTrack {
                 self.active[0] = Some(slot);
             }
         }
-        // VCQ frames are chart-time based (1/60 s), so the music-rate scaled
-        // `now_ms` keeps BGA, notes and keysounds on the same clock.
+        // VCQ frames stay on the rate-scaled chart clock at 60 frames per
+        // second: `0x45eb93` multiplies `0x4558b0`'s half-second position by
+        // 30.0, and `0x4558b0` divides by the music-rate word, so BGA, notes
+        // and keysounds share one clock at any BPM or playback rate.
         if let (Some(p), Some(slot)) = (&mut self.djmax, self.djmax_slot) {
             let frame = ((now_ms - LEAD_IN_MS).max(0.0) / 1000.0 * djmax_bga::FPS) as u32;
             if let Some(img) = p.frame_at(frame) {

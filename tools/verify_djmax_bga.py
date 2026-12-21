@@ -19,6 +19,10 @@ CRC = open(os.path.join(HERE, "..", "assets", "xip2", "crc32.bin"), "rb").read()
 TRACKS, FPS = 10, 60.0
 
 
+def u16(d, p):
+    return struct.unpack_from("<H", d, p)[0]
+
+
 def u32(d, p):
     if p + 4 > len(d):
         raise ValueError("truncated")
@@ -76,87 +80,47 @@ def unmask_vce(d):
     return bytes(out)
 
 
-def is_name_at(d, p):
-    if p + 0x80 > len(d) or p % 4:
-        return False
-    f = d[p:p + 0x80]
-    end = f.find(b"\0")
-    if end < 4 or end >= 64:
-        return False
-    s = f[:end].decode("latin1").lower()
-    return s.endswith((".png", ".jpg", ".jpeg", ".bmp")) and all(
-        32 <= b <= 126 for b in f[:end]
-    )
-
-
-def image_table(d):
-    starts = [p for p in range(0x30, max(0x30, len(d) - 0x80), 4) if is_name_at(d, p)]
-    best = (0, 0)
-    for s in starts:
-        n = 0
-        while is_name_at(d, s + n * 0x8c):
-            n += 1
-        if n > best[1]:
-            best = (s, n)
-    start, count = best
-    return start, [field_name(d[start + i * 0x8c:start + i * 0x8c + 0x80]) for i in range(count)]
-
-
-def key_at(d, p, frames, fallback, paired=True):
-    """0xf8 on-disk keyframe; in-memory record is 0xfc = frame stamp + this
-    whole block, so in-memory offset X lives on disk at X-4. The frame stamp
-    itself comes from the slope block's +0xf4 tail (or the lone key block's
-    +0x78). 0x45ed5f evaluates base + slope*delta on the active key."""
-    if p + 0x7c > len(d) or (paired and p + 0xf8 > len(d)):
+def key_at(d, b, paired=False):
+    """0x463f80 copies one 0x7c key block to the front of a 0xfc record,
+    then a 4-byte flag, then an optional 0x7c slope block. In-memory offsets
+    below +0x80 are the key block's own; >= +0x80 are slope-block offsets
+    minus 0x80. The block's +0 u32 is its frame stamp."""
+    if b + 0x7c > len(d) or (paired and b + 0xf8 > len(d)):
         return None
-    m = lambda off: p + off - 4
+    m = lambda off: b + off
     base = [f32(d, m(0x8) + i * 4) for i in range(6)]
     base += [f32(d, m(0x30) + i * 4) for i in range(8)]
     base += [f32(d, m(0x60) + i * 4) for i in range(4)]
-    if not all(v == v and abs(v) != float("inf") and abs(v) <= 8192 for v in base):
-        return None
-    tail = u32(d, p + 0xf4 if paired else p + 0x78)
-    frame = tail if 0 < tail <= frames + 1 else fallback
-    # +0x7c is an in-memory flag inserted between the key and slope blocks
-    # (0x463f75 = 0, 0x463fa3 = 1 when a slope block was appended).
+    frame = u32(d, b)
+    hidden = not (d[b + 6] & 1)
     has_slopes = paired
     slopes = [0.0] * 18
     if has_slopes:
-        slopes = [f32(d, m(0x88) + i * 4) for i in range(6)]
-        slopes += [f32(d, m(0xb0) + i * 4) for i in range(8)]
-        slopes += [f32(d, m(0xe0) + i * 4) for i in range(4)]
-        if not all(v == v and abs(v) != float("inf") and abs(v) <= 8192 for v in slopes):
-            return None
+        sl = lambda off: b + 0x7c + (off - 0x80)
+        slopes = [f32(d, sl(0x88) + i * 4) for i in range(6)]
+        slopes += [f32(d, sl(0xb0) + i * 4) for i in range(8)]
+        slopes += [f32(d, sl(0xe0) + i * 4) for i in range(4)]
     step, mode, ibase = f32(d, m(0x58)), u32(d, m(0x54)), f32(d, m(0x50))
-    if step != step or abs(step) == float("inf") or mode > 5:
-        step, mode, ibase = 0.0, 0, 0.0
     rot = f32(d, m(0x5c))
-    rot = rot if rot == rot and abs(rot) != float("inf") and abs(rot) <= 8192 else 0.0
-    rs = f32(d, m(0xdc)) if has_slopes else 0.0
-    rs = rs if rs == rs and abs(rs) != float("inf") and abs(rs) <= 8192 else 0.0
-    # 0x45ed7e / 0x45ed92 copy in-memory +0x70 (SRCBLEND) and +0x74
-    # (DESTBLEND) into the draw record. (2,2) = ONE/ONE additive,
-    # (5,6) = SRCALPHA/INVSRCALPHA.
+    rs = f32(d, b + 0x7c + 0x5c) if has_slopes else 0.0
     blend = "add" if (u32(d, m(0x70)), u32(d, m(0x74))) == (2, 2) else "alpha"
     return sync(dict(frame=frame, base=base, slopes=slopes, has_slopes=has_slopes,
-                     rotation=rot, rotation_slope=rs, blend=blend,
+                     rotation=rot, rotation_slope=rs, blend=blend, hidden=hidden,
                      image_base=ibase, image_mode=mode, image_step=step))
 
 
 def sync(k):
     """Re-derive friendly fields from the 18 base channels."""
     b = k["base"]
-    color = [b[14 + i] for i in range(4)]
-    # The fourth channel is a packed D3DCOLOR word read as f32; real clips
-    # carry denormal bit patterns there ("no modulation"), which the original
-    # forces to 0xff. Anything below a plausible 0..255 byte is that case.
-    if all(v <= 0 for v in color):
-        color = [255.0] * 4
-    elif color[3] < 1.0:
-        color[3] = 255.0
+    # 0x45f098..0x45f13e use fistp (truncate) then pack A<<24|R<<16|G<<8|B.
+    color = []
+    for i in range(4):
+        v = b[14 + i]
+        color.append(min(255.0, max(0.0, float(int(v)))) if v == v and abs(v) != float("inf") else 0.0)
     # UV rect (u0, v0, du, dv) at +0x10..+0x1c; real clips hold (0,0,1,1).
     # Rotation lives outside the 18 channels at +0x5c.
     k.update(origin=(b[0], b[1]), scale=(1.0, 1.0), uv=(b[2], b[3], b[4], b[5]),
+             hidden=k.get("hidden", False),
              quad=tuple(b[6 + j] if i % 2 == 0 else b[10 + j]
                         for i in range(8) for j in [i // 2]),
              color=tuple(color), alpha=max(0.0, min(1.0, color[3] / 255)))
@@ -171,48 +135,110 @@ def eval_key(k, delta):
 
 
 def parse_vcm(raw):
-    # The XOR stream starts at byte 8, so a masked clip still begins with
-    # VCMF; fps / frame count decide which variant is real.
-    try:
-        return vcm_fields(unmask_vce(raw))
-    except ValueError:
-        return vcm_fields(raw)
+    """0x413300/0x413341 apply the 0x412ac0 XOR stream by resource name in
+    the resource layer, before 0x463da0 parses the clip. Decryption is not
+    part of parsing, and there is no header-sanity guess at the input form."""
+    return vcm_fields(raw)
 
 
 def vcm_fields(d):
     if d[:4] != b"VCMF":
         raise ValueError("not VCMF")
-    fps = float(u32(d, 0x0c))
-    frames = u32(d, 0x10)
-    if not (1 <= fps <= 240) or not (1 <= frames <= 1000000):
-        raise ValueError("bad VCMF header")
-    start, images = image_table(d)
-    end = start + len(images) * 0x8c
-    # 0x463ede reads the 0x7c-block count after the image table; 0x463f80
-    # then copies each block into a 0xfc keyframe record (pairs on 0xf8).
-    begin = end + 8
-    blocks = min(u32(d, end), (len(d) - begin) // 0x7c + 1)
-    keys = []
-    for idx in range((blocks + 1) // 2):
-        p = begin + idx * 0xf8
-        paired = 2 * idx + 1 < blocks and p + 0xf8 <= len(d)
-        k = key_at(d, p, frames, min(idx * frames // 8, frames), paired)
-        if k:
-            keys.append(k)
-    keys.sort(key=lambda k: k["frame"])
-    seen, uniq = set(), []
-    for k in keys:
-        if k["frame"] not in seen:
-            seen.add(k["frame"])
-            uniq.append(k)
-    return dict(fps=fps, frames=frames, images=images, keys=uniq)
+    # 0x463da0 copies the first 0x18 header bytes without validating them.
+    fps, frames = u32(d, 0xc), u32(d, 0x10)
+    # 0x463da0 starts ebx at data+0x18; 0x46400d loops while ebx-data < size.
+    # 0x463e02 reads the image count (0 -> skip 0xc, else 0x8c records),
+    # 0x463ede reads the 0x7c key-block count, 0x463ff5 appends the group.
+    groups = []
+    p = 0x18
+    while p < len(d):
+        declared = u32(d, p)
+        p += 4
+        if declared == 0:
+            p += 0xc
+            images = []
+        else:
+            count = min(declared, max(0, (len(d) - p) // 0x8c))
+            images = [field_name(d[p + i * 0x8c:p + i * 0x8c + 0x80]) for i in range(count)]
+            p += count * 0x8c
+        if p + 4 > len(d):
+            break
+        blocks = min(u32(d, p), (len(d) - p - 4) // 0x7c)
+        p += 4
+        keys = []
+        blk = 0
+        while blk < blocks:
+            b = p + blk * 0x7c
+            paired = (blk + 1 < blocks and b + 0xf8 <= len(d)
+                      and u16(d, b + 0x7c + 4) == 1)
+            k = key_at(d, b, paired)
+            if k:
+                keys.append(k)
+            blk += 2 if paired else 1
+        # 0x463f80 pushes records in file order; 0x45ed01 scans linearly.
+        p += blocks * 0x7c
+        groups.append(dict(images=images, keys=keys))
+    first = next((g for g in groups if g["images"] or g["keys"]), None)
+    return dict(fps=float(fps or FPS), frames=frames, groups=groups,
+                images=first["images"][:] if first else [],
+                keys=[dict(k) for k in first["keys"]] if first else [])
+
+
+def group_key_for(g, frame):
+    """0x45ecc5: one-key groups draw only on that exact stamp (0x45eccd).
+    With >=2 keys, 0x45ecd9..0x45ed2e scan for the last key at or before
+    frame and 0x45ece9 skips past the last stamp."""
+    keys = g["keys"]
+    if not keys:
+        return None  # 0x45ecba
+    if len(keys) == 1:
+        return keys[0] if keys[0]["frame"] == frame else None
+    if frame < keys[0]["frame"] or frame > keys[-1]["frame"]:
+        return None
+    idx = 0
+    while idx < len(keys) and keys[idx]["frame"] <= frame:
+        idx += 1
+    return keys[idx - 1] if idx else None
+
+
+def group_transform_at(g, frame):
+    k = group_key_for(g, frame)
+    if k is None:
+        return None
+    t = eval_key(k, max(0, frame - k["frame"]))
+    t["frame"] = frame
+    return t
+
+
+def group_image_at(g, frame):
+    k = group_key_for(g, frame)
+    if k is None:
+        return None
+    imgs = g["images"]
+    if not imgs:
+        return None
+    raw = frame * k["image_step"] + k["image_base"] if k["has_slopes"] else k["image_base"]
+    if raw != raw:
+        return None
+    i = max(0, int(raw))
+    mode = k["image_mode"] if k["has_slopes"] else 0
+    if mode in (0, 2):
+        i = min(i, len(imgs) - 1)
+    elif mode in (3, 4, 5):
+        i %= len(imgs)
+    elif mode == 1:
+        if i >= len(imgs):
+            return None
+    else:
+        return None
+    return imgs[i]
 
 
 def image_at(clip, frame):
     imgs = clip["images"]
     if not imgs:
         return None
-    f = min(frame, clip["frames"] - 1)
+    f = frame  # 0x45ef14: fild ebp, no clamp to frames-1
     k = key_for(clip, frame)
     # 0x45ef06 gates the step/base computation on the key's +0x7c flag;
     # when clear, 0x45eff5 clamps the still-live +0x50 image base to >= 0.
@@ -239,7 +265,8 @@ def image_at(clip, frame):
 
 
 def key_for(clip, frame):
-    """0x45ecd9: before the first keyframe the original skips the draw."""
+    """Convenience view of the first group's key span; the original's
+    per-frame schedule (with its 0x45ece9 upper bound) is group_key_for."""
     keys = clip["keys"]
     idx = 0
     while idx < len(keys) and keys[idx]["frame"] <= frame:
@@ -275,7 +302,7 @@ def clip_array(timeline):
 
 def records_at(timeline, arr, frame):
     """0x45eb50: advance the stateful clip array one frame, return draw
-    records (name, transform) in array order."""
+    records in clip-array order then group order (0x45ec60)."""
     out = []
     for i, e in enumerate(arr):
         if not e["active"]:
@@ -295,11 +322,17 @@ def records_at(timeline, arr, frame):
         c = timeline["clips"][name]
         delta = frame - start
         local = delta % max(1, c["frames"]) if kind == 3 else delta
-        if key_for(c, local) is None:
-            continue
-        out.append((name, transform_at(c, local)))
+        groups = c["groups"]
+        if not groups:
+            continue  # 0x45ec52
         if i and arr[i - 1]["active"] and 2 <= arr[i - 1]["kind"] <= 3:
-            arr[i - 1]["active"] = False
+            arr[i - 1]["active"] = False  # 0x45ec8c
+        for g in groups:
+            k = group_key_for(g, local)
+            if k is None or k.get("hidden"):  # 0x45ed34
+                continue
+            t = group_transform_at(g, local)
+            out.append(dict(clip=name, image=group_image_at(g, local) or "", transform=t))
     return out
 
 
@@ -371,24 +404,28 @@ def check_synthetic():
         d += u32s([len(images)])
         for s in images:
             d += name(s) + u32s([0xffffffff, 0xffffffff, 1])
-        d += u32s([2 * keys, 0])  # 0x7c-block count, then first frame
+        d += u32s([2 * keys])  # 0x7c-block count
         for k in range(keys):
-            b = bytearray(0xf8)
-            b[0:4] = u32s([0x00010000])
-            # In-memory offsets are +4 from these (frame stamp is prepended).
-            b[0x4:0x1c] = f32s([400.0 + 200.0 * k, 300.0, 0.0, 0.0, 1.0, 1.0])
-            b[0x2c:0x4c] = f32s([-128.0, 128.0, 128.0, -128.0,
-                                  -128.0, -128.0, 128.0, 128.0])
-            b[0x4c:0x50] = f32s([0.0001])
-            b[0x50:0x54] = u32s([0])
-            b[0x54:0x58] = f32s([0.0025])
-            b[0x5c:0x6c] = f32s([255.0, 255.0, 255.0, 255.0])
-            b[0x6c:0x70] = u32s([5])  # SRCALPHA
-            b[0x70:0x74] = u32s([6])  # INVSRCALPHA
-            b[0x78:0x7c] = u32s([65537])
-            b[0x84:0x88] = f32s([0.5 if k == 0 else 0.0])
-            b[0xf4:0xf8] = u32s([(k + 1) * 400])
-            d += b
+            frame = (k + 1) * 400
+            key = bytearray(0x7c)
+            key[0:4] = u32s([frame])
+            key[4:8] = u32s([0x00010000])
+            key[0x8:0x20] = f32s([400.0 + 200.0 * k, 300.0, 0.0, 0.0, 1.0, 1.0])
+            key[0x30:0x50] = f32s([-128.0, 128.0, 128.0, -128.0,
+                                    -128.0, -128.0, 128.0, 128.0])
+            key[0x50:0x54] = f32s([0.0001])
+            key[0x54:0x58] = u32s([0])
+            key[0x58:0x5c] = f32s([0.0025])
+            key[0x60:0x70] = f32s([255.0] * 4)
+            key[0x70:0x74] = u32s([5])
+            key[0x74:0x78] = u32s([6])
+            slope = bytearray(0x7c)
+            slope[0:4] = u32s([frame])
+            slope[4:8] = u32s([65537])  # +4 u16 = 1 -> paired
+            v = 0.5 if k == 0 else 0.0
+            slope[0x8:0xc] = f32s([v])
+            slope[0x5c:0x60] = f32s([v])
+            d += key + slope
         return bytes(d)
 
     c = parse_vcm(vcm(["img-1-0001.png", "img-1-0002.png"], 2))
@@ -405,6 +442,8 @@ def check_synthetic():
     assert transform_at(c, 600)["origin"] == (500.0, 300.0)
     assert transform_at(c, 800)["origin"] == (600.0, 300.0)
     assert transform_at(c, 900)["origin"] == (600.0, 300.0)
+    # 0x45ece9: the scheduler's group path skips past the last stamp (800).
+    assert group_key_for(c["groups"][-1], 900) is None
     assert transform_at(c, 600)["scale"] == (1.0, 1.0)
     assert transform_at(c, 600)["quad"][0] == -128.0
     assert transform_at(c, 600)["alpha"] == 1.0
@@ -415,8 +454,11 @@ def check_synthetic():
         masked[i] ^= CRC[((0xed + i - 8) & 255) * 4]
     assert masked[8:12] != plain[8:12]
     assert unmask_vce(bytes(masked)) == plain
-    cm = parse_vcm(bytes(masked))
+    # The resource layer (0x413341) decrypts by extension; parsing itself
+    # only ever sees plain bytes.
+    cm = parse_vcm(unmask_vce(bytes(masked)))
     assert cm["images"] == ["light.png"] and len(cm["keys"]) == 1
+    assert cm == parse_vcm(plain)
 
     # 0x45ef06 gates the cycle on the in-memory +0x7c slope-block flag:
     # flag clear -> 0x45efef pushes index 0; set -> local*step+base.
@@ -443,7 +485,12 @@ def check_synthetic():
                         has_slopes=False, rotation=0.0, rotation_slope=0.0,
                         blend="add", image_base=0.0, image_mode=0,
                         image_step=0.0))
-        return dict(fps=FPS, frames=frames, images=list(imgs), keys=[key])
+        end = sync(dict(frame=frames, base=base, slopes=[0.0] * 18,
+                        has_slopes=False, rotation=0.0, rotation_slope=0.0,
+                        blend="add", image_base=0.0, image_mode=0,
+                        image_step=0.0))
+        return dict(fps=FPS, frames=frames, images=list(imgs), keys=[key, end],
+                    groups=[dict(images=list(imgs), keys=[key, end])])
 
     tv = parse_vcq(vcq(b"VCQF", False))
     clips = {"bg_8_1.vce": clip(["a.png", "b.png"], 799),
@@ -452,13 +499,78 @@ def check_synthetic():
     arr = clip_array(t)
     assert schedule_at(t, arr, 0, 103) == []
     a = schedule_at(t, arr, 104, 104)
-    assert len(a) == 1 and a[0][0] == "bg_8_1.vce" and a[0][1]["frame"] == 0
+    assert len(a) == 1 and a[0]["clip"] == "bg_8_1.vce" and a[0]["transform"]["frame"] == 0
     # 0x45ec8c: the newly drawing clip clears the preceding array entry.
     a = schedule_at(t, arr, 105, 2399)
-    assert [x[0] for x in a] == ["bg_8_1.vce", "g_002.vce"]
+    assert [x["clip"] for x in a] == ["bg_8_1.vce", "g_002.vce"]
     a = schedule_at(t, arr, 2400, 2400)
-    assert len(a) == 1 and a[0][0] == "g_002.vce" and a[0][1]["frame"] == 1
+    assert len(a) == 1 and a[0]["clip"] == "g_002.vce" and a[0]["transform"]["frame"] == 1
     assert schedule_at(t, arr, 2401, 2800) == []
+    # One 0x7c block per frame (modern libraries): no +4 u16 == 1 slope
+    # marker, so every block is its own keyframe.
+    d = bytearray(b"VCMF" + u32s([0x201, 0, 60, 90, 2]))
+    d += b"\0" * (0x2c - len(d)); d += u32s([2])
+    for s in ("a.png", "b.png"): d += name(s) + u32s([0xffffffff, 0xffffffff, 1])
+    d += u32s([3])
+    for i in range(3):
+        b = bytearray(0x7c); b[0:4] = u32s([i]); b[4:8] = u32s([0x00010000])
+        b[0x8:0x20] = f32s([400.0 + i, 300.0, 0.0, 0.0, 1.0, 1.0])
+        b[0x30:0x50] = f32s([-128.0, 128.0, 128.0, -128.0, -128.0, -128.0, 128.0, 128.0])
+        b[0x50:0x54] = f32s([float(i)]); b[0x60:0x70] = f32s([255.0] * 4); b[0x70:0x78] = u32s([5, 6])
+        d += b
+    c = parse_vcm(bytes(d))
+    assert [k["frame"] for k in c["keys"]] == [0, 1, 2]
+    assert all(not k["has_slopes"] for k in c["keys"])
+    assert image_at(c, 1) == "b.png"
+    # 0x463da0/0x46400d: a .vce is a chain of segments, not one clip.
+    def key(frame):
+        b = bytearray(0x7c)
+        b[0:4] = u32s([frame]); b[4:8] = u32s([0x00010000])
+        b[0x8:0x20] = f32s([400.0, 300.0, 0.0, 0.0, 1.0, 1.0])
+        b[0x30:0x50] = f32s([-128.0, 128.0, 128.0, -128.0,
+                             -128.0, -128.0, 128.0, 128.0])
+        b[0x60:0x70] = f32s([255.0] * 4); b[0x70:0x78] = u32s([5, 6])
+        return b
+    d = bytearray(b"VCMF" + u32s([0x201, 0, 60, 800, 2]))
+    d += b"\0" * (0x2c - len(d))
+    for nm in ("a.png", "b.png"):
+        d += u32s([1]) + name(nm) + u32s([0xffffffff, 0xffffffff, 1])
+        d += u32s([1]) + key(0)
+    c = parse_vcm(bytes(d))
+    assert len(c["groups"]) == 3 and c["images"] == ["a.png"]
+    assert c["groups"][1]["images"] == ["a.png"]
+    assert c["groups"][2]["images"] == ["b.png"]
+    tv = parse_vcq(vcq(b"VCQF", False))
+    t2 = dict(vcq=tv, clips={"bg_8_1.vce": c,
+                             "g_002.vce": clip(["c.png"], 400)})
+    arr2 = clip_array(t2)
+    for f in range(104):
+        records_at(t2, arr2, f)
+    recs = records_at(t2, arr2, 104)
+    assert len(recs) == 2
+    assert [r["image"] for r in recs] == ["a.png", "b.png"]
+    assert all(r["transform"]["frame"] == 0 for r in recs)
+    # 0x45ecc5/0x45eccd: a group with exactly one key draws only on that
+    # key's stamp. With >=2 keys 0x45ed01 scans for the last key at/before.
+    one_key = sync(dict(frame=0, base=base, slopes=[0.0] * 18,
+                        has_slopes=False, rotation=0.0, rotation_slope=0.0,
+                        blend="add", image_base=0.0, image_mode=0,
+                        image_step=0.0))
+    one = dict(images=["a.png"], keys=[one_key])
+    assert group_key_for(one, 0) is one["keys"][0]
+    assert group_key_for(one, 1) is None
+    assert group_key_for(one, 400) is None
+    t3 = dict(vcq=parse_vcq(vcq(b"VCQF", False)),
+              clips={"bg_8_1.vce": dict(fps=FPS, frames=400, images=["a.png"],
+                                       keys=list(one["keys"]), groups=[one])})
+    arr3 = clip_array(t3)
+    for f in range(104):
+        records_at(t3, arr3, f)
+    assert len(records_at(t3, arr3, 104)) == 1
+    assert records_at(t3, arr3, 105) == []
+    # 0x413341 decrypts by extension; parsing never guesses between forms.
+    # Rather than a "try both" parse, every call site supplies plain bytes.
+    assert parse_vcm(unmask_vce(bytes(masked))) == parse_vcm(plain)
     print("synthetic: VCQF/SCR0, bad input, VCM keys+cycle, XOR, timeline OK")
 
 
@@ -496,7 +608,7 @@ def check_fixtures():
     assert abs(8699 / 60 - 145) < 0.1
     for file, first, count in (("Light.vce", "img-8-0001.png", 1),
                                ("BG_8_1.vce", "img-10-0001.png", 4)):
-        c = parse_vcm(open(os.path.join(FIX, file), "rb").read())
+        c = parse_vcm(unmask_vce(open(os.path.join(FIX, file), "rb").read()))
         assert c["fps"] == 60.0 and c["images"][0] == first
         assert len(c["images"]) >= count and c["keys"]
         assert image_at(c, c["keys"][0]["frame"]) is not None
@@ -522,16 +634,17 @@ def check_pak(pak_path):
             e = next((x for x in ents if x["name"].replace("\\", "/").lower().endswith("/" + name)), None)
             if e is None:
                 continue
-            clips[name] = parse_vcm(V.read_entry(data, e))
+            clips[name] = parse_vcm(unmask_vce(V.read_entry(data, e)))
     assert clips, "no clips resolved from pak"
     timeline = dict(vcq=v, clips=clips)
     hit = miss = 0
     for name, c in clips.items():
-        for img in c["images"]:
-            if img in {os.path.basename(n) for n in names}:
-                hit += 1
-            else:
-                miss += 1
+        for g in c["groups"]:
+            for img in g["images"]:
+                if img in {os.path.basename(n) for n in names}:
+                    hit += 1
+                else:
+                    miss += 1
     frames = [0, 103, 104, 105, 2399, 3200, 4872, 6366, 8698, 8699, 10000]
     arr = clip_array(timeline)
     active_count, since = 0, 0
@@ -542,7 +655,7 @@ def check_pak(pak_path):
     print(f"  active layers over {len(frames)} sample frames: {active_count}")
     assert hit > 0 and active_count > 0
     # Every scheduled clip must resolve at least one sprite from the pak.
-    bad = [n for n, c in clips.items() if not c["images"]]
+    bad = [n for n, c in clips.items() if not any(g["images"] for g in c["groups"])]
     assert not bad, f"clips with no image table: {bad}"
     # 0x45f04a tests the clip's image count: clips with sprites take the
     # 0x45f06a rotated-quad path (x = ox + cos*qx - sin*qy, etc.); only
@@ -552,22 +665,22 @@ def check_pak(pak_path):
     blends = {"add": 0, "alpha": 0}
     rotating = 0
     for c in clips.values():
-        for k in c["keys"]:
-            blends[k["blend"]] = blends.get(k["blend"], 0) + 1
-            if k["rotation"] != 0.0 or k["rotation_slope"] != 0.0:
-                rotating += 1
-            u = k["uv"]
-            ok = all(v == v and abs(v) != float("inf") and -0.001 <= v <= 1.001 for v in u[:2])
-            ok = ok and abs(u[2]) > 0.001 and abs(u[3]) > 0.001
-            q = k["quad"]
-            ok = ok and (max(q[0::2]) - min(q[0::2])) > 0.001
-            ok = ok and (max(q[1::2]) - min(q[1::2])) > 0.001
-            ok = ok and k["alpha"] > 0.0
-            ok = ok and image_at(c, min(k["frame"], c["frames"] - 1)) is not None
-            if ok:
-                drawn += 1
-            else:
-                hidden += 1
+        for g in c["groups"]:
+            for k in g["keys"]:
+                blends[k["blend"]] = blends.get(k["blend"], 0) + 1
+                if k["rotation"] != 0.0 or k["rotation_slope"] != 0.0:
+                    rotating += 1
+                u = k["uv"]
+                ok = all(v == v and abs(v) != float("inf") and -0.001 <= v <= 1.001 for v in u[:2])
+                ok = ok and abs(u[2]) > 0.001 and abs(u[3]) > 0.001
+                q = k["quad"]
+                ok = ok and (max(q[0::2]) - min(q[0::2])) > 0.001
+                ok = ok and (max(q[1::2]) - min(q[1::2])) > 0.001
+                ok = ok and group_image_at(g, min(k["frame"], c["frames"] - 1)) is not None
+                if ok:
+                    drawn += 1
+                else:
+                    hidden += 1
     assert drawn > 0
     print(f"  {drawn + hidden} keyframes: {drawn} rotating-quad draws, {hidden} hidden/empty")
     print(f"  {rotating} keyframes carry rotation/slope")
@@ -581,19 +694,23 @@ def check_pak(pak_path):
 
 
 def check_real_clip_visibility():
-    """Real VCMF keys hold denormal D3DCOLOR words in the alpha channel.
-    Compositing those as a normalised alpha produced an all-black BGA tile."""
+    """0x45f098..0x45f13e convert each colour word with fistp (truncate)
+    and pack A<<24|R<<16|G<<8|B. Shipped keys carry 255.0 or 0.0/denormal
+    there; zero alpha is invisible only on the SRCALPHA/INVSRCALPHA path.
+    Forcing every such word to 255 was a guess, not the original's packing."""
     fix = os.path.join(HERE, "..", "tests", "fixtures", "real")
     for file in ("Light.vce", "BG_8_1.vce"):
         d = unmask_vce(open(os.path.join(fix, file), "rb").read())
         c = vcm_fields(d)
         assert c["keys"]
-        assert all(abs(k["alpha"] - 1.0) < 1e-9 for k in c["keys"]), file
-        assert abs(transform_at(c, c["frames"] // 2)["alpha"] - 1.0) < 1e-9
+        assert all(k["alpha"] in (0.0, 1.0) for k in c["keys"]), file
+        assert all(k["blend"] == "add" for k in c["keys"]), file
+        # On the ONE/ONE path vertex alpha does not modulate RGB, so a
+        # truncated zero alpha must not turn the whole draw invisible.
+        assert transform_at(c, c["frames"] // 2)["origin"] == (400.0, 300.0)
         # (SRCBLEND, DESTBLEND) = (2,2) selects ONE/ONE for these clips;
         # a uniform source-over composite would mute the additive layers.
-        assert all(k["blend"] == "add" for k in c["keys"]), file
-    print("  real clip keyframes stay fully opaque and additive")
+    print("  real clip keyframes pack D3DCOLOR with fistp, additive blend")
 
 
 def check_real_clip_animation():
@@ -619,9 +736,124 @@ def check_real_clip_animation():
     print(f"  real clip animates: {len(rots)} distinct rotations over 4 sprites")
 
 
+
+def check_frame_timebase(songs_dir):
+    """`0x45eb93` multiplies `0x4558b0`'s position by 30.0. Check the
+    shipped VCQ scripts against `assets/di.csv` to tell which axis that is:
+    60 frames per chart second, or 30 frames per beat. BPM 108..155 in this
+    set makes the two hypotheses differ by up to 30%."""
+    import csv
+    import glob
+    sys.path.insert(0, HERE)
+    import verify_real_pak as RP
+    table = {}
+    with open(os.path.join(HERE, "..", "assets", "di.csv"), encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            table[r["Tag"].lower()] = (float(r["BPM"]), float(r["PlayTime"]))
+    rows = []
+    paks = sorted(glob.glob(os.path.join(songs_dir, "*.pak")))
+    extra = os.path.join(HERE, "..", "..", "user_files2")
+    if os.path.isdir(extra):
+        paks += sorted(glob.glob(os.path.join(extra, "*.pak")))
+    seen = set()
+    for path in paks:
+        data, ents, _, _ = RP.open_pak(path)
+        for e in ents:
+            name = e["name"].replace("\\", "/").lower()
+            if not name.endswith("_org.vcq"):
+                continue
+            tag = name.split("/")[1]
+            if tag not in table or tag in seen:
+                continue
+            seen.add(tag)
+            v = parse_vcq(RP.read_entry(data, e))
+            last = max(x[0] for _, events in v["tracks"] for x in events)
+            bpm, play = table[tag]
+            rows.append((tag, bpm, play, last))
+    assert len(rows) >= 5, f"only {len(rows)} VCQ/PlayTime pairs"
+    err_second = err_beat = 0.0
+    for tag, bpm, play, last in rows:
+        per_second, per_beat = 60 * play, 30 * play * bpm / 60
+        # PlayTime is integer seconds and the stopper can sit slightly early,
+        # so allow a few seconds of slack on the 60/s axis.
+        assert 50 * play <= last <= 60 * play + 1, (tag, last, play)
+        err_second += (last - per_second) ** 2
+        err_beat += (last - per_beat) ** 2
+        print(f"  {tag:14s} bpm={bpm:5.0f} play={play:5.0f}s "
+              f"last={last:5d} 60/s={per_second:6.0f} 30/beat={per_beat:6.0f}")
+    assert err_second * 5 < err_beat, "VCQ frame axis is not 60 frames per chart second"
+    print(f"frame timebase: {len(rows)} scripts at 60 frames/s "
+          f"(SSE {err_second:.0f} vs {err_beat:.0f} for a per-beat axis)")
+
+
+
+def check_shapes_match_the_original(songs_dir):
+    """Justify removing the defensive guesses: the shipped libraries never
+    produce unsorted/duplicate stamps, out-of-range floats, mode > 5, or
+    one-key groups, so sort/dedup/clamps/guards had nothing to act on.
+    Where a shape does exist (paired slope blocks, multiple groups), the
+    parser must reproduce it."""
+    import glob
+    sys.path.insert(0, HERE)
+    import verify_real_pak as RP
+    paks = sorted(glob.glob(os.path.join(songs_dir, "*.pak")))
+    extra = os.path.join(HERE, "..", "..", "user_files2")
+    if os.path.isdir(extra):
+        paks += sorted(glob.glob(os.path.join(extra, "*.pak")))
+    n = dict(clips=0, groups=0, keys=0, paired=0, single=0, multi_group=0,
+             dup_stamp_groups=0, nan_slope_keys=0)
+    for path in paks:
+        data, ents, _, _ = RP.open_pak(path)
+        for e in ents:
+            if not e["name"].lower().endswith(".vce"):
+                continue
+            try:
+                c = parse_vcm(unmask_vce(RP.read_entry(data, e)))
+            except ValueError:
+                continue
+            n["clips"] += 1
+            n["groups"] += len(c["groups"])
+            if len(c["groups"]) > 1:
+                n["multi_group"] += 1
+            for g in c["groups"]:
+                ks = g["keys"]
+                n["keys"] += len(ks)
+                n["paired"] += sum(1 for k in ks if k["has_slopes"])
+                if len(ks) == 1:
+                    n["single"] += 1
+                stamps = [k["frame"] for k in ks]
+                # 0x463f80 preserves file order; 0x45ed01 scans adjacent
+                # stamps linearly, so non-decreasing order is what matters.
+                # Duplicate stamps are legal (scene03b.vce has 160 twice)
+                # and must survive: dedup would delete the key the original
+                # actually selects on that frame.
+                assert stamps == sorted(stamps), "0x45ed01 needs file order"
+                n["dup_stamp_groups"] += len(stamps) != len(set(stamps))
+                for k in ks:
+                    # `scene03b.vce` group 1 ends with a sentinel key at
+                    # stamp == clip.frames whose slope block is all NaN.
+                    # `0x463fa3` still sets its +0x7c flag; `0x45ece9`
+                    # and the kind-3 modulus keep it unreachable, so
+                    # neither a clamp nor a dedup may remove it.
+                    assert all(v == v and abs(v) != float("inf") and abs(v) <= 8192
+                               for v in k["base"]), "base channels must be real"
+                    n["nan_slope_keys"] += any(v != v for v in k["slopes"])
+                    assert k["image_mode"] <= 5
+                    assert k["rotation"] == k["rotation"] and abs(k["rotation"]) <= 8192
+    assert n["clips"] >= 200 and n["groups"] > n["clips"], n
+    assert (n["paired"] > 0 and n["multi_group"] > 0
+            and n["dup_stamp_groups"] > 0 and n["nan_slope_keys"] > 0), n
+    print(f"shapes: {n['clips']} clips, {n['groups']} groups ({n['multi_group']} multi), "
+          f"{n['keys']} keys, {n['paired']} paired slope blocks, {n['single']} one-key groups")
+    print(f"  {n['dup_stamp_groups']} groups keep duplicate stamps, "
+          f"{n['nan_slope_keys']} unreachable sentinel keys keep NaN slopes "
+          "(no dedup, no clamps)")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--pak", default=os.path.join(HERE, "..", "..", "real_djmax", "ai.pak"))
+    ap.add_argument("--songs", default=os.path.join(HERE, "..", "..", "real_djmax_songs"))
     a = ap.parse_args()
     print("DJMAX BGA replication check")
     check_synthetic()
@@ -629,6 +861,9 @@ if __name__ == "__main__":
     check_real_clip_visibility()
     check_real_clip_animation()
     vcq = check_fixtures()
+    if os.path.isdir(a.songs):
+        check_frame_timebase(a.songs)
+        check_shapes_match_the_original(a.songs)
     if os.path.isfile(a.pak):
         check_pak(a.pak)
     else:

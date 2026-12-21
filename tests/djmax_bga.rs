@@ -85,10 +85,10 @@ fn bad_vcq_is_rejected() {
     assert!(parse_vcq(&d).is_err(), "unknown record kind");
 }
 
-/// Build a VCMF clip with 0xf8 on-disk keyframe blocks. The original's
-/// in-memory record is 0xfc: a leading frame stamp plus this whole block, so
-/// every in-memory offset `X` (`+0x8` base, `+0x30` quad, `+0x60` colour,
-/// `+0x88` slopes, ...) sits on disk at `X - 4`. Frame stamp is at +0xf4.
+/// Build a VCMF clip with 0x7c key blocks. `0x463f80` copies each block
+/// straight into the front of a 0xfc in-memory record (a 4-byte flag at
+/// +0x7c, then an optional slope block at +0x80); `0x463f99` pairs the next
+/// block only when its +4 u16 == 1. The block's +0 u32 is the frame stamp.
 fn vcm_of(images: &[&str], keys: usize) -> Vec<u8> {
     let mut d = b"VCMF".to_vec();
     d.extend(u32s(&[0x201, 0, 60, 800, 2]));
@@ -98,36 +98,35 @@ fn vcm_of(images: &[&str], keys: usize) -> Vec<u8> {
         d.extend(name_field(s));
         d.extend(u32s(&[u32::MAX, u32::MAX, 1]));
     }
-    d.extend(u32s(&[2 * keys as u32, 0])); // 0x7c-block count, then first frame
+    d.extend(u32s(&[2 * keys as u32])); // 0x7c-block count
     for k in 0..keys {
-        let mut block = vec![0u8; 0xf8];
-        block[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-        // Base channels: origin slides 200px right per key; the first
-        // keyframe also carries a 0.5 px/frame slope so `base + slope*delta`
-        // is observable (the original evaluates this, not a lerp).
-        block[0x4..0x1c].copy_from_slice(&f32s(&[
+        let frame = (k as u32 + 1) * 400;
+        let mut key = vec![0u8; 0x7c];
+        key[0..4].copy_from_slice(&frame.to_le_bytes());
+        key[4..8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        // Base channels: origin slides 200px right per key.
+        key[0x8..0x20].copy_from_slice(&f32s(&[
             400.0 + 200.0 * k as f32, 300.0, 0.0, 0.0, 1.0, 1.0,
         ]));
-        // Quad x array (in-memory +0x30) then quad y array (+0x40).
-        block[0x2c..0x4c].copy_from_slice(&f32s(&[
+        // Quad x array (+0x30) then quad y array (+0x40).
+        key[0x30..0x50].copy_from_slice(&f32s(&[
             -128.0, 128.0, 128.0, -128.0,
             -128.0, -128.0, 128.0, 128.0,
         ]));
-        // +0x50 image base, +0x54 loop mode, +0x58 per-frame step.
-        block[0x4c..0x50].copy_from_slice(&0.0001f32.to_le_bytes());
-        block[0x50..0x54].copy_from_slice(&0u32.to_le_bytes()); // mode 0: clamp
-        block[0x54..0x58].copy_from_slice(&0.0025f32.to_le_bytes()); // 2/800
-        // +0x60 colour RGBA; +0x70 SRCBLEND / +0x74 DESTBLEND.
-        block[0x5c..0x6c].copy_from_slice(&f32s(&[255.0, 255.0, 255.0, 255.0]));
-        block[0x6c..0x70].copy_from_slice(&5u32.to_le_bytes()); // SRCALPHA
-        block[0x70..0x74].copy_from_slice(&6u32.to_le_bytes()); // INVSRCALPHA
-        // +0x7c flag: nonzero enables the slopes at +0x88 / +0xb0 / +0xe0.
-        block[0x78..0x7c].copy_from_slice(&65537u32.to_le_bytes());
-        let slope: f32 = if k == 0 { 0.5 } else { 0.0 };
-        block[0x84..0x88].copy_from_slice(&slope.to_le_bytes());
-        let frame = (k as u32 + 1) * 400;
-        block[0xf4..0xf8].copy_from_slice(&frame.to_le_bytes());
-        d.extend(block);
+        key[0x50..0x54].copy_from_slice(&0.0001f32.to_le_bytes()); // image base
+        key[0x54..0x58].copy_from_slice(&0u32.to_le_bytes()); // mode 0: clamp
+        key[0x58..0x5c].copy_from_slice(&0.0025f32.to_le_bytes()); // 2/800
+        key[0x60..0x70].copy_from_slice(&f32s(&[255.0, 255.0, 255.0, 255.0]));
+        key[0x70..0x74].copy_from_slice(&5u32.to_le_bytes()); // SRCALPHA
+        key[0x74..0x78].copy_from_slice(&6u32.to_le_bytes()); // INVSRCALPHA
+        d.extend(key);
+        let mut slope = vec![0u8; 0x7c];
+        slope[0..4].copy_from_slice(&frame.to_le_bytes());
+        slope[4..8].copy_from_slice(&65537u32.to_le_bytes()); // +4 u16 = 1
+        let v: f32 = if k == 0 { 0.5 } else { 0.0 };
+        slope[0x8..0xc].copy_from_slice(&v.to_le_bytes()); // origin-x slope
+        slope[0x5c..0x60].copy_from_slice(&v.to_le_bytes()); // rotation slope
+        d.extend(slope);
     }
     d
 }
@@ -172,7 +171,7 @@ fn vcm_xor_stream_is_reversed_before_parsing() {
     }
     assert_ne!(masked[8..12], plain[8..12]);
     assert_eq!(unmask_vce(&masked), plain);
-    let v = parse_vcm(&masked).unwrap();
+    let v = parse_vcm(&unmask_vce(&masked)).unwrap();
     assert_eq!(v.images, ["light.png"]);
     assert_eq!(v.keys.len(), 1);
 }
@@ -182,7 +181,11 @@ fn clip(images: &[&str], frames: u32) -> Vcm {
         fps: FPS,
         frames,
         images: images.iter().map(|s| s.to_string()).collect(),
-        keys: vec![Transform::default_at(0)],
+        keys: vec![Transform::default_at(0), Transform::default_at(frames)],
+        groups: vec![o2mania_rs::djmax_bga::VcmGroup {
+            images: images.iter().map(|s| s.to_string()).collect(),
+            keys: vec![Transform::default_at(0), Transform::default_at(frames)],
+        }],
     }
 }
 
@@ -193,7 +196,7 @@ fn records_at(t: &Timeline, arr: &mut o2mania_rs::djmax_bga::ClipArray, from: u3
     for f in from..to {
         t.records_at(arr, f);
     }
-    t.records_at(arr, to).into_iter().map(|(n, tr)| (n, tr.frame)).collect()
+    t.records_at(arr, to).into_iter().map(|r| (r.clip, r.transform.frame)).collect()
 }
 
 #[test]
@@ -253,7 +256,7 @@ fn real_vce_clips_decode_to_sprite_cycles() {
         ("BG_8_1.vce", "img-10-0001.png", 4),
     ] {
         let d = std::fs::read(format!("{REAL}{file}")).unwrap();
-        let v = parse_vcm(&d).unwrap();
+        let v = parse_vcm(&unmask_vce(&d)).unwrap();
         assert_eq!(v.fps, 60.0);
         assert!(!v.images.is_empty());
         assert_eq!(v.images[0], first);
@@ -265,19 +268,27 @@ fn real_vce_clips_decode_to_sprite_cycles() {
 
 #[test]
 fn real_clip_keyframes_keep_sprites_visible() {
-    // The fourth colour channel in real VCMF keys is a D3DCOLOR word whose
-    // bit pattern reads back as a denormal f32. Treating that as a normalised
-    // alpha made the composed BGA tile black, i.e. the BGA never appeared.
+    // 0x45f098..0x45f13e pack each colour word with fistp (truncate).
+    // Light.vce's end sentinel at stamp == frames carries a zero alpha word;
+    // on the ONE/ONE path vertex alpha does not modulate RGB, so it must not
+    // turn the additive draw invisible.
     for file in ["Light.vce", "BG_8_1.vce"] {
         let d = std::fs::read(format!("{REAL}{file}")).unwrap();
-        let v = parse_vcm(&d).unwrap();
+        let v = parse_vcm(&unmask_vce(&d)).unwrap();
         assert!(!v.keys.is_empty());
         for k in &v.keys {
-            assert_eq!(k.alpha, 1.0, "{file} key {} faded out", k.frame);
+            assert!(k.alpha == 0.0 || k.alpha == 1.0,
+                "{file} key {} has an unpacked alpha", k.frame);
             assert!(k.color[0..3].iter().all(|&c| c >= 0.0));
         }
-        // A mid-clip transform must still be fully opaque.
-        assert_eq!(v.transform_at(v.frames / 2).alpha, 1.0);
+        // `0x45ed5f` evaluates all 18 channels (the alpha word included) as
+        // base + slope * delta on every frame, so mid-clip alpha is a
+        // continuous value: Light.vce's alpha slope of -8.5 gives 127/255.
+        let mid = v.frames / 2;
+        let k = v.key_for(mid).expect("a key is active mid-clip");
+        let raw = k.base[17] + k.slopes[17] * (mid - k.frame) as f32;
+        let want = if raw.is_finite() { raw.trunc().clamp(0.0, 255.0) / 255.0 } else { 0.0 };
+        assert_eq!(v.transform_at(mid).alpha, want);
     }
 }
 
@@ -292,15 +303,19 @@ fn image_cycle_is_gated_by_the_slope_block_flag() {
     assert_eq!(v.image_at(799), Some("a.png"));
     // `g_007.vce` keeps image_base=1 with the flag clear: the original
     // shows the second sprite for the whole key span, not the first.
-    v.keys[0].image_base = 1.0;
+    for k in &mut v.keys { k.image_base = 1.0; }
     assert_eq!(v.image_at(0), Some("b.png"));
     assert_eq!(v.image_at(799), Some("b.png"));
-    v.keys[0].image_base = 0.0;
+    for k in &mut v.keys { k.image_base = 0.0; }
     let mut key = Transform::default_at(0);
     key.has_slopes = true;
     key.image_mode = 3;
     key.image_step = 1.0;
-    v.keys = vec![key];
+    let mut end = Transform::default_at(800);
+    end.has_slopes = true;
+    end.image_mode = 3;
+    end.image_step = 1.0;
+    v.keys = vec![key, end];
     assert_eq!(v.image_at(0), Some("a.png"));
     assert_eq!(v.image_at(1), Some("b.png"));
     assert_eq!(v.image_at(3), Some("a.png"));
@@ -308,12 +323,14 @@ fn image_cycle_is_gated_by_the_slope_block_flag() {
 
 #[test]
 fn real_clip_key_count_follows_the_block_count() {
-    // BG_8_1.vce stores 9 0x7c blocks after the image table -> 4 keyframe
-    // records. Scanning to EOF used to add phantom keys from unrelated data.
+    // BG_8_1.vce stores 9 0x7c blocks after the image table: four
+    // key+slope pairs and one trailing single block -> 5 keyframe records
+    // (0x463f99 pairs only on the next block's +4 u16 == 1). Scanning to
+    // EOF used to add phantom keys from unrelated data.
     let d = std::fs::read(format!("{REAL}BG_8_1.vce")).unwrap();
-    let v = parse_vcm(&d).unwrap();
-    assert_eq!(v.keys.len(), 4);
-    assert!(v.keys.iter().all(|k| k.has_slopes));
+    let v = parse_vcm(&unmask_vce(&d)).unwrap();
+    assert_eq!(v.keys.len(), 5);
+    assert_eq!(v.keys.iter().filter(|k| k.has_slopes).count(), 4);
 }
 
 #[test]
@@ -323,7 +340,7 @@ fn real_clip_animates_between_sprite_swaps() {
     // original evaluates rotation / quad / colour slopes on every frame of
     // the active key, so a real clip must produce hundreds of transforms.
     let d = std::fs::read(format!("{REAL}BG_8_1.vce")).unwrap();
-    let v = parse_vcm(&d).unwrap();
+    let v = parse_vcm(&unmask_vce(&d)).unwrap();
     let mut rots = HashSet::new();
     let mut sprites = HashSet::new();
     for f in 0..v.frames {
@@ -348,6 +365,92 @@ fn real_clip_animates_between_sprite_swaps() {
     assert!((v.keys[1].rotation - 97.65).abs() < 0.01);
 }
 
+/// `0x463da0` starts at data+0x18 and `0x46400d` loops until the file is
+/// consumed; `0x463ff5` appends every segment as a group, and `0x45ec60`
+/// walks the group vector every frame. A single-.vce-two-segment clip must
+/// therefore push two quads on the same frame.
+#[test]
+fn every_vce_segment_draws_its_own_group() {
+    fn key(frame: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 0x7c];
+        b[0..4].copy_from_slice(&frame.to_le_bytes());
+        b[4..8].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // +4 u16 = 0
+        b[0x8..0x20].copy_from_slice(&f32s(&[400.0, 300.0, 0.0, 0.0, 1.0, 1.0]));
+        b[0x30..0x50].copy_from_slice(&f32s(&[
+            -128.0, 128.0, 128.0, -128.0,
+            -128.0, -128.0, 128.0, 128.0,
+        ]));
+        b[0x60..0x70].copy_from_slice(&f32s(&[255.0; 4]));
+        b[0x70..0x78].copy_from_slice(&u32s(&[5, 6]));
+        b
+    }
+    let mut d = b"VCMF".to_vec();
+    d.extend(u32s(&[0x201, 0, 60, 800, 2])); // 0x18-byte header
+    d.extend(vec![0u8; 0x2c - d.len()]);     // empty first segment
+    for name in ["a.png", "b.png"] {
+        d.extend(u32s(&[1]));                 // image count
+        d.extend(name_field(name));
+        d.extend(u32s(&[u32::MAX, u32::MAX, 1]));
+        d.extend(u32s(&[1]));                 // one 0x7c key block
+        d.extend(key(0));
+    }
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.groups.len(), 3, "empty segment + two image groups");
+    assert_eq!(v.images, ["a.png"], "mirror is the first non-empty group");
+    assert_eq!(v.groups[1].images, ["a.png"]);
+    assert_eq!(v.groups[2].images, ["b.png"]);
+    assert!(v.groups[1].keys.iter().all(|k| !k.hidden));
+
+    let mut clips = HashMap::new();
+    clips.insert("bg_8_1.vce".to_string(), v);
+    clips.insert("g_002.vce".to_string(), clip(&["c.png"], 400));
+    let t = Timeline::new(parse_vcq(&vcq_of(b"VCQF", false)).unwrap(), clips);
+    let mut arr = t.clip_array();
+    for f in 0..104 { t.records_at(&mut arr, f); }
+    let recs = t.records_at(&mut arr, 104);
+    assert_eq!(recs.len(), 2, "one draw record per group, in file order");
+    assert_eq!(recs[0].image, "a.png");
+    assert_eq!(recs[1].image, "b.png");
+    assert!(recs.iter().all(|r| r.transform.frame == 0));
+}
+
+
+/// `0x45ecc5` gives a one-key group its own branch: `0x45eccd` compares the
+/// key's stamp with the local frame and `0x45eccf` skips the draw unless they
+/// are equal. Only with >=2 keys does `0x45ed01` scan for the last key at or
+/// before the frame.
+#[test]
+fn a_single_key_group_draws_only_on_its_stamp() {
+    use o2mania_rs::djmax_bga::VcmGroup;
+    let key = Transform::default_at(0);
+    let single = Vcm {
+        fps: FPS,
+        frames: 400,
+        images: vec!["a.png".to_string()],
+        keys: vec![key.clone()],
+        groups: vec![VcmGroup {
+            images: vec!["a.png".to_string()],
+            keys: vec![key],
+        }],
+    };
+    let mut clips = HashMap::new();
+    clips.insert("bg_8_1.vce".to_string(), single);
+    clips.insert("g_002.vce".to_string(), clip(&["c.png"], 400));
+    let t = Timeline::new(parse_vcq(&vcq_of(b"VCQF", false)).unwrap(), clips);
+    let mut arr = t.clip_array();
+    for f in 0..104 {
+        t.records_at(&mut arr, f);
+    }
+    assert_eq!(t.records_at(&mut arr, 104).len(), 1);
+    assert!(t.records_at(&mut arr, 105).is_empty());
+    // The later two-key clip still draws from its own start frame.
+    for f in 106..2399 {
+        t.records_at(&mut arr, f);
+    }
+    assert_eq!(t.records_at(&mut arr, 2399).len(), 1);
+}
+
+
 #[test]
 fn key_rotation_comes_from_0x5c_with_a_slope() {
     // `0x45f04a` divides the in-memory +0x5c word by 180 and multiplies by
@@ -355,9 +458,9 @@ fn key_rotation_comes_from_0x5c_with_a_slope() {
     // `base + slope(+0xdc) * delta`. On disk both words sit 4 bytes earlier
     // because the in-memory record starts with the frame stamp.
     let mut d = vcm_of(&["a.png"], 1);
-    let p = 0xc4; // first 0xf8 key block in vcm_of
-    d[p + 0x58..p + 0x5c].copy_from_slice(&90.0f32.to_le_bytes());
-    d[p + 0xd8..p + 0xdc].copy_from_slice(&0.5f32.to_le_bytes());
+    let p = 0xc0; // first 0x7c key block; slope block follows at p + 0x7c
+    d[p + 0x5c..p + 0x60].copy_from_slice(&90.0f32.to_le_bytes());
+    d[p + 0x7c + 0x5c..p + 0x7c + 0x60].copy_from_slice(&0.5f32.to_le_bytes());
     let v = parse_vcm(&d).unwrap();
     assert_eq!(v.keys[0].rotation, 90.0);
     assert_eq!(v.keys[0].rotation_slope, 0.5);
@@ -376,12 +479,12 @@ fn key_blend_preset_comes_from_0x70() {
     // DESTBLEND into the draw record. (2,2) = ONE/ONE additive,
     // (5,6) = SRCALPHA/INVSRCALPHA.
     let mut d = vcm_of(&["a.png"], 1);
-    let p = 0xc4;
-    d[p + 0x6c..p + 0x74].copy_from_slice(&u32s(&[2, 2]));
+    let p = 0xc0; // first 0x7c key block
+    d[p + 0x70..p + 0x78].copy_from_slice(&u32s(&[2, 2]));
     let v = parse_vcm(&d).unwrap();
     assert_eq!(v.keys[0].blend, BlendMode::Add);
     assert_eq!(v.transform_at(500).blend, BlendMode::Add, "eval_at keeps the preset");
-    d[p + 0x6c..p + 0x74].copy_from_slice(&u32s(&[5, 6]));
+    d[p + 0x70..p + 0x78].copy_from_slice(&u32s(&[5, 6]));
     let v = parse_vcm(&d).unwrap();
     assert_eq!(v.keys[0].blend, BlendMode::Alpha);
     assert_eq!(v.transform_at(500).blend, BlendMode::Alpha);
@@ -407,4 +510,44 @@ fn bga_resource_lookup_keys_cover_every_layout() {
     assert_eq!(resource_keys(r"song\ai\BGA\img.png", Some("song/ai/bga/")),
         vec!["song/ai/bga/img.png", "img.png"]);
     assert_eq!(resource_keys("light.vce", None), vec!["light.vce"]);
+}
+
+/// Modern DJMAX libraries ship one 0x7c key block per frame (the block's
+/// +0 u32 is the frame stamp, +4 low u16 is 0). Only a following block with
+/// +4 low u16 == 1 is a slope block (`0x463f99`). A fixed 0xf8 pairing grid
+/// drops half of these frames and reads the neighbours as slope data.
+#[test]
+fn one_key_block_per_frame_is_not_paired() {
+    let mut d = b"VCMF".to_vec();
+    d.extend(u32s(&[0x201, 0, 60, 90, 2]));
+    d.extend(vec![0u8; 0x2c - d.len()]);
+    d.extend(u32s(&[2])); // image count at +0x2c
+    for s in ["a.png", "b.png"] {
+        d.extend(name_field(s));
+        d.extend(u32s(&[u32::MAX, u32::MAX, 1]));
+    }
+    d.extend(u32s(&[3])); // three 0x7c blocks
+    for i in 0..3u32 {
+        let mut b = vec![0u8; 0x7c];
+        b[0..4].copy_from_slice(&i.to_le_bytes());
+        b[4..8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        b[0x8..0x20].copy_from_slice(&f32s(&[
+            400.0 + i as f32, 300.0, 0.0, 0.0, 1.0, 1.0,
+        ]));
+        b[0x30..0x50].copy_from_slice(&f32s(&[
+            -128.0, 128.0, 128.0, -128.0, -128.0, -128.0, 128.0, 128.0,
+        ]));
+        b[0x50..0x54].copy_from_slice(&(i as f32).to_le_bytes());
+        b[0x60..0x70].copy_from_slice(&f32s(&[255.0, 255.0, 255.0, 255.0]));
+        b[0x70..0x78].copy_from_slice(&u32s(&[5, 6]));
+        d.extend(b);
+    }
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.images, ["a.png", "b.png"]);
+    assert_eq!(v.keys.len(), 3, "each 0x7c block is its own keyframe");
+    assert_eq!(v.keys.iter().map(|k| k.frame).collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(v.keys.iter().all(|k| !k.has_slopes));
+    assert_eq!(v.keys[1].origin, [401.0, 300.0]);
+    // has_slopes clear -> `0x45eff5` uses +0x50 image base as the index.
+    assert_eq!(v.image_at(1), Some("b.png"));
 }
