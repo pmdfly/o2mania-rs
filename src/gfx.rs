@@ -754,7 +754,7 @@ impl Gfx {
             ymin: metrics.ymin as f32 / self.scale,
             advance: metrics.advance_width / self.scale,
         };
-        self.glyphs.insert((ch, px), g);
+        self.glyphs.insert(ch, g);
         Some(g)
     }
 
@@ -977,8 +977,8 @@ impl Gfx {
         let offset = if moving { (self.phase as f32) % span } else { 0.0 };
         let copies = if moving { 2 } else { 1 };
         let (x0, x1) = (x, x + w);
-        for k in 0..copies {
-            let mut cx = x - offset + k as f32 * span;
+        for copy in 0..copies {
+            let mut cx = x - offset + copy as f32 * span;
             for item in &glyphs {
                 match item {
                     Some(g) => {
