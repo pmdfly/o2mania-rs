@@ -138,13 +138,11 @@ pub enum Action {
     Search,
     FocusSearch,
     ClearFilters,
-    /// 通用文本输入框的确认 / 取消（搜索、等级上下限、自定义速度、判定偏移共用）。
-    EditConfirm,
-    EditCancel,
     /// 列表下方。
     SpeedDown,
     SpeedUp,
-    SpeedCustom,
+    /// 下侧按钮区的下落速度输入框：点击后打开 `EditField::Speed`。
+    FocusSpeed,
     ToggleMultiSelect,
     ToggleSelectAll,
     /// 多选时清空已勾选的行（全选按钮不再兼作取消全选）。
@@ -312,8 +310,8 @@ pub fn crop_bga(img: &BgaImage, x1: u32, y1: u32, x2: u32, y2: u32) -> Option<Ar
 
 /// 全项目只有两种字号。gfx 仅按 `TXT_LARGE` 光栅化一套字形位图，
 /// `TXT_SMALL` 由同一位图缩放显示，字号不再决定缓存键。
-pub const TXT_SMALL: f32 = 16.0;
-pub const TXT_LARGE: f32 = 30.0;
+pub const TXT_SMALL: f32 = 14.0;
+pub const TXT_LARGE: f32 = 24.0;
 
 /// Logical screen size handed to the scene builder so it never queries a
 /// window API. `scale` is the system scale factor captured once at startup;

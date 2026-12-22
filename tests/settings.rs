@@ -241,7 +241,7 @@ fn page_up_and_page_down_shortcuts_are_configurable() {
     use o2mania_rs::keys::{SH_ENTER, SH_PAGE_DOWN, SH_PAGE_UP, SHORTCUTS};
 
     let s = Settings::default();
-    assert_eq!(SHORTCUTS, 14);
+    assert_eq!(SHORTCUTS, 16);
     assert_eq!(s.keybinds.shortcuts[SH_PAGE_UP], "PageUp");
     assert_eq!(s.keybinds.shortcuts[SH_PAGE_DOWN], "PageDown");
     assert_eq!(KeyBindings::slot_label(7), "上翻页");

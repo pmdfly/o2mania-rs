@@ -499,6 +499,14 @@ fn key_blend_preset_comes_from_0x70() {
     assert_eq!(v.keys[0].blend.factors(1.0, 1.0, 0.0), (1.0, 1.0));
     assert_eq!(v.keys[0].blend.factors(0.0, 0.0, 0.0), (0.0, 1.0));
     assert_eq!(v.keys[0].blend.factors(0.0, 0.5, 0.0), (0.5, 1.0));
+    // (9,8) is DESTCOLOR/INVDESTALPHA in d3d8types.h, not SRCALPHASAT:
+    // with backbuffer alpha 1 it multiplies dst by src, which is how the
+    // black gear blades of baram appear over the library backdrop.
+    d[p + 0x70..p + 0x78].copy_from_slice(&u32s(&[9, 8]));
+    let v = parse_vcm(&d).unwrap();
+    assert_eq!(v.keys[0].blend, BlendMode { src: 9, dest: 8 });
+    assert_eq!(v.keys[0].blend.factors(0.0, 1.0, 0.4), (0.4, 0.0));
+    assert_eq!(v.keys[0].blend.factors(0.0, 1.0, 1.0), (1.0, 0.0));
 }
 
 #[test]

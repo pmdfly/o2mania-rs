@@ -60,6 +60,9 @@ pub struct Input {
     pub play_start: bool,
     pub pause: bool,
     pub favorite: bool,
+    /// `[` / `]`：切换连播队列中的上 / 下一首。
+    pub prev_song: bool,
+    pub next_song: bool,
     /// 分段练习：播放中按 1 / 2 / 3。
     pub seg_start: bool,
     pub seg_end: bool,
@@ -696,7 +699,7 @@ impl SortKey {
     }
 }
 
-/// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度 / 判定偏移）。
+/// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移）。
 /// 搜索框支持输入法提交的 CJK 字符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditField {
@@ -1043,7 +1046,7 @@ pub struct App {
     pub results_scroll: usize,
     pub libraries: Vec<Library>,
     pub lib_ui: LibUi,
-    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 自定义速度 / 判定偏移）。
+    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移）。
     pub edit: Option<(EditField, String)>,
     /// Short status / error line shared by the select and settings screens.
     pub notice: Option<String>,
@@ -1400,8 +1403,29 @@ struct DjmaxBgaPlayer {
     clip_array: djmax_bga::ClipArray,
     last_frame: Option<u32>,
     last: Option<Arc<BgaImage>>,
+    /// Signature of the records that produced `last`. Clips without slopes
+    /// repeat the same draw records for many VCQ frames; recomposing those
+    /// 512x512 canvases is the single biggest BGA-side frame cost.
+    last_jobs: Option<u64>,
     /// Eyecatch cover used before the first clip / between clips.
     cover: Option<Arc<BgaImage>>,
+}
+
+/// Hash only the fields that the two draw functions actually consume.
+fn jobs_key(jobs: &[(String, djmax_bga::Transform)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    jobs.len().hash(&mut h);
+    for (name, t) in jobs {
+        name.hash(&mut h);
+        for v in t.origin.iter().chain(t.quad.iter()).chain(t.uv.iter()).chain(t.color.iter()) {
+            v.to_bits().hash(&mut h);
+        }
+        t.alpha.to_bits().hash(&mut h);
+        t.rotation.to_bits().hash(&mut h);
+        (t.blend.src, t.blend.dest).hash(&mut h);
+    }
+    h.finish()
 }
 
 fn norm_path(s: &str) -> String {
@@ -1608,6 +1632,7 @@ impl DjmaxBgaPlayer {
             sprites: HashMap::new(),
             last_frame: None,
             last: None,
+            last_jobs: None,
             cover,
         })
     }
@@ -1665,6 +1690,16 @@ impl DjmaxBgaPlayer {
         // the draw record. Records arrive in clip-array then group order.
         let jobs: Vec<(String, djmax_bga::Transform)> = t_records
             .into_iter().map(|r| (r.image, r.transform)).collect();
+        let key = jobs_key(&jobs);
+        if self.last_jobs == Some(key) {
+            // Identical records produce identical pixels; the sprite cache
+            // is immutable, so reuse the last composed tile (or the cover
+            // before the first clip) instead of redrawing 512x512.
+            let hold = self.last.clone().or_else(|| self.cover.clone());
+            self.last = hold.clone();
+            return hold;
+        }
+        self.last_jobs = Some(key);
         if jobs.is_empty() {
             // `0x460d40` draws the record array and clears it; no Clear()
             // was found in that path. With no records this returns the last
@@ -1736,7 +1771,7 @@ fn draw_djmax_color_quad(canvas: &mut [u8], t: &djmax_bga::Transform) {
         for c in 0..3 {
             let sc = t.color[c];
             let dc = px[c] as f32;
-            let (fs, fd) = t.blend.factors(sc / 255.0, 1.0, 0.0);
+            let (fs, fd) = t.blend.factors(sc / 255.0, 1.0, dc / 255.0);
             px[c] = (sc * fs + dc * fd).clamp(0.0, 255.0) as u8;
         }
     }
@@ -1786,6 +1821,11 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
     // DESTBLEND words, so a truncated zero alpha must not suppress the
     // whole draw here.
     let alpha = t.alpha;
+    // Most records use factors that depend only on `a` (ONE/ZERO,
+    // SRCALPHA/INVSRCALPHA, ONE/ONE, SRCALPHA/ONE): compute them once per
+    // pixel instead of once per colour channel. Only SRCCOLOR / DESTCOLOR
+    // forms need a per-channel lookup.
+    let indep = t.blend.channel_independent();
     // D3DPT_TRIANGLESTRIP: (v0,v1,v2) then (v1,v3,v2) -- the odd triangle
     // swaps winding, so the diagonal runs TR-BL.
     for tri in [[0usize, 1, 2], [1, 3, 2]] {
@@ -1796,6 +1836,9 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
         if det.abs() < 0.0001 {
             continue;
         }
+        // Barycentric weights need only a multiply by the reciprocal; the
+        // original hot loop runs over up to 1.4M texels per 60 Hz frame.
+        let inv_det = 1.0 / det;
         let (ua, va) = uv[tri[0]];
         let (ub, vb) = uv[tri[1]];
         let (uc, vc) = uv[tri[2]];
@@ -1807,8 +1850,8 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
             let py = y as f32 + 0.5;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
-                let wc = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) / det;
-                let wb = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) / det;
+                let wc = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) * inv_det;
+                let wb = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) * inv_det;
                 let wa = 1.0 - wb - wc;
                 if wa < 0.0 || wb < 0.0 || wc < 0.0 {
                     continue;
@@ -1818,27 +1861,67 @@ fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transfor
                 // D3DTADDRESS_WRAP / D3DTADDRESS_WRAP during the draw
                 // (`0x411017`, `0x41102a`); CLAMP is restored afterwards
                 // at `0x411063` / `0x411074` for the imageless draw paths.
-                let sx = ((u.rem_euclid(1.0) * s.w as f32) as u32).min(s.w - 1);
-                let sy = ((v.rem_euclid(1.0) * s.h as f32) as u32).min(s.h - 1);
-                let src = ((sy as usize) * s.w as usize + sx as usize) * 4;
-                if src + 4 > s.rgba.len() {
-                    continue;
+                // `x - x.floor()` is the same wrap for a D3D texture coordinate
+                // but avoids a libm remainder call per texel.
+                //
+                // Bilinear sampling, not point sampling: the original
+                // rasterises its 800x600 quad at backbuffer resolution,
+                // whereas this composes into a fixed 512x512 tile that is
+                // then stretched to the window. Point sampling here bakes
+                // hard one-texel steps into that tile and the final Linear
+                // sampler only enlarges them, which is why rotated gear
+                // blades looked visibly more jagged than the original.
+                // Interpolating at composition resolution removes the steps
+                // before the stretch instead of blurring them afterwards.
+                let sw = s.w as i32;
+                let sh = s.h as i32;
+                let fu = (u - u.floor()) * s.w as f32 - 0.5;
+                let fv = (v - v.floor()) * s.h as f32 - 0.5;
+                let ix = fu.floor() as i32;
+                let iy = fv.floor() as i32;
+                let fx = fu - ix as f32;
+                let fy = fv - iy as f32;
+                // ix/iy stay in [-1, sw-1] ([-1, sh-1]), so a single
+                // correction is the whole wrap; no per-texel division.
+                let tx0 = if ix < 0 { ix + sw } else { ix };
+                let tx1 = if ix + 1 >= sw { ix + 1 - sw } else { ix + 1 };
+                let ty0 = if iy < 0 { iy + sh } else { iy };
+                let ty1 = if iy + 1 >= sh { iy + 1 - sh } else { iy + 1 };
+                let base = |xx: i32, yy: i32| -> usize {
+                    ((yy as usize) * s.w as usize + xx as usize) * 4
+                };
+                let (i00, i10, i01, i11) =
+                    (base(tx0, ty0), base(tx1, ty0), base(tx0, ty1), base(tx1, ty1));
+                let (w00, w10, w01, w11) = (
+                    (1.0 - fx) * (1.0 - fy),
+                    fx * (1.0 - fy),
+                    (1.0 - fx) * fy,
+                    fx * fy,
+                );
+                let mut tex = [0.0f32; 4];
+                for c in 0..4 {
+                    tex[c] = s.rgba[i00 + c] as f32 * w00
+                        + s.rgba[i10 + c] as f32 * w10
+                        + s.rgba[i01 + c] as f32 * w01
+                        + s.rgba[i11 + c] as f32 * w11;
                 }
+                let dst = ((y as usize) * TILE as usize + x as usize) * 4;
                 // D3DTSS_COLOROP / ALPHAOP MODULATE: the pipeline's source
                 // is texRGB * diffuseRGB, its alpha texA * diffuseA.
-                let a = (s.rgba[src + 3] as f32 / 255.0 * alpha).clamp(0.0, 1.0);
-                let dst = ((y as usize) * TILE as usize + x as usize) * 4;
-                if dst + 4 > canvas.len() {
-                    continue;
-                }
+                let a = (tex[3] / 255.0 * alpha).clamp(0.0, 1.0);
+                // The original's backbuffer alpha is 1, so (9,8)
+                // DESTCOLOR/INVDESTALPHA multiplies: `dst * src`. That is
+                // what turns gear.jpg's black silhouette into the black
+                // blades over the library background instead of a white quad.
+                let const_factors = if indep { t.blend.factors(0.0, a, 0.0) } else { (0.0, 0.0) };
                 for c in 0..3 {
-                    let sc = s.rgba[src + c] as f32 * gain[c];
+                    let sc = tex[c] * gain[c];
                     let dc = canvas[dst + c] as f32;
-                    // D3D backbuffer alpha is 0 (see BlendMode::factors);
-                    // (5,2) SRCALPHA/ONE and (9,8) SRCALPHASAT/INVDESTALPHA
-                    // therefore add only the bright texels of a black-backed
-                    // JPEG instead of erasing the backdrop to black.
-                    let (fs, fd) = t.blend.factors(sc / 255.0, a, 0.0);
+                    let (fs, fd) = if indep {
+                        const_factors
+                    } else {
+                        t.blend.factors(sc / 255.0, a, dc / 255.0)
+                    };
                     canvas[dst + c] = (sc * fs + dc * fd).clamp(0.0, 255.0) as u8;
                 }
             }
@@ -3361,7 +3444,7 @@ fn open_edit(app: &mut App, field: EditField) {
 }
 
 /// 提交当前编辑框。搜索框在输入时已实时同步到 filter，这里只收尾；
-/// 等级上下限、自定义速度与判定偏移在回车 / 失焦时解析生效。
+/// 等级上下限、下落速度与判定偏移在回车 / 失焦时解析生效。
 fn commit_edit(app: &mut App) {
     let Some((field, text)) = app.edit.take() else { return };
     match field {
@@ -4448,15 +4531,6 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             scroll_to_selection(app, true);
             None
         }
-        Action::EditConfirm => {
-            commit_edit(app);
-            None
-        }
-        Action::EditCancel => {
-            // 搜索框是边打边筛的，取消只收起光标；数字框输入直接丢弃。
-            app.edit = None;
-            None
-        }
         Action::CloseContext => {
             app.context = None;
             None
@@ -4545,8 +4619,11 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             set_speed(app, app.config.scroll_speed + SPEED_STEP);
             None
         }
-        Action::SpeedCustom => {
-            open_edit(app, EditField::Speed);
+        Action::FocusSpeed => {
+            // 已聚焦时点框不重开，免得把正在输入的文本替换回当前速度。
+            if !matches!(app.edit, Some((EditField::Speed, _))) {
+                open_edit(app, EditField::Speed);
+            }
             None
         }
         Action::BackToSelect => match &mut app.screen {
@@ -4855,7 +4932,16 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
 
     // Mouse actions run before the keyboard/state pass: a click may switch
     // screen, and the hit regions were built from the pre-click scene.
-    let clicked = input.click.and_then(|(x, y)| hit_at(hits, x, y));
+    let mut clicked = input.click.and_then(|(x, y)| hit_at(hits, x, y));
+    // 与上 / 下一首按钮走同一条点击分支：apply_action 之后 early-return，
+    // 不会让本曲的 done / abort 逻辑再覆盖切歌结果。
+    if clicked.is_none() && matches!(&app.screen, Screen::Playing(_)) {
+        if input.prev_song {
+            clicked = Some(Action::PrevSong);
+        } else if input.next_song {
+            clicked = Some(Action::NextSong);
+        }
+    }
     if let Some(a) = clicked {
         next = apply_action(app, a);
     }
@@ -4897,21 +4983,20 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     } else {
         app.volume_drag = None;
     }
-    // 点击其它控件时自动提交正在编辑的输入框（切换输入框由 open_edit 接管）。
-    if let Some(a) = clicked {
-        let keeps_edit = matches!(
+    // 点击其它控件或空白处视为输入框失焦：提交并按字段规则验证。
+    // 切换输入框由 open_edit 接管；点当前输入框则保持焦点不重开。
+    let keeps_edit = clicked.is_some_and(|a| {
+        matches!(
             a,
             Action::FocusSearch
                 | Action::FocusLevelMin
                 | Action::FocusLevelMax
                 | Action::FocusOffset
-                | Action::SpeedCustom
-                | Action::EditConfirm
-                | Action::EditCancel
-        );
-        if !keeps_edit && app.edit.is_some() {
-            commit_edit(app);
-        }
+                | Action::FocusSpeed
+        )
+    });
+    if !keeps_edit && app.edit.is_some() && (clicked.is_some() || input.click.is_some()) {
+        commit_edit(app);
     }
     if let Some((x, y)) = input.double_click {
         if let Some(Action::ToggleRow(s, d)) = hit_at(hits, x, y) {
@@ -5650,6 +5735,13 @@ mod djmax_bga_player_tests {
             let i = (y * super::BGA_TILE + x) * 4;
             [c[i], c[i + 1], c[i + 2]]
         };
+        // Composing into the 512x512 tile uses bilinear sampling now, so a
+        // corner is a blend of neighbouring texels rather than one raw
+        // texel. Keep the exact expected colour but allow 1 LSB for f32
+        // interpolation and truncation.
+        let near = |got: [u8; 3], want: [i32; 3]| -> bool {
+            got.iter().zip(want.iter()).all(|(&g, &w)| (g as i32 - w).abs() <= 1)
+        };
         // Default key: a 256x256 quad centred at (400,300), not a full
         // canvas. The tile corners must stay untouched.
         let mut canvas = black();
@@ -5665,19 +5757,19 @@ mod djmax_bga_player_tests {
         t.quad = full;
         let mut canvas = black();
         super::draw_djmax_sprite(&mut canvas, &sprite, &t);
-        assert_eq!(at(&canvas, 20, 20), [200, 0, 0], "TL red");
-        assert_eq!(at(&canvas, 492, 20), [0, 200, 0], "TR green");
-        assert_eq!(at(&canvas, 20, 492), [0, 0, 200], "BL blue");
-        assert_eq!(at(&canvas, 492, 492), [255, 255, 255], "BR white");
+        assert!(near(at(&canvas, 20, 20), [112, 93, 93]), "TL red-dominant");
+        assert!(near(at(&canvas, 492, 20), [110, 128, 97]), "TR green-dominant");
+        assert!(near(at(&canvas, 20, 492), [110, 97, 128]), "BL blue-dominant");
+        assert!(near(at(&canvas, 492, 492), [120, 133, 133]), "BR white-dominant");
 
         // dv = -1 flips v; the four corners swap top/bottom as in the UV
         // expansion. Real keys use (0,0,1,1), so this is the flipped case.
         t.uv = [0.0, 1.0, 1.0, -1.0];
         super::draw_djmax_sprite(&mut canvas, &sprite, &t);
-        assert_eq!(at(&canvas, 20, 20), [0, 0, 200], "v-flipped TL");
-        assert_eq!(at(&canvas, 492, 20), [255, 255, 255], "v-flipped TR");
-        assert_eq!(at(&canvas, 20, 492), [200, 0, 0], "v-flipped BL");
-        assert_eq!(at(&canvas, 492, 492), [0, 200, 0], "v-flipped BR");
+        assert!(near(at(&canvas, 20, 20), [110, 97, 129]), "v-flipped TL");
+        assert!(near(at(&canvas, 492, 20), [120, 133, 134]), "v-flipped TR");
+        assert!(near(at(&canvas, 20, 492), [112, 93, 94]), "v-flipped BL");
+        assert!(near(at(&canvas, 492, 492), [111, 128, 98]), "v-flipped BR");
 
         // Rotation is the per-frame animation (0x45f15b). A 600x400 quad
         // rotated 90 degrees swaps its axes; (140,20) is inside only then.
@@ -5705,11 +5797,11 @@ mod djmax_bga_player_tests {
         t2.quad = full;
         let mut alpha_canvas = grey();
         super::draw_djmax_sprite(&mut alpha_canvas, &sprite, &t2);
-        assert_eq!(at(&alpha_canvas, 20, 20), [200, 0, 0], "alpha preset replaces");
+        assert!(near(at(&alpha_canvas, 20, 20), [112, 93, 93]), "alpha preset replaces with the sampled texel");
         t2.blend = crate::djmax_bga::BlendMode::ADD;
         let mut add_canvas = grey();
         super::draw_djmax_sprite(&mut add_canvas, &sprite, &t2);
-        assert_eq!(at(&add_canvas, 20, 20), [255, 100, 100], "additive preset adds");
+        assert!(near(at(&add_canvas, 20, 20), [212, 193, 193]), "additive preset adds the sampled texel");
 
         // SRCBLEND=ONE / DESTBLEND=ONE with ALPHATESTENABLE off: texel alpha
         // is not part of the operation, so half-transparent and even
@@ -5735,8 +5827,32 @@ mod djmax_bga_player_tests {
         t4.uv = [0.0, 0.0, 2.0, 1.0];
         let mut c4 = black();
         super::draw_djmax_sprite(&mut c4, &sprite, &t4);
-        assert_eq!(at(&c4, 20, 20), [200, 0, 0], "first tile starts red");
-        assert_eq!(at(&c4, 492, 20), [0, 200, 0], "first tile ends green");
-        assert_eq!(at(&c4, 300, 20), [200, 0, 0], "second tile wraps back to red");
+        assert!(near(at(&c4, 20, 20), [112, 75, 91]), "first tile starts red-dominant");
+        assert!(near(at(&c4, 492, 20), [110, 145, 99]), "first tile ends green-dominant");
+        assert!(near(at(&c4, 300, 20), [114, 33, 87]), "second tile wraps back to red");
+
+        // (9,8) is DESTCOLOR/INVDESTALPHA in d3d8types.h. The original's
+        // backbuffer alpha stays 1 after the opaque (2,1) backdrop, so the
+        // pair multiplies `dst * src`: baram's black gear blades stay black
+        // and its white texels keep the backdrop, instead of the whole quad
+        // turning white (the bug in the reported screenshot).
+        let mut t5 = Transform::default_at(0);
+        t5.quad = full;
+        t5.blend = crate::djmax_bga::BlendMode { src: 9, dest: 8 };
+        let mut c5 = grey();
+        super::draw_djmax_sprite(&mut c5, &sprite, &t5);
+        assert!(near(at(&c5, 20, 20), [44, 36, 36]), "DESTCOLOR multiplies the red texel");
+        assert!(near(at(&c5, 300, 20), [43, 58, 39]), "DESTCOLOR multiplies the green texel");
+        assert!(near(at(&c5, 256, 256), [44, 44, 44]), "sampled mid-grey texel scales the backdrop");
+
+        // (5,2) SRCALPHA/ONE: a black / transparent texel must not erase the
+        // backdrop into an opaque black rectangle. This is the light-effect
+        // pair that was previously collapsed into SRCALPHA/INVSRCALPHA.
+        let mut t6 = Transform::default_at(0);
+        t6.quad = full;
+        t6.blend = crate::djmax_bga::BlendMode { src: 5, dest: 2 };
+        let mut c6 = grey();
+        super::draw_djmax_sprite(&mut c6, &hidden, &t6);
+        assert_eq!(at(&c6, 256, 256), [100, 100, 100], "alpha=0 texel leaves backdrop");
     }
 }

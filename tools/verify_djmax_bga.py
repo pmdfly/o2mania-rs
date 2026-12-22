@@ -80,16 +80,23 @@ def unmask_vce(d):
     return bytes(out)
 
 
-def blend_factors(blend, sc, a, da=0.0):
+def blend_factors(blend, sc, a, dc=0.0):
     """D3DBLEND_* pair from key +0x70/+0x74 -> (fs, fd) in
     out = src*fs + dst*fd. `0x45ed7e`/`0x45ed92` copy the words into the
     draw record, `0x410fdb`/`0x410ff2` install them as D3DRS_SRCBLEND /
-    D3DRS_DESTBLEND. `da` is the backbuffer alpha (0 in the original);
-    with da=1 the (9,8) preset evaluates to (0,0) and paints black."""
+    D3DRS_DESTBLEND. Values follow d3d8types.h: 9 = DESTCOLOR,
+    10 = INVDESTCOLOR, 11 = SRCALPHASAT, 12/13 are the legacy
+    BOTH*ALPHA overrides. The backbuffer alpha is 1 after the opaque
+    (2,1) backdrop, so INVDESTALPHA = 0 and (9,8) multiplies."""
+    src, dest = blend
+    if src == 12: src, dest = 5, 6
+    if src == 13: src, dest = 6, 5
+    da = 1.0
     def f(v):
         return {1: 0.0, 2: 1.0, 3: sc, 4: 1.0 - sc, 5: a, 6: 1.0 - a,
-                7: da, 8: 1.0 - da, 9: min(a, 1.0 - da), 10: a}.get(v, 0.0)
-    return f(blend[0]), f(blend[1])
+                7: da, 8: 1.0 - da, 9: dc, 10: 1.0 - dc,
+                11: min(a, 1.0 - da)}.get(v, 0.0)
+    return f(src), f(dest)
 
 
 def key_at(d, b, paired=False):
@@ -862,16 +869,18 @@ def check_shapes_match_the_original(songs_dir):
     print(f"  {n['dup_stamp_groups']} groups keep duplicate stamps, "
           f"{n['nan_slope_keys']} unreachable sentinel keys keep NaN slopes "
           "(no dedup, no clamps)")
-    # (5,2) SRCALPHA/ONE and (9,8) SRCALPHASAT/INVDESTALPHA are the
-    # black-backed light layers. Collapsing them into SRCALPHA/INVSRCALPHA
-    # turns their black JPEG background into an opaque rectangle.
+    # (5,2) SRCALPHA/ONE = additive light layer; (9,8) DESTCOLOR/
+    # INVDESTALPHA = multiply (black gear blades over the backdrop).
+    # Earlier these were both read as SRCALPHASAT, which washed (9,8) out
+    # to an all-white quad.
     assert blends.get((5, 2), 0) > 0 and blends.get((9, 8), 0) > 0, blends
     assert blend_factors((5, 2), 1.0, 1.0) == (1.0, 1.0)
     assert blend_factors((5, 2), 0.0, 0.0) == (0.0, 1.0)
-    assert blend_factors((9, 8), 0.0, 0.5) == (0.5, 1.0)
+    assert blend_factors((9, 8), 0.0, 0.5, 0.4) == (0.4, 0.0)
+    assert blend_factors((9, 8), 0.0, 0.5, 1.0) == (1.0, 0.0)
     print(f"  blend pairs: {len(blends)} distinct, "
-          f"(5,2)={blends[(5, 2)]} light keys, (9,8)={blends[(9, 8)]} "
-          "SRCALPHASAT keys (additive, no black rectangle)")
+          f"(5,2)={blends[(5, 2)]} additive light keys, (9,8)={blends[(9, 8)]} "
+          "DESTCOLOR multiply keys")
 
 
 if __name__ == "__main__":

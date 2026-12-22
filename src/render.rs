@@ -224,13 +224,14 @@ struct Layout {
 }
 
 fn layout(skin: &Skin, vp: Viewport, pos: FieldPosition, lanes: usize) -> Layout {
-    let base_w = (vp.w * skin.lane_w_ratio).clamp(44.0, 92.0);
+    // 轨道宽度为原尺寸的 60%；两侧竖条也同步收窄到 12px。
+    let base_w = (vp.w * skin.lane_w_ratio).clamp(44.0, 92.0) * 0.60;
     // 演奏区整体宽度恒定（7 轨时的宽度）；少于 7 轨时把宽度均摊给
     // 保留下来的中间轨道，x0 与两侧竖条 / 明细区的位置都不动。
     let field_w = base_w * LANE_COUNT as f32;
     let lane_w = field_w / lanes.max(1) as f32;
     // 两侧竖条（血条/护盾/连击条）各 20px + 12px 间距，位置偏移要给它们留位。
-    let side = 20.0 + 12.0;
+    let side = BAR_W + 12.0;
     let x0 = match pos {
         FieldPosition::Left => 24.0 + side,
         FieldPosition::Center => (vp.w - field_w) * 0.5,
@@ -319,14 +320,17 @@ fn edit_text(app: &App, field: EditField) -> Option<&str> {
     }
 }
 
-/// 筛选行统一字号，与 `edit_box` 的占位符「搜索歌曲」一致（15.0）。
+/// 筛选行统一字号，与 `edit_box` 的占位符「搜索歌曲」一致（TXT_SMALL）。
 const FILTER_FS: f32 = TXT_SMALL;
 
-/// 按 15px 估筛选按钮宽：CJK 全角≈字号，ASCII≈半个字号，左右各留 5px。
+/// 播放页两侧竖条（血条 / 连击条 / 护盾指示）的宽度，为原尺寸的 60%。
+const BAR_W: f32 = 12.0;
+
+/// 按 TXT_SMALL 估筛选按钮宽：CJK 全角≈字号，ASCII≈半个字号，左右各留 5px。
 /// 流派与格式复选共用一份，避免两处估宽系数漂移。
 fn filter_w(name: &str) -> f32 {
     name.chars()
-        .map(|c| if c.is_ascii() { 8.0 } else { 15.0 })
+        .map(|c| if c.is_ascii() { TXT_SMALL * 0.5 } else { TXT_SMALL })
         .sum::<f32>()
         + 10.0
 }
@@ -430,10 +434,16 @@ fn draw_select(
     }
     fx += 5.0;
     // 曲库的启用 / 停用统一在曲库管理里处理，选曲筛选不再重复提供曲库下拉。
-    let search_x = fx;
-    // 搜索框按窗口剩余宽度自适应，但最多 180px；右侧留出搜索、重置和数量。
-    let trailing = 8.0 + 60.0 + 8.0 + 60.0 + 16.0;
-    let search_w = (w - 150.0 - search_x - trailing).clamp(40.0, 180.0);
+    // 搜索框与「搜索」按钮固定 2px；其余三处间隔（格式复选→搜索框、
+    // 搜索→重置、重置→数量）平分剩下的宽度。
+    let fx_end = fx;
+    let count_x = w - 142.0;
+    let search_gap = 2.0;
+    let fixed = search_gap + 60.0 + 60.0; // 2px + 搜索按钮 + 重置按钮
+    let avail = (count_x - fx_end - fixed).max(0.0);
+    let search_w = (avail * 0.55).clamp(40.0, 180.0);
+    let gap = ((avail - search_w) / 3.0).max(2.0);
+    let search_x = fx_end + gap;
     let search_focused = edit_text(app, EditField::Search).is_some();
     let search_text = edit_text(app, EditField::Search).unwrap_or(&f.search);
     // 获得焦点时隐藏「搜索歌曲」占位符，只留光标；失焦后才恢复。
@@ -446,10 +456,10 @@ fn draw_select(
     );
     button_sized(
         out, hits, "搜索",
-        [search_x + search_w + 8.0, fy, 60.0, fh],
+        [search_x + search_w + search_gap, fy, 60.0, fh],
         FILTER_FS, Action::Search, skin, mouse,
     );
-    let reset_x = search_x + search_w + 8.0 + 60.0 + 8.0;
+    let reset_x = search_x + search_w + search_gap + 60.0 + gap;
     button_sized(
         out, hits, "重置",
         [reset_x, fy, 60.0, fh],
@@ -481,7 +491,7 @@ fn draw_select(
     label(
         out,
         &format!("共 {} / {} 首", shown, total),
-        (w - 142.0).max(reset_x + 72.0), fy + 22.0, FILTER_FS, skin.accent,
+        count_x.max(reset_x + 68.0), fy + 22.0, FILTER_FS, skin.accent,
     );
     line(out, 24.0, fy + fh + 6.0, w - 24.0, fy + fh + 6.0, 1.0, skin.divider);
 
@@ -519,7 +529,7 @@ fn draw_select(
 
     // ---------- 歌曲列表 ----------
     let list_top = hy + hh + 10.0;
-    let bottom_top = h - 92.0;
+    let bottom_top = h - 132.0;
     let (cw, ch) = app.cover_size.size();
     let row_h = app.cover_size.row_h();
     let lines = app.cover_size.lines();
@@ -831,95 +841,53 @@ fn draw_select(
         hits.push(Hit { rect: jr, action: it.action });
     }
 
-    // ---------- 列表下方：速度 / 选择模式 / 播放 ----------
+    // ---------- 列表下方：两行工具区 + 右侧主按钮 ----------
     line(out, 24.0, bottom_top - 8.0, w - 24.0, bottom_top - 8.0, 1.0, skin.divider);
     let by = bottom_top;
-    // 下方这一排按钮统一规格（播放 / 自动播放是单独放大的主按钮，不在此列）。
     const BB_W: f32 = 68.0;
     const BB_H: f32 = 34.0;
     const BB_FS: f32 = TXT_SMALL;
-    let bh = BB_H;
-    label(out, "速度", 24.0, by + 24.0, TXT_SMALL, skin.dim);
-    button(out, hits, "-", [62.0, by, 30.0, bh], Action::SpeedDown, skin, mouse);
-    label(out, &format!("x{:.2}", app.config.scroll_speed), 98.0, by + 24.0, TXT_SMALL, skin.text);
-    button(out, hits, "+", [162.0, by, 30.0, bh], Action::SpeedUp, skin, mouse);
-    button_sized(out, hits, "自定义", [200.0, by, BB_W, BB_H], BB_FS, Action::SpeedCustom, skin, mouse);
+    const ROW_GAP: f32 = 6.0;
+    let row2_y = by + BB_H + ROW_GAP;
+    let main_h = 2.0 * BB_H + ROW_GAP;
+    // 右侧三个主按钮同宽同高：上边与上行上边、下边与下行下边对齐。
+    let main_w = 140.0;
+    let main_gap = 8.0;
+    let right_x = w - 28.0;
+    let double_x = right_x - main_w;
+    let play_x = double_x - main_gap - main_w;
+    let auto_x = play_x - main_gap - main_w;
+    let left_w = (auto_x - 12.0 - 24.0).max(0.0);
 
+    // ---------- 上行：单选/多选、全选、取消选择、已选信息、顺序/随机 ----------
+    let up_gap = 16.0;
+    let info_w = (left_w - 4.0 * BB_W - 4.0 * up_gap).max(20.0);
+    let mut ux = 24.0;
     button_sized(
         out, hits,
         if app.multi_select { "多选" } else { "单选" },
-        [276.0, by, BB_W, BB_H], BB_FS,
-        Action::ToggleMultiSelect, skin, mouse,
+        [ux, by, BB_W, BB_H], BB_FS, Action::ToggleMultiSelect, skin, mouse,
     );
-    // 放大后的两个主按钮靠右且同宽：蓝色「播放」在最右，绿色「自动播放」
-    // 在其左；随机顺序按钮紧贴自动播放左侧。
-    let ph = 46.0;
-    let py = by + (bh - ph) * 0.5;
-    let main_w = 140.0;
-    let play_x = w - 28.0 - main_w;
-    let auto_x = play_x - 8.0 - main_w;
-    let order_x = auto_x - 8.0 - BB_W;
-    let surv_x = if app.multi_select { order_x - 8.0 - BB_W } else { auto_x - 8.0 - BB_W };
-    // 生存模式：互斥开关，启用时整块按钮变色，与筛选复选一致。
-    toggle_button(
-        out, hits, "生存模式", [surv_x, by, BB_W, BB_H], BB_FS, app.survival,
-        Action::ToggleSurvival, skin, mouse,
-    );
-    // 正常下落 / 4D Notes / Speed Bat 三态切换放在随机谱面与生存模式之间。
-    let fx_x = surv_x - 8.0 - BB_W;
-    button_sized(
-        out, hits, crate::game::note_fx_label(app.note_fx),
-        [fx_x, by, BB_W, BB_H], BB_FS, Action::CycleNoteFx, skin, mouse,
-    );
-    // 随机谱面开关紧贴在特效按钮左侧：BMS 每次重摇分支，OJN 用混乱戒指
-    // 式的轨道随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
-    // 宽度与字号与「取消选择」同规格（BB_W / BB_FS），不再单独收窄。
-    let rand_x = fx_x - 8.0 - BB_W;
-    toggle_button(
-        out, hits, "随机谱面", [rand_x, by, BB_W, BB_H], BB_FS,
-        app.random_chart, Action::ToggleRandomChart, skin, mouse,
-    );
-    // 轨道数回到原来的位置（随机谱面左侧）：单按钮循环 3 -> 5 -> 7 -> 3。
-    // 少于 7 键时只保留中间轨道，其余轨道隐藏并由原版等价的 AUTO 演奏。
-    let key_x = rand_x - 8.0 - BB_W;
-    let next_keys: u8 = match app.key_count { 3 => 5, 5 => 7, _ => 3 };
-    button_sized(
-        out, hits, &format!("{}键", app.key_count),
-        [key_x, by, BB_W, BB_H], BB_FS, Action::KeyCountSet(next_keys), skin, mouse,
-    );
-    // 「取消选择」在单选态也可用：清空后不该还停在此前选中的那首。
-    button_sized(out, hits, "取消选择", [428.0, by, BB_W, BB_H], BB_FS, Action::ClearSelection, skin, mouse);
-    let info_x = 504.0;
+    ux += BB_W + up_gap;
     if app.multi_select {
-        button_sized(out, hits, "全选", [352.0, by, BB_W, BB_H], BB_FS, Action::ToggleSelectAll, skin, mouse);
+        button_sized(out, hits, "全选", [ux, by, BB_W, BB_H], BB_FS, Action::ToggleSelectAll, skin, mouse);
+    } else {
+        disabled_button(out, "全选", [ux, by, BB_W, BB_H], BB_FS, skin);
+    }
+    ux += BB_W + up_gap;
+    button_sized(out, hits, "取消选择", [ux, by, BB_W, BB_H], BB_FS, Action::ClearSelection, skin, mouse);
+    ux += BB_W + up_gap;
+    let info_x = ux;
+    ux += info_w + up_gap;
+    if app.multi_select {
         button_sized(
             out, hits,
             if app.random_order { "随机" } else { "顺序" },
-            [order_x, by, BB_W, BB_H], BB_FS,
-            Action::ToggleOrder, skin, mouse,
+            [ux, by, BB_W, BB_H], BB_FS, Action::ToggleOrder, skin, mouse,
         );
+    } else {
+        disabled_button(out, "顺序", [ux, by, BB_W, BB_H], BB_FS, skin);
     }
-    // 左侧留出一整块显示当前将播放的内容，右边界避让顺序/播放按钮。
-    let info_right = key_x - 8.0;
-    // 多选且非等级排序时，在总时长右侧批量切换已选歌曲的谱面难度。
-    let bulk = app.multi_select && app.sort != SortKey::Level;
-    let bulk_w = 3.0 * BB_W + 2.0 * 3.0;
-    let bulk_x = info_right - bulk_w;
-    // 窗口窄到和「全选 / 取消选择」撞上时，把批量按钮下移一行。
-    let bulk_same_row = bulk_x >= info_x + 20.0;
-    if bulk {
-        let names = ["全简单", "全普通", "全困难"];
-        let bulk_y = if bulk_same_row { by } else { by + 38.0 };
-        for (i, name) in names.iter().enumerate() {
-            button_sized(
-                out, hits, name,
-                [bulk_x + i as f32 * (BB_W + 3.0), bulk_y, BB_W, BB_H],
-                BB_FS, Action::BulkDifficulty(i as u8), skin, mouse,
-            );
-        }
-    }
-    let clip_right = if bulk && bulk_same_row { bulk_x - 8.0 } else { info_right };
-    let info_w = (clip_right - info_x).max(20.0);
     let info = if app.multi_select {
         let rows: Vec<_> = vis.iter().copied().filter(|r| app.selected.contains(r)).collect();
         let secs: u32 = rows
@@ -947,14 +915,76 @@ fn draw_select(
     out.push(Draw::TextClip {
         text: info,
         x: info_x,
-        y: by + 26.0,
+        y: by + 24.0,
         w: info_w,
         size: TXT_SMALL,
         color: skin.accent,
-        scroll: bulk,
+        scroll: app.multi_select,
     });
-    button_colored(out, hits, "播放", [play_x, py, main_w, ph], TXT_LARGE, Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse);
-    button_colored(out, hits, "自动播放", [auto_x, py, main_w, ph], TXT_LARGE, Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse);
+
+    // ---------- 下行：下落速度、批量难度、键数、随机谱面、下落方式、生存 ----------
+    const SPEED_LABEL_W: f32 = 30.0;
+    const SPEED_BTN_W: f32 = 28.0;
+    const SPEED_BOX_W: f32 = 60.0;
+    let speed_w = SPEED_LABEL_W + 4.0 + SPEED_BTN_W + 2.0 + SPEED_BOX_W + 2.0 + SPEED_BTN_W;
+    const BULK_BTN_W: f32 = 56.0;
+    let bulk_w = 3.0 * BULK_BTN_W + 2.0 * 3.0;
+    let lower_widths = [speed_w, bulk_w, BB_W, BB_W, BB_W, BB_W];
+    let lower_sum: f32 = lower_widths.iter().sum();
+    let gaps = (lower_widths.len() - 1) as f32;
+    let lower_gap = ((left_w - lower_sum) / gaps).clamp(4.0, 24.0);
+    let mut lx = 24.0 + ((left_w - lower_sum - gaps * lower_gap) / 2.0).max(0.0);
+
+    // 下落速度显示改为输入框：失焦或回车时由 commit_edit 验证，不合法提示、合法才应用。
+    label(out, "速度", lx, row2_y + 24.0, TXT_SMALL, skin.dim);
+    let mut sx = lx + SPEED_LABEL_W + 4.0;
+    button(out, hits, "-", [sx, row2_y, SPEED_BTN_W, BB_H], Action::SpeedDown, skin, mouse);
+    sx += SPEED_BTN_W + 2.0;
+    let speed_focused = edit_text(app, EditField::Speed).is_some();
+    let speed_display = match edit_text(app, EditField::Speed) {
+        Some(t) => t.to_string(),
+        None => format!("{:.2}", app.config.scroll_speed),
+    };
+    edit_box(out, hits, [sx, row2_y, SPEED_BOX_W, BB_H], &speed_display, "", speed_focused, Action::FocusSpeed, skin);
+    sx += SPEED_BOX_W + 2.0;
+    button(out, hits, "+", [sx, row2_y, SPEED_BTN_W, BB_H], Action::SpeedUp, skin, mouse);
+    lx += speed_w + lower_gap;
+
+    // 批量难度：非多选或按等级排序时整组置灰，保持位置稳定。
+    let bulk = app.multi_select && app.sort != SortKey::Level;
+    let names = ["全简单", "全普通", "全困难"];
+    for (i, name) in names.iter().enumerate() {
+        let r = [lx + i as f32 * (BULK_BTN_W + 3.0), row2_y, BULK_BTN_W, BB_H];
+        if bulk {
+            button_sized(out, hits, name, r, BB_FS, Action::BulkDifficulty(i as u8), skin, mouse);
+        } else {
+            disabled_button(out, name, r, BB_FS, skin);
+        }
+    }
+    lx += bulk_w + lower_gap;
+
+    // 轨道数 3 -> 5 -> 7 -> 3；少于 7 键时其余轨道由原版等价的 AUTO 演奏。
+    let next_keys: u8 = match app.key_count { 3 => 5, 5 => 7, _ => 3 };
+    button_sized(
+        out, hits, &format!("{}键", app.key_count),
+        [lx, row2_y, BB_W, BB_H], BB_FS, Action::KeyCountSet(next_keys), skin, mouse,
+    );
+    lx += BB_W + lower_gap;
+    // 随机谱面：BMS 每次重摇分支，OJN 用混乱戒指式轨道置换。
+    toggle_button(out, hits, "随机谱面", [lx, row2_y, BB_W, BB_H], BB_FS, app.random_chart, Action::ToggleRandomChart, skin, mouse);
+    lx += BB_W + lower_gap;
+    // 正常下落 / 4D Notes / Speed Bat 三态切换。
+    button_sized(
+        out, hits, crate::game::note_fx_label(app.note_fx),
+        [lx, row2_y, BB_W, BB_H], BB_FS, Action::CycleNoteFx, skin, mouse,
+    );
+    lx += BB_W + lower_gap;
+    toggle_button(out, hits, "生存模式", [lx, row2_y, BB_W, BB_H], BB_FS, app.survival, Action::ToggleSurvival, skin, mouse);
+
+    button_colored(out, hits, "自动播放", [auto_x, by, main_w, main_h], TXT_LARGE, Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse);
+    button_colored(out, hits, "播放", [play_x, by, main_w, main_h], TXT_LARGE, Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse);
+    // 双打尚未实现，置灰且不注册命中区。
+    disabled_button(out, "双打", [double_x, by, main_w, main_h], TXT_LARGE, skin);
 
     // 状态提示。
     if let Some(err) = &app.select.error {
@@ -965,23 +995,6 @@ fn draw_select(
     }
     if app.audio.is_silent() {
         label(out, "[静音：没有音频设备]", w - 200.0, 68.0, TXT_SMALL, skin.dim);
-    }
-
-    // ---------- 自定义速度输入（模态） ----------
-    if let Some((field, text)) = &app.edit {
-        if *field == EditField::Speed {
-            backdrop(hits, vp);
-            let pw = 460.0f32;
-            let px = (vp.w - pw) * 0.5;
-            let py = vp.h * 0.34;
-            rect(out, px - 20.0, py, pw + 40.0, 176.0, skin.key_cap);
-            label(out, "自定义下落速度", px, py + 36.0, TXT_LARGE, skin.accent);
-            label(out, "范围 0.5 ~ 99.0，可输入小数（如 3.25）。", px, py + 62.0, TXT_SMALL, skin.dim);
-            rect(out, px, py + 76.0, pw, 38.0, skin.select_hi);
-            label(out, &format!("{}_", text), px + 12.0, py + 102.0, TXT_LARGE, skin.text);
-            button(out, hits, "确定", [px, py + 126.0, 110.0, 36.0], Action::EditConfirm, skin, mouse);
-            button(out, hits, "取消", [px + 122.0, py + 126.0, 110.0, 36.0], Action::EditCancel, skin, mouse);
-        }
     }
 
     // ---------- 歌曲右键菜单 ----------
@@ -1359,14 +1372,14 @@ fn draw_settings(
     toggle_button(out, hits, if app.config.vsync { "开" } else { "关" }, [x + 660.0, y_fps, 96.0, SET_H], TXT_SMALL, app.config.vsync, Action::VsyncToggle, skin, mouse);
 
     // 帧率显示开关：标签与按钮都左移到上方各行同一列（警告信息固定显示，
-    // 不再有开关），字号同为 20.0。
+    // 不再有开关），字号同为 TXT_SMALL。
     let y_show = y_fps + SET_GAP;
     label(out, "帧率显示", x, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.show_fps { "显示" } else { "隐藏" }, [x + 120.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.show_fps, Action::ToggleShowFps, skin, mouse);
     // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。
     label(out, "播放 BGA", x + 560.0, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.play_bga { "开" } else { "关" }, [x + 660.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.play_bga, Action::TogglePlayBga, skin, mouse);
-    // 弹奏区位置独占下一行：标签左端与上方各行对齐，字号同为 20.0。
+    // 弹奏区位置独占下一行：标签左端与上方各行对齐，字号同为 TXT_SMALL。
     let y_field = y_show + SET_GAP;
     label(out, "弹奏区位置", x, baseline(y_field), TXT_SMALL, skin.text);
     for (i, p) in [
@@ -1452,7 +1465,8 @@ fn draw_settings(
     }
 }
 
-/// Two-column binding panel. Clicking a slot arms capture; the next physical
+/// Binding panel: lanes in one horizontal row on top, shortcuts in two
+/// columns below. Clicking a slot arms capture; the next physical
 /// key is consumed by `game::update` (with IME disabled), so even keys an IME
 /// would normally swallow can be bound.
 fn draw_keybinds(
@@ -1472,18 +1486,34 @@ fn draw_keybinds(
     label(out, "按键设置", px + 30.0, py + 42.0, TXT_LARGE, skin.accent);
     label(out, "点选一项后按下新键；若该键已绑定其它功能，两者自动交换。", px + 30.0, py + 72.0, TXT_SMALL, skin.dim);
     line(out, px + 30.0, py + 88.0, px + pw - 30.0, py + 88.0, 1.0, skin.divider);
-    label(out, "轨道按键", px + 30.0, py + 100.0, TXT_SMALL, skin.dim);
-    label(out, "快捷键", px + 410.0, py + 100.0, TXT_SMALL, skin.dim);
-
-    let y0 = py + 124.0;
+    // 轨道按键在上、快捷键在下；轨道按键横向排开，标签在上、输入框在下。
+    label(out, "轨道按键", px + 30.0, py + 110.0, TXT_SMALL, skin.dim);
+    let lane_bw = 84.0;
+    let lane_gap = (pw - 60.0 - LANES as f32 * lane_bw) / (LANES as f32 - 1.0);
+    let lane_label_y = py + 120.0;
+    let lane_box_y = py + 144.0;
     for i in 0..LANES {
-        keybind_row(out, hits, app, skin, mouse, i as u8, px + 30.0, y0 + i as f32 * 38.0);
+        let slot = i as u8;
+        let x = px + 30.0 + i as f32 * (lane_bw + lane_gap);
+        center_in(out, &KeyBindings::slot_label(slot), [x, lane_label_y, lane_bw, 20.0], TXT_SMALL, skin.text);
+        let capturing = app.keybind_capture == Some(slot);
+        let name = if capturing {
+            "请按键…".to_string()
+        } else {
+            KeyBindings::display(app.config.keybinds.name_at(slot))
+        };
+        let action = if capturing { Action::KeybindCaptureCancel } else { Action::KeybindSlot(slot) };
+        button(out, hits, &name, [x, lane_box_y, lane_bw, 32.0], action, skin, mouse);
     }
+    label(out, "快捷键", px + 30.0, py + 206.0, TXT_SMALL, skin.dim);
+    // 16 个快捷键分两列，每列 8 行。
+    let rows = (SLOT_COUNT - LANES + 1) / 2;
+    let shortcut_y0 = py + 226.0;
     for i in LANES..SLOT_COUNT {
-        keybind_row(
-            out, hits, app, skin, mouse, i as u8, px + 410.0,
-            y0 + (i - LANES) as f32 * 32.0,
-        );
+        let k = i - LANES;
+        let x = px + 30.0 + (k / rows) as f32 * 380.0;
+        let y = shortcut_y0 + (k % rows) as f32 * 40.0;
+        keybind_row(out, hits, app, skin, mouse, i as u8, x, y);
     }
 
     let by = py + ph - 56.0;
@@ -1653,7 +1683,7 @@ fn life_bar(
     });
     // 刻度间隔 5%，去掉 0% / 100%；25/50/75% 用 14px，其余 6px，高 1px。
     for i in 1..20 {
-        let tw = if i % 5 == 0 { 14.0 } else { 6.0 };
+        let tw = if i % 5 == 0 { w * 0.7 } else { w * 0.3 };
         rect(out, x + (w - tw) * 0.5, y + h * (1.0 - i as f32 / 20.0), tw, 1.0, stroke);
     }
 }
@@ -1803,22 +1833,22 @@ fn draw_play(
     let track_h = l.judge_y - l.top;
     // 血条 / 连击条几何：分数明细区与它们的底端对齐，所以先算出来。
     let bar_h = track_h * 0.30;
-    let bar_w = 20.0;
+    let bar_w = BAR_W;
     let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
     let bar_y = bar_bottom - bar_h;
     // 分数明细区（得分/准确率/最大连击/加成档位/各档位数量）：居左、居中
     // 时放在连击条右侧；居右时放在血条左侧。区域高度固定，底端与血条 /
-    // 连击条底端对齐，所以只是整体上下平移。行距相对上一版放大 50%。
-    // 20px 是竖条宽，12px 是它与轨道的间距。
+    // 连击条底端对齐，所以只是整体上下平移。行距为上一版的 50%。
+    // bar_w 是竖条宽，12px 是它与轨道的间距。
     const STATS_W: f32 = 220.0;
-    const STATS_STEP: f32 = 42.0;
+    const STATS_STEP: f32 = 21.0;
     // 4 行固定信息 + 4 行档位（O2Jam 三档一失误；Mania 按结算表并成三组一失误）。
     const STATS_ROWS: usize = 8;
     const STATS_FS: f32 = TXT_SMALL;
     let stats_x = if field_pos == FieldPosition::Right {
-        l.x0 - 20.0 - 12.0 - 16.0 - STATS_W
+        l.x0 - bar_w - 12.0 - 16.0 - STATS_W
     } else {
-        l.x0 + l.field_w + 12.0 + 20.0 + 16.0
+        l.x0 + l.field_w + 12.0 + bar_w + 16.0
     };
     let stats_top = bar_bottom - STATS_ROWS as f32 * STATS_STEP;
     // 重新开始 / 退出按钮上端与歌曲名墨迹上端对齐：歌曲名 28px、基线

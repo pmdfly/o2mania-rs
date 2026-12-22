@@ -182,10 +182,8 @@ pub fn unmask_vce(d: &[u8]) -> Vec<u8> {
 /// (0x13 / 0x14). The two device helpers only install (5,6) at `0x410190`
 /// and (2,2) at `0x4101f0`, but the records carry their own words: the
 /// shipped libraries also use (2,1) ONE/ZERO for opaque backdrops, (5,2)
-/// SRCALPHA/ONE and (9,8) SRCALPHASAT/INVDESTALPHA for light effects, plus
-/// a few (10,4), (4,2), (9,6), (5,5), (5,1). Collapsing all of those into
-/// "additive vs alpha" made (5,2) erase its black JPEG backdrop into a
-/// visible black rectangle instead of adding only the bright pixels.
+/// SRCALPHA/ONE, (9,8) DESTCOLOR/INVDESTALPHA for multiplying gears, plus
+/// a few (10,4), (4,2), (9,6), (5,5), (5,1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlendMode {
     pub src: u32,
@@ -196,29 +194,54 @@ impl BlendMode {
     pub const ALPHA: Self = Self { src: 5, dest: 6 };
     pub const ADD: Self = Self { src: 2, dest: 2 };
 
-    /// `out = src * fs + dst * fd`. `sc` is the source colour channel in
-    /// 0..1, `a` the source alpha, `da` the destination alpha. D3DBLEND:
-    /// ZERO=1, ONE=2, SRCCOLOR=3, INVSRCCOLOR=4, SRCALPHA=5,
-    /// INVSRCALPHA=6, DESTALPHA=7, INVDESTALPHA=8, SRCALPHASAT=9,
-    /// BOTHSRCALPHA=10 (obsolete, applied as SRCALPHA here).
-    /// `da` is 0 as in the original's backbuffer: with da=1 the (9,8)
-    /// preset would evaluate to (0,0) and paint a black rectangle, which
-    /// the original does not show.
-    pub fn factors(self, sc: f32, a: f32, da: f32) -> (f32, f32) {
-        (Self::factor(self.src, sc, a, da), Self::factor(self.dest, sc, a, da))
+    /// The original's backbuffer alpha is 1: the opaque (2,1) backdrop
+    /// writes alpha 255, and every following record keeps it at 255. So
+    /// DESTALPHA=1 and INVDESTALPHA=0. This is what makes (9,8)
+    /// DESTCOLOR/INVDESTALPHA evaluate to `dst * src` (black gear blades
+    /// over the library background), as the original screenshot shows.
+    const DA: f32 = 1.0;
+
+    /// D3DBLEND in the original's d3d8types.h: ZERO=1, ONE=2,
+    /// SRCCOLOR=3, INVSRCCOLOR=4, SRCALPHA=5, INVSRCALPHA=6,
+    /// DESTALPHA=7, INVDESTALPHA=8, DESTCOLOR=9, INVDESTCOLOR=10,
+    /// SRCALPHASAT=11, BOTHSRCALPHA=12, BOTHINVSRCALPHA=13.
+    /// `sc` and `dc` are the source/destination colour channel in 0..1,
+    /// `a` the source alpha. BOTHSRCALPHA / BOTHINVSRCALPHA are the legacy
+    /// override forms: they set both factors and ignore `dest`.
+    /// `out = src * fs + dst * fd`.
+    pub fn factors(self, sc: f32, a: f32, dc: f32) -> (f32, f32) {
+        let (src, dest) = self.effective();
+        (Self::factor(src, sc, a, dc), Self::factor(dest, sc, a, dc))
     }
 
-    fn factor(v: u32, sc: f32, a: f32, da: f32) -> f32 {
+    /// True when neither factor depends on the channel's own colour, so
+    /// `factors` can be called once per pixel instead of once per channel.
+    pub fn channel_independent(self) -> bool {
+        let (src, dest) = self.effective();
+        !matches!(src, 3 | 4 | 9 | 10) && !matches!(dest, 3 | 4 | 9 | 10)
+    }
+
+    fn effective(self) -> (u32, u32) {
+        match self.src {
+            12 => (5, 6),  // BOTHSRCALPHA
+            13 => (6, 5),  // BOTHINVSRCALPHA
+            _ => (self.src, self.dest),
+        }
+    }
+
+    fn factor(v: u32, sc: f32, a: f32, dc: f32) -> f32 {
         match v {
             1 => 0.0,
             2 => 1.0,
             3 => sc,
             4 => 1.0 - sc,
-            5 | 10 => a,
+            5 => a,
             6 => 1.0 - a,
-            7 => da,
-            8 => 1.0 - da,
-            9 => a.min(1.0 - da),
+            7 => Self::DA,
+            8 => 1.0 - Self::DA,
+            9 => dc,
+            10 => 1.0 - dc,
+            11 => a.min(1.0 - Self::DA),
             _ => 0.0, // (0,0): end-of-clip sentinel, never drawn
         }
     }

@@ -27,7 +27,7 @@ pub const KEY_NAMES: &[&str] = &[
     "PageUp", "PageDown",];
 
 pub const LANES: usize = 7;
-pub const SHORTCUTS: usize = 14;
+pub const SHORTCUTS: usize = 16;
 pub const SLOT_COUNT: usize = LANES + SHORTCUTS;
 
 /// Indices into the shortcuts half of `KeyBindings`.
@@ -47,10 +47,14 @@ pub const SH_AUTO_PLAY: usize = 10;
 pub const SH_PLAY_START: usize = 11;
 pub const SH_PAUSE: usize = 12;
 pub const SH_FAVORITE: usize = 13;
+/// 播放页切换连播队列中的上 / 下一首，默认 `[` / `]`。
+pub const SH_PREV_SONG: usize = 14;
+pub const SH_NEXT_SONG: usize = 15;
 
 pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
     "上翻页", "下翻页", "确认", "返回", "退格", "减速", "加速",
     "音乐减速", "音乐加速", "正常速度", "自动播放", "播放", "暂停", "加入收藏",
+    "上一首", "下一首",
 ];
 
 /// INI keys, aligned with the shortcut indices. Named by meaning rather than
@@ -59,13 +63,14 @@ pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
 pub const SHORTCUT_KEYS: [&str; SHORTCUTS] = [
     "key_page_up", "key_page_down", "key_confirm", "key_back", "key_backspace", "key_slower", "key_faster",
     "key_rate_down", "key_rate_up", "key_rate_normal", "key_auto_play", "key_play_start",
-    "key_pause", "key_favorite",
+    "key_pause", "key_favorite", "key_prev_song", "key_next_song",
 ];
 
 pub const DEFAULT_LANES: [&str; LANES] = ["KeyS", "KeyD", "KeyF", "Space", "KeyJ", "KeyK", "KeyL"];
 pub const DEFAULT_SHORTCUTS: [&str; SHORTCUTS] = [
     "PageUp", "PageDown", "Enter", "Escape", "Backspace", "Minus", "Equal",
     "ArrowLeft", "ArrowRight", "ArrowDown", "F5", "F6", "F7", "F8",
+    "BracketLeft", "BracketRight",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -98,6 +98,8 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.play_start |= batch.play_start;
     pending.pause |= batch.pause;
     pending.favorite |= batch.favorite;
+    pending.prev_song |= batch.prev_song;
+    pending.next_song |= batch.next_song;
     pending.seg_start |= batch.seg_start;
     pending.seg_end |= batch.seg_end;
     pending.seg_clear |= batch.seg_clear;
@@ -668,6 +670,8 @@ impl ApplicationHandler for State {
                 n if n == kb.shortcuts[keys::SH_PLAY_START].as_str() => input.play_start = true,
                 n if n == kb.shortcuts[keys::SH_PAUSE].as_str() => input.pause = true,
                 n if n == kb.shortcuts[keys::SH_FAVORITE].as_str() => input.favorite = true,
+                n if n == kb.shortcuts[keys::SH_PREV_SONG].as_str() => input.prev_song = true,
+                n if n == kb.shortcuts[keys::SH_NEXT_SONG].as_str() => input.next_song = true,
                 // 分段练习：固定用主键盘 1 / 2 / 3，但已被自定义键位
                 // 占用的数字键让位给绑定，避免一键两用。
                 "Digit1" if !kb.name_in_use("Digit1") => input.seg_start = true,
