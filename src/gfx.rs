@@ -18,8 +18,9 @@ use winit::window::Window;
 /// Resident font source: just the file bytes. `fontdue::Font::from_bytes`
 /// eagerly expands every glyph outline in the font, so keeping a full CJK font
 /// alive costs tens of MB. Parsed fonts live in a pool that survives frames;
-/// rasterised glyph bitmaps also survive frames (one atlas slot per character
-/// and size). When the glyph half of the atlas fills up, `draw` resets the
+/// rasterised glyph bitmaps also survive frames (one atlas slot per character;
+/// both text sizes share that single bitmap). When the glyph half of the atlas
+/// fills up, `draw` resets the
 /// cache and replays the same frame's Draw list once from an empty cursor.
 pub struct FontBytes {
     pub bytes: Vec<u8>,

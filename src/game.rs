@@ -172,7 +172,6 @@ pub fn load_cjk_font() -> Vec<FontBytes> {
     fonts
 }
 
-pub const LANE_LABELS: [&str; LANE_COUNT] = ["S", "D", "F", "SPC", "J", "K", "L"];
 
 /// Decode OJN cover/thumbnail bytes into raw RGBA for the wgpu atlas.
 /// A bad/truncated image means "no backdrop", not a crash.

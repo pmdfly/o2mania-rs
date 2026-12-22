@@ -61,7 +61,7 @@ pub struct Config {
     /// 端口效果：余响 / 合唱，与原版设置对话框的复选框对应。
     pub midi_reverb: bool,
     pub midi_chorus: bool,
-    /// 7 个轨道键与 7 个界面快捷键；由设置页「按键设置」修改。
+    /// 7 个轨道键与 16 个界面快捷键；由设置页「按键设置」修改。
     pub keybinds: KeyBindings,
 }
 

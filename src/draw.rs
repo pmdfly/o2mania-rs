@@ -232,8 +232,8 @@ pub enum Action {
     KeybindSlot(u8),
     KeybindCaptureCancel,
     KeybindReset,
-    /// Leave the song immediately and return to the song list. Also used by
-    /// the results screen's 返回 button.
+    /// 播放页点「退出」：标记 abort，先交出本局成绩进结算页；结算页的
+    /// 「返回」按钮才真正回到选曲列表。
     BackToSelect,
     /// Replay the current song; from a multi-song results screen, replay the
     /// whole set starting at the first song.

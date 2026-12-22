@@ -52,7 +52,7 @@ pub const SH_PREV_SONG: usize = 14;
 pub const SH_NEXT_SONG: usize = 15;
 
 pub const SHORTCUT_LABELS: [&str; SHORTCUTS] = [
-    "上翻页", "下翻页", "确认", "返回", "退格", "减速", "加速",
+    "上翻页", "下翻页", "确认", "返回", "退格", "下落减速", "下落加速",
     "音乐减速", "音乐加速", "正常速度", "自动播放", "播放", "暂停", "加入收藏",
     "上一首", "下一首",
 ];
@@ -152,7 +152,7 @@ impl KeyBindings {
             return n.to_string();
         }
         if let Some(n) = name.strip_prefix("Numpad") {
-            return format!("小键盘 {n}");
+            return format!("Num {n}");
         }
         name.to_string()
     }

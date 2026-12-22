@@ -87,7 +87,7 @@ pub struct Settings {
     pub midi_reverb: bool,
     /// 同一个对话框的「合唱(Chorus)」效果。
     pub midi_chorus: bool,
-    /// 7 个轨道键与 7 个界面快捷键的自定义绑定。
+    /// 7 个轨道键与 16 个界面快捷键的自定义绑定。
     pub keybinds: KeyBindings,
 }
 
@@ -160,7 +160,8 @@ fn flag(s: &str, default: bool) -> bool {
 }
 
 /// The `[设置]` section, with Chinese comments. The three volumes are
-/// percentages; everything else is a plain number / index / flag. BGA alpha
+/// percentages; the rest are plain numbers / indices / flags plus string values
+/// for the MIDI port name and the key bindings. BGA alpha
 /// is not here -- it lives in `assets/skin.ini` as `bga_alpha` (0..1); the
 /// on/off switch itself is `play_bga` here so it can be changed in the GUI.
 pub fn serialize(s: &Settings) -> String {
