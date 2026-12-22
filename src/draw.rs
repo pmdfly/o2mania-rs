@@ -310,7 +310,7 @@ pub fn crop_bga(img: &BgaImage, x1: u32, y1: u32, x2: u32, y2: u32) -> Option<Ar
 
 /// 全项目只有两种字号。gfx 仅按 `TXT_LARGE` 光栅化一套字形位图，
 /// `TXT_SMALL` 由同一位图缩放显示，字号不再决定缓存键。
-pub const TXT_SMALL: f32 = 14.0;
+pub const TXT_SMALL: f32 = 12.0;
 pub const TXT_LARGE: f32 = 24.0;
 
 /// Logical screen size handed to the scene builder so it never queries a

@@ -1151,25 +1151,34 @@ impl Gfx {
                     color,
                 } => {
                     let (x1, y1, x2, y2, t) = (*x1, *y1, *x2, *y2, *thickness);
+                    // Snap thin lines to the physical pixel grid: at 125%/175%
+                    // a 1-logical-px divider is 1.25/1.75 physical px, which
+                    // the non-MSAA rasteriser would otherwise round to 1 or 2
+                    // rows depending on its fractional coordinate (the lane
+                    // dividers looked alternately thin and thick). Pin the
+                    // thickness to an integer physical px and snap both edges.
+                    let s = vp.scale.max(1.0);
+                    let px = |v: f32| (v * s).round() / s;
+                    let th = (t * s).round().max(1.0) / s;
                     if (x2 - x1).abs() >= (y2 - y1).abs() {
-                        let xa = x1.min(x2);
-                        let xb = x1.max(x2);
+                        let xa = px(x1.min(x2) - t * 0.5);
+                        let xb = px(x1.max(x2) + t * 0.5);
                         self.push_quad(
-                            xa - t * 0.5,
-                            y1.min(y2) - t * 0.5,
-                            (xb - xa) + t,
-                            t,
+                            xa,
+                            px(y1.min(y2) - t * 0.5),
+                            xb - xa,
+                            th,
                             WHITE_UV,
                             *color,
                         );
                     } else {
-                        let ya = y1.min(y2);
-                        let yb = y1.max(y2);
+                        let ya = px(y1.min(y2) - t * 0.5);
+                        let yb = px(y1.max(y2) + t * 0.5);
                         self.push_quad(
-                            x1.min(x2) - t * 0.5,
-                            ya - t * 0.5,
-                            t,
-                            (yb - ya) + t,
+                            px(x1.min(x2) - t * 0.5),
+                            ya,
+                            th,
+                            yb - ya,
                             WHITE_UV,
                             *color,
                         );

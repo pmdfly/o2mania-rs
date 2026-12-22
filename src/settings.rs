@@ -83,7 +83,7 @@ pub struct Settings {
     /// 系统 MIDI 输出端口名（原版 `[Config] MidiPort`）：VOS 谱面用它发声。
     /// 空串表示使用枚举到的第一个端口。
     pub midi_port: String,
-    /// 原版设置对话框「余响(Reverb)」：端口输出级混响，切换后下一首生效。
+    /// 原版设置对话框「余响(Reverb)」：端口输出级混响。
     pub midi_reverb: bool,
     /// 同一个对话框的「合唱(Chorus)」效果。
     pub midi_chorus: bool,
@@ -197,7 +197,7 @@ pub fn serialize(s: &Settings) -> String {
          field_position = {}\n\
          ; VOS 使用的系统 MIDI 输出端口名，留空为第一个端口\n\
          midi_port = {}\n\
-         ; MIDI 端口余响(Reverb) / 合唱(Chorus)效果，下一首生效\n\
+         ; MIDI 端口余响(Reverb) / 合唱(Chorus)效果\n\
          midi_reverb = {}\n\
          midi_chorus = {}\n",
         s.offset_ms,

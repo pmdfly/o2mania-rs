@@ -109,7 +109,7 @@ impl KeyBindings {
     /// Short text shown in the settings panel.
     pub fn display(name: &str) -> String {
         let short = match name {
-            "Space" => "空格",
+            "Space" => "space",
             "Enter" | "NumpadEnter" => "Enter",
             "Escape" => "Esc",
             "Tab" => "Tab",

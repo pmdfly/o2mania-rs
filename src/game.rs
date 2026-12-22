@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Windowing-neutral input snapshot. winit edge events are folded into this by
 /// `main.rs`; the game state machine never sees a `PhysicalKey` or `KeyCode`.
@@ -853,7 +853,6 @@ pub struct SelectState {
     pub jump_open: Option<u8>,
     /// 新扫描到的歌曲默认使用的谱面难度。
     pub difficulty: Difficulty,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1047,8 +1046,10 @@ pub struct App {
     pub lib_ui: LibUi,
     /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移）。
     pub edit: Option<(EditField, String)>,
-    /// Short status / error line shared by the select and settings screens.
+    /// 短状态 / 警告文字，在选曲页的「已选歌曲信息」处显示。
     pub notice: Option<String>,
+    /// 本次警告出现的时间，超过 3 秒即恢复已选歌曲信息。
+    pub notice_at: Instant,
     /// 设置页「重置为默认」的二次确认窗体。
     pub confirm_reset: bool,
     /// 重置确认窗体里的「同时恢复默认键位」是否勾选。
@@ -1224,6 +1225,7 @@ impl App {
             lib_ui: LibUi::new(),
             edit: None,
             notice: None,
+            notice_at: Instant::now(),
             confirm_reset: false,
             reset_keybinds: false,
             keybind_open: false,
@@ -1233,7 +1235,7 @@ impl App {
             filter: SelectFilter::default(),
             select: SelectState {
                 cursor: 0, scroll: 0, jump_scroll: 0, jump_open: None,
-                difficulty, error: None,
+                difficulty,
             },
             sort: SortKey::Title,
             sort_desc: false,
@@ -3399,11 +3401,27 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
     false
 }
 
+/// 发出一条警告，记录出现时刻。
+fn set_notice(app: &mut App, text: String) {
+    app.notice = Some(text);
+    app.notice_at = Instant::now();
+}
+
+/// 当前仍应显示在选曲页「已选歌曲信息」处的警告文字：超过 3 秒即恢复。
+/// 触发选择 / 取消选择时由 apply_action 直接清空 notice，无需每帧比较
+/// 已选集合签名或重建已选信息文字。
+pub fn notice_text(app: &App) -> Option<&str> {
+    if app.notice.is_none() || app.notice_at.elapsed() >= Duration::from_secs(3) {
+        return None;
+    }
+    app.notice.as_deref()
+}
+
 fn save_cfg(app: &mut App) {
-    app.notice = match app.config.save() {
-        Ok(()) => None,
-        Err(e) => Some(format!("无法保存设置 {}: {e}", crate::settings::path().display())),
-    };
+    match app.config.save() {
+        Ok(()) => app.notice = None,
+        Err(e) => set_notice(app, format!("无法保存设置 {}: {e}", crate::settings::path().display())),
+    }
 }
 
 fn set_speed(app: &mut App, v: f32) {
@@ -3472,7 +3490,7 @@ fn commit_edit(app: &mut App) {
                 save_cfg(app);
             }
             _ => {
-                app.notice = Some(format!("请输入 {:.1} ~ {:.1} 之间的数字", MIN_SPEED, MAX_SPEED));
+                set_notice(app, format!("请输入 {:.1} ~ {:.1} 之间的数字", MIN_SPEED, MAX_SPEED));
             }
         },
         EditField::Offset => match text.trim().parse::<i32>() {
@@ -3481,7 +3499,7 @@ fn commit_edit(app: &mut App) {
                 app.notice = None;
             }
             _ => {
-                app.notice = Some("请输入 -500 ~ 500 之间的整数".to_string());
+                set_notice(app, "请输入 -500 ~ 500 之间的整数".to_string());
             }
         },
     }
@@ -4015,12 +4033,9 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         app.music_gear,
         app.note_fx,
     ) {
-        Ok(p) => {
-            app.select.error = None;
-            Some(Screen::Playing(p))
-        }
+        Ok(p) => Some(Screen::Playing(p)),
         Err(e) => {
-            app.select.error = Some(format!("无法读取谱面：{e}"));
+            set_notice(app, format!("无法读取谱面：{e}"));
             None
         }
     }
@@ -4065,7 +4080,7 @@ fn shuffle_rows(rows: &mut [Row]) {
 /// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
 fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<Screen> {
     if list.is_empty() {
-        app.notice = Some("没有选中的歌曲".into());
+        set_notice(app, "没有选中的歌曲".into());
         return None;
     }
     // 随机顺序只在这里、即按下播放 / 自动播放的那一刻决定。上一首、下一首、
@@ -4102,7 +4117,7 @@ fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
         }
         idx += 1;
     }
-    app.notice = Some("队列中的歌曲无法加载".into());
+    set_notice(app, "队列中的歌曲无法加载".into());
     reset_set(app);
     Some(Screen::Select)
 }
@@ -4207,11 +4222,12 @@ fn delete_song_files(app: &mut App, song: usize) {
         }
     }
     app.favorites.remove(&ojn);
-    app.notice = match save_favorites(&app.favorites) {
-        Err(e) => Some(format!("收藏列表保存失败：{e}")),
-        Ok(()) if failed.is_empty() => Some(format!("已删除 {}", ojn.display())),
-        Ok(()) => Some(format!("部分文件未能删除：{}", failed.join("; "))),
+    let msg = match save_favorites(&app.favorites) {
+        Err(e) => format!("收藏列表保存失败：{e}"),
+        Ok(()) if failed.is_empty() => format!("已删除 {}", ojn.display()),
+        Ok(()) => format!("部分文件未能删除：{}", failed.join("; ")),
     };
+    set_notice(app, msg);
     app.context = None;
     app.edit = None;
     rescan(app);
@@ -4246,11 +4262,12 @@ fn delete_selected_files(app: &mut App, songs: &[usize]) {
             app.favorites.remove(&ojn);
         }
     }
-    app.notice = match save_favorites(&app.favorites) {
-        Err(e) => Some(format!("收藏列表保存失败：{e}")),
-        Ok(()) if failed.is_empty() => Some(format!("已删除 {} 首", deleted)),
-        Ok(()) => Some(format!("已删除 {} 首；部分文件未能删除：{}", deleted, failed.join("; "))),
+    let msg = match save_favorites(&app.favorites) {
+        Err(e) => format!("收藏列表保存失败：{e}"),
+        Ok(()) if failed.is_empty() => format!("已删除 {} 首", deleted),
+        Ok(()) => format!("已删除 {} 首；部分文件未能删除：{}", deleted, failed.join("; ")),
     };
+    set_notice(app, msg);
     app.context = None;
     app.edit = None;
     rescan(app);
@@ -4262,7 +4279,7 @@ fn toggle_favorite_path(app: &mut App, path: &Path) {
         app.favorites.insert(path.to_path_buf());
     }
     if let Err(e) = save_favorites(&app.favorites) {
-        app.notice = Some(format!("收藏列表保存失败：{e}"));
+        set_notice(app, format!("收藏列表保存失败：{e}"));
     }
 }
 
@@ -4280,6 +4297,19 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
 
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
+    // 「触发选择或取消选择即视为已选信息变化」：动作发生时清掉正在显示的
+    // 警告，让它立刻恢复已选歌曲信息。事件驱动，不产生每帧成本。
+    if matches!(
+        a,
+        Action::ToggleRow(..)
+            | Action::SetSongDifficulty(..)
+            | Action::ToggleMultiSelect
+            | Action::ToggleSelectAll
+            | Action::ClearSelection
+            | Action::BulkDifficulty(..)
+    ) {
+        app.notice = None;
+    }
     match a {
         Action::Noop => None,
         Action::ViewCover(s) => {
@@ -4542,7 +4572,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                         app.favorites.insert(path);
                     }
                     if let Err(e) = save_favorites(&app.favorites) {
-                        app.notice = Some(format!("收藏列表保存失败：{e}"));
+                        set_notice(app, format!("收藏列表保存失败：{e}"));
                     }
                 }
             }
@@ -4559,7 +4589,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             let path = app.context.and_then(|m| app.songs.get(m.song)).map(|s| s.path.clone());
             if let Some(path) = path {
                 if let Err(e) = open_file_location(&path) {
-                    app.notice = Some(format!("无法打开文件所在位置：{e}"));
+                    set_notice(app, format!("无法打开文件所在位置：{e}"));
                 }
             }
             app.context = None;
@@ -4589,7 +4619,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 }
             }
             if let Err(e) = save_favorites(&app.favorites) {
-                app.notice = Some(format!("收藏列表保存失败：{e}"));
+                set_notice(app, format!("收藏列表保存失败：{e}"));
             }
             app.context = None;
             None
@@ -4655,13 +4685,24 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 restart_current(app)
             }
         }
-        Action::PrevSong => start_prev(app),
-        Action::NextSong => {
+        // 单选（连播队列只有一首）时这两个动作不生效：start_at 越过队尾会
+        // reset_set 并返回选曲页，而音频不会被停掉，造成"回选曲但歌还在放"。
+        Action::PrevSong if app.set_total > 1 => start_prev(app),
+        Action::NextSong if app.set_total > 1 => {
             let idx = app.set_index + 1;
             start_at(app, idx)
         }
-        Action::OpenLibraries => Some(Screen::Libraries),
-        Action::OpenSettings => Some(Screen::Settings),
+        Action::PrevSong | Action::NextSong => None,
+        // 选曲页的警告只在选曲页显示，进入 / 退出设置或曲库页时清掉，
+        // 避免一条「请输入 0.5 ~ 99.0 之间的数字」被带到设置页。
+        Action::OpenLibraries => {
+            app.notice = None;
+            Some(Screen::Libraries)
+        }
+        Action::OpenSettings => {
+            app.notice = None;
+            Some(Screen::Settings)
+        }
         Action::ClosePanel => {
             // Inside a library sub-dialog, Back first dismisses that dialog.
             if app.lib_ui.rename.is_some() || app.lib_ui.browse.is_some() {
@@ -4669,6 +4710,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 app.lib_ui.browse = None;
                 None
             } else {
+                app.notice = None;
                 app.confirm_reset = false;
                 app.reset_keybinds = false;
                 app.keybind_open = false;
@@ -4934,7 +4976,10 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut clicked = input.click.and_then(|(x, y)| hit_at(hits, x, y));
     // 与上 / 下一首按钮走同一条点击分支：apply_action 之后 early-return，
     // 不会让本曲的 done / abort 逻辑再覆盖切歌结果。
-    if clicked.is_none() && matches!(&app.screen, Screen::Playing(_)) {
+    // 单选态不把上/下一首快捷键转成动作，保持"无响应"而不是走进
+    // apply_action 后覆盖本帧的 next。
+    let can_step = matches!(&app.screen, Screen::Playing(_)) && app.set_total > 1;
+    if clicked.is_none() && can_step {
         if input.prev_song {
             clicked = Some(Action::PrevSong);
         } else if input.next_song {

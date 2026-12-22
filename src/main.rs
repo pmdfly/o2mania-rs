@@ -20,6 +20,10 @@ use o2mania_rs::keys::{self, KeyBindings};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 
+/// Frame-rate measurement window. Short enough to follow changes, long enough
+/// that one scheduler jitter cannot swing the displayed number.
+const FPS_WINDOW: Duration = Duration::from_millis(500);
+
 /// Index-aligned with `keys::KEY_NAMES`: a binding's numeric id indexes this
 /// table to get the winit key. Kept here so the core crate stays winit-free.
 const KEY_CODES: &[KeyCode] = &[
@@ -145,6 +149,11 @@ struct State {
     /// Frames presented in the current fps measurement window.
     fps_frames: u32,
     fps_window: Instant,
+    /// Hit regions of the last built scene. Hover is detected against these
+    /// so moving inside one control does not rebuild the whole draw list.
+    hits: Vec<o2mania_rs::draw::Hit>,
+    /// Topmost hit under the pointer last frame; `None` = no hovered control.
+    hover: Option<o2mania_rs::draw::Action>,
     /// Absolute deadline of the next paced frame (not reset after each draw).
     next_frame: Instant,
     pending_input: Input,
@@ -186,6 +195,8 @@ impl State {
             left_held: false,
             fps_frames: 0,
             fps_window: Instant::now(),
+            hits: Vec::new(),
+            hover: None,
             next_frame: Instant::now(),
             pending_input: Input::default(),
             dirty: true,
@@ -363,7 +374,9 @@ impl ApplicationHandler for State {
             // In winit 0.30 RedrawRequested is a WindowEvent, unlike 0.28's
             // top-level Event. Marking it dirty would request another frame
             // after every draw and defeat the on-demand frame gate.
-            WindowEvent::RedrawRequested => {}
+            // CursorMoved is handled below: a static screen only owes a frame
+            // when the hovered control actually changes, not on every report.
+            WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. } => {}
             _ => self.dirty = true,
         }
         // Play and key capture read the keyboard directly; IME preedit/commit
@@ -428,6 +441,15 @@ impl ApplicationHandler for State {
                 // winit reports physical pixels; the viewport and hit regions
                 // are logical, so divide by the startup scale factor.
                 self.mouse = (position.x as f32 / self.scale, position.y as f32 / self.scale);
+                // `hit_at` returns the topmost hit, which is exactly the
+                // control whose hover highlight is visible. Compare identities
+                // instead of raw coordinates: moving within one button is a
+                // no-op, crossing a boundary costs one rebuild.
+                let now = o2mania_rs::draw::hit_at(&self.hits, self.mouse.0, self.mouse.1);
+                if now != self.hover {
+                    self.hover = now;
+                    self.dirty = true;
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => match button {
                 MouseButton::Left => {
@@ -488,19 +510,9 @@ impl ApplicationHandler for State {
                 self.ime_active = false;
             }
             WindowEvent::RedrawRequested => {
-                // Count real presented frames over a fixed window. 1/dt
-                // smoothing reacts to every scheduler jitter and made the HUD
-                // swing wildly even when the actual cadence was steady.
-                let now = Instant::now();
+                // Count real presented frames; the window is settled in
+                // about_to_wait, which also runs when no frame was presented.
                 self.fps_frames += 1;
-                let span = now.duration_since(self.fps_window).as_secs_f64();
-                if span >= 0.5 {
-                    if self.fps_frames >= 2 && span > 0.0 {
-                        self.app.fps = self.fps_frames as f64 / span;
-                    }
-                    self.fps_window = now;
-                    self.fps_frames = 0;
-                }
                 if self.app.config.vsync != self.applied_vsync {
                     self.applied_vsync = self.app.config.vsync;
                     if let Some(gfx) = self.gfx.as_mut() {
@@ -589,6 +601,11 @@ impl ApplicationHandler for State {
                 if covers_changed {
                     self.dirty = true;
                 }
+                // Keep the hit regions that produced this frame: later
+                // CursorMoved events compare against them to decide whether
+                // a hover highlight needs a redraw.
+                self.hover = o2mania_rs::draw::hit_at(&scene.hits, self.mouse.0, self.mouse.1);
+                self.hits = scene.hits;
                 // Frame pacing is decided in about_to_wait on an absolute
                 // deadline; re-anchoring here would add this draw's cost to
                 // every period and make the cadence drift with load.
@@ -600,6 +617,25 @@ impl ApplicationHandler for State {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_none() || self.window.is_none() {
             return;
+        }
+        // Settle the fps window by elapsed time, not by frame count. Static
+        // on-demand screens can go seconds with zero frames; the old
+        // ">= 2 frames in 0.5 s" guard then left the HUD frozen at the last
+        // high playing/setting value forever. about_to_wait runs even with no
+        // presented frame, so zero frames now measures as zero. Only a change
+        // in the displayed number earns a redraw.
+        let now = Instant::now();
+        if now.duration_since(self.fps_window) >= FPS_WINDOW {
+            let span = now.duration_since(self.fps_window).as_secs_f64();
+            let measured = if span > 0.0 { self.fps_frames as f64 / span } else { 0.0 };
+            // Compare in the same rounding the HUD uses: f64::round() is
+            // half-away-from-zero while "{:.0}" is half-to-even.
+            if format!("{:.0}", measured) != format!("{:.0}", self.app.fps) {
+                self.app.fps = measured;
+                self.dirty = true;
+            }
+            self.fps_window = now;
+            self.fps_frames = 0;
         }
         let window = self.window.as_ref().map(Arc::clone);
         if let Some(w) = &window {
@@ -737,10 +773,23 @@ impl ApplicationHandler for State {
                     window.request_redraw();
                 }
             }
-            el.set_control_flow(match (frame, self.dirty) {
-                // A gated dirty frame needs a wake-up or Wait never fires.
-                (Some(_), true) => ControlFlow::WaitUntil(self.next_frame.max(Instant::now())),
-                _ => ControlFlow::Wait,
+            // A fps window must expire even when no frame is owed: under a
+            // bare Wait the loop never wakes, so the measured rate would
+            // freeze again. Only the fps display buys this wake-up, and it
+            // wakes the event loop, not the renderer.
+            let mut deadline = if self.app.config.show_fps {
+                Some((self.fps_window + FPS_WINDOW).max(Instant::now()))
+            } else {
+                None
+            };
+            // A gated dirty frame needs a wake-up or Wait never fires.
+            if self.dirty && frame.is_some() {
+                let d = self.next_frame.max(Instant::now());
+                deadline = Some(deadline.map_or(d, |x| x.min(d)));
+            }
+            el.set_control_flow(match deadline {
+                Some(d) => ControlFlow::WaitUntil(d),
+                None => ControlFlow::Wait,
             });
         }
     }
