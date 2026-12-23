@@ -1,14 +1,17 @@
 //! System MIDI output for VOS charts.
 //!
-//! The original O2Mania enumerates DirectMusic ports, lets the user pick one in
-//! the settings dialog (`[Config] MidiPort`), and plays VOS by sending
-//! `DMUS_PMSG` note-on / note-off messages -- the accompaniment on the chart
-//! clock, the playable notes on key press -- there is no audio stream to
-//! stretch, which is why its music gear changes timing without changing
-//! pitch. Here the same shape is kept with WinMM `midiOut*`: the port
-//! is the Windows system synthesizer (Microsoft GS Wavetable Synth, or a
-//! user-mode / WDM synth installed by a driver), and `midiOutShortMsg` is the
-//! equivalent of the original's `DMUS_PMSG` send.
+//! The original O2Mania enumerates DirectMusic ports, lets the user pick one
+//! in the settings dialog (`MidiPort`, `0x5016b8`), loads the VOS as
+//! `.\Tmp.mid` (`0x43e670`) for the clock-driven accompaniment, and sends
+//! `DMUS_PMSG` note messages for the playable notes on key press (`0x458740`).
+//! There is no audio stream to stretch, which is why its music gear changes
+//! timing without changing pitch. Here the same shape is kept with WinMM
+//! `midiOut*`: the port is the Windows system synthesizer (Microsoft GS
+//! Wavetable Synth, or a user-mode / WDM synth installed by a driver).
+//! `0x43dd60` proves the message layout: `bl` -> PMSG+0x38 (status),
+//! `ebx>>8` -> +0x39, `ebx>>16` -> +0x3a, i.e. exactly
+//! `status | data1<<8 | data2<<16`, so `midiOutShortMsg` is a literal
+//! equivalent rather than an inferred stand-in.
 //!
 //! `MidiEvent` lives in the dependency-light core so `vos.rs` and its tests
 //! can build without a windowing stack. The OS bindings are only compiled for

@@ -15,7 +15,6 @@ pub struct Skin {
     pub dim: Color,
     pub accent: Color,
     pub text: Color,
-    pub note_glint: Color,
     pub lane_center: Color,
     pub lane_even: Color,
     pub lane_odd: Color,
@@ -58,7 +57,6 @@ impl Default for Skin {
             dim: Color::new(0.62, 0.67, 0.78, 1.0),
             accent: Color::new(0.22, 0.85, 0.95, 1.0),
             text: Color::new(1.0, 1.0, 1.0, 1.0),
-            note_glint: Color::new(1.0, 1.0, 1.0, 1.0),
             // 七轨颜色：#F4F3F7 / #00BFFF / #F4F3F7 / #FFCB52 /
             // #F4F3F7 / #00BFFF / #F4F3F7。lane_color 把偶数轨取 lane_even、
             // 1/5 轨取 lane_odd、中心轨取 lane_center。
@@ -158,7 +156,6 @@ impl Skin {
             "dim" => &mut self.dim,
             "accent" => &mut self.accent,
             "text" => &mut self.text,
-            "note_glint" => &mut self.note_glint,
             "lane_center" => &mut self.lane_center,
             "lane_even" => &mut self.lane_even,
             "lane_odd" => &mut self.lane_odd,

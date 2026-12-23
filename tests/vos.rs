@@ -47,9 +47,9 @@ fn assert_common(vos: &VosFile, chart: &o2mania_rs::chart::Chart,
         .map(|n| (n.track & 0x0f) as u32)
         .collect();
     assert_eq!(ch.len(), 3);
-    assert_eq!(chart.notes[0].sample_ref, VOS_KEY_REF | ((0x90 | ch[0]) << 16) | 0x3c64);
-    assert_eq!(chart.notes[1].sample_ref, VOS_KEY_REF | ((0x90 | ch[1]) << 16) | 0x406e);
-    assert_eq!(chart.notes[2].sample_ref, VOS_KEY_REF | ((0x90 | ch[2]) << 16) | 0x435a);
+    assert_eq!(chart.notes[0].sample_ref, VOS_KEY_REF | (0x90 | ch[0]) | (0x3c << 8) | (0x64 << 16));
+    assert_eq!(chart.notes[1].sample_ref, VOS_KEY_REF | (0x90 | ch[1]) | (0x40 << 8) | (0x6e << 16));
+    assert_eq!(chart.notes[2].sample_ref, VOS_KEY_REF | (0x90 | ch[2]) | (0x43 << 8) | (0x5a << 16));
     assert_eq!(chart.notes[0].lane, 0);
     assert_eq!(chart.notes[1].lane, 2);
     assert_eq!(chart.notes[2].lane, 6);
@@ -397,7 +397,7 @@ fn volume_sliders_scale_the_two_note_groups() {
         events.iter().filter(|e| e.status >> 4 == 0x9).map(|e| e.data2).collect()
     };
     let key_vels = |chart: &o2mania_rs::chart::Chart| -> Vec<u8> {
-        chart.notes.iter().map(|n| (n.sample_ref & 0xff) as u8).collect()
+        chart.notes.iter().map(|n| ((n.sample_ref >> 16) & 0xff) as u8).collect()
     };
     let (full_chart, full) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(bg_ons(&full), [80, 70]);

@@ -25,12 +25,12 @@
 //! and `Chart` gets the resulting `TimingPoint` list, so the GUI's
 //! `build_timing_pos` agrees with the parser on one piecewise timeline.
 //!
-//! There are no waveform files to load: the original sends MIDI note-on/off
-//! messages to a port chosen in its settings dialog. `build()` produces a
-//! chart-time-stamped `MidiEvent` queue for the accompaniment and packs each
-//! playable note's note-on into its `sample_ref` for the key press;
-//! `crate::midi::MidiPlayer` opens the system synthesizer and sends both, so
-//! the music gear moves the clock events without resampling any sound.
+//! There are no waveform files to load. `0x43e670` writes the VOS out to
+//! `.\Tmp.mid` and hands it to DirectMusic for the accompaniment (`0x5019c4`),
+//! while `0x458740` sends a playable note's short message on key press through
+//! `0x43dd60`. `build()` mirrors that split: a chart-time-stamped `MidiEvent`
+//! queue plus a packed short message in `sample_ref`. `MidiPlayer` opens the
+//! system synthesizer for both, so music gear only moves event times.
 //!
 //! Layout follows the community reverse-engineering notes ("Vos File
 //! Analysis" by vilinwei, "VOS vs. MIDI", and the Fudan BBS VOS022 repost).
@@ -55,10 +55,12 @@ use std::path::Path;
 /// convert its tempo-event ticks into quarters.
 pub const TICKS_PER_QUARTER: f64 = 768.0;
 /// Flag in `Note::sample_ref` marking a VOS playable note. The low 24 bits
-/// are the `midiOutShortMsg` note-on message (status, pitch, velocity) that
-/// `Play::on_press` sends to the MIDI port, so VOS keysounds follow the key
-/// like the waveform formats' `play_key`; accompaniment stays on the chart
-/// clock in `MidiPlayer::advance`.
+/// are a MIDI short message in the original's own layout: `0x43dd60` writes
+/// `bl` to PMSG+0x38 (status), `ebx>>8` to +0x39 (pitch) and `ebx>>16` to
+/// +0x3a (velocity); `0x4587b8` likewise rebuilds the velocity in bits
+/// 16..23. So it is `status | pitch<<8 | velocity<<16`, exactly the packing
+/// `MidiEvent::message` / `midiOutShortMsg` expect. `Play::on_press` sends it
+/// on key press; accompaniment stays on the chart clock.
 pub const VOS_KEY_REF: u32 = 0x8000_0000;
 /// Original format: 16 accompaniment channels + 1 play channel.
 pub const CHANNEL_COUNT: usize = 17;
@@ -586,7 +588,10 @@ impl VosFile {
             let end = time_of(n.tick.saturating_add(n.length)).max(start);
             let playable = n.lane().filter(|&l| l < LANE_COUNT);
             let group = if playable.is_some() { key_volume } else { bg_volume };
-            let velocity = (n.velocity as f32 * group.clamp(0.0, 1.0)).round().min(127.0) as u8;
+            // `0x45dd60(1)` fetches the KeySnd group volume, `fimul` scales
+            // the note's raw velocity, and `0x4a3e80` (ftol) truncates it;
+            // `0x4587b8` masks the result with 0x7f. No rounding here.
+            let velocity = ((n.velocity as f32 * group.clamp(0.0, 1.0)) as u32).min(127) as u8;
             // The original loads `.\Tmp.mid` into DirectMusic so every PChannel
             // gets its GM program. Send one program change per (MIDI channel,
             // instrument) pair at that pair's first note: several VOS channels
@@ -612,9 +617,9 @@ impl VosFile {
                         NoteKind::Tap
                     },
                     sample_ref: VOS_KEY_REF
-                        | (((0x90 | ch) as u32) << 16)
+                        | ((0x90 | ch) as u32)
                         | ((n.pitch as u32) << 8)
-                        | (velocity as u32),
+                        | ((velocity as u32) << 16),
                     volume: (velocity as f32 / 127.0).clamp(0.05, 1.0),
                     pan: (ch as f32 - 7.5) / 7.5 * 0.4,
                 });

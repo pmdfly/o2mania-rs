@@ -2079,7 +2079,6 @@ fn draw_play(
             NoteKind::Tap => {
                 if head_y >= l.top && head_y <= judge_line + 20.0 {
                     rect(out, x, head_y - note_h * 0.5, w, note_h, c);
-                    rect(out, x, head_y - note_h * 0.5, w, 3.0, skin.note_glint.with_alpha(base_a));
                 }
             }
         }

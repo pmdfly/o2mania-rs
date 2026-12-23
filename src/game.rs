@@ -1786,6 +1786,24 @@ impl DjmaxBgaPlayer {
 /// sampler is set to Repeat, which is exactly D3DTADDRESS_WRAP installed by
 /// `0x411017` / `0x41102a`, so UVs outside [0,1) tile the sprite.
 fn gpu_quad(t: &djmax_bga::Transform, sprite: Option<usize>) -> GpuQuad {
+    if sprite.is_none() {
+        // `0x45f04a` branches on the clip's image count: imageless clips go
+        // through `0x45f1d4` and draw the fixed 800x600 canvas rectangle
+        // (`0x4fbd3c` / `0x4fe3d8`), NOT the rotated keyframe quad. Feeding
+        // `t.quad` here painted the 1x1 white texel as whatever shape the
+        // slopes produced -- small white squares and hair-thin horizontal
+        // lines over the BGA, which the original never drew.
+        let (w, h) = (djmax_bga::LOGICAL_W, djmax_bga::LOGICAL_H);
+        return GpuQuad {
+            v: [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]],
+            uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            // `0x45f23f` forces the imageless record's D3DCOLOR alpha to 0xff.
+            color: [t.color[0] / 255.0, t.color[1] / 255.0, t.color[2] / 255.0, 1.0],
+            alpha: 1.0,
+            blend: GpuBlend { src: t.blend.src, dest: t.blend.dest },
+            sprite: None,
+        };
+    }
     let rad = t.rotation.to_radians();
     let (c, sn) = (rad.cos(), rad.sin());
     let mut v = [[0.0f32; 2]; 4];
@@ -1799,9 +1817,9 @@ fn gpu_quad(t: &djmax_bga::Transform, sprite: Option<usize>) -> GpuQuad {
         ];
     }
     let (u0, v0, du, dv) = (t.uv[0], t.uv[1], t.uv[2], t.uv[3]);
-    // `0x45f23f` forces the imageless record's D3DCOLOR alpha byte to 0xff;
-    // every other record uses the truncated alpha word (`0x45f098`).
-    let alpha = if sprite.is_none() { 1.0 } else { t.alpha };
+    // Textured records use the truncated alpha word (`0x45f098`); the
+    // imageless branch above already forced 0xff per `0x45f23f`.
+    let alpha = t.alpha;
     GpuQuad {
         v,
         uv: [[u0, v0], [u0 + du, v0], [u0, v0 + dv], [u0 + du, v0 + dv]],
@@ -2081,9 +2099,11 @@ pub struct Play {
     pub paused: bool,
     /// VOS 专用：伴奏谱面事件与演奏轨按键音共用系统 MIDI 端口；其它格式为 None。
     pub midi: Option<MidiPlayer>,
-    /// VOS 按键音：每条轨当前在响的音符对应的 note-off 短消息。
-    /// 按下发 note-on、松开/尾判发 note-off，与波形格式的 keysound 同形。
-    vos_keys: [Option<u32>; LANE_COUNT],
+    /// VOS 按键音：每条轨当前在响的 (note-off 短消息, 结束的谱面时刻)。
+    /// 原版 `0x45e2d0` 的 `+0xa1d0/+0xa1d4` 槽表就是这 8 字节一对
+    /// (float 结束时刻 + note-off 消息)，`0x45e560` 每 tick 按结束时刻
+    /// 自动发 note-off。
+    vos_keys: [Option<(u32, f64)>; LANE_COUNT],
 }
 
 impl Play {
@@ -2528,43 +2548,70 @@ impl Play {
         }
     }
 
-    /// `VOS_KEY_REF` 的 note-on 消息派生 note-off（0x90|ch -> 0x80|ch，
-    /// 保留 pitch，velocity 置 0），直接喂给 `midiOutShortMsg`。
+    /// `VOS_KEY_REF` 的 note-on 派生 note-off：原版 `0x45e342` 的
+    /// `and ebp,0xffffff8f; or ebp,0x80`（0x9n -> 0x8n），pitch 与
+    /// velocity 字节原样保留，只有 status 字节变。
     fn vos_note_off(msg: u32) -> u32 {
-        let status = ((msg >> 16) & 0xef) << 16; // clear 0x10 in the status nibble
-        status | ((msg >> 8) & 0xff) << 8
+        ((msg & !VOS_KEY_REF) & 0xffff_ff8f) | 0x80
     }
 
-    /// VOS keysound on: cut any note still sounding on this lane first, then
-    /// send the packed note-on through the same handle as the accompaniment.
-    fn vos_key_on(&mut self, lane: usize, r: u32) {
+    /// `0x458740` 的 chart-type 1 分支：先关本轨旧音，再关其它轨上
+    /// 同 (MIDI channel, pitch) 的音（`0x45e30a` 的 `test 0xff0f`），
+    /// 然后发 note-on，并登记 note-off 与结束时刻。`0x45dd60(1)` 取
+    /// KeySnd 组音量缩放 velocity 已在 `VosFile::build` 里等价实现。
+    fn vos_key_on(&mut self, lane: usize, r: u32, end_ms: f64) {
         self.vos_key_off(lane);
         let on = r & !VOS_KEY_REF;
+        let same = on & 0x0000_ff0f; // channel (status low nibble) + pitch
+        for other in 0..LANE_COUNT {
+            if other == lane { continue; }
+            if let Some((off, _)) = self.vos_keys[other] {
+                if off & 0x0000_ff0f == same {
+                    if let Some(midi) = &mut self.midi { midi.key_message(off); }
+                    self.vos_keys[other] = None;
+                }
+            }
+        }
         if let Some(midi) = &mut self.midi {
             midi.key_message(on);
         }
-        self.vos_keys[lane] = Some(Self::vos_note_off(r));
+        self.vos_keys[lane] = Some((Self::vos_note_off(r), end_ms));
     }
 
     fn vos_key_off(&mut self, lane: usize) {
-        if let Some(off) = self.vos_keys[lane].take() {
+        if let Some((off, _)) = self.vos_keys[lane].take() {
             if let Some(midi) = &mut self.midi {
                 midi.key_message(off);
             }
         }
     }
 
+    /// `0x45e560`: every tick scans the eight sounding-note slots and sends
+    /// the note-off once the slot's chart-time stamp has passed. A VOS
+    /// keysound ends with the note's length, not only with a key release.
+    fn vos_expire(&mut self, now: f64) {
+        for lane in 0..LANE_COUNT {
+            if self.vos_keys[lane].is_some_and(|(_, end)| end <= now) {
+                self.vos_key_off(lane);
+            }
+        }
+    }
+
     /// 该轨当前应响的 keysound：从游标起第一个仍 Pending 的音符。
-    /// O2Mania 的按键音由键盘消息直接触发（0x457ed0 读 Key0..Key6，
-    /// 0x45d970 只查样本表），既不查判定窗口，也不做「已播过」去重。
-    /// 音符过期后被 expire 循环置 Done，所以漏掉的音永远不再被取到。
-    fn current_keysound(&self, lane: usize) -> Option<(u32, f32, f32)> {
+    /// 原版 `0x457ed0` 把 Key0..Key6 映射到通道 2..8；`0x458740` 在
+    /// `[esi+0x24]==1`（VOS）且参数为 -1 时直接经 `0x45e2b0`/`0x43dd60`
+    /// 发短消息，不查判定窗口、不做「已播过」去重。`0x45d970` 属于另一条
+    /// 波形 keysound 分支。音符过期后被 expire 循环置 Done，漏掉的音不再取到。
+    fn current_keysound(&self, lane: usize) -> Option<(u32, f32, f32, f64)> {
         let list = &self.lane_index[lane];
         for k in self.lane_cursor[lane]..list.len() {
             let idx = list[k];
             if self.notes[idx].state == NoteState::Pending {
                 let n = &self.notes[idx].note;
-                return Some((n.sample_ref, n.volume, n.pan));
+                // `0x45876c` stamps the slot with current music time +
+                // note length, not the note's absolute chart end: an early
+                // (extra) press must not ring until the note itself arrives.
+                return Some((n.sample_ref, n.volume, n.pan, n.end_ms() - n.time_ms()));
             }
         }
         None
@@ -2618,9 +2665,9 @@ impl Play {
         // 发声与判定彻底解耦：按下即响，且每次按下都响（多按多音）；
         // 不按就没有任何自动触发（漏键少音）。keysound 由玩家手速决定，
         // 倍率只改音符下落，不改变按键音之间的间隔。
-        if let Some((r, v, p)) = self.current_keysound(lane) {
+        if let Some((r, v, p, length)) = self.current_keysound(lane) {
             if r & VOS_KEY_REF != 0 {
-                self.vos_key_on(lane, r);
+                self.vos_key_on(lane, r, now + length);
             } else {
                 audio.play_key(lane, r, v, p);
             }
@@ -2833,9 +2880,9 @@ impl Play {
         if self.paused {
             self.clock.hold();
             audio.set_muted(true);
-            // Like `0x45e560`: the note-off slots are stamped with chart time,
-            // so freezing the clock also freezes their delivery and sounding
-            // notes keep ringing until resume. No All Notes Off here.
+            // `0x45e560`'s note-off slots are stamped with chart time, and
+            // `vos_expire` is only called on the running clock below, so
+            // freezing the clock also freezes their delivery. No All Notes Off.
             self.now_ms = self.clock.peek();
             return;
         }
@@ -2846,6 +2893,7 @@ impl Play {
         if let Some(midi) = &mut self.midi {
             midi.advance(now);
         }
+        self.vos_expire(now);
 
         // Speed Bat：原版 `0x455570` 每帧把速度对象 +0x90 的第二乘数在
         // 1.0 与 0.1 之间按 ±0.7·Δt 摆动；这里按真实帧时间做同样的事。
@@ -2894,7 +2942,7 @@ impl Play {
                     }
                     let n = self.notes[idx].note.clone();
                     if n.sample_ref & VOS_KEY_REF != 0 {
-                        self.vos_key_on(lane, n.sample_ref);
+                        self.vos_key_on(lane, n.sample_ref, t + n.end_ms() - n.time_ms());
                     } else {
                         audio.play_key(lane, n.sample_ref, n.volume, n.pan);
                     }

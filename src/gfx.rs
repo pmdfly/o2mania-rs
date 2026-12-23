@@ -195,7 +195,11 @@ fn fs_yuv(in: VOut) -> @location(0) vec4<f32> {
     // chroma in R/G (NV12 / I420 / YV12 / YUY2 are normalised to that layout
     // on upload); Rgb32 arrives as BGRA in a single Rgba8 texture instead.
     let y = textureSample(ytex, ysamp, in.uv).r;
-    let uv = textureSample(uvtex, ysamp, in.uv).rg;
+    // The chroma texture is written at cw x ch into a fixed 1024x1024
+    // texture, while the Y texture is written at w x h. With the quad's UV
+    // scaled to the Y plane's valid region, halving it lands exactly on the
+    // chroma plane's valid region (2x2 subsampling).
+    let uv = textureSample(uvtex, ysamp, in.uv * 0.5).rg;
     let u = uv.r - 0.5;
     let v = uv.g - 0.5;
     let yy = 1.164 * (y - 0.0625);
@@ -410,7 +414,12 @@ pub struct Gfx {
     /// One instanced Quad sampling the whole BGA target as the backdrop.
     bga_quad_buf: wgpu::Buffer,
     /// Decoded DJMAX sprite textures, keyed by the source bytes' pointer.
-    bga_sprites: HashMap<usize, (wgpu::Texture, wgpu::BindGroup)>,
+    /// Key is the source byte buffer's pointer. Keeping that Arc alive is
+    /// what makes the key unique: on a restart the new player decodes fresh
+    /// buffers, and an allocator could hand back the exact address of a
+    /// released old one -- reusing this long-lived cache would then bind the
+    /// old texture to a different sprite (the "wrong texture on restart" bug).
+    bga_sprites: HashMap<usize, (Arc<Vec<u8>>, wgpu::Texture, wgpu::BindGroup)>,
     bga_yuv_y: wgpu::Texture,
     bga_yuv_uv: wgpu::Texture,
     bga_yuv_bind: wgpu::BindGroup,
@@ -419,6 +428,15 @@ pub struct Gfx {
     /// Atlas view / white texel / imageless records bind groups (tex layout).
     bga_atlas_bind: wgpu::BindGroup,
     bga_white_bind: wgpu::BindGroup,
+    /// Identity of the last uploaded video planes. The worker publishes the
+    /// same `Arc<VideoPlanes>` for every render frame until the source
+    /// reader decodes a new one; re-uploading (and CPU-reordering) those
+    /// bytes at 240 Hz was pinning the render loop to ~110 fps. Holding the
+    /// Arc (not just its address) keeps the key unique across a restart,
+    /// where the allocator may hand out the same address to a new frame.
+    last_video: Option<Arc<VideoPlanes>>,
+    /// Cached answer of `upload_video` for `last_video`.
+    last_video_yuv: bool,
     /// Alpha of Draw::BgaGpu in the current frame.
     bga_gpu_alpha: Option<f32>,
     /// Frame counter driving the hover-scroll of clipped song-list lines.
@@ -757,10 +775,17 @@ impl Gfx {
         let bga_yuv_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bga yuv"), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(BGA_YUV_SHADER)),
         });
+        // The original's backbuffer is opaque (the (2,1) ONE/ZERO base
+        // write leaves alpha at 1). Keep the offscreen target's alpha at its
+        // Clear value of 1 too: writing the D3D8 blend result into it would
+        // let (5,6)/(9,8) pairs darken alpha and make the main pass's BGA
+        // quad semi-transparent, changing the whole picture. The main pass
+        // controls the layer's opacity through Draw::BgaGpu { alpha }.
+        let rgb_only = wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE;
         let bga_state = |blend: Option<wgpu::BlendState>| wgpu::ColorTargetState {
             format: wgpu::TextureFormat::Rgba8Unorm,
             blend,
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: rgb_only,
         };
         let bga_copy_pipeline = {
             let targets = [Some(bga_state(None))];
@@ -978,6 +1003,8 @@ impl Gfx {
             bga_video_rgb_bind,
             bga_atlas_bind,
             bga_white_bind,
+            last_video: None,
+            last_video_yuv: false,
             bga_gpu_alpha: None,
             phase: 0,
             animating: false,
@@ -1600,7 +1627,7 @@ impl Gfx {
                     operation: wgpu::BlendOperation::Add,
                 },
             }),
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE,
         })];
         let p = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("bga blend"), layout: Some(&self.bga_tex_pipe_layout),
@@ -1628,9 +1655,6 @@ impl Gfx {
     fn ensure_bga_sprite(&mut self, s: &GpuSprite) -> usize {
         let key = Arc::as_ptr(&s.rgba) as usize;
         if !self.bga_sprites.contains_key(&key) {
-            if self.bga_sprites.len() >= 64 {
-                self.bga_sprites.clear();
-            }
             let w = s.w.max(1);
             let h = s.h.max(1);
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1657,7 +1681,7 @@ impl Gfx {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.bga_repeat_sampler) },
                 ],
             });
-            self.bga_sprites.insert(key, (tex, bind));
+            self.bga_sprites.insert(key, (Arc::clone(&s.rgba), tex, bind));
         }
         key
     }
@@ -1706,10 +1730,13 @@ impl Gfx {
                 let n = (cw * ch * 2).min(d.len().saturating_sub(start));
                 if n > 0 { uv[..n].copy_from_slice(&d[start..start + n]); }
             }
-            2 => { // YUY2: chroma words at (row, cx*4 + 1/3).
+            2 => { // YUY2: chroma words at (even row, cx*4 + 1/3).
+                // The UV texture is 4:2:0 (cw x ch); take every second
+                // source row rather than the first ch rows, or the top
+                // half's colours would be stretched over the whole frame.
                 for cy in 0..ch {
                     for cx in 0..cw {
-                        let base = cy * w * 2 + cx * 4;
+                        let base = 2 * cy * w * 2 + cx * 4;
                         let j = (cy * cw + cx) * 2;
                         uv[j] = d.get(base + 1).copied().unwrap_or(128);
                         uv[j + 1] = d.get(base + 3).copied().unwrap_or(128);
@@ -1746,6 +1773,12 @@ impl Gfx {
     ) -> BgaPassPlan {
         let mut v: Vec<BgaVertex> = Vec::new();
         let mut plan = BgaPassPlan::default();
+        // Capacity is trimmed once per compose, before any bind key is
+        // taken. Clearing mid-loop would invalidate the keys already stored
+        // in this frame's groups and drop those sprites from the draw.
+        if self.bga_sprites.len() >= 64 {
+            self.bga_sprites.clear();
+        }
         if let Some(img) = cover {
             if let Some((rx, ry, rw, rh)) = self.ensure_bga(img) {
                 let uv = [
@@ -1759,9 +1792,23 @@ impl Gfx {
             }
         }
         if let Some(p) = frame.and_then(|f| f.video.as_ref()) {
-            let yuv = self.upload_video(p);
-            plan.video = Some((v.len() as u32, 6, yuv));
-            v.extend_from_slice(&bga_full_quad([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+            let fresh = self.last_video.as_ref()
+                .map_or(true, |old| !Arc::ptr_eq(old, p));
+            if fresh {
+                self.last_video_yuv = self.upload_video(p);
+                self.last_video = Some(Arc::clone(p));
+            }
+            // The compose pass re-runs every render frame, so the video quad
+            // is always emitted; only the byte upload is gated above.
+            plan.video = Some((v.len() as u32, 6, self.last_video_yuv));
+            // All three video textures are fixed 1024x1024 and only their
+            // top-left w x h region holds this frame. Sample that region,
+            // not the whole texture (which showed a small top-left patch
+            // over an otherwise black panel, i.e. "video not playing").
+            let uv = [0.0, 0.0,
+                p.w as f32 / 1024.0,
+                p.h as f32 / 1024.0];
+            v.extend_from_slice(&bga_full_quad(uv, [1.0, 1.0, 1.0, 1.0]));
         }
         if let Some(f) = frame {
             let sx = BGA_TARGET_W as f32 / BGA_LOGICAL_W;
@@ -2051,7 +2098,7 @@ impl Gfx {
             for g in &bga_plan.groups {
                 let Some(pipe) = self.bga_pipelines.get(&g.key) else { continue };
                 let bind = if g.sprite {
-                    self.bga_sprites.get(&g.bind_key).map(|(_, b)| b)
+                    self.bga_sprites.get(&g.bind_key).map(|(_, _, b)| b)
                 } else {
                     Some(&self.bga_white_bind)
                 };

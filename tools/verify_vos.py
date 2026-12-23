@@ -327,7 +327,7 @@ def build(x):
         lane = n["lane"]
         if lane is not None:
             # Playable note: the note-on is a keysound sent on key press.
-            ref = 0x80000000 | ((0x90 | ch) << 16) | (n["pitch"] << 8) | vel
+            ref = 0x80000000 | (0x90 | ch) | (n["pitch"] << 8) | (vel << 16)
             cn.append((st, lane, n["hold"], en, ref,
                        vel / 127.0, (ch - 7.5) / 7.5 * 0.4))
         else:
