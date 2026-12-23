@@ -374,25 +374,35 @@ pub struct Gfx {
     thumbs: HashMap<usize, (Arc<BgaImage>, [f32; 4], u32, u32)>,
     thumb_next: u32,
     /// GPU BGA: offscreen target plus the pipelines / caches used to fill it.
+    /// Some handles are only read while `new` builds bind groups and
+    /// pipelines; they stay here so the underlying GPU resources outlive
+    /// those objects instead of being dropped at the end of `new`.
+    #[allow(dead_code)]
     bga_uniform_buf: wgpu::Buffer,
     bga_uni_bind: wgpu::BindGroup,
+    #[allow(dead_code)]
     bga_uni_layout: wgpu::BindGroupLayout,
     bga_tex_layout: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
     bga_yuv_layout: wgpu::BindGroupLayout,
     bga_vs: wgpu::ShaderModule,
     bga_tex_fs: wgpu::ShaderModule,
+    #[allow(dead_code)]
     bga_yuv_fs: wgpu::ShaderModule,
     bga_tex_pipe_layout: wgpu::PipelineLayout,
+    #[allow(dead_code)]
     bga_yuv_pipe_layout: wgpu::PipelineLayout,
     bga_copy_pipeline: wgpu::RenderPipeline,
     bga_yuv_pipeline: wgpu::RenderPipeline,
     /// One pipeline per (SRCBLEND, DESTBLEND) pair, created on first use.
     bga_pipelines: HashMap<u64, wgpu::RenderPipeline>,
+    #[allow(dead_code)]
     bga_target: wgpu::Texture,
     bga_target_view: wgpu::TextureView,
     /// Uses the main quad bind layout so the main pass can sample the target
     /// with the existing pipeline (uniforms, texture, sampler).
     bga_target_bind: wgpu::BindGroup,
+    #[allow(dead_code)]
     bga_clamp_sampler: wgpu::Sampler,
     bga_repeat_sampler: wgpu::Sampler,
     bga_vbuf: wgpu::Buffer,

@@ -1371,8 +1371,9 @@ struct TrackEvent {
 /// Runtime state of the BMS BGA: the decoded `#BMPxx` images, the layer
 /// timeline, and (on Windows) a video frame pulled from Media Foundation.
 pub struct BgaTrack {
-    /// Decoded `#BMPxx` images plus one reserved slot for the current video
-    /// frame. Indexes used by `Draw::BgaFrame` stay stable across frames.
+    /// Decoded `#BMPxx` images; `TrackEvent.image` / `Draw::BgaFrame` index
+    /// into this vector, so its order stays stable across frames. Video
+    /// frames no longer occupy a slot here: they travel as GPU planes.
     frames: Vec<Arc<BgaImage>>,
     events: Vec<TrackEvent>,
     cursor: usize,
@@ -1380,10 +1381,8 @@ pub struct BgaTrack {
     opacity: [f32; 4],
     #[cfg(windows)]
     video: Option<crate::video::VideoReader>,
-    video_slot: Option<usize>,
     /// VCQ/VCM script player for DJMAX Online BGA (pure Rust, all platforms).
     djmax: Option<DjmaxBgaPlayer>,
-    djmax_slot: Option<usize>,
     /// Latest 60 Hz GPU draw records, published for the render thread.
     gpu: Option<Arc<GpuBgaFrame>>,
 }
@@ -1876,16 +1875,6 @@ impl BgaTrack {
             .collect();
         #[cfg(windows)]
         let video = t.video.as_deref().and_then(crate::video::VideoReader::open);
-        // Legacy index for the pre-GPU CPU video slot; kept for the field,
-        // but `advance` now publishes native planes through `gpu` and never
-        // lights this slot.
-        #[cfg(windows)]
-        let video_slot = video.is_some().then(|| {
-            images.push(Arc::new(BgaImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255] }));
-            images.len() - 1
-        });
-        #[cfg(not(windows))]
-        let video_slot = None;
         Self {
             frames: images,
             events,
@@ -1894,15 +1883,13 @@ impl BgaTrack {
             opacity: [1.0; 4],
             #[cfg(windows)]
             video,
-            video_slot,
             djmax: None,
-            djmax_slot: None,
             gpu: None,
         }
     }
 
-    /// A DJMAX BGA uses one frame slot that the script player overwrites on
-    /// every 60 fps frame change; no static `#BMPxx` events are involved.
+    /// A DJMAX BGA has no `#BMPxx` events: the script player publishes a
+    /// fresh `GpuBgaFrame` of draw records on every 60 fps clock change.
     fn from_djmax(player: DjmaxBgaPlayer) -> Self {
         // Before the first VCQ clip the panel shows the Eyecatch, not an
         // empty 1x1 pixel stretched across the screen.
@@ -1920,9 +1907,7 @@ impl BgaTrack {
             opacity: [1.0; 4],
             #[cfg(windows)]
             video: None,
-            video_slot: None,
             djmax: Some(player),
-            djmax_slot: Some(0),
             // The cover is the backdrop until the first clip; the GPU pass
             // samples it from the atlas as the bottom layer.
             gpu: Some(Arc::new(GpuBgaFrame { quads: Vec::new(), sprites: Vec::new(), video: None })),
@@ -5585,9 +5570,7 @@ mod bga_track_tests {
             opacity: [1.0; 4],
             #[cfg(windows)]
             video: None,
-            video_slot: None,
             djmax: None,
-            djmax_slot: None,
             gpu: None,
         }
     }
