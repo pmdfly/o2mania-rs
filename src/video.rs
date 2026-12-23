@@ -2,14 +2,17 @@
 //!
 //! O2Mania 1.4.2 plays `#VIDEOFILE` / `@*.mpg,*.wmv,*.avi` with DirectShow;
 //! MF's Source Reader is the supported Win32 replacement and needs no extra
-//! crate. Frames are pulled synchronously on demand and converted to the RGBA
-//! `BgaImage` the atlas expects.
+//! crate. Frames are pulled synchronously on demand as native `VideoPlanes`
+//! (Y / chroma planes or packed Rgb32); BT.601 conversion and the rescale to
+//! the BGA target happen in `gfx.rs`'s `fs_yuv` on the GPU.
 //!
 //! Two things matter for old AVI packs (XVID/DIVX MPEG-4 Part 2):
-//! * the decoder outputs YUV, so `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`
-//!   must be set to let the Source Reader insert the YUV -> RGB32 converter;
-//! * even then some FourCCs only offer a native YUV output type. We try RGB32
-//!   first and fall back to NV12 / YUY2 / I420 / YV12, converting ourselves.
+//! * `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` is disabled: letting the
+//!   Source Reader insert its YUV -> RGB32 converter adds a video-processing
+//!   MFT paced by the presentation clock, on top of a larger RGB32 upload;
+//! * native YUV output types are preferred. We try NV12 / YUY2 / I420 / IYUV
+//!   / YV12 first and keep Rgb32 as a fallback for codecs exposing nothing
+//!   else.
 
 use crate::bga_gpu::VideoPlanes;
 use std::path::Path;
@@ -117,9 +120,13 @@ impl VideoReader {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            // YUV -> RGB32 is only inserted when video processing is enabled;
-            // without it `SetCurrentMediaType(RGB32)` fails on every YUV codec
-            // (XVID/DIVX AVI in particular) and open() silently returned None.
+            // Video processing is deliberately OFF. With it enabled MF inserts
+            // a YUV -> RGB32 MFT on the presentation clock, which did the
+            // colour conversion on the CPU (8.3 MB/frame for 1920x1080) and
+            // throttled the synchronous ReadSample to the video's own cadence.
+            // Native YUV planes are what the decoder already outputs; fs_yuv
+            // does BT.601 on the GPU with ~1/3 the upload bytes. RGB32 stays
+            // as a last-resort output type for codecs that expose nothing else.
             // windows-rs keeps the `[out]` parameter for this one:
             // MFCreateAttributes(&mut Option<IMFAttributes>, u32) -> Result<()>.
             let mut attrs: Option<IMFAttributes> = None;
@@ -127,8 +134,8 @@ impl VideoReader {
                 eprintln!("[video] MFCreateAttributes: {:?}", e);
             }
             if let Some(a) = &attrs {
-                if let Err(e) = a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) {
-                    eprintln!("[video] enable video processing: {:?}", e);
+                if let Err(e) = a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0) {
+                    eprintln!("[video] disable video processing: {:?}", e);
                 }
             }
             // Option<&IMFAttributes> implements windows-core's Param<IMFAttributes>.
@@ -142,12 +149,12 @@ impl VideoReader {
             };
             let mut format = None;
             for &f in &[
-                OutputFormat::Rgb32,
                 OutputFormat::Nv12,
                 OutputFormat::Yuy2,
                 OutputFormat::I420,
                 OutputFormat::Iyuv,
                 OutputFormat::Yv12,
+                OutputFormat::Rgb32,
             ] {
                 let mt = match MFCreateMediaType() {
                     Ok(m) => m,
@@ -196,8 +203,13 @@ impl VideoReader {
             };
             let width = (size >> 32) as u32;
             let height = size as u32;
-            if width == 0 || height == 0 || width > 4096 || height > 4096 {
-                eprintln!("[video] {}: bad frame size {}x{}", path.display(), width, height);
+            // gfx.rs sizes the plane textures on demand to w x h, so there
+            // is no fixed extent to overrun. Keep a sanity ceiling for a
+            // corrupt header / absurd allocation; shared with upload_video.
+            let ceil = crate::gfx::VIDEO_MAX_DIM;
+            if width == 0 || height == 0 || width > ceil || height > ceil {
+                eprintln!("[video] {}: frame size {}x{} exceeds {}x{} ceiling",
+                          path.display(), width, height, ceil, ceil);
                 return None;
             }
             eprintln!("[video] {} opened {}x{} {:?}", path.display(), width, height, format);

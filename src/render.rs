@@ -1239,7 +1239,7 @@ fn draw_libraries(
     let ui = &app.lib_ui;
 
     label(out, "曲库管理", 28.0, 52.0, TXT_LARGE, skin.accent);
-    label(out, "每个曲库是一个文件夹，递归扫描其中的 .ojn / .ojm。", 30.0, 78.0, TXT_SMALL, skin.dim);
+    label(out, "每个曲库是一个文件夹，递归扫描其中的 O2JAM / BMS / DJMAX / VOS 谱面与 .pak 资源包。", 30.0, 78.0, TXT_SMALL, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     // 添加文件夹界面把操作按钮放在这一行，不再画「< 返回」。
     if ui.browse.is_none() {
@@ -1279,12 +1279,14 @@ fn draw_libraries(
         // 文件夹列表第一行已经是「（返回上级）」，操作按钮放在原返回按钮那一行。
         button(out, hits, "添加此文件夹", [w - 288.0, 98.0, 160.0, 36.0], Action::BrowseAdd, skin, mouse);
         button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ClosePanel, skin, mouse);
-        let max_rows = ((h - 260.0) / 28.0).max(3.0) as usize;
+        // 首行到「添加此文件夹」按钮的间隔，与按钮到上方分隔线的 8px 一致；
+        // 行数相应增加，列表底部仍留在原处。
+        let max_rows = ((h - 220.0) / 28.0).max(3.0) as usize;
         let start = b
             .cursor
             .saturating_sub(max_rows / 2)
             .min(b.items.len().saturating_sub(max_rows));
-        let mut y = 202.0;
+        let mut y = 162.0;
         for (k, item) in b.items.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 20.0, w - 40.0, 26.0];
             if k == b.cursor {
@@ -1307,22 +1309,30 @@ fn draw_libraries(
         }
         label(out, "点击文件夹进入，滚轮翻页，右键返回。", 28.0, h - 46.0, TXT_SMALL, skin.dim);
     } else {
-        button(out, hits, "+ 添加文件夹", [30.0, 134.0, 150.0, 36.0], Action::AddLibrary, skin, mouse);
-        let max_rows = ((h - 290.0) / 54.0).max(2.0) as usize;
+        // 与「返回」共用分隔线下的同一行；曲库列表随之上移，保持按钮到
+        // 首行的间距不变，底部提示的留白也不变。
+        button(out, hits, "+ 添加文件夹", [30.0, 98.0, 150.0, 36.0], Action::AddLibrary, skin, mouse);
+        let max_rows = ((h - 254.0) / 54.0).max(2.0) as usize;
         let start = ui
             .cursor
             .saturating_sub(max_rows / 2)
             .min(app.libraries.len().saturating_sub(max_rows));
-        let mut y = 206.0;
+        let mut y = 170.0;
         if app.libraries.is_empty() {
             label(out, "还没有曲库，点「+ 添加文件夹」。", 30.0, y, TXT_SMALL, skin.text);
         }
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
-            if k == ui.cursor {
+            // 启用曲库与选曲页「已选中」歌曲同款：select_hi 背景 + 3px
+            // accent 左边蓝线；光标行沿用同一外观。
+            let active = l.enabled || k == ui.cursor;
+            if active {
                 rect(out, row[0], row[1], row[2], row[3], skin.select_hi);
             } else if hovered(row, mouse) {
                 rect(out, row[0], row[1], row[2], row[3], skin.hover);
+            }
+            if active {
+                rect(out, row[0], row[1], 3.0, row[3], skin.accent);
             }
             let count = app.songs.iter().filter(|s| s.path.starts_with(&l.path)).count();
             label(out, &format!(
@@ -1582,7 +1592,8 @@ fn draw_settings(
 /// Binding panel: lanes in one horizontal row on top, shortcuts in two
 /// columns below. Clicking a slot arms capture; the next physical
 /// key is consumed by `game::update` (with IME disabled), so even keys an IME
-/// would normally swallow can be bound.
+/// would normally swallow can be bound. Clicking any slot or blank area
+/// cancels the capture rather than arming another slot.
 fn draw_keybinds(
     out: &mut Frame,
     hits: &mut Hits,
@@ -1591,7 +1602,14 @@ fn draw_keybinds(
     vp: Viewport,
     mouse: Mouse,
 ) {
-    backdrop(hits, vp);
+    // 录制态下空白处的背板命中改为取消录制；面板按钮在其后入栈，
+    // hit_at 逆序取最上层。录制中的槽位发 KeybindCaptureCancel，其它槽位
+    // 发 KeybindSlot，两者在 game::update 的录制态里都按取消处理。
+    if app.keybind_capture.is_some() {
+        hits.push(Hit { rect: [0.0, 0.0, vp.w, vp.h], action: Action::KeybindCaptureCancel });
+    } else {
+        backdrop(hits, vp);
+    }
     let pw = 780.0;
     let ph = 630.0;
     let px = (vp.w - pw) * 0.5;
@@ -1633,7 +1651,7 @@ fn draw_keybinds(
 
     let by = py + ph - 56.0;
     if app.keybind_capture.is_some() {
-        label(out, "请按下要绑定的键，按 Esc 取消", px + 220.0, by + 23.0, TXT_SMALL, skin.accent);
+        label(out, "请按下要绑定的键，点击槽位或空白处取消", px + 220.0, by + 23.0, TXT_SMALL, skin.accent);
     } else {
         label(out, "改动立即保存。", px + 220.0, by + 23.0, TXT_SMALL, skin.dim);
     }
@@ -1888,9 +1906,11 @@ fn draw_play(
                 // DJMAX records and video planes are assembled into the GPU
                 // BGA target before the main pass; one full-screen quad here
                 // replaces the old CPU-composed 512x512 tile / video layer.
-                out.push(Draw::BgaGpu {
-                    alpha: if djmax_bga { 1.0 } else { skin.bga_alpha },
-                });
+                // Both are drawn straight onto the original's opaque 800x600
+                // canvas. Only the static cover used as a backdrop
+                // (Draw::Bga) is dimmed by skin.bga_alpha; dimming this layer
+                // made video BGA look dark.
+                out.push(Draw::BgaGpu { alpha: 1.0 });
             }
             let layers = track.layers();
             let first = if gpu_mode { 1 } else { 0 };

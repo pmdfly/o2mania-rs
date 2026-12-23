@@ -208,7 +208,11 @@ fn timeline_uses_a_stateful_clip_array() {
     let t = Timeline::new(vcq, clips);
     assert!(t.has_events());
     let mut arr = t.clip_array();
-    assert_eq!(arr.entries.len(), 3);
+    // 0x45f5e0 appends one entry per VCQ record *including* segment
+    // headers 1..9 (no .vce, no groups); the first 0x10 bytes are the
+    // object header, so segment 0's head is not a record. 3 events + 9
+    // empty heads. These heads separate tracks for 0x45ec8c's i-1 clear.
+    assert_eq!(arr.entries.len(), 3 + TRACKS - 1);
     assert_eq!(arr.entries[0].name, "bg_8_1.vce");
     assert_eq!(arr.entries[0].kind, 3);
     assert!(records_at(&t, &mut arr, 0, 103).is_empty());

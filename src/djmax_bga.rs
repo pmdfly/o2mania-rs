@@ -10,6 +10,9 @@
 //! leading u32s, `VCQF` one, then exactly ten segments of `(u32, count)`,
 //! each followed by `count` records.  A record is an 8-byte `(frame, kind)`
 //! header; kind 1 has no payload, kinds 2/3 carry a 0x80-byte clip name.
+//! `0x463ca0` consumes the same bytes as a *linear* scan from offset 0x10
+//! (0x8c-stride vector via `0x466360`), so segment headers after the first
+//! also land in the clip array as empty-name records; see `clip_array()`.
 //! The timeline's frame axis is 60 frames per second of chart time, independent
 //! of BPM: `0x45eb93` multiplies `0x4558b0`'s half-second position by
 //! `[ebx+0x340]` (30.0, set by `0x45ea83`), and `0x4558b0` divides by the
@@ -668,18 +671,45 @@ impl Timeline {
         self.vcq.tracks.iter().any(|t| t.events.iter().any(|e| e.clip.is_some()))
     }
 
-    /// The flat clip array `0x466430` builds from the VCQ events, in track
-    /// order then event order. `0x45eb50` walks this array *every frame* and
-    /// clears entries' active bytes in place -- the schedule is stateful, not
-    /// a pure "last event per track wins" query.
+    /// The flat clip array `[this+0x34c]` built by `0x45f5e0`:
+    /// `0x463ca0` copies the first 0x10 bytes of the VCQ into the object
+    /// header and then scans the file linearly from offset 0x10, pushing
+    /// every 8-byte record header (plus its 0x80-byte name when kind is 2/3)
+    /// into a 0x8c-stride vector via `0x466360` (plain push_back, no sort).
+    /// That linear scan also picks up the *segment headers* `(param, count)`
+    /// of segments 1..9 as ordinary records: their name field is empty, so
+    /// `0x45f6f0` finds no `.vce` and `0x45fc89` still appends an entry with
+    /// no groups. `0x45f550` creates each entry with active=1.
     ///
-    /// `0x463da0` copies the VCE's first 0x18 header bytes into the clip
-    /// object at `entry+4`, so `entry+0x14` is exactly the VCE's +0x10
-    /// `frames` word -- the length `0x45ec21` uses for kind 2 and the
-    /// modulus `0x45eca0` uses for kind 3.
+    /// Those head entries are the reason `0x45ec8c` can clear just `i-1`:
+    /// its guard requires `2 <= prev.kind <= 3` and `prev.active == 1`,
+    /// while a head entry carries `kind = count` (0 or >3 in real scripts),
+    /// never draws (no clip -> `0x45ec52` skips it), and therefore separates
+    /// one track's last clip from the next track's first clip. Without them
+    /// the first clip of a later track deactivates a *future* clip of the
+    /// previous track (e.g. Baram's `twilight.vce` at f=1739 killing
+    /// `end.vce` at f=5939), and the ending scene never plays.
+    ///
+    /// `0x45eb50` walks this array *every frame* and clears entries' active
+    /// bytes in place -- the schedule is stateful, not a pure "last event per
+    /// track wins" query. `0x463da0` copies the VCE's first 0x18 header
+    /// bytes into the clip object at `entry+4`, so `entry+0x14` is exactly
+    /// the VCE's +0x10 `frames` word -- the length `0x45ec21` uses for kind 2
+    /// and the modulus `0x45eca0` uses for kind 3.
     pub fn clip_array(&self) -> ClipArray {
         let mut entries = Vec::new();
         for (track, t) in self.vcq.tracks.iter().enumerate() {
+            // 0x463ca0 starts at file offset 0x10, so the first segment
+            // header was consumed as object-header bytes and is not a
+            // record. Every later one is: (param, count) becomes a record
+            // with an empty name and kind = count (u8 here; clipping a
+            // count > 255 still leaves kind > 3, which 0x45ec1c skips).
+            if track > 0 {
+                let kind = t.events.len().min(u8::MAX as usize) as u8;
+                entries.push(ClipEntry {
+                    active: true, track, start: 0, kind, name: String::new(), length: 1,
+                });
+            }
             for e in &t.events {
                 let name = e.clip.clone().unwrap_or_default();
                 let length = self.clips.get(&name).map(|c| c.frames.max(1)).unwrap_or(1);

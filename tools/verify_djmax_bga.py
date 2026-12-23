@@ -308,9 +308,21 @@ def transform_at(clip, frame):
 
 
 def clip_array(timeline):
-    """0x466430 builds a flat clip array in track then event order."""
+    """0x45f5e0 builds [this+0x34c] in the VCQ file's linear record order.
+
+    0x463ca0 scans from offset 0x10 and 0x466360 push_backs every 8-byte
+    record header (+ 0x80 name for kind 2/3) into a 0x8c-stride vector; the
+    segment headers (param, count) of segments 1..9 are records too, with an
+    empty name (no .vce, no groups). 0x45fc89 appends one entry per record.
+    Those head entries (kind=count, 0 or >3) never draw and cannot satisfy
+    0x45ec8c's `2 <= prev.kind <= 3` guard, so they separate tracks: without
+    them a later track's first clip clears a future clip of the previous
+    track (Baram's end.vce at f=5939 dies at f=1739)."""
     out = []
     for track, (_, events) in enumerate(timeline["vcq"]["tracks"]):
+        if track > 0:  # first 0x10 bytes (incl. segment 0's header) are the object header
+            out.append(dict(active=True, track=track, start=0,
+                            kind=min(len(events), 255), name="", length=1))
         for ev_frame, kind, name in events:
             name = name or ""
             length = max(1, timeline["clips"][name]["frames"]) if name in timeline["clips"] else 1

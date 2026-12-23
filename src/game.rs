@@ -4963,17 +4963,37 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         return;
     }
-    // Capturing a binding is modal: the next physical key belongs to that slot,
-    // nothing else in this frame may act on it (or on the click/escape that
-    // opened the capture).
+    // Capturing a binding is modal for keyboard input: the next physical key
+    // belongs to that slot, and every key stays bindable (including Escape).
+    // Mouse cancellation is handled here because the early return below would
+    // otherwise swallow it before apply_action: clicking any slot, the blank
+    // backdrop or the close button just cancels, never re-arms on another slot.
     if let Some(slot) = app.keybind_capture {
-        if let Some(name) = input.key_presses.first().map(|s| s.as_str()) {
-            if name == "Escape" {
-                app.keybind_capture = None;
-            } else if crate::keys::KeyBindings::is_valid(name) {
-                app.config.keybinds.assign(slot, name);
-                app.keybind_capture = None;
-                save_cfg(app);
+        if let Some(a) = input.click.and_then(|(x, y)| hit_at(hits, x, y)) {
+            match a {
+                Action::KeybindCaptureCancel | Action::KeybindSlot(_) | Action::CloseKeybinds => {
+                    app.keybind_capture = None;
+                    if a == Action::CloseKeybinds {
+                        app.keybind_open = false;
+                    }
+                }
+                Action::KeybindReset => {
+                    app.keybind_capture = None;
+                    app.config.keybinds = crate::keys::KeyBindings::default();
+                    save_cfg(app);
+                }
+                _ => {}
+            }
+        }
+        // Only consume a physical key while still capturing: a click that
+        // cancelled this frame must not also write a binding.
+        if app.keybind_capture.is_some() {
+            if let Some(name) = input.key_presses.first().map(|s| s.as_str()) {
+                if crate::keys::KeyBindings::is_valid(name) {
+                    app.config.keybinds.assign(slot, name);
+                    app.keybind_capture = None;
+                    save_cfg(app);
+                }
             }
         }
         return;
@@ -5174,11 +5194,10 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 if input.backspace {
                     text.pop();
                 }
-                if input.escape {
-                    // 取消只收起光标：搜索是边打边筛的，保留最后一次文本。
-                    if field == EditField::Search {
-                        app.filter.search = text;
-                    }
+                // 搜索框不因返回快捷键失焦：它是边打边筛的，按返回键时
+                // 保留文本与光标，走下面的普通分支继续持有 edit。其余字段
+                // 仍按返回快捷键取消，只收起光标并保留最后一次文本。
+                if input.escape && field != EditField::Search {
                     need_clamp = true;
                 } else if input.enter {
                     app.edit = Some((field, text));

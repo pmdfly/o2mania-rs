@@ -602,7 +602,7 @@ impl ApplicationHandler for State {
                     };
                 if let Some(gfx) = self.gfx.as_mut() {
                     match gfx.draw(&scene.draws, &self.app.font, bga, bga_frames, &self.app.covers, vp,
-                                   gpu_bga.as_deref()) {
+                                   gpu_bga.as_ref()) {
                         Ok(a) => self.animating = a,
                         Err(_) => self.animating = false,
                     }

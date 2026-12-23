@@ -134,11 +134,20 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 /// 800x600 D3D canvas straight to the backbuffer; composing the same records
 /// on the GPU (rather than pixel-by-pixel into a CPU tile) is what removes the
 /// ~20-54 ms/frame scalar rasteriser and its fixed-resolution jaggies.
+/// 4:3 like the logical canvas, so sx == sy == 1.28 for DJMAX records (a
+/// square target stretched them vertically by 33%). 25% less area than 1024x1024
+/// for the offscreen Clear/compose. The compose pass now runs only when the
+/// snapshot changes, so this is a 30 Hz cost, not a per-render-frame cost.
 const BGA_TARGET_W: u32 = 1024;
-const BGA_TARGET_H: u32 = 1024;
+const BGA_TARGET_H: u32 = 768;
 /// Logical D3D canvas from `0x4fbd3c` / `0x4fe3d8`.
 const BGA_LOGICAL_W: f32 = 800.0;
 const BGA_LOGICAL_H: f32 = 600.0;
+/// Sanity ceiling for a decoder-reported frame size. Plane textures are now
+/// created on demand at exactly w x h (Y) and w/2 x h/2 (chroma), so there is
+/// no fixed texture to overrun; this only rejects corrupt/oversized headers.
+/// Shared with `video.rs::open` so the two checks never drift apart.
+pub const VIDEO_MAX_DIM: u32 = 8192;
 
 const BGA_VS: &str = r#"
 struct Uni { screen: vec2<f32>, };
@@ -195,11 +204,12 @@ fn fs_yuv(in: VOut) -> @location(0) vec4<f32> {
     // chroma in R/G (NV12 / I420 / YV12 / YUY2 are normalised to that layout
     // on upload); Rgb32 arrives as BGRA in a single Rgba8 texture instead.
     let y = textureSample(ytex, ysamp, in.uv).r;
-    // The chroma texture is written at cw x ch into a fixed 1024x1024
-    // texture, while the Y texture is written at w x h. With the quad's UV
-    // scaled to the Y plane's valid region, halving it lands exactly on the
-    // chroma plane's valid region (2x2 subsampling).
-    let uv = textureSample(uvtex, ysamp, in.uv * 0.5).rg;
+    // Both textures are created on demand at their exact plane sizes: Y at
+    // w x h, chroma at cw x ch (2x2 subsampling). The quad UV spans [0,1]
+    // over the whole BGA target, so one normalised coordinate addresses both
+    // planes correctly; no halving is needed (that was for the old fixed-size
+    // textures where chroma occupied only their top-left corner).
+    let uv = textureSample(uvtex, ysamp, in.uv).rg;
     let u = uv.r - 0.5;
     let v = uv.g - 0.5;
     let yy = 1.164 * (y - 0.0625);
@@ -237,6 +247,25 @@ struct BgaPassPlan {
 
 /// Six vertices for a full-target quad, in the same order as the main
 /// pipeline's TRIANGLE_LIST (0,0),(1,0),(0,1),(0,1),(1,0),(1,1).
+/// One video plane texture, sized to exactly the stream's plane extent.
+fn video_plane_tex(
+    device: &wgpu::Device,
+    label: &'static str,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    })
+}
+
 fn bga_full_quad(uv: [f32; 4], color: [f32; 4]) -> [BgaVertex; 6] {
     let (w, h) = (BGA_TARGET_W as f32, BGA_TARGET_H as f32);
     let mk = |x: f32, y: f32, u: f32, v: f32| BgaVertex { pos: [x, y], uv: [u, v], color };
@@ -379,7 +408,8 @@ pub struct Gfx {
     thumb_next: u32,
     /// GPU BGA: offscreen target plus the pipelines / caches used to fill it.
     /// Some handles are only read while `new` builds bind groups and
-    /// pipelines; they stay here so the underlying GPU resources outlive
+    /// pipelines (or while `ensure_video_textures` builds the on-demand
+    /// planes); they stay here so the underlying GPU resources outlive
     /// those objects instead of being dropped at the end of `new`.
     #[allow(dead_code)]
     bga_uniform_buf: wgpu::Buffer,
@@ -387,7 +417,6 @@ pub struct Gfx {
     #[allow(dead_code)]
     bga_uni_layout: wgpu::BindGroupLayout,
     bga_tex_layout: wgpu::BindGroupLayout,
-    #[allow(dead_code)]
     bga_yuv_layout: wgpu::BindGroupLayout,
     bga_vs: wgpu::ShaderModule,
     bga_tex_fs: wgpu::ShaderModule,
@@ -406,7 +435,6 @@ pub struct Gfx {
     /// Uses the main quad bind layout so the main pass can sample the target
     /// with the existing pipeline (uniforms, texture, sampler).
     bga_target_bind: wgpu::BindGroup,
-    #[allow(dead_code)]
     bga_clamp_sampler: wgpu::Sampler,
     bga_repeat_sampler: wgpu::Sampler,
     bga_vbuf: wgpu::Buffer,
@@ -420,11 +448,18 @@ pub struct Gfx {
     /// released old one -- reusing this long-lived cache would then bind the
     /// old texture to a different sprite (the "wrong texture on restart" bug).
     bga_sprites: HashMap<usize, (Arc<Vec<u8>>, wgpu::Texture, wgpu::BindGroup)>,
-    bga_yuv_y: wgpu::Texture,
-    bga_yuv_uv: wgpu::Texture,
-    bga_yuv_bind: wgpu::BindGroup,
-    bga_video_rgb: wgpu::Texture,
-    bga_video_rgb_bind: wgpu::BindGroup,
+    /// Video plane textures, created on demand for the current stream size.
+    /// Only one of the two sets is live: (y, uv, bind) for native YUV planes,
+    /// (rgb, rgb_bind) for the Rgb32 fallback. `video_tex_key` is the
+    /// (w, h, format-code) they were built for; a different stream rebuilds
+    /// them before the next upload. Holding the handles (rather than a bare
+    /// address) is what keeps the bind groups valid across a restart.
+    bga_yuv_y: Option<wgpu::Texture>,
+    bga_yuv_uv: Option<wgpu::Texture>,
+    bga_yuv_bind: Option<wgpu::BindGroup>,
+    bga_video_rgb: Option<wgpu::Texture>,
+    bga_video_rgb_bind: Option<wgpu::BindGroup>,
+    video_tex_key: Option<(u32, u32, u8)>,
     /// Atlas view / white texel / imageless records bind groups (tex layout).
     bga_atlas_bind: wgpu::BindGroup,
     bga_white_bind: wgpu::BindGroup,
@@ -437,6 +472,13 @@ pub struct Gfx {
     last_video: Option<Arc<VideoPlanes>>,
     /// Cached answer of `upload_video` for `last_video`.
     last_video_yuv: bool,
+    /// Identity of the snapshot last composed into `bga_target`. The worker
+    /// publishes at 60 Hz (DJMAX) or at the video's own cadence (29.97/15
+    /// fps), while the render loop can run at 240 Hz; a compose pass on every
+    /// render frame re-Cleared and re-sampled the whole 1024x768 target for
+    /// identical content. Holding the Arc keeps the address unique across a
+    /// restart so an allocator reuse cannot suppress a genuine new frame.
+    last_bga_snapshot: Option<Arc<GpuBgaFrame>>,
     /// Alpha of Draw::BgaGpu in the current frame.
     bga_gpu_alpha: Option<f32>,
     /// Frame counter driving the hover-scroll of clipped song-list lines.
@@ -879,41 +921,6 @@ impl Gfx {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Video planes: Y in R8Unorm, chroma in Rg8Unorm. Fixed maximum is
-        // enough for the 640x480 / 800x600 BGA videos in the real libraries.
-        let plane_tex = |label: &'static str, fmt: wgpu::TextureFormat| {
-            let t = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
-                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: fmt,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
-            });
-            t
-        };
-        let bga_yuv_y = plane_tex("video y", wgpu::TextureFormat::R8Unorm);
-        let bga_yuv_uv = plane_tex("video uv", wgpu::TextureFormat::Rg8Unorm);
-        let bga_yuv_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None, layout: &bga_yuv_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(
-                    &bga_yuv_y.create_view(&wgpu::TextureViewDescriptor::default())) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(
-                    &bga_yuv_uv.create_view(&wgpu::TextureViewDescriptor::default())) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&bga_clamp_sampler) },
-            ],
-        });
-        let bga_video_rgb = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("video rgb32"),
-            size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
-        });
         let tex_bind = |view: &wgpu::TextureView, samp: &wgpu::Sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None, layout: &bga_tex_layout,
@@ -923,8 +930,6 @@ impl Gfx {
                 ],
             })
         };
-        let bga_video_rgb_bind = tex_bind(
-            &bga_video_rgb.create_view(&wgpu::TextureViewDescriptor::default()), &bga_clamp_sampler);
         let bga_atlas_bind = tex_bind(&atlas_view, &bga_clamp_sampler);
         let white = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("bga white"),
@@ -996,15 +1001,17 @@ impl Gfx {
             bga_vbuf_cap,
             bga_quad_buf,
             bga_sprites: HashMap::new(),
-            bga_yuv_y,
-            bga_yuv_uv,
-            bga_yuv_bind,
-            bga_video_rgb,
-            bga_video_rgb_bind,
+            bga_yuv_y: None,
+            bga_yuv_uv: None,
+            bga_yuv_bind: None,
+            bga_video_rgb: None,
+            bga_video_rgb_bind: None,
+            video_tex_key: None,
             bga_atlas_bind,
             bga_white_bind,
             last_video: None,
             last_video_yuv: false,
+            last_bga_snapshot: None,
             bga_gpu_alpha: None,
             phase: 0,
             animating: false,
@@ -1686,6 +1693,59 @@ impl Gfx {
         key
     }
 
+    /// (Re)create the plane textures for exactly `w x h` at `format` (the
+    /// `VideoPlanes::format` code). Only one set is live: native YUV planes
+    /// (Y at w x h, chroma at w/2 x h/2), or the Rgb32 fallback. Called when
+    /// the key changes, i.e. on a video's first frame or when switching to a
+    /// stream of another size; the steady-state render loop never reaches it.
+    fn ensure_video_textures(&mut self, w: u32, h: u32, format: u8) -> bool {
+        let key = (w, h, format);
+        if self.video_tex_key == Some(key) { return format != 0; }
+        // Drop handles first; wgpu releases the underlying resources lazily,
+        // so this never blocks the frame that is about to upload.
+        self.bga_yuv_bind = None;
+        self.bga_yuv_y = None;
+        self.bga_yuv_uv = None;
+        self.bga_video_rgb_bind = None;
+        self.bga_video_rgb = None;
+        let (mut ytex, mut uvtex, mut yuv_bind) = (None, None, None);
+        let (mut rgbtex, mut rgb_bind) = (None, None);
+        if format != 0 {
+            let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+            let y = video_plane_tex(&self.device, "video y", w, h, wgpu::TextureFormat::R8Unorm);
+            let uv = video_plane_tex(&self.device, "video uv", cw, ch, wgpu::TextureFormat::Rg8Unorm);
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &self.bga_yuv_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(
+                        &y.create_view(&wgpu::TextureViewDescriptor::default())) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(
+                        &uv.create_view(&wgpu::TextureViewDescriptor::default())) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bga_clamp_sampler) },
+                ],
+            });
+            (ytex, uvtex, yuv_bind) = (Some(y), Some(uv), Some(bind));
+        } else {
+            let rgb = video_plane_tex(&self.device, "video rgb32", w, h, wgpu::TextureFormat::Bgra8Unorm);
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &self.bga_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(
+                        &rgb.create_view(&wgpu::TextureViewDescriptor::default())) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.bga_clamp_sampler) },
+                ],
+            });
+            (rgbtex, rgb_bind) = (Some(rgb), Some(bind));
+        }
+        self.bga_yuv_y = ytex;
+        self.bga_yuv_uv = uvtex;
+        self.bga_yuv_bind = yuv_bind;
+        self.bga_video_rgb = rgbtex;
+        self.bga_video_rgb_bind = rgb_bind;
+        self.video_tex_key = Some(key);
+        format != 0
+    }
+
     /// Publish the native MF planes as textures. Only byte-level plane
     /// reordering happens on the CPU; the BT.601 conversion and the rescale
     /// to the BGA target are `fs_yuv` + the sampler on the GPU.
@@ -1693,12 +1753,19 @@ impl Gfx {
     fn upload_video(&mut self, p: &VideoPlanes) -> bool {
         let w = p.w.max(1) as usize;
         let h = p.h.max(1) as usize;
+        // Sanity ceiling on a corrupt header; textures are now sized to the
+        // stream, so there is no fixed extent that write_texture can overrun.
+        if w > VIDEO_MAX_DIM as usize || h > VIDEO_MAX_DIM as usize {
+            return self.last_video_yuv;
+        }
+        let yuv = self.ensure_video_textures(w as u32, h as u32, p.format);
         let d = p.data.as_slice();
-        if p.format == 0 {
+        if !yuv {
+            let Some(tex) = self.bga_video_rgb.as_ref() else { return false; };
             let n = (w * h * 4).min(d.len());
             if n > 0 {
                 self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: &self.bga_video_rgb, mip_level: 0,
+                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0,
                         origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     &d[..n],
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * 4) as u32), rows_per_image: Some(h as u32) },
@@ -1715,8 +1782,10 @@ impl Gfx {
         } else {
             ys.extend_from_slice(&d[..ylen]);
         }
+        let Some(ytex) = self.bga_yuv_y.as_ref() else { return true; };
+        let Some(uvtex) = self.bga_yuv_uv.as_ref() else { return true; };
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.bga_yuv_y, mip_level: 0,
+            wgpu::TexelCopyTextureInfo { texture: ytex, mip_level: 0,
                 origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &ys,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32), rows_per_image: Some(h as u32) },
@@ -1754,7 +1823,7 @@ impl Gfx {
             _ => {}
         }
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.bga_yuv_uv, mip_level: 0,
+            wgpu::TexelCopyTextureInfo { texture: uvtex, mip_level: 0,
                 origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &uv,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((cw * 2) as u32), rows_per_image: Some(ch as u32) },
@@ -1798,17 +1867,13 @@ impl Gfx {
                 self.last_video_yuv = self.upload_video(p);
                 self.last_video = Some(Arc::clone(p));
             }
-            // The compose pass re-runs every render frame, so the video quad
-            // is always emitted; only the byte upload is gated above.
+            // The compose pass only runs on a new snapshot, so emitting the
+            // video quad here and uploading the planes above coincide.
             plan.video = Some((v.len() as u32, 6, self.last_video_yuv));
-            // All three video textures are fixed 1024x1024 and only their
-            // top-left w x h region holds this frame. Sample that region,
-            // not the whole texture (which showed a small top-left patch
-            // over an otherwise black panel, i.e. "video not playing").
-            let uv = [0.0, 0.0,
-                p.w as f32 / 1024.0,
-                p.h as f32 / 1024.0];
-            v.extend_from_slice(&bga_full_quad(uv, [1.0, 1.0, 1.0, 1.0]));
+            // Plane textures are created on demand at exactly this frame's
+            // size, so the whole texture is the valid region: UV [0,1] on
+            // both planes. fs_yuv no longer halves the chroma coordinate.
+            v.extend_from_slice(&bga_full_quad([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
         }
         if let Some(f) = frame {
             let sx = BGA_TARGET_W as f32 / BGA_LOGICAL_W;
@@ -2005,12 +2070,21 @@ impl Gfx {
         bga_frames: &[Arc<BgaImage>],
         covers: &[CoverState],
         vp: Viewport,
-        gpu_bga: Option<&GpuBgaFrame>,
+        gpu_bga: Option<&Arc<GpuBgaFrame>>,
     ) -> Result<bool, String> {
         self.phase = self.phase.wrapping_add(1);
         self.bga_gpu_alpha = None;
-        let bga_plan = if gpu_bga.is_some() {
-            self.prepare_bga_gpu(gpu_bga, bga)
+        // Compose the offscreen target only when the worker published a new
+        // snapshot. Between two snapshots the main pass keeps sampling the
+        // already-composed target; re-running the Clear + video/DJMAX quads
+        // at fps_limit for identical content was the 30 fps anchor.
+        let snapshot_changed = match (self.last_bga_snapshot.as_ref(), gpu_bga) {
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            _ => false,
+        };
+        let bga_plan = if snapshot_changed {
+            self.prepare_bga_gpu(gpu_bga.map(|a| a.as_ref()), bga)
         } else {
             BgaPassPlan::default()
         };
@@ -2034,8 +2108,8 @@ impl Gfx {
             self.flush_glyph_batch();
             break;
         }
-        // The offscreen compose pass only runs when the worker has published
-        // a snapshot (see `if gpu_bga.is_some()` below). On the first frame
+        // The offscreen compose pass only runs when a fresh worker snapshot
+        // exists (see `if snapshot_changed` below). On the first frame
         // of a song or a restart, `Draw::BgaGpu` can already be in the draw
         // list while the target still holds the previous song's last frame;
         // sampling it would flash stale content. Keep both passes gated by
@@ -2060,8 +2134,11 @@ impl Gfx {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // Fill the BGA target on the GPU: Eyecatch cover as the bottom layer,
         // video planes converted by fs_yuv, then DJMAX records in record order
-        // with their original SRCBLEND / DESTBLEND factor pairs.
-        if gpu_bga.is_some() {
+        // with their original SRCBLEND / DESTBLEND factor pairs. Only on a
+        // new worker snapshot; the main pass samples the same target every
+        // render frame.
+        if snapshot_changed {
+            self.last_bga_snapshot = gpu_bga.cloned();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bga compose"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2086,14 +2163,15 @@ impl Gfx {
                 pass.draw(start..start + count, 0..1);
             }
             if let Some((start, count, yuv)) = bga_plan.video {
-                if yuv {
-                    pass.set_pipeline(&self.bga_yuv_pipeline);
-                    pass.set_bind_group(1, &self.bga_yuv_bind, &[]);
-                } else {
-                    pass.set_pipeline(&self.bga_copy_pipeline);
-                    pass.set_bind_group(1, &self.bga_video_rgb_bind, &[]);
+                // The bind group matching this path is always Some after
+                // ensure_video_textures(); guard anyway so a missing texture
+                // can never reach set_bind_group with a stale layout.
+                let bind = if yuv { self.bga_yuv_bind.as_ref() } else { self.bga_video_rgb_bind.as_ref() };
+                if let Some(bind) = bind {
+                    pass.set_pipeline(if yuv { &self.bga_yuv_pipeline } else { &self.bga_copy_pipeline });
+                    pass.set_bind_group(1, bind, &[]);
+                    pass.draw(start..start + count, 0..1);
                 }
-                pass.draw(start..start + count, 0..1);
             }
             for g in &bga_plan.groups {
                 let Some(pipe) = self.bga_pipelines.get(&g.key) else { continue };

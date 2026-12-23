@@ -234,7 +234,7 @@ pub enum Action {
     ResetSettingsCancel,
     /// 重置确认面板里的「同时恢复默认键位」开关。
     ToggleResetKeybinds,
-    /// 设置页「按键设置」面板；点某一槽后等待按键，Esc 或取消按钮退出录制。
+    /// 设置页「按键设置」面板；点某一槽后等待按键，点击任意槽位或空白处退出录制。
     OpenKeybinds,
     CloseKeybinds,
     KeybindSlot(u8),
