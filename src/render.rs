@@ -129,12 +129,14 @@ fn button_sized(
 
 /// Greyed-out control: same shape as `button`, dimmer foreground and no hit
 /// region, so clicking it cannot change the setting behind it. The 1px inset
-/// border uses the normal button's fill colour so disabled slots stay readable
-/// against the page background.
-fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], size: f32, skin: &Skin) {
-    // 置灰按钮用 2px 内描边，颜色与正常按钮填充色一致。
-    rect(out, r[0], r[1], r[2], r[3], skin.field);
-    rect(out, r[0] + 2.0, r[1] + 2.0, (r[2] - 4.0).max(0.0), (r[3] - 4.0).max(0.0), skin.bg);
+/// border (in integer physical pixels) uses the normal button's fill colour so
+/// disabled slots stay readable against the page background.
+fn disabled_button(out: &mut Frame, text: &str, r: [f32; 4], size: f32, skin: &Skin, scale: f32) {
+    // 置灰按钮用 1px 内描边，颜色与正常按钮填充色一致。走与刻度 / 条带
+    // 相同的物理像素网格：普通 rect 在 125% / 175% 下四边会覆盖 1/2 行不等。
+    let h = hair(scale);
+    rect_px(out, r[0], r[1], r[2], r[3], skin.field, scale);
+    rect_px(out, r[0] + h, r[1] + h, (r[2] - 2.0 * h).max(0.0), (r[3] - 2.0 * h).max(0.0), skin.bg, scale);
     center_in(out, text, r, size, skin.dim.with_alpha(0.45));
 }
 
@@ -262,14 +264,18 @@ struct Layout {
 }
 
 fn layout(skin: &Skin, vp: Viewport, pos: FieldPosition, lanes: usize) -> Layout {
-    // 轨道宽度按窗口宽度的比例取原尺寸的 60%，不再有固定上限：窗口越宽
-    // 轨道越宽。上限保证三种弹奏区位置下两侧竖条、间距与 150px 明细区
-    // 都放得下（居中时左右各需 214px，最紧，故取 vp.w-428）。
-    let raw_w = vp.w * skin.lane_w_ratio * 0.60 * LANE_COUNT as f32;
+    // 轨道宽度按窗口宽度的比例取原尺寸的 60%，再收窄 15%（0.60 -> 0.51），
+    // 7 轨基准轨宽取整；field_w 由取整后的轨宽派生，保证背景 / 分隔线 /
+    // 右侧竖条与逐轨元素严格对齐。窗口越宽轨道越宽，上限保证三种弹奏区
+    // 位置下两侧竖条、间距与 150px 明细区都放得下（居中左右各需 214px，
+    // 最紧，故取 vp.w-428）。
+    let raw_w = vp.w * skin.lane_w_ratio * 0.51 * LANE_COUNT as f32;
     let max_w = (vp.w - 428.0).max(240.0);
+    let scaled_w = raw_w.min(max_w).max(120.0);
+    let base_lane = (scaled_w / LANE_COUNT as f32).round().max(1.0);
     // 演奏区整体宽度恒定（7 轨时的宽度）；少于 7 轨时把宽度均摊给
     // 保留下来的中间轨道，x0 与两侧竖条 / 明细区的位置都不动。
-    let field_w = raw_w.min(max_w).max(120.0);
+    let field_w = base_lane * LANE_COUNT as f32;
     let lane_w = field_w / lanes.max(1) as f32;
     // 两侧竖条（血条/护盾/连击条）各 BAR_W(12px) + 12px 间距，位置偏移要给它们留位。
     let side = BAR_W + 12.0;
@@ -379,8 +385,11 @@ const ROW_GAP: f32 = 6.0;
 /// 右侧三个主按钮跨满上下两行的高度。
 const MAIN_BTN_H: f32 = 2.0 * BB_H + ROW_GAP;
 const SPEED_LABEL_W: f32 = 4.0 * TXT_SMALL;
-const SPEED_BTN_W: f32 = 24.0;
+/// 速度按钮要放得下最长的自定义键名（`Num 9` / `R shift` 约 36px）。
+const SPEED_BTN_W: f32 = 42.0;
 const SPEED_BOX_W: f32 = 60.0;
+/// 轨道数 3 / 5 / 7 的单选按钮：比 BB_W 窄，补回速度按钮加宽占的量。
+const KEY_BTN_W: f32 = 56.0;
 const BULK_BTN_W: f32 = 50.0;
 const SEARCH_BTN_W: f32 = 60.0;
 const MIN_SEARCH_W: f32 = 40.0;
@@ -422,7 +431,7 @@ fn select_layout(w: f32, left_w: f32) -> (f32, f32) {
     let filter_gap = FILTER_GAP + (avail - (half_w - MIN_SEARCH_W)) / gaps;
     // 下行 13 个控件、12 个间隔，两端与上行严格对齐。
     let lower_sum = SPEED_LABEL_W + 2.0 * SPEED_BTN_W + SPEED_BOX_W
-        + 3.0 * BULK_BTN_W + 6.0 * BB_W;
+        + 3.0 * BULK_BTN_W + 3.0 * KEY_BTN_W + 3.0 * BB_W;
     let lower_gap = ((left_w - lower_sum) / 12.0).max(2.0);
     let gap = filter_gap.min(lower_gap);
     let search_w = (count_x - 58.0 - fixed - gaps * gap)
@@ -526,7 +535,7 @@ fn draw_select(
                 Action::ToggleFormat(i as u8), skin, mouse,
             );
         } else {
-            disabled_button(out, name, r, FILTER_FS, skin);
+            disabled_button(out, name, r, FILTER_FS, skin, vp.scale);
         }
         fx += fw + gap;
     }
@@ -623,6 +632,9 @@ fn draw_select(
     // 分隔线在按钮区上方 8px；按钮下边距窗口下边也为 8px，上下留白对称。
     let bottom_top = h - MAIN_BTN_H - 8.0;
     let (cw, ch) = app.cover_size.size();
+    // 堆叠聚合行：每张封面缩到槽位的 92.5%（大档即 148x111），与槽位同比例。
+    let card_w = cw * 148.0 / 160.0;
+    let card_h = ch * 111.0 / 120.0;
     let row_h = app.cover_size.row_h();
     let lines = app.cover_size.lines();
     let max_rows = ((bottom_top - list_top - 4.0) / row_h).max(2.0) as usize;
@@ -641,7 +653,7 @@ fn draw_select(
     let sb_x = w - 20.0 - sb_w;
 
     if app.songs.is_empty() {
-        label(out, "没有找到 .ojn 谱面。", 28.0, list_top + 30.0, TXT_LARGE, skin.text);
+        label(out, "没有找到歌曲", 28.0, list_top + 30.0, TXT_LARGE, skin.text);
         label(out, "点右上角「曲库管理」添加歌曲文件夹。", 28.0, list_top + 62.0, TXT_SMALL, skin.accent);
         label(out, &format!("默认目录：{}", app.config.songs_dir.display()), 28.0, list_top + 92.0, TXT_SMALL, skin.dim);
     } else if vis.is_empty() {
@@ -691,16 +703,29 @@ fn draw_select(
             // 封面 + 收藏红心（左上角）。聚合行把前几张封面错开叠成一摞。
             let cy = y + 4.0;
             if let Some(g) = group {
+                // 三张封面把剩余宽 / 高均分成 (4, 3) 的对角错开，整体落在
+                // 160x120 槽位内；边框取 1 个整数物理像素，与置灰按钮同口径，
+                // 避免非整数缩放下粗细不一。
+                let n = g.covers.len().max(1) as f32;
+                let step_x = (cw - card_w) / n;
+                let step_y = (ch - card_h) / n;
+                let border = hair(vp.scale);
+                // 封面矩形本身也对齐物理网格，边框露出的四边才恒为 1 个整数
+                // 物理像素（否则未对齐的封面边界会把某一边吃掉半像素）。
+                let q = |v: f32| px_snap(v, vp.scale);
+                let (cw_p, ch_p) = (q(card_w), q(card_h));
                 // 从最底层（偏移最大）画到最上层，每层加一圈暗边框当卡边。
                 for (k, &si) in g.covers.iter().enumerate().rev() {
-                    let step = k as f32 * 4.0;
-                    let x = cx + step;
-                    rect(out, x - 2.0, cy - 2.0, cw + 4.0, ch + 4.0, skin.divider);
+                    let x = q(cx + k as f32 * step_x);
+                    let y = q(cy + k as f32 * step_y);
+                    rect_px(out, x - border, y - border,
+                            cw_p + 2.0 * border, ch_p + 2.0 * border,
+                            skin.divider, vp.scale);
                     match app.covers.get(si) {
                         Some(CoverState::Ready(_)) => {
-                            out.push(Draw::Cover { song: si, x, y: cy, w: cw, h: ch });
+                            out.push(Draw::Cover { song: si, x, y, w: cw_p, h: ch_p });
                         }
-                        _ => rect(out, x, cy, cw, ch, skin.key_cap),
+                        _ => rect(out, x, y, cw_p, ch_p, skin.key_cap),
                     }
                 }
                 // 右上角标出张数，堆叠看不清时仍能分辨是聚合行。
@@ -800,8 +825,11 @@ fn draw_select(
             if let Some(g) = group {
                 hits.push(Hit { rect: r, action: Action::ToggleGroup(g.id) });
                 // 堆叠封面也点成展开，不打开某张单独的大图。
+                let n = g.covers.len().max(1) as f32;
                 hits.push(Hit {
-                    rect: [cx, cy, cw + (g.covers.len().saturating_sub(1) as f32 * 4.0), ch],
+                    rect: [cx, cy,
+                           card_w + g.covers.len().saturating_sub(1) as f32 * (cw - card_w) / n,
+                           card_h],
                     action: Action::ToggleGroup(g.id),
                 });
             } else {
@@ -963,7 +991,7 @@ fn draw_select(
     if app.multi_select {
         button_sized(out, hits, "全选", [ux, by, BB_W, BB_H], BB_FS, Action::ToggleSelectAll, skin, mouse);
     } else {
-        disabled_button(out, "全选", [ux, by, BB_W, BB_H], BB_FS, skin);
+        disabled_button(out, "全选", [ux, by, BB_W, BB_H], BB_FS, skin, vp.scale);
     }
     ux += BB_W + gap;
     button_sized(out, hits, "取消选择", [ux, by, BB_W, BB_H], BB_FS, Action::ClearSelection, skin, mouse);
@@ -977,7 +1005,7 @@ fn draw_select(
             [ux, by, BB_W, BB_H], BB_FS, Action::ToggleOrder, skin, mouse,
         );
     } else {
-        disabled_button(out, "顺序", [ux, by, BB_W, BB_H], BB_FS, skin);
+        disabled_button(out, "顺序", [ux, by, BB_W, BB_H], BB_FS, skin, vp.scale);
     }
     // 警告临时占用「已选歌曲信息」这一格：3 秒后或触发选择 / 取消选择时恢复。
     let warn = crate::game::notice_text(app);
@@ -1023,14 +1051,15 @@ fn draw_select(
     let mut lx = 24.0;
     let adv = |x: &mut f32, w: f32| { let at = *x; *x += w + gap; at };
     let lower_sum = SPEED_LABEL_W + 2.0 * SPEED_BTN_W + SPEED_BOX_W
-        + 3.0 * BULK_BTN_W + 6.0 * BB_W;
+        + 3.0 * BULK_BTN_W + 3.0 * KEY_BTN_W + 3.0 * BB_W;
     let speed_label_w = SPEED_LABEL_W + (left_w - lower_sum - 12.0 * gap).max(0.0);
 
     // 下落速度显示改为输入框：失焦或回车时由 commit_edit 验证，不合法提示、合法才应用。
     label(out, "下落速度", lx, row2_y + 20.0, TXT_SMALL, skin.dim);
     lx += speed_label_w + gap;
     let b1 = adv(&mut lx, SPEED_BTN_W);
-    button(out, hits, "-", [b1, row2_y, SPEED_BTN_W, BB_H], Action::SpeedDown, skin, mouse);
+    let down_key = KeyBindings::display(app.config.keybinds.name_at((LANES + SH_SLOWER) as u8));
+    button(out, hits, &down_key, [b1, row2_y, SPEED_BTN_W, BB_H], Action::SpeedDown, skin, mouse);
     let speed_focused = edit_text(app, EditField::Speed).is_some();
     let speed_display = match edit_text(app, EditField::Speed) {
         Some(t) => t.to_string(),
@@ -1039,7 +1068,8 @@ fn draw_select(
     let bx = adv(&mut lx, SPEED_BOX_W);
     edit_box(out, hits, [bx, row2_y, SPEED_BOX_W, BB_H], &speed_display, "", speed_focused, Action::FocusSpeed, skin);
     let b2 = adv(&mut lx, SPEED_BTN_W);
-    button(out, hits, "+", [b2, row2_y, SPEED_BTN_W, BB_H], Action::SpeedUp, skin, mouse);
+    let up_key = KeyBindings::display(app.config.keybinds.name_at((LANES + SH_FASTER) as u8));
+    button(out, hits, &up_key, [b2, row2_y, SPEED_BTN_W, BB_H], Action::SpeedUp, skin, mouse);
 
     // 批量难度：非多选或按等级排序时整组置灰，保持位置稳定。
     let bulk = app.multi_select && app.sort != SortKey::Level;
@@ -1050,13 +1080,13 @@ fn draw_select(
         if bulk {
             button_sized(out, hits, name, r, BB_FS, Action::BulkDifficulty(i as u8), skin, mouse);
         } else {
-            disabled_button(out, name, r, BB_FS, skin);
+            disabled_button(out, name, r, BB_FS, skin, vp.scale);
         }
     }
     // 轨道数 3 / 5 / 7 互斥单选；少于 7 键时其余轨道由原版等价的 AUTO 演奏。
     for (i, &n) in [3u8, 5, 7].iter().enumerate() {
-        let at = adv(&mut lx, BB_W);
-        toggle_button(out, hits, &format!("{}键", n), [at, row2_y, BB_W, BB_H], BB_FS, app.key_count == n, Action::KeyCountSet(n), skin, mouse);
+        let at = adv(&mut lx, KEY_BTN_W);
+        toggle_button(out, hits, &format!("{}键", n), [at, row2_y, KEY_BTN_W, BB_H], BB_FS, app.key_count == n, Action::KeyCountSet(n), skin, mouse);
     }
     // 随机谱面：BMS 每次重摇分支，OJN 用混乱戒指式轨道置换。
     let r1 = adv(&mut lx, BB_W);
@@ -1076,7 +1106,7 @@ fn draw_select(
     button_colored(out, hits, "自动播放", [auto_x, by, main_w, main_h], TXT_LARGE, Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse, Some(&auto_sub));
     button_colored(out, hits, "播放", [play_x, by, main_w, main_h], TXT_LARGE, Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse, Some(&play_sub));
     // 双打尚未实现，置灰且不注册命中区。
-    disabled_button(out, "双打", [double_x, by, main_w, main_h], TXT_LARGE, skin);
+    disabled_button(out, "双打", [double_x, by, main_w, main_h], TXT_LARGE, skin, vp.scale);
 
     if app.audio.is_silent() {
         label(out, "[静音：没有音频设备]", w - 200.0, 68.0, TXT_SMALL, skin.dim);
@@ -1438,8 +1468,8 @@ fn draw_settings(
     let fps_value_x = x + 172.0;
     let vsync = app.config.vsync;
     if vsync {
-        disabled_button(out, "-30", fps_down, TXT_SMALL, skin);
-        disabled_button(out, "+30", fps_up, TXT_SMALL, skin);
+        disabled_button(out, "-30", fps_down, TXT_SMALL, skin, vp.scale);
+        disabled_button(out, "+30", fps_up, TXT_SMALL, skin, vp.scale);
         // 与显示器刷新率对齐：显示实测刷新率而不是被忽略的 fps_limit。
         let hz = if app.refresh_hz > 0 {
             format!("{} fps", app.refresh_hz)
@@ -1747,7 +1777,7 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-/// 生命条：从下往上高饱和红→黄→绿渐变，直角、1px 描边、每 5% 一道刻度。
+/// 生命条：从下往上高饱和红→黄→绿渐变，直角、整数物理像素描边、每 5% 一道刻度。
 fn life_bar(
     out: &mut Frame,
     x: f32,
@@ -1853,8 +1883,19 @@ fn draw_play(
             // BASE / POOR / LAYER / LAYER2 in that order; each samples its own
             // atlas quadrant. Video occupies the base layer.
             let djmax_bga = play.song.format == crate::songdb::SongFormat::Djmax;
-            for layer in 0..4 {
-                if let Some((image, opacity)) = track.layer(layer) {
+            let gpu_mode = track.gpu_mode();
+            if gpu_mode {
+                // DJMAX records and video planes are assembled into the GPU
+                // BGA target before the main pass; one full-screen quad here
+                // replaces the old CPU-composed 512x512 tile / video layer.
+                out.push(Draw::BgaGpu {
+                    alpha: if djmax_bga { 1.0 } else { skin.bga_alpha },
+                });
+            }
+            let layers = track.layers();
+            let first = if gpu_mode { 1 } else { 0 };
+            for layer in first..4 {
+                if let Some((image, opacity)) = layers[layer] {
                     out.push(Draw::BgaFrame {
                         image,
                         layer,
@@ -1864,8 +1905,8 @@ fn draw_play(
                         // DJMAX is always 1.0 (from_djmax).
                         alpha: if djmax_bga { opacity } else { skin.bga_alpha * opacity },
                         // DJMAX composes the 800x600 D3D canvas into the
-                        // whole quadrant; BMS layers/video keep the aspect
-                        // crop used for square #BMPxx / video frames.
+                        // whole quadrant; BMS layers keep the aspect crop
+                        // used for square #BMPxx frames.
                         stretch: djmax_bga,
                     });
                 }
@@ -2171,7 +2212,8 @@ fn draw_play(
         box_text(out, &format!("帧率 {:.0}", fps), [fps_x, btn_y, fps_w, btn_h], TXT_SMALL, skin.accent, false);
     }
     // 警告跟在判定规则下一行，左端同为 24；居左时排到右上三行最下。
-    // 警告固定显示：OJM 不可用，或 BMS 按键音未找到 / 解码失败；细节走诊断输出。
+    // 警告固定显示：OJM 不可用、BMS 按键音未找到 / 解码失败，或 VOS 的
+    // MIDI 端口打开失败；细节走诊断输出。
     if let Some(w) = &play.warning {
         if right_hud {
             right_text(out, w, [rh_x, btn_y + btn_h + 70.0, rh_w, 28.0], TXT_SMALL, skin.warn);
@@ -2327,7 +2369,7 @@ fn draw_play(
         "区间练习：按 1 设置起点"
     };
     let info = format!(
-        "音符下落速度：{:.2}（按{}减速，按{}加速） 音乐播放速度：{:.1}（按{}减速，按{}加速，按{}恢复）{}",
+        "音符下落速度：{:.2}（按{}减速，按{}加速） 音乐播放速度：{:.1}（按{}减速，按{}加速，按{}恢复） {}",
         play.speed,
         key(SH_SLOWER),
         key(SH_FASTER),

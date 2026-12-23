@@ -11,7 +11,7 @@
 //! * even then some FourCCs only offer a native YUV output type. We try RGB32
 //!   first and fall back to NV12 / YUY2 / I420 / YV12, converting ourselves.
 
-use crate::draw::BgaImage;
+use crate::bga_gpu::VideoPlanes;
 use std::path::Path;
 use std::sync::Arc;
 use windows::core::{GUID, PCWSTR};
@@ -42,7 +42,7 @@ fn fourcc_subtype(fourcc: u32) -> GUID {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputFormat {
+pub(crate) enum OutputFormat {
     /// D3DFMT_X8R8G8B8 == 22, fourcc used for MFVideoFormat_RGB32.
     Rgb32,
     Nv12,
@@ -61,6 +61,16 @@ impl OutputFormat {
             OutputFormat::I420 => fourcc_subtype(0x30323449), // 'I420'
             OutputFormat::Iyuv => fourcc_subtype(0x56555949), // 'IYUV'
             OutputFormat::Yv12 => fourcc_subtype(0x32315659), // 'YV12'
+        }
+    }
+    /// Code carried in `VideoPlanes::format` for the GPU shader.
+    fn code(self) -> u8 {
+        match self {
+            OutputFormat::Rgb32 => 0,
+            OutputFormat::Nv12 => 1,
+            OutputFormat::Yuy2 => 2,
+            OutputFormat::I420 | OutputFormat::Iyuv => 3,
+            OutputFormat::Yv12 => 4,
         }
     }
     /// Bytes needed for one frame of `w` x `h` pixels.
@@ -83,10 +93,17 @@ pub struct VideoReader {
     width: u32,
     height: u32,
     format: OutputFormat,
-    last: Option<Arc<BgaImage>>,
+    last: Option<Arc<VideoPlanes>>,
     next_ms: f64,
     ended: bool,
 }
+
+// The Source Reader is created after CoInitializeEx(COINIT_MULTITHREADED) and
+// is only ever touched by the single BGA worker thread; MF's Source Reader is
+// safe to use across apartments in that mode. This lets `BgaTrack` (and thus
+// the whole stateful producer) move to the worker.
+#[cfg(windows)]
+unsafe impl Send for VideoReader {}
 
 impl VideoReader {
     pub fn open(path: &Path) -> Option<Self> {
@@ -190,16 +207,16 @@ impl VideoReader {
 
     /// Return the frame that should be showing `target_ms` milliseconds after
     /// the chart's first beat. Only the current frame is kept in memory.
-    pub fn frame_at(&mut self, target_ms: f64) -> Option<Arc<BgaImage>> {
+    pub fn frame_at(&mut self, target_ms: f64) -> Option<Arc<VideoPlanes>> {
         if self.ended {
             return self.last.clone();
         }
-        // A slow render frame used to make this loop decode every frame it
-        // missed in one go: one huge hitch, then idle frames. Cap the catch-up
-        // so the work is spread over the following frames instead. One frame
-        // per render frame is enough: at a 60 fps limit with 30 fps video the
+        // A slow worker tick used to make this loop decode every frame it
+        // missed in one go: one huge hitch, then idle ticks. Cap the catch-up
+        // so the work is spread over the following BGA frames instead. One
+        // frame per 60 Hz BGA clock frame is enough: with 30 fps video the
         // loop naturally skips every other call, whereas a budget of 2 decoded
-        // (and displayed) a frame ahead and doubled the per-frame CPU cost.
+        // (and displayed) a frame ahead and doubled the per-tick decode cost.
         let mut budget = 1;
         while self.next_ms <= target_ms && budget > 0 {
             budget -= 1;
@@ -245,17 +262,16 @@ impl VideoReader {
                         let h = self.height as usize;
                         let need = self.format.buffer_len(w, h);
                         if !ptr.is_null() && len as usize >= need {
-                            let src = std::slice::from_raw_parts(ptr, need);
-                            let full = to_rgba(self.format, w, h, src);
-                            // Hand the BGA layer exactly its atlas quadrant
-                            // size: gfx can then memcpy it straight to the
-                            // texture instead of running a Triangle resize on
-                            // every video frame (the old per-frame hotspot).
-                            let rgba = resize_nearest(&full, w, h, VIDEO_TILE as usize, VIDEO_TILE as usize);
-                            self.last = Some(Arc::new(BgaImage {
-                                w: VIDEO_TILE,
-                                h: VIDEO_TILE,
-                                rgba,
+                            // Copy the native planes verbatim. YUV -> RGB
+                            // and the rescale to the BGA target are done by
+                            // the GPU; the old per-pixel BT.601 loop and
+                            // nearest-neighbour rescale ran for every decoded
+                            // video frame on the render thread.
+                            self.last = Some(Arc::new(VideoPlanes {
+                                w: self.width,
+                                h: self.height,
+                                format: self.format.code(),
+                                data: Arc::new(src[..need].to_vec()),
                             }));
                         }
                         let _ = buffer.Unlock();
@@ -266,144 +282,6 @@ impl VideoReader {
                 return false;
             }
             true
-        }
-    }
-}
-
-/// BT.601 limited-range YUV -> RGB, clamped to [0, 255]. Fixed-point with a
-/// 10-bit fractional scale keeps it within one unit of the float version, but
-/// avoids six f32 multiplies and three saturating f32->u8 casts per pixel --
-/// this runs over every pixel of every decoded video frame on the render
-/// thread. Coefficients are round(1.164, 1.596, 0.392, 0.813, 2.017 * 1024).
-#[inline]
-fn yuv_pixel(y: u8, u: u8, v: u8) -> [u8; 3] {
-    const SCALE: i32 = 1024;
-    let yy = (y as i32 - 16) * 1192;
-    let uu = u as i32 - 128;
-    let vv = v as i32 - 128;
-    // Scale once at the end, like the float form, so rounding cannot drift
-    // by more than one unit per channel.
-    let r = (yy + 1634 * vv) / SCALE;
-    let g = (yy - 401 * uu - 832 * vv) / SCALE;
-    let b = (yy + 2065 * uu) / SCALE;
-    [
-        r.clamp(0, 255) as u8,
-        g.clamp(0, 255) as u8,
-        b.clamp(0, 255) as u8,
-    ]
-}
-
-/// BGA layer quadrant size in gfx's atlas; video frames are produced at
-/// exactly this size so no per-frame resampling is needed at upload time.
-const VIDEO_TILE: u32 = 512;
-
-/// Cheap nearest-neighbour RGBA rescale. Used once per decoded video frame,
-/// replacing the much costlier Triangle resize that used to run on the render
-/// thread for every frame.
-fn resize_nearest(src: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> Vec<u8> {
-    if w == 0 || h == 0 || dw == 0 || dh == 0 || src.len() < w * h * 4 {
-        return Vec::new();
-    }
-    let mut out = vec![0u8; dw * dh * 4];
-    for y in 0..dh {
-        let sy = (y * h / dh).min(h - 1);
-        for x in 0..dw {
-            let sx = (x * w / dw).min(w - 1);
-            let d = (y * dw + x) * 4;
-            let s = (sy * w + sx) * 4;
-            out[d..d + 4].copy_from_slice(&src[s..s + 4]);
-        }
-    }
-    out
-}
-
-/// A plain helper instead of a closure: capturing `&mut rgba` in a closure
-/// would keep the borrow alive until the end of the scope and conflict with
-/// returning the buffer (and needs `let mut` just to be callable).
-fn put(rgba: &mut [u8], w: usize, x: usize, y: usize, rgb: [u8; 3]) {
-    let j = (y * w + x) * 4;
-    rgba[j] = rgb[0];
-    rgba[j + 1] = rgb[1];
-    rgba[j + 2] = rgb[2];
-    rgba[j + 3] = 255;
-}
-
-fn to_rgba(fmt: OutputFormat, w: usize, h: usize, src: &[u8]) -> Vec<u8> {
-    let mut rgba = vec![0u8; w * h * 4];
-    if fmt == OutputFormat::Rgb32 {
-        for i in 0..w * h {
-            let j = i * 4;
-            put(&mut rgba, w, i % w, i / w, [src[j + 2], src[j + 1], src[j]]);
-        }
-        return rgba;
-    }
-    // Chroma lookup at 2x2-subsampled (cx, cy) for the four 4:2:0 layouts.
-    let half_w = w / 2;
-    let half_h = h / 2;
-    let plane = w * h;
-    let chroma = |cx: usize, cy: usize| -> (u8, u8) {
-        let i = cy * half_w + cx;
-        match fmt {
-            OutputFormat::Nv12 => (
-                src.get(plane + i * 2).copied().unwrap_or(128),
-                src.get(plane + i * 2 + 1).copied().unwrap_or(128),
-            ),
-            OutputFormat::Yv12 => (
-                src.get(plane + half_w * half_h + i).copied().unwrap_or(128),
-                src.get(plane + i).copied().unwrap_or(128),
-            ),
-            // I420 / IYUV share a memory layout.
-            _ => (
-                src.get(plane + i).copied().unwrap_or(128),
-                src.get(plane + half_w * half_h + i).copied().unwrap_or(128),
-            ),
-        }
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let yy = src.get(y * w + x).copied().unwrap_or(16);
-            let (u, v) = if fmt == OutputFormat::Yuy2 {
-                let j = y * w * 2 + (x / 2) * 4;
-                (
-                    src.get(j + 1).copied().unwrap_or(128),
-                    src.get(j + 3).copied().unwrap_or(128),
-                )
-            } else {
-                chroma(x / 2, y / 2)
-            };
-            put(&mut rgba, w, x, y, yuv_pixel(yy, u, v));
-        }
-    }
-    rgba
-}
-
-#[cfg(test)]
-mod yuv_tests {
-    use super::yuv_pixel;
-
-    /// The fixed-point conversion replaced the float one to cut the per-pixel
-    /// cost of every decoded video frame; keep it within one unit per channel
-    /// so the BGA does not visibly change colour.
-    #[test]
-    fn fixed_point_matches_float_within_one_unit() {
-        for y in (0..=255).step_by(7) {
-            for u in (0..=255).step_by(11) {
-                for v in (0..=255).step_by(13) {
-                    let yy = (y as f32 - 16.0) * 1.164;
-                    let uu = u as f32 - 128.0;
-                    let vv = v as f32 - 128.0;
-                    let want = [
-                        (yy + 1.596 * vv).clamp(0.0, 255.0) as u8,
-                        (yy - 0.392 * uu - 0.813 * vv).clamp(0.0, 255.0) as u8,
-                        (yy + 2.017 * uu).clamp(0.0, 255.0) as u8,
-                    ];
-                    let got = yuv_pixel(y as u8, u as u8, v as u8);
-                    for c in 0..3 {
-                        let d = (want[c] as i32 - got[c] as i32).abs();
-                        assert!(d <= 1, "y={y} u={u} v={v} ch={c}: {} vs {}", want[c], got[c]);
-                    }
-                }
-            }
         }
     }
 }

@@ -595,6 +595,35 @@ fn from_vos_file(path: &Path, library: &str) -> Option<SongEntry> {
     })
 }
 
+/// One directory entry -> its song. Split out of `walk` so the top level can
+/// hand each entry (subdirectory or file) to an independent worker.
+fn song_from_path(
+    p: &Path,
+    library: &str,
+    db: &DjmaxDb,
+    paks: &[(PathBuf, PakArchive)],
+) -> Option<SongEntry> {
+    let e = p.extension().and_then(|x| x.to_str())?;
+    if e.eq_ignore_ascii_case("ojn") {
+        from_file(p, library)
+    } else if e.eq_ignore_ascii_case("bms")
+        || e.eq_ignore_ascii_case("bme")
+        || e.eq_ignore_ascii_case("bml")
+    {
+        from_bms_file(p, library)
+    } else if e.eq_ignore_ascii_case("bmson") {
+        from_bmson_file(p, library)
+    } else if e.eq_ignore_ascii_case("pt") {
+        from_pt_file(p, library, db, paks)
+    } else if e.eq_ignore_ascii_case("vos") || e.eq_ignore_ascii_case("vow") {
+        // `.vow` is VOS Creator's own output (VOS022 / VOS006);
+        // the game reads both extensions from Album/.
+        from_vos_file(p, library)
+    } else {
+        None
+    }
+}
+
 fn walk(
     dir: &Path,
     depth: usize,
@@ -611,36 +640,46 @@ fn walk(
         let p = entry.path();
         if p.is_dir() {
             walk(&p, depth + 1, library, db, paks, out);
-            continue;
-        }
-        let song = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(|e| {
-                if e.eq_ignore_ascii_case("ojn") {
-                    from_file(&p, library)
-                } else if e.eq_ignore_ascii_case("bms")
-                    || e.eq_ignore_ascii_case("bme")
-                    || e.eq_ignore_ascii_case("bml")
-                {
-                    from_bms_file(&p, library)
-                } else if e.eq_ignore_ascii_case("bmson") {
-                    from_bmson_file(&p, library)
-                } else if e.eq_ignore_ascii_case("pt") {
-                    from_pt_file(&p, library, db, paks)
-                } else if e.eq_ignore_ascii_case("vos")
-                    || e.eq_ignore_ascii_case("vow")
-                {
-                    // `.vow` is VOS Creator's own output (VOS022 / VOS006);
-                    // the game reads both extensions from Album/.
-                    from_vos_file(&p, library)
-                } else {
-                    None
-                }
-            });
-        if let Some(song) = song {
+        } else if let Some(song) = song_from_path(&p, library, db, paks) {
             out.push(song);
         }
+    }
+}
+
+/// Top-level walk: every entry is an independent job (a subdirectory still
+/// recurses serially inside `walk`), so a flat song folder no longer leaves
+/// the whole scan on one core. Results are flattened in read_dir order to
+/// keep the input order stable before `collect_songs` sorts by title.
+fn walk_parallel(
+    dir: &Path,
+    library: &str,
+    db: &DjmaxDb,
+    paks: &[(PathBuf, PakArchive)],
+    out: &mut Vec<SongEntry>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get()).unwrap_or(1).min(8).min(items.len().max(1));
+    let chunk = ((items.len() + workers - 1) / workers).max(1);
+    let mut found: Vec<Vec<SongEntry>> = (0..items.len()).map(|_| Vec::new()).collect();
+    std::thread::scope(|scope| {
+        for (jobs, part) in items.chunks(chunk).zip(found.chunks_mut(chunk)) {
+            let db = db;
+            let paks = paks;
+            scope.spawn(move || {
+                for (i, p) in jobs.iter().enumerate() {
+                    if p.is_dir() {
+                        walk(p, 1, library, db, paks, &mut part[i]);
+                    } else if let Some(song) = song_from_path(p, library, db, paks) {
+                        part[i].push(song);
+                    }
+                }
+            });
+        }
+    });
+    for part in found {
+        out.extend(part);
     }
 }
 
@@ -648,17 +687,32 @@ pub fn scan(dir: &Path, library: &str) -> Vec<SongEntry> {
     let mut songs = Vec::new();
     let paks = scan_paks(dir);
     let db = DjmaxDb::load_near_with(dir, &paks);
-    walk(dir, 0, library, &db, &paks, &mut songs);
+    walk_parallel(dir, library, &db, &paks, &mut songs);
     // XIP2 paks are read in place, exactly like the original client: every
-    // `.pt` inside becomes a playable song without unpacking anything.
-    for (pak_path, pak) in &paks {
-        for e in &pak.entries {
-            if e.name.to_ascii_lowercase().ends_with(".pt") {
-                if let Some(song) = from_pak_pt(pak_path, pak, e, library, &db, &paks) {
-                    songs.push(song);
+    // `.pt` inside becomes a playable song without unpacking anything. Each
+    // entry is independent, so parse them on bounded workers; the directory
+    // walk above and the collect_songs library loop are parallel too.
+    let pt_jobs: Vec<(&std::path::PathBuf, &crate::pak::PakArchive, &crate::pak::PakEntry)> =
+        paks.iter()
+            .flat_map(|(path, pak)| pak.entries.iter()
+                .filter(|e| e.name.to_ascii_lowercase().ends_with(".pt"))
+                .map(move |e| (path, pak, e)))
+            .collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get()).unwrap_or(1).min(8).min(pt_jobs.len().max(1));
+    let chunk = ((pt_jobs.len() + workers - 1) / workers).max(1);
+    let mut found: Vec<Option<SongEntry>> = (0..pt_jobs.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        for (jobs, out) in pt_jobs.chunks(chunk).zip(found.chunks_mut(chunk)) {
+            let db = &db;
+            let paks = &paks;
+            scope.spawn(move || {
+                for (i, (path, pak, e)) in jobs.iter().enumerate() {
+                    out[i] = from_pak_pt(path.as_path(), pak, e, library, db, paks);
                 }
-            }
+            });
         }
-    }
+    });
+    songs.extend(found.into_iter().flatten());
     songs
 }

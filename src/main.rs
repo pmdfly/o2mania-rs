@@ -344,6 +344,10 @@ impl ApplicationHandler for State {
         self.present_paces = gfx.refresh_paced();
         self.gfx = Some(gfx);
         self.window = Some(window);
+        // Full library walk happens after the window and GPU exist, not in
+        // App::new before run_app: the shell is visible during the scan and
+        // the first RedrawRequested draws a complete song list.
+        o2mania_rs::game::rescan(&mut self.app);
         self.dirty = true;
         el.set_control_flow(ControlFlow::Poll);
     }
@@ -573,13 +577,21 @@ impl ApplicationHandler for State {
                 // `cover_songs` is exactly the on-screen window of rows, so the
                 // cache decodes those songs only -- not every matching song.
                 let covers_changed = self.app.ensure_covers(&scene.cover_songs);
+                let bga_on = self.app.config.play_bga && self.app.skin.show_bga;
+                // BMS #BMPxx layers are published by the worker as an Arc
+                // snapshot; DJMAX / video records go straight to the GPU.
+                let bms = match &self.app.screen {
+                    Screen::Playing(p) if bga_on => p.bga_track
+                        .as_ref().map(|w| w.bms_frames()).unwrap_or_default(),
+                    _ => Arc::new(Vec::<Arc<BgaImage>>::new()),
+                };
+                let gpu_bga = match &self.app.screen {
+                    Screen::Playing(p) if bga_on => p.bga_track.as_ref().and_then(|w| w.frame()),
+                    _ => None,
+                };
                 let (bga, bga_frames): (Option<&Arc<BgaImage>>, &[Arc<BgaImage>]) =
                     match &self.app.screen {
-                        Screen::Playing(p)
-                            if self.app.config.play_bga && self.app.skin.show_bga =>
-                        {
-                            (p.bga.as_ref(), p.bga_track.as_ref().map(|t| t.frame_images()).unwrap_or(&[]))
-                        }
+                        Screen::Playing(p) if bga_on => (p.bga.as_ref(), bms.as_slice()),
                         // With BGA off the play screen draws the static
                         // cover (or the bundled fallback) through Draw::Bga.
                         // No frame list is uploaded; ensure_bga caches on the
@@ -589,7 +601,8 @@ impl ApplicationHandler for State {
                         _ => (self.app.cover_big.as_ref().map(|(_, img)| img), &[]),
                     };
                 if let Some(gfx) = self.gfx.as_mut() {
-                    match gfx.draw(&scene.draws, &self.app.font, bga, bga_frames, &self.app.covers, vp) {
+                    match gfx.draw(&scene.draws, &self.app.font, bga, bga_frames, &self.app.covers, vp,
+                                   gpu_bga.as_deref()) {
                         Ok(a) => self.animating = a,
                         Err(_) => self.animating = false,
                     }
@@ -695,7 +708,7 @@ impl ApplicationHandler for State {
                 n if n == kb.shortcuts[keys::SH_ENTER].as_str() || n == "NumpadEnter" => input.enter = true,
                 n if n == kb.shortcuts[keys::SH_BACKSPACE].as_str() => input.backspace = true,
                 n if n == kb.shortcuts[keys::SH_ESCAPE].as_str() => input.escape = true,
-                // Play screen note-fall multiplier, one step per press.
+                // Play / select screen note-fall multiplier, one step per press.
                 n if n == kb.shortcuts[keys::SH_SLOWER].as_str() => input.slower = true,
                 n if n == kb.shortcuts[keys::SH_FASTER].as_str() => input.faster = true,
                 // 播放→速度：三档与原版一致（0.2 步进、0.2..4.0）。

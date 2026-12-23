@@ -5,6 +5,7 @@
 //! calibrate a rhythm game without a device-latency API.
 
 use crate::audio::AudioEngine;
+use crate::bga_gpu::{BgaWorker, GpuBgaFrame, GpuBlend, GpuQuad, GpuSprite};
 use crate::bms::{BgaTimeline, BmsFile};
 use crate::bmson::BmsonFile;
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
@@ -24,7 +25,7 @@ use crate::gfx::FontBytes;
 use crate::settings::{FPS_MAX, FPS_MIN, FPS_STEP, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::skin::Skin;
 use crate::songdb::{scan, SongEntry, SongFormat, PINYIN_BOUNDS, PINYIN_INITIALS};
-use crate::vos::VosFile;
+use crate::vos::{VosFile, VOS_KEY_REF};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1081,7 +1082,8 @@ pub struct App {
     /// 多选连播的顺序模式；false=顺序，true=随机（开播时洗牌一次）。
     pub random_order: bool,
     pub context: Option<ContextMenu>,
-    /// 平滑后的帧率，由 main.rs 每帧写入，游玩界面 HUD 显示。
+    /// 0.5 秒测量窗口结算出的帧率，由 main.rs 的 about_to_wait 写入；
+    /// 静态屏无帧时显示 0，游玩界面 HUD 显示。
     pub fps: f64,
     /// 当前显示器的刷新率（Hz），由 main.rs 在窗口创建 / 跨屏移动时写入。
     /// 垂直同步开启时帧率上限跟随它，设置页也据此显示「跟随显示器」。
@@ -1184,7 +1186,10 @@ impl App {
         let font = load_cjk_font();
         let skin = Skin::load();
         let libraries = load_libraries(&config.songs_dir);
-        let songs = collect_songs(&libraries);
+        // The full library walk moved to `main.rs::resumed`, once the window
+        // and GPU exist. Build the empty state here so the shell can appear
+        // before the scan; `rescan` fills every songs-derived field below.
+        let songs = Vec::new();
         let difficulty = config.difficulty;
         let mut audio = AudioEngine::new(config.master_volume);
         audio.set_key_volume(config.key_volume);
@@ -1257,24 +1262,36 @@ impl App {
     /// Bounds the decoded-cover cache; kept in sync with `THUMB_SLOTS` in
     /// `gfx.rs`, which also holds one Arc per cached cover.
     const COVER_CACHE_MAX: usize = 24;
-    /// 一帧最多同步解码几张封面。窗口拉高会一次露出很多新行，若全部在
-    /// 这一帧里读盘 + 解 JPEG，主线程会出现一次明显的卡顿。
+    /// 一帧最多提交几张封面解码。窗口拉高会一次露出很多新行；解码放到
+    /// `thread::scope` 的 worker 上并行（本帧最多 2 个），限量避免一次
+    /// 读盘 + 解 JPEG 堆积。
     const COVER_DECODE_PER_FRAME: usize = 2;
 
-    /// Decode covers for the rows actually drawn, and evict decoded RGBA past
-    /// the LRU cap. `Missing` costs no memory, so it stays cached and a
-    /// cover-less OJN is never re-read. Returns true when a state changed and
-    /// the frame must be drawn again for the cover to appear.
+    /// Drop the decoded select-screen RGBA once, on the Select -> another
+    /// screen transition. Called from the two screen-assignment points in
+    /// `update` / `apply_action`; `ensure_covers` only runs on Select frames,
+    /// so doing it here replaces a full O(songs.len()) pass every render
+    /// frame during playback. `CoverState::Pending` costs no memory, so the
+    /// pass is pure bookkeeping and must happen exactly once.
+    pub fn drop_select_covers(&mut self) {
+        for c in &mut self.covers {
+            if matches!(c, CoverState::Ready(_)) {
+                *c = CoverState::Pending;
+            }
+        }
+        self.cover_lru.clear();
+    }
+
+    /// Decode covers for the rows actually drawn (at most COVER_DECODE_PER_FRAME
+    /// per frame, on scoped worker threads), and evict decoded RGBA past the
+    /// LRU cap. A coverless chart gets the shared bundled default in `Ready`,
+    /// so its atlas upload is cached and it is never re-decoded. Returns true
+    /// when a state changed and the frame must be drawn again for the cover.
     pub fn ensure_covers(&mut self, drawn_songs: &[usize]) -> bool {
         if !matches!(self.screen, Screen::Select) {
-            // Playing / results need only `Play::bga`; drop the select-screen
-            // covers so a large library does not stay resident during a song.
-            for c in &mut self.covers {
-                if matches!(c, CoverState::Ready(_)) {
-                    *c = CoverState::Pending;
-                }
-            }
-            self.cover_lru.clear();
+            // Playing / results need only `Play::bga`. The decoded covers are
+            // dropped once on leaving Select (see `drop_select_covers`), not
+            // by an O(library size) scan on every render frame.
             return false;
         }
         if self.covers.len() != self.songs.len() {
@@ -1309,27 +1326,34 @@ impl App {
             }
             self.cover_lru.truncate(Self::COVER_CACHE_MAX);
         }
-        let mut changed = false;
-        let mut decoded = 0;
-        for i in want {
-            if decoded >= Self::COVER_DECODE_PER_FRAME {
-                break;
-            }
-            if !matches!(self.covers[i], CoverState::Pending) {
-                continue;
-            }
-            decoded += 1;
-            // OJN has two embedded sizes (the 40/80 slots prefer the 80x80
-            // BMP); BMS has a single external #STAGEFILE / #BANNER image.
+        // Up to two independent image decodes per frame; run them on worker
+        // threads so a large 800x600 JPEG cannot stall the render frame.
+        let todo: Vec<usize> = want.into_iter()
+            .filter(|&i| matches!(self.covers[i], CoverState::Pending))
+            .take(Self::COVER_DECODE_PER_FRAME)
+            .collect();
+        let changed = !todo.is_empty();
+        if changed {
             let use_thumb = self.cover_size.use_thumbnail();
-            let img = load_song_cover(&self.songs[i], use_thumb)
-                // Charts with no artwork (VOS, empty OJN cover segment,
-                // DJMAX without Eyecatch) show the bundled default instead
-                // of a blank slot. The stable shared Arc keeps every such
-                // song on one cached thumbnail in gfx's atlas.
-                .unwrap_or_else(|| default_cover_for(use_thumb));
-            self.covers[i] = CoverState::Ready(img);
-            changed = true;
+            let songs = &self.songs;
+            let mut out: Vec<Option<Arc<BgaImage>>> = (0..todo.len()).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                for (&i, slot) in todo.iter().zip(out.iter_mut()) {
+                    scope.spawn(move || {
+                        // Charts with no artwork (VOS, empty OJN cover
+                        // segment, DJMAX without Eyecatch) show the bundled
+                        // default. The stable shared Arc keeps every such
+                        // song on one cached thumbnail in gfx's atlas.
+                        *slot = Some(load_song_cover(&songs[i], use_thumb)
+                            .unwrap_or_else(|| default_cover_for(use_thumb)));
+                    });
+                }
+            });
+            for (&i, img) in todo.iter().zip(out) {
+                if let Some(img) = img {
+                    self.covers[i] = CoverState::Ready(img);
+                }
+            }
         }
         changed
     }
@@ -1360,6 +1384,8 @@ pub struct BgaTrack {
     /// VCQ/VCM script player for DJMAX Online BGA (pure Rust, all platforms).
     djmax: Option<DjmaxBgaPlayer>,
     djmax_slot: Option<usize>,
+    /// Latest 60 Hz GPU draw records, published for the render thread.
+    gpu: Option<Arc<GpuBgaFrame>>,
 }
 
 /// Find a BMS resource file: charts often omit the extension or declare a
@@ -1383,15 +1409,15 @@ fn decode_bms_image(path: &Path, crop: Option<[u32; 4]>) -> Option<Arc<BgaImage>
 struct DjmaxSprite {
     w: u32,
     h: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
 }
 
 /// The original's DJMAX BGA is script-driven: `VCQF` schedules `VCMF` clips
 /// on ten tracks, and each clip cycles its sprites through quad keyframes.
 /// This player resolves sprites from `Song/<Tag>/BGA` or straight out of the
-/// XIP2 pak, and composes the active tracks into the 512x512 atlas tile.
-/// Composition only happens when the 60 fps frame number changes, so the
-/// per-render-frame cost stays at one Arc clone.
+/// XIP2 pak, and publishes one `GpuBgaFrame` of rotated-quad records per
+/// 60 fps frame. The GPU rasterises them; the CPU never walks pixels. Records
+/// are only rebuilt when the frame number or the record signature changes.
 struct DjmaxBgaPlayer {
     timeline: djmax_bga::Timeline,
     disk_bga: Option<PathBuf>,
@@ -1403,10 +1429,10 @@ struct DjmaxBgaPlayer {
     /// `CVCXBGA`'s stateful clip array (`0x34c`), advanced once per BGA frame.
     clip_array: djmax_bga::ClipArray,
     last_frame: Option<u32>,
-    last: Option<Arc<BgaImage>>,
+    last: Option<Arc<GpuBgaFrame>>,
     /// Signature of the records that produced `last`. Clips without slopes
-    /// repeat the same draw records for many VCQ frames; recomposing those
-    /// 512x512 canvases is the single biggest BGA-side frame cost.
+    /// repeat the same draw records for many VCQ frames; rebuilding those
+    /// vertex lists (and re-uploading sprites) is avoided by the cache.
     last_jobs: Option<u64>,
     /// Eyecatch cover used before the first clip / between clips.
     cover: Option<Arc<BgaImage>>,
@@ -1657,7 +1683,7 @@ impl DjmaxBgaPlayer {
             .and_then(|b| image::load_from_memory(&b).ok())
             .map(|i| {
                 let r = i.to_rgba8();
-                Arc::new(DjmaxSprite { w: r.width(), h: r.height(), rgba: r.into_raw() })
+                Arc::new(DjmaxSprite { w: r.width(), h: r.height(), rgba: Arc::new(r.into_raw()) })
             });
         self.sprites.insert(name.to_string(), img.clone());
         img
@@ -1665,8 +1691,10 @@ impl DjmaxBgaPlayer {
 
     /// Frame of the VCQ timeline (1/60 s of rate-scaled chart time after the
     /// lead-in). `None` means no clip is active, so the cover stays as the
-    /// backdrop.
-    fn frame_at(&mut self, frame: u32) -> Option<Arc<BgaImage>> {
+    /// backdrop. The result is a list of GPU draw records, not pixels: the
+    /// clip array and the four rotated vertices per record are all the CPU
+    /// work done here (a few microseconds), on the BGA worker thread.
+    fn frame_at(&mut self, frame: u32) -> Option<Arc<GpuBgaFrame>> {
         if self.last_frame == Some(frame) {
             return self.last.clone();
         }
@@ -1693,240 +1721,100 @@ impl DjmaxBgaPlayer {
             .into_iter().map(|r| (r.image, r.transform)).collect();
         let key = jobs_key(&jobs);
         if self.last_jobs == Some(key) {
-            // Identical records produce identical pixels; the sprite cache
-            // is immutable, so reuse the last composed tile (or the cover
-            // before the first clip) instead of redrawing 512x512.
-            let hold = self.last.clone().or_else(|| self.cover.clone());
-            self.last = hold.clone();
-            return hold;
+            // Identical records produce identical vertices; keeping the last
+            // frame means the GPU can simply re-draw the same cached texture
+            // set without any re-upload.
+            return self.last.clone().or_else(|| self.cover_frame());
         }
         self.last_jobs = Some(key);
         if jobs.is_empty() {
             // `0x460d40` draws the record array and clears it; no Clear()
-            // was found in that path. With no records this returns the last
-            // composed frame (or the Eyecatch cover before the first clip),
-            // which keeps the BGA panel from blinking. That hold is a
-            // presentation choice, not a proven original behaviour: the
-            // strict equivalent would be an empty/cleared tile.
-            let hold = self.last.clone().or_else(|| self.cover.clone());
-            self.last = hold.clone();
-            return hold;
+            // was found in that path. With no records the previous composed
+            // frame (or the Eyecatch cover before the first clip) is held.
+            return self.last.clone().or_else(|| self.cover_frame());
         }
-        let mut canvas = vec![0u8; BGA_TILE * BGA_TILE * 4];
-        for px in canvas.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        let mut quads = Vec::with_capacity(jobs.len());
+        let mut sprites: Vec<GpuSprite> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
         for (name, t) in jobs {
             if name.is_empty() {
-                // `0x45f042`: an imageless group still pushes a draw record.
-                // `0x45f1d4` builds a fixed 800x600 quad whose vertex colour
-                // is packed with alpha forced to 0xff (`0x45f23f`).
-                draw_djmax_color_quad(&mut canvas, &t);
+                // `0x45f042`: an imageless group still pushes a draw record,
+                // rendered as the fixed 800x600 rectangle with no texture.
+                quads.push(gpu_quad(&t, None));
             } else if let Some(s) = self.sprite(&name) {
-                draw_djmax_sprite(&mut canvas, &s, &t);
+                let idx = match index.get(&name) {
+                    Some(&i) => i,
+                    None => {
+                        let i = sprites.len();
+                        sprites.push(GpuSprite {
+                            w: s.w,
+                            h: s.h,
+                            rgba: Arc::clone(&s.rgba),
+                        });
+                        index.insert(name.clone(), i);
+                        i
+                    }
+                };
+                quads.push(gpu_quad(&t, Some(idx)));
             }
         }
-        let img = Arc::new(BgaImage { w: BGA_TILE as u32, h: BGA_TILE as u32, rgba: canvas });
-        self.last = Some(img.clone());
-        Some(img)
+        let frame = Arc::new(GpuBgaFrame { quads, sprites, video: None });
+        self.last = Some(frame.clone());
+        Some(frame)
+    }
+
+    /// Before the first clip the panel shows the Eyecatch. The cover is
+    /// uploaded once as a plain BGA layer by the renderer, so an empty GPU
+    /// record list means "keep the previous frame".
+    fn cover_frame(&self) -> Option<Arc<GpuBgaFrame>> {
+        None
     }
 }
 
 /// The original's D3D canvas is 800x600 stretched to the backbuffer
 /// (`0x4fbd3c` = 800.0, `0x4fe3d8` = 600.0 in the no-image draw path).
-/// The atlas quadrant is square, so compose with independent x/y scales and
-/// let the full-screen quad stretch the tile to the viewport. A uniform
-/// scale + pad would letterbox a second time in `Gfx::bga_uv`, shrinking the
-/// BGA and cropping its top/bottom on non-4:3 windows.
-const BGA_TILE: usize = 512;
-const BGA_SCALE_X: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_W;
-const BGA_SCALE_Y: f32 = BGA_TILE as f32 / djmax_bga::LOGICAL_H;
-
-/// Composite one sprite onto the 512x512 tile the way `0x45eb50` builds its
-/// D3D draw record. `0x45f04a` tests the clip object's first dword, which is
-/// the image count (`[ebx]` is used as the loop bound at `0x45ef61` and as
-/// the array pointer check at `0x45eff5`): clips with sprites take the
-/// rotated-quad path at `0x45f06a`; only imageless clips fall through to the
-/// fixed 800x600 rectangle at `0x45f1d4`. The quad path converts +0x5c
-/// degrees to radians, takes sin/cos, and writes four 24-byte vertices in
-/// slot order 0,1,3,2 (esi -> `eax` at `0x45f15b`):
+/// GPU records keep that logical space; `gfx.rs` scales them into its BGA
+/// target (1024x1024) with independent x/y factors, then a full-screen quad
+/// stretches the target to the viewport. A uniform scale + pad would
+/// letterbox a second time and crop the top/bottom on non-4:3 windows.
+/// Build one D3DPT_TRIANGLESTRIP draw record from an evaluated keyframe.
+/// `0x45f06a`..`0x45f1cd` rotates the keyframe quad about its origin and
+/// writes four vertices in slot order 0,1,3,2 (`0x45f15b`):
 ///   x = origin.x + cos*qx - sin*qy
 ///   y = origin.y + sin*qx + cos*qy
-/// with qx/qy from the 8 evaluated quad channels. This rotation is the
-/// per-frame animation; dropping it reduced the BGA to a slide show.
-///
-/// UVs come from the four base words (+0x10..+0x1c) as (u0,v0,du,dv);
-/// `0x45f33e`..`0x45f3d1` writes (u0,v0),(u0+du,v0),(u0,v0+dv),
-/// (u0+du,v0+dv) by vertex slot. Each triangle is sampled by its
-/// barycentric UV, and the vertex colour multiplies the sprite before the
-/// D3D blend selected by +0x70/+0x74.
-/// `0x45f042` / `0x45f1d4`: a group with no image record still produces a
-/// draw record, rendered as the fixed 800x600 rectangle with no texture. Its
-/// D3DCOLOR packs the three truncated vertex colour bytes and forces the
-/// alpha byte to 0xff (`or ecx,0xffffff00` at `0x45f23f`).
-fn draw_djmax_color_quad(canvas: &mut [u8], t: &djmax_bga::Transform) {
-    // `0x45f23f` forces the imageless record's D3DCOLOR alpha byte to 0xff,
-    // so the source alpha is 1 here. The D3DBLEND words still come from the
-    // key's +0x70 / +0x74 and are evaluated per channel (SRCCOLOR etc.).
-    for px in canvas.chunks_exact_mut(4) {
-        for c in 0..3 {
-            let sc = t.color[c];
-            let dc = px[c] as f32;
-            let (fs, fd) = t.blend.factors(sc / 255.0, 1.0, dc / 255.0);
-            px[c] = (sc * fs + dc * fd).clamp(0.0, 255.0) as u8;
-        }
-    }
-}
-
-fn draw_djmax_sprite(canvas: &mut [u8], s: &DjmaxSprite, t: &djmax_bga::Transform) {
-    const TILE: i32 = BGA_TILE as i32;
-    if s.w == 0 || s.h == 0 {
-        return;
-    }
-    // `0x45f06a`..`0x45f1cd`: rotate the keyframe quad about its origin.
+/// `0x45f33e`..`0x45f3d1` expands the UV rect (u0,v0,du,dv) into
+/// (u0,v0),(u0+du,v0),(u0,v0+dv),(u0+du,v0+dv) by vertex slot. The GPU
+/// sampler is set to Repeat, which is exactly D3DTADDRESS_WRAP installed by
+/// `0x411017` / `0x41102a`, so UVs outside [0,1) tile the sprite.
+fn gpu_quad(t: &djmax_bga::Transform, sprite: Option<usize>) -> GpuQuad {
     let rad = t.rotation.to_radians();
     let (c, sn) = (rad.cos(), rad.sin());
-    let mut vx = [0.0f32; 4];
-    let mut vy = [0.0f32; 4];
+    let mut v = [[0.0f32; 2]; 4];
     for esi in 0..4usize {
         let slot = [0usize, 1, 3, 2][esi];
         let qx = t.quad[esi * 2];
         let qy = t.quad[esi * 2 + 1];
-        vx[slot] = (t.origin[0] + c * qx - sn * qy) * BGA_SCALE_X;
-        vy[slot] = (t.origin[1] + sn * qx + c * qy) * BGA_SCALE_Y;
+        v[slot] = [
+            t.origin[0] + c * qx - sn * qy,
+            t.origin[1] + sn * qx + c * qy,
+        ];
     }
     let (u0, v0, du, dv) = (t.uv[0], t.uv[1], t.uv[2], t.uv[3]);
-    // `0x45f33e` expands the key's (u0,v0,du,dv) into four vertex UVs, then
-    // `0x45f2e3` adds the 0x9c image-record fixups (identity in the shipped
-    // libraries). Keep the values as they are instead of replacing a
-    // non-unit span with a unit square: `0x411017`/`0x41102a` install
-    // D3DTADDRESS_WRAP on stage 0 for each draw record, so a UV outside
-    // [0,1) tiles the texture rather than being clipped or dropped.
-    let uv = [
-        (u0, v0), (u0 + du, v0), (u0, v0 + dv), (u0 + du, v0 + dv),
-    ];
-    // Each record carries its own SRCBLEND / DESTBLEND words (+0x70 / +0x74
-    // -> draw record +0xe4 / +0xe8); `0x410fdb` / `0x410ff2` install them.
-    // `0x410fd4` leaves ALPHATESTENABLE off, so alpha=0 texels with colour
-    // still reach the blend equation.
-    let gain = [
-        (t.color[0] / 255.0).clamp(0.0, 1.0),
-        (t.color[1] / 255.0).clamp(0.0, 1.0),
-        (t.color[2] / 255.0).clamp(0.0, 1.0),
-    ];
-    // `Transform::alpha` is already normalised from the vertex colour; scaling
-    // by `color[3]/255` a second time squared every fade and washed the
-    // composite out to near-black for clips with real modulation.
-    // `0x45f098` truncates the alpha word into the D3DCOLOR's high byte.
-    // Whether it modulates RGB is decided by the record's own SRCBLEND /
-    // DESTBLEND words, so a truncated zero alpha must not suppress the
-    // whole draw here.
-    let alpha = t.alpha;
-    // Most records use factors that depend only on `a` (ONE/ZERO,
-    // SRCALPHA/INVSRCALPHA, ONE/ONE, SRCALPHA/ONE): compute them once per
-    // pixel instead of once per colour channel. Only SRCCOLOR / DESTCOLOR
-    // forms need a per-channel lookup.
-    let indep = t.blend.channel_independent();
-    // D3DPT_TRIANGLESTRIP: (v0,v1,v2) then (v1,v3,v2) -- the odd triangle
-    // swaps winding, so the diagonal runs TR-BL.
-    for tri in [[0usize, 1, 2], [1, 3, 2]] {
-        let (ax, ay) = (vx[tri[0]], vy[tri[0]]);
-        let (bx, by) = (vx[tri[1]], vy[tri[1]]);
-        let (cx, cy) = (vx[tri[2]], vy[tri[2]]);
-        let det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
-        if det.abs() < 0.0001 {
-            continue;
-        }
-        // Barycentric weights need only a multiply by the reciprocal; the
-        // original hot loop runs over up to 1.4M texels per 60 Hz frame.
-        let inv_det = 1.0 / det;
-        let (ua, va) = uv[tri[0]];
-        let (ub, vb) = uv[tri[1]];
-        let (uc, vc) = uv[tri[2]];
-        let x0 = ax.min(bx).min(cx).floor().max(0.0) as i32;
-        let x1 = (ax.max(bx).max(cx).ceil() as i32 + 1).min(TILE);
-        let y0 = ay.min(by).min(cy).floor().max(0.0) as i32;
-        let y1 = (ay.max(by).max(cy).ceil() as i32 + 1).min(TILE);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let wc = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) * inv_det;
-                let wb = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) * inv_det;
-                let wa = 1.0 - wb - wc;
-                if wa < 0.0 || wb < 0.0 || wc < 0.0 {
-                    continue;
-                }
-                let u = wa * ua + wb * ub + wc * uc;
-                let v = wa * va + wb * vb + wc * vc;
-                // D3DTADDRESS_WRAP / D3DTADDRESS_WRAP during the draw
-                // (`0x411017`, `0x41102a`); CLAMP is restored afterwards
-                // at `0x411063` / `0x411074` for the imageless draw paths.
-                // `x - x.floor()` is the same wrap for a D3D texture coordinate
-                // but avoids a libm remainder call per texel.
-                //
-                // Bilinear sampling, not point sampling: the original
-                // rasterises its 800x600 quad at backbuffer resolution,
-                // whereas this composes into a fixed 512x512 tile that is
-                // then stretched to the window. Point sampling here bakes
-                // hard one-texel steps into that tile and the final Linear
-                // sampler only enlarges them, which is why rotated gear
-                // blades looked visibly more jagged than the original.
-                // Interpolating at composition resolution removes the steps
-                // before the stretch instead of blurring them afterwards.
-                let sw = s.w as i32;
-                let sh = s.h as i32;
-                let fu = (u - u.floor()) * s.w as f32 - 0.5;
-                let fv = (v - v.floor()) * s.h as f32 - 0.5;
-                let ix = fu.floor() as i32;
-                let iy = fv.floor() as i32;
-                let fx = fu - ix as f32;
-                let fy = fv - iy as f32;
-                // ix/iy stay in [-1, sw-1] ([-1, sh-1]), so a single
-                // correction is the whole wrap; no per-texel division.
-                let tx0 = if ix < 0 { ix + sw } else { ix };
-                let tx1 = if ix + 1 >= sw { ix + 1 - sw } else { ix + 1 };
-                let ty0 = if iy < 0 { iy + sh } else { iy };
-                let ty1 = if iy + 1 >= sh { iy + 1 - sh } else { iy + 1 };
-                let base = |xx: i32, yy: i32| -> usize {
-                    ((yy as usize) * s.w as usize + xx as usize) * 4
-                };
-                let (i00, i10, i01, i11) =
-                    (base(tx0, ty0), base(tx1, ty0), base(tx0, ty1), base(tx1, ty1));
-                let (w00, w10, w01, w11) = (
-                    (1.0 - fx) * (1.0 - fy),
-                    fx * (1.0 - fy),
-                    (1.0 - fx) * fy,
-                    fx * fy,
-                );
-                let mut tex = [0.0f32; 4];
-                for c in 0..4 {
-                    tex[c] = s.rgba[i00 + c] as f32 * w00
-                        + s.rgba[i10 + c] as f32 * w10
-                        + s.rgba[i01 + c] as f32 * w01
-                        + s.rgba[i11 + c] as f32 * w11;
-                }
-                let dst = ((y as usize) * TILE as usize + x as usize) * 4;
-                // D3DTSS_COLOROP / ALPHAOP MODULATE: the pipeline's source
-                // is texRGB * diffuseRGB, its alpha texA * diffuseA.
-                let a = (tex[3] / 255.0 * alpha).clamp(0.0, 1.0);
-                // The original's backbuffer alpha is 1, so (9,8)
-                // DESTCOLOR/INVDESTALPHA multiplies: `dst * src`. That is
-                // what turns gear.jpg's black silhouette into the black
-                // blades over the library background instead of a white quad.
-                let const_factors = if indep { t.blend.factors(0.0, a, 0.0) } else { (0.0, 0.0) };
-                for c in 0..3 {
-                    let sc = tex[c] * gain[c];
-                    let dc = canvas[dst + c] as f32;
-                    let (fs, fd) = if indep {
-                        const_factors
-                    } else {
-                        t.blend.factors(sc / 255.0, a, dc / 255.0)
-                    };
-                    canvas[dst + c] = (sc * fs + dc * fd).clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
+    // `0x45f23f` forces the imageless record's D3DCOLOR alpha byte to 0xff;
+    // every other record uses the truncated alpha word (`0x45f098`).
+    let alpha = if sprite.is_none() { 1.0 } else { t.alpha };
+    GpuQuad {
+        v,
+        uv: [[u0, v0], [u0 + du, v0], [u0, v0 + dv], [u0 + du, v0 + dv]],
+        color: [
+            t.color[0] / 255.0,
+            t.color[1] / 255.0,
+            t.color[2] / 255.0,
+            alpha,
+        ],
+        alpha,
+        blend: GpuBlend { src: t.blend.src, dest: t.blend.dest },
+        sprite,
     }
 }
 
@@ -1988,8 +1876,9 @@ impl BgaTrack {
             .collect();
         #[cfg(windows)]
         let video = t.video.as_deref().and_then(crate::video::VideoReader::open);
-        // A 1x1 black placeholder keeps the video slot valid before the
-        // first frame is decoded; it is never drawn until advance() sets it.
+        // Legacy index for the pre-GPU CPU video slot; kept for the field,
+        // but `advance` now publishes native planes through `gpu` and never
+        // lights this slot.
         #[cfg(windows)]
         let video_slot = video.is_some().then(|| {
             images.push(Arc::new(BgaImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255] }));
@@ -2008,6 +1897,7 @@ impl BgaTrack {
             video_slot,
             djmax: None,
             djmax_slot: None,
+            gpu: None,
         }
     }
 
@@ -2023,9 +1913,9 @@ impl BgaTrack {
             frames,
             events: Vec::new(),
             cursor: 0,
-            // The scene is built before game::update calls advance(); light
-            // the cover slot now so the first rendered frame already goes
-            // through the BGAFrame upload path instead of showing no layer.
+            // `advance` runs on the BGA worker; light the cover slot now so
+            // the first frame has its Eyecatch backdrop (GPU mode samples it
+            // from the atlas as the bottom layer).
             active: [Some(0), None, None, None],
             opacity: [1.0; 4],
             #[cfg(windows)]
@@ -2033,6 +1923,9 @@ impl BgaTrack {
             video_slot: None,
             djmax: Some(player),
             djmax_slot: Some(0),
+            // The cover is the backdrop until the first clip; the GPU pass
+            // samples it from the atlas as the bottom layer.
+            gpu: Some(Arc::new(GpuBgaFrame { quads: Vec::new(), sprites: Vec::new(), video: None })),
         }
     }
 
@@ -2048,6 +1941,32 @@ impl BgaTrack {
             return false;
         }
         self.events.iter().all(|e| e.image.is_none())
+    }
+
+    /// True when the chart has a video BGA (its planes are converted on GPU).
+    pub fn has_video(&self) -> bool {
+        #[cfg(windows)]
+        if self.video.is_some() { return true; }
+        false
+    }
+
+    /// True for DJMAX / video charts: their BGA is assembled on the GPU.
+    pub fn gpu_mode(&self) -> bool {
+        self.djmax.is_some() || self.has_video()
+    }
+
+    /// Snapshot of the four BMS layers for the render thread.
+    pub fn layers(&self) -> [Option<(usize, f32)>; 4] {
+        let mut out = [None; 4];
+        for i in 0..4 {
+            out[i] = self.active.get(i).copied().flatten().map(|image| (image, self.opacity[i]));
+        }
+        out
+    }
+
+    /// Latest GPU draw records; the worker publishes an Arc snapshot.
+    pub fn gpu_frame(&self) -> Option<Arc<GpuBgaFrame>> {
+        self.gpu.clone()
     }
 
     /// Apply every event up to `now_ms`, then refresh the video frame.
@@ -2066,25 +1985,23 @@ impl BgaTrack {
             self.cursor += 1;
         }
         #[cfg(windows)]
-        if let (Some(v), Some(slot)) = (&mut self.video, self.video_slot) {
-            if let Some(img) = v.frame_at((now_ms - LEAD_IN_MS).max(0.0)) {
-                self.frames[slot] = img;
-                self.active[0] = Some(slot);
+        if let Some(v) = &mut self.video {
+            if let Some(planes) = v.frame_at((now_ms - LEAD_IN_MS).max(0.0)) {
+                self.gpu = Some(GpuBgaFrame::video_only(planes));
             }
         }
         // VCQ frames stay on the rate-scaled chart clock at 60 frames per
         // second: `0x45eb93` multiplies `0x4558b0`'s half-second position by
         // 30.0, and `0x4558b0` divides by the music-rate word, so BGA, notes
         // and keysounds share one clock at any BPM or playback rate.
-        if let (Some(p), Some(slot)) = (&mut self.djmax, self.djmax_slot) {
+        if let Some(p) = &mut self.djmax {
             let frame = ((now_ms - LEAD_IN_MS).max(0.0) / 1000.0 * djmax_bga::FPS) as u32;
-            if let Some(img) = p.frame_at(frame) {
-                self.frames[slot] = img;
+            if let Some(gpu) = p.frame_at(frame) {
+                self.gpu = Some(gpu);
             }
-            // Keep the layer lit even when the player has no image yet:
-            // clearing it drops the Eyecatch backdrop and leaves a plain
-            // panel for the gaps between clips.
-            self.active[0] = Some(slot);
+            // Keep the layer lit even when the player has no records yet:
+            // the GPU pass uses the Eyecatch cover as its bottom layer for
+            // the gaps between clips.
         }
     }
 
@@ -2156,8 +2073,8 @@ pub struct Play {
     pub autoplay: bool,
     /// OJN cover decoded once at song start, uploaded into the wgpu atlas.
     pub bga: Option<Arc<BgaImage>>,
-    /// BMS BGA layers + video timeline; None for OJN.
-    pub bga_track: Option<BgaTrack>,
+    /// BMS BGA layers + video / DJMAX timeline, owned by a worker thread.
+    pub bga_track: Option<BgaWorker>,
     /// 播放→速度的档位（1..20）。Clock 与音频倍率都由它派生。
     pub music_gear: u8,
     /// 选曲页特效：0 正常 / 1 4D Notes / 2 Speed Bat。
@@ -2177,8 +2094,11 @@ pub struct Play {
     pub cover: Arc<BgaImage>,
     /// F7 暂停。
     pub paused: bool,
-    /// VOS 专用：把谱面事件发往系统 MIDI 合成器；其它格式为 None。
+    /// VOS 专用：伴奏谱面事件与演奏轨按键音共用系统 MIDI 端口；其它格式为 None。
     pub midi: Option<MidiPlayer>,
+    /// VOS 按键音：每条轨当前在响的音符对应的 note-off 短消息。
+    /// 按下发 note-on、松开/尾判发 note-off，与波形格式的 keysound 同形。
+    vos_keys: [Option<u32>; LANE_COUNT],
 }
 
 impl Play {
@@ -2422,10 +2342,11 @@ impl Play {
                 (chart, bga, bga_track, warning, None)
             }
             SongFormat::Vos => {
-                // Like the original: VOS has no waveform files. The chart
-                // clock sends note-on / note-off to the MIDI port selected in
-                // the settings page; there is no bank and no resampling, so
-                // the music gear moves the event times without changing pitch.
+                // Like the original: VOS has no waveform files. The clock
+                // queue drives the accompaniment; playable notes are sent on
+                // key press from their packed `sample_ref` (see VOS_KEY_REF).
+                // No bank and no resampling, so music gear only moves the
+                // event times without changing pitch.
                 let vos = VosFile::load(&song.path)?;
                 let (chart, events) = vos.build(config.key_volume, config.bg_volume)?;
                 audio.clear_bank();
@@ -2448,66 +2369,79 @@ impl Play {
             .cloned()
             .map(|note| PlayNote { note, state: NoteState::Pending })
             .collect();
-        let mut lane_index: [Vec<usize>; LANE_COUNT] = std::array::from_fn(|_| Vec::new());
-        for (i, n) in notes.iter().enumerate() {
-            if n.note.lane < LANE_COUNT {
-                lane_index[n.note.lane].push(i);
-            }
-        }
-        let mut invisible_index: [Vec<usize>; LANE_COUNT] = std::array::from_fn(|_| Vec::new());
-        for (i, n) in chart.invisible.iter().enumerate() {
-            if n.lane < LANE_COUNT {
-                invisible_index[n.lane].push(i);
-            }
-        }
-        let invisible_done = vec![false; chart.invisible.len()];
+        // The chart's derived indices / auto-play event queue (pure reads of
+        // `notes` and `chart`) and the cover image decode are independent.
+        // `AudioEngine` has RefCell/Cell and cannot cross threads, but its
+        // sample-bank decode already uses bounded workers in audio.rs.
         let rule = JudgeRule::new(config.judge_mode, config.judge_difficulty);
         let mut score = ScoreBoard::with_rule(rule);
         score.total_points = chart.total_judgement_points;
         // 多选连播在不同曲目间继承血量；开局由 start_playback 设为满血。
         score.life = life.clamp(0, score.life_max);
-
         let (lane_first, lane_count) = lane_range(key_count);
         let mut auto_lanes = [false; LANE_COUNT];
         for lane in 0..LANE_COUNT {
             auto_lanes[lane] = !autoplay && (lane < lane_first || lane >= lane_first + lane_count);
         }
-        // 两套自动演奏共用一条按谱面时刻排序的事件队列：
-        //   autoplay  -> 所有音符，走与手动相同的 on_press / on_release；
-        //   3/5 键    -> 隐藏轨道的音符，走原版 -1 哨兵（直接最高档）。
-        // 短音符合成按住 66ms（原版 0x45871c 的 push $0x42），长键在尾端松开。
-        let mut auto_events: Vec<(f64, usize, bool, bool)> = Vec::new();
-        for (i, pn) in notes.iter().enumerate() {
-            let lane = pn.note.lane;
-            if lane >= LANE_COUNT || !(autoplay || auto_lanes[lane]) {
-                continue;
-            }
-            let sentinel = auto_lanes[lane];
-            let t = pn.note.time_ms;
-            let release = match pn.note.kind {
-                NoteKind::Tap => t + 66.0,
-                NoteKind::Hold { .. } => pn.note.end_ms(),
-            };
-            auto_events.push((t, i, true, sentinel));
-            auto_events.push((release, i, false, sentinel));
-        }
-        // 同一时刻先按下再松开；sort_by 保持稳定，邻轨顺序不影响判定。
-        auto_events.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap()
-                .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
-        });
-
-        // Static artwork for the play screen, used both when BGA playback is
-        // switched off and when the song has no BGA events at all (VOS, a
-        // BMS chart without #BMPxx, an OJN with an empty cover segment).
-        // Reuse the already-decoded `bga` when the chart carries one (OJN,
-        // DJMAX Eyecatch, BMS without BGA events); otherwise read the cover
-        // from disk, and finally fall back to the bundled 800x600 artwork.
-        let cover = bga
-            .clone()
-            .or_else(|| load_song_cover(&song, false))
-            .unwrap_or_else(default_cover);
+        let (lane_index, invisible_index, invisible_done, auto_events, cover) =
+            std::thread::scope(|scope| {
+                let derived = scope.spawn(|| {
+                    let mut lane_index: [Vec<usize>; LANE_COUNT] =
+                        std::array::from_fn(|_| Vec::new());
+                    for (i, n) in notes.iter().enumerate() {
+                        if n.note.lane < LANE_COUNT {
+                            lane_index[n.note.lane].push(i);
+                        }
+                    }
+                    let mut invisible_index: [Vec<usize>; LANE_COUNT] =
+                        std::array::from_fn(|_| Vec::new());
+                    for (i, n) in chart.invisible.iter().enumerate() {
+                        if n.lane < LANE_COUNT {
+                            invisible_index[n.lane].push(i);
+                        }
+                    }
+                    let invisible_done = vec![false; chart.invisible.len()];
+                    // 两套自动演奏共用一条按谱面时刻排序的事件队列：
+                    //   autoplay  -> 所有音符，走与手动相同的 on_press / on_release；
+                    //   3/5 键    -> 隐藏轨道的音符，走原版 -1 哨兵（直接最高档）。
+                    // 短音符合成按住 66ms（原版 0x45871c 的 push $0x42），长键在尾端松开。
+                    let mut auto_events: Vec<(f64, usize, bool, bool)> = Vec::new();
+                    for (i, pn) in notes.iter().enumerate() {
+                        let lane = pn.note.lane;
+                        if lane >= LANE_COUNT || !(autoplay || auto_lanes[lane]) {
+                            continue;
+                        }
+                        let sentinel = auto_lanes[lane];
+                        let t = pn.note.time_ms;
+                        let release = match pn.note.kind {
+                            NoteKind::Tap => t + 66.0,
+                            NoteKind::Hold { .. } => pn.note.end_ms(),
+                        };
+                        auto_events.push((t, i, true, sentinel));
+                        auto_events.push((release, i, false, sentinel));
+                    }
+                    // 同一时刻先按下再松开；sort_by 保持稳定，邻轨顺序不影响判定。
+                    auto_events.sort_by(|a, b| {
+                        a.0.partial_cmp(&b.0)
+                            .unwrap()
+                            .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
+                    });
+                    (lane_index, invisible_index, invisible_done, auto_events)
+                });
+                // Static artwork for the play screen, used both when BGA
+                // playback is switched off and when the song has no BGA
+                // events at all (VOS, a BMS chart without #BMPxx, an OJN
+                // with an empty cover segment). Reuse the already-decoded
+                // `bga` when the chart carries one; otherwise read the cover
+                // from disk, and finally the bundled 800x600 artwork.
+                let cover = bga
+                    .clone()
+                    .or_else(|| load_song_cover(&song, false))
+                    .unwrap_or_else(default_cover);
+                let (lane_index, invisible_index, invisible_done, auto_events) =
+                    derived.join().unwrap();
+                (lane_index, invisible_index, invisible_done, auto_events, cover)
+            });
         // `Draw::Bga` (the no-BGA-event path in render::draw_play) reads
         // `play.bga`; without this fallback a chart with neither BGA nor
         // cover falls through to a plain black panel even with BGA on.
@@ -2551,7 +2485,7 @@ impl Play {
             bgm_ref,
             autoplay,
             bga,
-            bga_track,
+            bga_track: bga_track.map(BgaWorker::new),
             cover,
             music_gear,
             note_fx,
@@ -2563,6 +2497,7 @@ impl Play {
             sel_once: false,
             paused: false,
             midi: midi_player,
+            vos_keys: [None; LANE_COUNT],
         })
     }
 
@@ -2584,6 +2519,9 @@ impl Play {
     /// so it scores MISS rather than being handed COOL for free. `held_to_end`
     /// only decides the note's final state (Done vs Missed).
     fn finish_hold(&mut self, lane: usize, now: f64, held_to_end: bool) {
+        // Also covers the forced tail judgement when the key was never
+        // released; a held VOS note must not keep ringing past its window.
+        self.vos_key_off(lane);
         if let Some(idx) = self.holding[lane].take() {
             let end = self.notes[idx].note.end_ms();
             // 持到尾、提前松开、过晚松开都按「松开时与尾端的谱面距离」
@@ -2602,6 +2540,32 @@ impl Play {
             };
             self.score.apply(grade);
             self.flash(grade, lane);
+        }
+    }
+
+    /// `VOS_KEY_REF` 的 note-on 消息派生 note-off（0x90|ch -> 0x80|ch，
+    /// 保留 pitch，velocity 置 0），直接喂给 `midiOutShortMsg`。
+    fn vos_note_off(msg: u32) -> u32 {
+        let status = ((msg >> 16) & 0xef) << 16; // clear 0x10 in the status nibble
+        status | ((msg >> 8) & 0xff) << 8
+    }
+
+    /// VOS keysound on: cut any note still sounding on this lane first, then
+    /// send the packed note-on through the same handle as the accompaniment.
+    fn vos_key_on(&mut self, lane: usize, r: u32) {
+        self.vos_key_off(lane);
+        let on = r & !VOS_KEY_REF;
+        if let Some(midi) = &mut self.midi {
+            midi.key_message(on);
+        }
+        self.vos_keys[lane] = Some(Self::vos_note_off(r));
+    }
+
+    fn vos_key_off(&mut self, lane: usize) {
+        if let Some(off) = self.vos_keys[lane].take() {
+            if let Some(midi) = &mut self.midi {
+                midi.key_message(off);
+            }
         }
     }
 
@@ -2670,7 +2634,11 @@ impl Play {
         // 不按就没有任何自动触发（漏键少音）。keysound 由玩家手速决定，
         // 倍率只改音符下落，不改变按键音之间的间隔。
         if let Some((r, v, p)) = self.current_keysound(lane) {
-            audio.play_key(lane, r, v, p);
+            if r & VOS_KEY_REF != 0 {
+                self.vos_key_on(lane, r);
+            } else {
+                audio.play_key(lane, r, v, p);
+            }
         }
 
         // 判定独立进行，只更新分数 / 连击 / 音符状态，与发声无关。
@@ -2717,6 +2685,9 @@ impl Play {
     }
 
     fn on_release(&mut self, lane: usize, now: f64) {
+        // VOS keysound: the note sustains until the key is released, exactly
+        // like a keysounded waveform whose press starts the sample.
+        self.vos_key_off(lane);
         // The press feedback fades out from here; short taps that had no hold
         // still need a release timestamp.
         self.release_ms[lane] = now;
@@ -2835,6 +2806,9 @@ impl Play {
             self.hit_fx[lane] = (-10_000.0, 0);
         }
         self.auto_event_cursor = self.auto_events.partition_point(|e| e.0 < t);
+        // midi.seek() sends All Notes Off, so the key-driven notes are gone
+        // too; drop their note-off bookkeeping rather than sending stale ones.
+        self.vos_keys = [None; LANE_COUNT];
         if let Some(midi) = &mut self.midi {
             midi.seek(t);
         }
@@ -2934,7 +2908,11 @@ impl Play {
                         continue;
                     }
                     let n = self.notes[idx].note.clone();
-                    audio.play_key(lane, n.sample_ref, n.volume, n.pan);
+                    if n.sample_ref & VOS_KEY_REF != 0 {
+                        self.vos_key_on(lane, n.sample_ref);
+                    } else {
+                        audio.play_key(lane, n.sample_ref, n.volume, n.pan);
+                    }
                     self.score.apply(self.rule.max_grade());
                     match n.kind {
                         NoteKind::Tap => self.notes[idx].state = NoteState::Done,
@@ -2945,9 +2923,13 @@ impl Play {
                     }
                 } else if self.auto_holding[lane] == Some(idx) {
                     // 长键尾同样走 -1：尾端时刻直接取最高档。
+                    self.vos_key_off(lane);
                     self.auto_holding[lane] = None;
                     self.notes[idx].state = NoteState::Done;
                     self.score.apply(self.rule.max_grade());
+                } else {
+                    // Sentinel tap's synthetic release 66 ms later.
+                    self.vos_key_off(lane);
                 }
                 continue;
             }
@@ -3104,17 +3086,32 @@ fn pick_difficulty(song: &SongEntry, wanted: Difficulty) -> Option<Difficulty> {
 }
 
 pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
-    let mut songs = Vec::new();
-    for l in libraries.iter().filter(|l| l.enabled) {
-        songs.extend(scan(&l.path, &l.name));
-    }
+    // Each library is an independent directory walk + pak read; the old
+    // sequential loop stalled startup on one core for big packs.
+    let enabled: Vec<&Library> = libraries.iter().filter(|l| l.enabled).collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get()).unwrap_or(1).min(8).min(enabled.len().max(1));
+    let chunk = ((enabled.len() + workers - 1) / workers).max(1);
+    let mut parts: Vec<Vec<SongEntry>> = (0..enabled.len()).map(|_| Vec::new()).collect();
+    std::thread::scope(|scope| {
+        for (libs, out) in enabled.chunks(chunk).zip(parts.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for (i, l) in libs.iter().enumerate() {
+                    out[i] = scan(&l.path, &l.name);
+                }
+            });
+        }
+    });
+    let mut songs: Vec<SongEntry> = parts.into_iter().flatten().collect();
+    // Keep the deterministic order regardless of worker completion order.
     songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     songs
 }
 
-/// 曲库增删 / 歌曲文件删除后重建整张表。行索引、勾选集合、封面缓存
-/// 全部按新的 songs 顺序重置，避免旧索引指向别的歌。
-fn rescan(app: &mut App) {
+/// 曲库增删 / 歌曲文件删除后重建整张表，启动时也走这里（`resumed` 中窗口
+/// 与 GPU 就绪后调用一次）。行索引、勾选集合、封面缓存全部按新的 songs
+/// 顺序重置，避免旧索引指向别的歌。
+pub fn rescan(app: &mut App) {
     // 曲库增删可能换掉整张表而歌曲数量恰好不变：显式让布局缓存失效。
     app.layout_rev = app.layout_rev.wrapping_add(1);
     app.songs = collect_songs(&app.libraries);
@@ -4016,6 +4013,15 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         app.select.cursor = pos;
     }
     app.edit = None;
+    // WinMM opens a MIDI output device exclusively. The outgoing Play is
+    // still held in `app.screen` until `update` assigns the new screen, so
+    // its port must be closed here or `MidiPlayer::open` for a restarted /
+    // next VOS song fails with MMSYSERR_ALLOCCATED and the new song is mute.
+    if let Screen::Playing(old) = &mut app.screen {
+        if let Some(midi) = &mut old.midi {
+            midi.close();
+        }
+    }
     let song = app.songs[row.song].clone();
     let (set_index, set_total) = (app.set_index, app.set_total);
     match Play::new(
@@ -5095,6 +5101,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
     }
     if next.is_some() {
+        if matches!(&app.screen, Screen::Select)
+            && !matches!(&next, Some(Screen::Select))
+        {
+            app.drop_select_covers();
+        }
         app.screen = next.unwrap();
         return;
     }
@@ -5110,6 +5121,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut need_rescan = false;
     let mut need_reset = false;
     let mut need_save_speed = false;
+    let mut speed_step: f32 = 0.0;
     let mut recorded: Option<ResultState> = None;
     let mut advance = false;
     // 需要 &mut App 的动作不能在 `match &mut app.screen` 里直接调用，
@@ -5157,6 +5169,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     if input.page_down {
                         app.select.scroll = (app.select.scroll + page).min(vis_len - 1);
                     }
+                }
+                // 下落速度调节快捷键：等价于下方 - / + 按钮，按一次走一步。
+                // 放在编辑态分支之外，编辑速度框时 "-" 仍是输入字符。
+                // set_speed 需要 &mut App，记下步进等 match 借用结束后执行。
+                if input.slower || input.faster {
+                    speed_step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
                 }
                 // F5 自动播放 / F6 播放：等价于按下界面上那两个主按钮。
                 if input.auto_play {
@@ -5233,13 +5251,13 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     favorite_path = Some(p.song.path.clone());
                 }
                 p.update(&app.audio, &app.config, &input);
-                // 两个开关任一关闭时都不再解码：advance() 里的
-                // frame_at 才是视频 / DJMAX 合成路径的主要 CPU 开销。
-                // 与 main.rs 选 bga_frames、render.rs 发 BgaFrame 的条件
-                // 保持一致，否则 show_bga=0 会白解码出没人引用的帧。
+                // 两个开关任一关闭时不驱动 BGA worker：worker 里的 advance()
+                // 才求值 VCQ 记录 / 读视频帧，白算出的 GPU 快照没人引用。
+                // 与 main.rs 传 bms/gpu 快照、render.rs 发 BgaGpu 的条件
+                // 保持一致。
                 if app.config.play_bga && app.skin.show_bga {
-                    if let Some(track) = &mut p.bga_track {
-                        track.advance(p.now_ms);
+                    if let Some(track) = &p.bga_track {
+                        track.tick(p.now_ms);
                     }
                 }
                 // 局内调速写回 config 并持久化：Play::new 每次都从
@@ -5284,6 +5302,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
     }
     // The match borrow has ended here.
+    if speed_step != 0.0 {
+        set_speed(app, app.config.scroll_speed + speed_step);
+    }
     if need_reset {
         reset_set(app);
     }
@@ -5323,6 +5344,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         next = start_at(app, idx);
     }
     if let Some(screen) = next {
+        if matches!(&app.screen, Screen::Select) && !matches!(&screen, Screen::Select) {
+            app.drop_select_covers();
+        }
         app.screen = screen;
     }
     // 展开的组滚出当前显示区域后重新聚合；它会改布局指纹，下面自然会重算缓存。
@@ -5564,6 +5588,7 @@ mod bga_track_tests {
             video_slot: None,
             djmax: None,
             djmax_slot: None,
+            gpu: None,
         }
     }
 
@@ -5661,8 +5686,10 @@ mod group_range_tests {
 
 #[cfg(test)]
 mod djmax_bga_player_tests {
-    use super::{BgaTrack, DjmaxBgaPlayer, DjmaxSong, LEAD_IN_MS};
+    use super::{gpu_quad, BgaTrack, DjmaxBgaPlayer, DjmaxSong, LEAD_IN_MS};
+    use crate::djmax_bga::{BlendMode, Transform};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn png_bytes() -> Vec<u8> {
         let mut img = image::RgbaImage::new(8, 8);
@@ -5677,7 +5704,7 @@ mod djmax_bga_player_tests {
     }
 
     #[test]
-    fn unpacked_bga_tree_produces_frames() {
+    fn unpacked_bga_tree_produces_gpu_records() {
         // Layout made by unpacking `ai.pak`: `ai/song/ai/BGA/...`. The old
         // one-level `Song/<Tag>/BGA` search missed this, so `open()` returned
         // None and the song played with no BGA at all.
@@ -5699,30 +5726,71 @@ mod djmax_bga_player_tests {
         std::fs::write(&chart, b"").unwrap();
 
         let dj = DjmaxSong {
-            tag: "ai".into(),
-            key: 7,
-            difficulty: "hd".into(),
-            snd_dirs: Vec::new(),
-            eyecatch: None,
-            mini_eyecatch: None,
-            pak: None,
-            eyecatch_pak: None,
-            mini_eyecatch_pak: None,
+            tag: "ai".into(), key: 7, difficulty: "hd".into(),
+            snd_dirs: Vec::new(), eyecatch: None, mini_eyecatch: None,
+            pak: None, eyecatch_pak: None, mini_eyecatch_pak: None,
         };
         let mut player = DjmaxBgaPlayer::open(&chart, &dj, Vec::new(), None)
             .expect("VCQ + clips resolve from the unpacked tree");
         // Frame 104 is the first clip event (bg_8_1.vce + light.vce).
-        let img = player.frame_at(104).expect("composed BGA frame");
-        assert_eq!((img.w, img.h), (512, 512));
-        assert!(img.rgba.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
-            "sprite must actually be drawn onto the tile");
-        // The BGA layer is lit from the first rendered frame (before update's
-        // advance()), and stays lit during a gap before the first clip.
+        let frame = player.frame_at(104).expect("GPU BGA draw records");
+        assert!(!frame.quads.is_empty(), "clip must produce draw records");
+        assert!(!frame.sprites.is_empty(), "sprite must be resolved and published");
+        assert_eq!(frame.sprites[0].w, 8);
+        assert_eq!(frame.sprites[0].rgba.len(), 8 * 8 * 4);
+        // Every record keeps four rotated vertices and four expanded UVs.
+        for q in &frame.quads {
+            assert_eq!(q.v.len(), 4);
+            assert_eq!(q.uv.len(), 4);
+            assert!(q.color[3] >= 0.0 && q.color[3] <= 1.0);
+        }
+        // Identical records reuse the exact same Arc: no re-decode, no
+        // re-upload, and no CPU canvas composition on the render thread.
+        assert!(Arc::ptr_eq(&frame, &player.frame_at(104).unwrap()));
         let mut track = BgaTrack::from_djmax(player);
         assert_eq!(track.layer(0).map(|(i, _)| i), Some(0));
         track.advance(LEAD_IN_MS);
         assert_eq!(track.layer(0).map(|(i, _)| i), Some(0));
+        assert!(track.gpu_mode());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn gpu_quad_preserves_rotation_uv_and_blend_order() {
+        // `0x45f15b` writes vertices in esi -> slot order 0,1,3,2:
+        // x = origin.x + cos*qx - sin*qy, y = origin.y + sin*qx + c*qy.
+        // `0x45f33e` expands (u0,v0,du,dv) into four UV slots.
+        let mut t = Transform::default_at(0);
+        t.origin = [400.0, 300.0];
+        t.quad = [-400.0, -300.0, 400.0, -300.0, 400.0, 300.0, -400.0, 300.0];
+        let q = gpu_quad(&t, Some(0));
+        assert_eq!(q.v[0], [0.0, 0.0]);
+        assert_eq!(q.v[1], [800.0, 0.0]);
+        assert_eq!(q.v[3], [800.0, 600.0]);
+        assert_eq!(q.v[2], [0.0, 600.0]);
+        assert_eq!(q.uv, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
+        assert_eq!(q.blend.src, BlendMode::ALPHA.src);
+        assert_eq!(q.blend.dest, BlendMode::ALPHA.dest);
+        // dv = -1 flips v; the four corners swap top/bottom.
+        t.uv = [0.0, 1.0, 1.0, -1.0];
+        assert_eq!(gpu_quad(&t, Some(0)).uv[0], [0.0, 1.0]);
+        // Rotation is the per-frame animation: a 90-degree quad swaps axes.
+        t.uv = [0.0, 0.0, 1.0, 1.0];
+        t.quad = [-300.0, -200.0, 300.0, -200.0, 300.0, 200.0, -300.0, 200.0];
+        t.rotation = 90.0;
+        let turned = gpu_quad(&t, Some(0));
+        assert!((turned.v[0][0] - 200.0).abs() < 0.01);
+        assert!((turned.v[0][1] - 0.0).abs() < 0.01);
+        // `0x45f23f` forces the imageless record's alpha byte to 0xff.
+        let plain = gpu_quad(&t, None);
+        assert_eq!(plain.alpha, 1.0);
+        assert_eq!(plain.sprite, None);
+        // (9,8) DESTCOLOR/INVDESTALPHA and (5,2) SRCALPHA/ONE are carried
+        // unchanged; the GPU blender now evaluates them natively.
+        t.blend = BlendMode { src: 9, dest: 8 };
+        assert_eq!(gpu_quad(&t, Some(0)).blend.dest, 8);
+        t.blend = BlendMode { src: 5, dest: 2 };
+        assert_eq!(gpu_quad(&t, Some(0)).blend.src, 5);
     }
 
     #[test]
@@ -5755,148 +5823,5 @@ mod djmax_bga_player_tests {
         assert_eq!(super::CoverSize::Medium.use_thumbnail(), true);
     }
 
-    #[test]
-    fn sprite_uses_the_original_rotating_quad_and_uv_order() {
-        use crate::djmax_bga::Transform;
-        // `0x45f04a` branches on the clip's image count: clips with sprites
-        // take `0x45f06a`, building four vertices from origin + rotated quad,
-        // in esi -> slot order 0,1,3,2. `0x45f33e` expands the UV rect
-        // (u0,v0,du,dv) into (u0,v0),(u0+du,v0),(u0,v0+dv),(u0+du,v0+dv).
-        let sprite = super::DjmaxSprite {
-            w: 2,
-            h: 2,
-            rgba: vec![
-                200, 0, 0, 255, 0, 200, 0, 255, // TL red, TR green
-                0, 0, 200, 255, 255, 255, 255, 255, // BL blue, BR white
-            ],
-        };
-        let black = || -> Vec<u8> {
-            let mut c = vec![0u8; super::BGA_TILE * super::BGA_TILE * 4];
-            for px in c.chunks_exact_mut(4) { px[3] = 255; }
-            c
-        };
-        let at = |c: &[u8], x: usize, y: usize| -> [u8; 3] {
-            let i = (y * super::BGA_TILE + x) * 4;
-            [c[i], c[i + 1], c[i + 2]]
-        };
-        // Composing into the 512x512 tile uses bilinear sampling now, so a
-        // corner is a blend of neighbouring texels rather than one raw
-        // texel. Keep the exact expected colour but allow 1 LSB for f32
-        // interpolation and truncation.
-        let near = |got: [u8; 3], want: [i32; 3]| -> bool {
-            got.iter().zip(want.iter()).all(|(&g, &w)| (g as i32 - w).abs() <= 1)
-        };
-        // Default key: a 256x256 quad centred at (400,300), not a full
-        // canvas. The tile corners must stay untouched.
-        let mut canvas = black();
-        super::draw_djmax_sprite(&mut canvas, &sprite, &Transform::default_at(0));
-        assert_eq!(at(&canvas, 20, 20), [0, 0, 0], "quad is not full-screen");
-        assert_ne!(at(&canvas, 256, 256), [0, 0, 0], "centre of the quad is drawn");
 
-        // Quad covering the logical 800x600 canvas, in esi order TL,TR,BR,BL.
-        // Quad coords are relative to the origin (400,300), like the key's
-        // +0x30/+0x40 arrays.
-        let full = [-400.0, -300.0, 400.0, -300.0, 400.0, 300.0, -400.0, 300.0];
-        let mut t = Transform::default_at(0);
-        t.quad = full;
-        let mut canvas = black();
-        super::draw_djmax_sprite(&mut canvas, &sprite, &t);
-        assert!(near(at(&canvas, 20, 20), [112, 93, 93]), "TL red-dominant");
-        assert!(near(at(&canvas, 492, 20), [110, 128, 97]), "TR green-dominant");
-        assert!(near(at(&canvas, 20, 492), [110, 97, 128]), "BL blue-dominant");
-        assert!(near(at(&canvas, 492, 492), [120, 133, 133]), "BR white-dominant");
-
-        // dv = -1 flips v; the four corners swap top/bottom as in the UV
-        // expansion. Real keys use (0,0,1,1), so this is the flipped case.
-        t.uv = [0.0, 1.0, 1.0, -1.0];
-        super::draw_djmax_sprite(&mut canvas, &sprite, &t);
-        assert!(near(at(&canvas, 20, 20), [110, 97, 129]), "v-flipped TL");
-        assert!(near(at(&canvas, 492, 20), [120, 133, 134]), "v-flipped TR");
-        assert!(near(at(&canvas, 20, 492), [112, 93, 94]), "v-flipped BL");
-        assert!(near(at(&canvas, 492, 492), [111, 128, 98]), "v-flipped BR");
-
-        // Rotation is the per-frame animation (0x45f15b). A 600x400 quad
-        // rotated 90 degrees swaps its axes; (140,20) is inside only then.
-        t.uv = [0.0, 0.0, 1.0, 1.0];
-        t.quad = [-300.0, -200.0, 300.0, -200.0, 300.0, 200.0, -300.0, 200.0];
-        let mut flat = black();
-        super::draw_djmax_sprite(&mut flat, &sprite, &t);
-        assert_eq!(at(&flat, 140, 20), [0, 0, 0], "unrotated quad leaves the top strip");
-        t.rotation = 90.0;
-        let mut turned = black();
-        super::draw_djmax_sprite(&mut turned, &sprite, &t);
-        assert_ne!(at(&turned, 140, 20), [0, 0, 0], "rotated quad covers it");
-
-        // 0x4101f0 (ONE/ONE) vs 0x410190 (SRCALPHA/INVSRCALPHA): over a
-        // grey backdrop, red TL replaces the pixel for alpha but adds to
-        // (255,100,100) for additive.
-        let grey = || -> Vec<u8> {
-            let mut c = vec![0u8; super::BGA_TILE * super::BGA_TILE * 4];
-            for px in c.chunks_exact_mut(4) {
-                px.copy_from_slice(&[100, 100, 100, 255]);
-            }
-            c
-        };
-        let mut t2 = Transform::default_at(0);
-        t2.quad = full;
-        let mut alpha_canvas = grey();
-        super::draw_djmax_sprite(&mut alpha_canvas, &sprite, &t2);
-        assert!(near(at(&alpha_canvas, 20, 20), [112, 93, 93]), "alpha preset replaces with the sampled texel");
-        t2.blend = crate::djmax_bga::BlendMode::ADD;
-        let mut add_canvas = grey();
-        super::draw_djmax_sprite(&mut add_canvas, &sprite, &t2);
-        assert!(near(at(&add_canvas, 20, 20), [212, 193, 193]), "additive preset adds the sampled texel");
-
-        // SRCBLEND=ONE / DESTBLEND=ONE with ALPHATESTENABLE off: texel alpha
-        // is not part of the operation, so half-transparent and even
-        // alpha=0-but-coloured pixels add their full RGB. Real DJMAX sprites
-        // are 26% semi-transparent with an extra 13% of hidden RGB.
-        let hidden = super::DjmaxSprite {
-            w: 1,
-            h: 1,
-            rgba: vec![100, 50, 0, 0],
-        };
-        let mut t3 = Transform::default_at(0);
-        t3.quad = full;
-        t3.blend = crate::djmax_bga::BlendMode::ADD;
-        let mut c3 = grey();
-        super::draw_djmax_sprite(&mut c3, &hidden, &t3);
-        assert_eq!(at(&c3, 256, 256), [200, 150, 100], "ONE/ONE ignores texel alpha");
-
-        // D3DTADDRESS_WRAP: a non-unit UV span tiles the sprite instead of
-        // being clipped to a unit square or leaving black pixels. du=2 means
-        // the 2x2 sprite repeats twice across the canvas.
-        let mut t4 = Transform::default_at(0);
-        t4.quad = full;
-        t4.uv = [0.0, 0.0, 2.0, 1.0];
-        let mut c4 = black();
-        super::draw_djmax_sprite(&mut c4, &sprite, &t4);
-        assert!(near(at(&c4, 20, 20), [112, 75, 91]), "first tile starts red-dominant");
-        assert!(near(at(&c4, 492, 20), [110, 145, 99]), "first tile ends green-dominant");
-        assert!(near(at(&c4, 300, 20), [114, 33, 87]), "second tile wraps back to red");
-
-        // (9,8) is DESTCOLOR/INVDESTALPHA in d3d8types.h. The original's
-        // backbuffer alpha stays 1 after the opaque (2,1) backdrop, so the
-        // pair multiplies `dst * src`: baram's black gear blades stay black
-        // and its white texels keep the backdrop, instead of the whole quad
-        // turning white (the bug in the reported screenshot).
-        let mut t5 = Transform::default_at(0);
-        t5.quad = full;
-        t5.blend = crate::djmax_bga::BlendMode { src: 9, dest: 8 };
-        let mut c5 = grey();
-        super::draw_djmax_sprite(&mut c5, &sprite, &t5);
-        assert!(near(at(&c5, 20, 20), [44, 36, 36]), "DESTCOLOR multiplies the red texel");
-        assert!(near(at(&c5, 300, 20), [43, 58, 39]), "DESTCOLOR multiplies the green texel");
-        assert!(near(at(&c5, 256, 256), [44, 44, 44]), "sampled mid-grey texel scales the backdrop");
-
-        // (5,2) SRCALPHA/ONE: a black / transparent texel must not erase the
-        // backdrop into an opaque black rectangle. This is the light-effect
-        // pair that was previously collapsed into SRCALPHA/INVSRCALPHA.
-        let mut t6 = Transform::default_at(0);
-        t6.quad = full;
-        t6.blend = crate::djmax_bga::BlendMode { src: 5, dest: 2 };
-        let mut c6 = grey();
-        super::draw_djmax_sprite(&mut c6, &hidden, &t6);
-        assert_eq!(at(&c6, 256, 256), [100, 100, 100], "alpha=0 texel leaves backdrop");
-    }
 }

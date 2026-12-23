@@ -2,9 +2,10 @@
 //!
 //! The original O2Mania enumerates DirectMusic ports, lets the user pick one in
 //! the settings dialog (`[Config] MidiPort`), and plays VOS by sending
-//! `DMUS_PMSG` note-on / note-off messages on the chart clock -- there is no
-//! audio stream to stretch, which is why its music gear changes timing without
-//! changing pitch. Here the same shape is kept with WinMM `midiOut*`: the port
+//! `DMUS_PMSG` note-on / note-off messages -- the accompaniment on the chart
+//! clock, the playable notes on key press -- there is no audio stream to
+//! stretch, which is why its music gear changes timing without changing
+//! pitch. Here the same shape is kept with WinMM `midiOut*`: the port
 //! is the Windows system synthesizer (Microsoft GS Wavetable Synth, or a
 //! user-mode / WDM synth installed by a driver), and `midiOutShortMsg` is the
 //! equivalent of the original's `DMUS_PMSG` send.
@@ -247,7 +248,8 @@ pub fn devices() -> Vec<MidiDevice> {
     sys::devices()
 }
 
-/// Drives a chart-time-stamped MIDI message queue off the play clock.
+/// Drives the accompaniment's chart-time-stamped MIDI queue off the play clock;
+/// playable notes are sent on key press through `key_message`.
 /// Dropping it (leaving play / closing the window) resets and closes the port,
 /// exactly as the original's `0x43e260` sends All Notes Off on stop.
 pub struct MidiPlayer {
@@ -308,6 +310,26 @@ impl MidiPlayer {
         player
     }
 
+    /// Release the exclusive WinMM port before another `Play` opens the same
+    /// device. `Out::drop` sends `midiOutReset` + `midiOutClose`, so the
+    /// handle is gone by the time the new player calls `midiOutOpen`; without
+    /// this, restarting a VOS song opens the new port while the old Play is
+    /// still alive and WinMM returns MMSYSERR_ALLOCCATED.
+    pub fn close(&mut self) {
+        self.out = None;
+        self.silenced = true;
+    }
+
+    /// VOS keysound: a playable-lane note-on / note-off triggered by a key
+    /// press or release rather than by the chart clock. The accompaniment
+    /// queue still runs through `advance`, so both share the same handle.
+    pub fn key_message(&mut self, msg: u32) {
+        if let Some(out) = &self.out {
+            out.short(msg);
+            self.silenced = false;
+        }
+    }
+
     /// Live master-volume change from the settings sliders.
     pub fn set_master_volume(&mut self, v: f32) {
         self.master_volume = v.clamp(0.0, 1.0);
@@ -316,8 +338,9 @@ impl MidiPlayer {
         }
     }
 
-    /// Send every message up to `now_ms`. The clock is already scaled by the
-    /// music gear, so events move in time without any pitch/sample-rate change.
+    /// Send every accompaniment message up to `now_ms`. The clock is already
+    /// scaled by the music gear, so events move in time without any
+    /// pitch/sample-rate change.
     pub fn advance(&mut self, now_ms: f64) {
         let Some(out) = &self.out else { return };
         self.silenced = false;

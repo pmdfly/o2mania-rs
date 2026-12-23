@@ -26,10 +26,11 @@
 //! `build_timing_pos` agrees with the parser on one piecewise timeline.
 //!
 //! There are no waveform files to load: the original sends MIDI note-on/off
-//! messages on the chart clock to a port chosen in its settings dialog.
-//! `build()` produces the same kind of chart-time-stamped `MidiEvent` queue;
-//! `crate::midi::MidiPlayer` opens the system synthesizer and sends them, so
-//! the music gear moves the event times without resampling any sound.
+//! messages to a port chosen in its settings dialog. `build()` produces a
+//! chart-time-stamped `MidiEvent` queue for the accompaniment and packs each
+//! playable note's note-on into its `sample_ref` for the key press;
+//! `crate::midi::MidiPlayer` opens the system synthesizer and sends both, so
+//! the music gear moves the clock events without resampling any sound.
 //!
 //! Layout follows the community reverse-engineering notes ("Vos File
 //! Analysis" by vilinwei, "VOS vs. MIDI", and the Fudan BBS VOS022 repost).
@@ -53,6 +54,12 @@ use std::path::Path;
 /// MTIME ticks per quarter note; the SMF's own division is used only to
 /// convert its tempo-event ticks into quarters.
 pub const TICKS_PER_QUARTER: f64 = 768.0;
+/// Flag in `Note::sample_ref` marking a VOS playable note. The low 24 bits
+/// are the `midiOutShortMsg` note-on message (status, pitch, velocity) that
+/// `Play::on_press` sends to the MIDI port, so VOS keysounds follow the key
+/// like the waveform formats' `play_key`; accompaniment stays on the chart
+/// clock in `MidiPlayer::advance`.
+pub const VOS_KEY_REF: u32 = 0x8000_0000;
 /// Original format: 16 accompaniment channels + 1 play channel.
 pub const CHANNEL_COUNT: usize = 17;
 pub const PLAY_CHANNEL: usize = 16;
@@ -541,9 +548,11 @@ impl VosFile {
     }
 
     /// Build the playable chart and the chart-time-stamped MIDI message queue.
-    /// There is no waveform bank: like the original, the play clock decides
-    /// when each note-on / note-off is sent to the system synthesizer, so the
-    /// music gear moves the events in time without resampling any sound.
+    /// There is no waveform bank: accompaniment note-on / note-off events run
+    /// on the play clock, while a playable note's note-on is packed into its
+    /// `sample_ref` and sent by `Play::on_press` (note-off on release), so the
+    /// player really plays the melody. Music gear moves the clock events in
+    /// time without resampling any sound.
     ///
     /// `key_volume` / `bg_volume` come from the settings sliders: the original
     /// has one master volume on its DirectMusic performance, while this port
@@ -575,7 +584,8 @@ impl VosFile {
             let ch = n.track & 0x0f;
             let start = time_of(n.tick);
             let end = time_of(n.tick.saturating_add(n.length)).max(start);
-            let group = if n.lane().is_some() { key_volume } else { bg_volume };
+            let playable = n.lane().filter(|&l| l < LANE_COUNT);
+            let group = if playable.is_some() { key_volume } else { bg_volume };
             let velocity = (n.velocity as f32 * group.clamp(0.0, 1.0)).round().min(127.0) as u8;
             // The original loads `.\Tmp.mid` into DirectMusic so every PChannel
             // gets its GM program. Send one program change per (MIDI channel,
@@ -589,34 +599,39 @@ impl VosFile {
                     data2: 0,
                 });
             }
-            events.push(MidiEvent {
-                time_ms: start,
-                status: 0x90 | ch,
-                data1: n.pitch,
-                data2: velocity,
-            });
-            events.push(MidiEvent {
-                time_ms: end,
-                status: 0x80 | ch,
-                data1: n.pitch,
-                data2: 0,
-            });
-            if let Some(lane) = n.lane() {
-                if lane < LANE_COUNT {
-                    notes.push(Note {
-                        time_ms: start,
-                        lane,
-                        kind: if n.hold {
-                            NoteKind::Hold { end_ms: end }
-                        } else {
-                            NoteKind::Tap
-                        },
-                        // No waveform bank: keysounds come from the MIDI port.
-                        sample_ref: u32::MAX,
-                        volume: (velocity as f32 / 127.0).clamp(0.05, 1.0),
-                        pan: (ch as f32 - 7.5) / 7.5 * 0.4,
-                    });
-                }
+            if let Some(lane) = playable {
+                // Keysound: the note-on goes out on the key press, not on the
+                // chart clock. Its velocity already carries the key-volume
+                // slider; `Play` derives the note-off from the same message.
+                notes.push(Note {
+                    time_ms: start,
+                    lane,
+                    kind: if n.hold {
+                        NoteKind::Hold { end_ms: end }
+                    } else {
+                        NoteKind::Tap
+                    },
+                    sample_ref: VOS_KEY_REF
+                        | (((0x90 | ch) as u32) << 16)
+                        | ((n.pitch as u32) << 8)
+                        | (velocity as u32),
+                    volume: (velocity as f32 / 127.0).clamp(0.05, 1.0),
+                    pan: (ch as f32 - 7.5) / 7.5 * 0.4,
+                });
+            } else {
+                // Accompaniment plays itself on the chart clock.
+                events.push(MidiEvent {
+                    time_ms: start,
+                    status: 0x90 | ch,
+                    data1: n.pitch,
+                    data2: velocity,
+                });
+                events.push(MidiEvent {
+                    time_ms: end,
+                    status: 0x80 | ch,
+                    data1: n.pitch,
+                    data2: 0,
+                });
             }
         }
         notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));

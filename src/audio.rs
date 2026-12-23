@@ -87,7 +87,8 @@ pub struct AudioEngine {
     /// 播放→速度的倍率，按 f32 位模式共享给所有在响的 Source。
     rate_bits: RateBits,
     /// VOS: 倍率只作用于谱面时钟（事件时刻），合成器输出的 PCM 不重采样。
-    /// 原版直接向 MIDI 端口发 note-on/note-off，没有可拉伸的音频流。
+    /// VOS 由 MIDI 端口发短消息（伴奏走谱面时钟、演奏轨走按键），
+    /// 没有可拉伸的音频流。
     pitch_locked: Cell<bool>,
     silent: SilentFlag,
     /// Volume of the currently running BGM sink, kept for live volume edits.
@@ -383,8 +384,8 @@ impl AudioEngine {
 
     /// 播放→速度：与原版 `setFrequency = default_freq x rate` 等价。倍率
     /// 立即作用于所有已在响的 keysound / 自动音 / 整曲 BGM，且伴随变调。
-    /// VOS 走 `set_pitch_locked(true)`：它的声音由系统 MIDI 合成器按谱面
-    /// 时钟发出，波形链里没有可拉伸的音频流，倍率因此保持 1.0。
+    /// VOS 走 `set_pitch_locked(true)`：伴奏由系统 MIDI 合成器按谱面时钟
+    /// 发出，演奏轨由按键触发，波形链里没有可拉伸的音频流，倍率因此保持 1.0。
     pub fn set_music_rate(&self, rate: f32) {
         let value = if self.pitch_locked.get() {
             1.0

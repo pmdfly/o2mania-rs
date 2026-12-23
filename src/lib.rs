@@ -38,6 +38,8 @@ pub mod draw;
 #[cfg(feature = "game")]
 pub mod audio;
 #[cfg(feature = "game")]
+pub mod bga_gpu;
+#[cfg(feature = "game")]
 pub mod game;
 #[cfg(feature = "game")]
 pub mod gfx;

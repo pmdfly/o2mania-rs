@@ -15,21 +15,23 @@ import verify_vos as V  # noqa: E402
 
 REAL = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "real_vos"
 
+# events / note_ons / note_offs count only the accompaniment clock queue;
+# the playable notes are key-driven keysounds packed into chart note refs.
 EXPECT = {
     "Contra.vos": dict(
         fmt="Original", title="»ê¶·ÂÞ", genre="Game & Anime", level=8,
         secs=643, midi_addr=375435, division=480, tempos=14, notes=28765,
         lanes=[613, 472, 194, 455, 543, 585, 172], holds=0,
-        chart_notes=3034, events=57538, programs=8,
-        note_ons=28765, note_offs=28765, points=3034, timings=14,
+        chart_notes=3034, events=51470, programs=8,
+        note_ons=25731, note_offs=25731, points=3034, timings=14,
     ),
     "salamander(沙罗曼蛇)super ver.vos": dict(
         fmt="Original", title="Salamander (É³ÂÞÂüÉß) Super.ver",
         genre="Game & Anime", level=9, secs=562, midi_addr=323574,
         division=480, tempos=10, notes=24771,
         lanes=[729, 848, 839, 893, 909, 847, 730], holds=1328,
-        chart_notes=5795, events=49555, programs=13,
-        note_ons=24771, note_offs=24771, points=6459, timings=10,
+        chart_notes=5795, events=37965, programs=13,
+        note_ons=18976, note_offs=18976, points=6459, timings=10,
     ),
 }
 

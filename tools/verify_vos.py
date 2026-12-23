@@ -324,12 +324,16 @@ def build(x):
         if pair not in assigned:
             assigned.add(pair)
             events.append((st, 0xc0 | ch, min(n["instrument"], 127), 0))
-        events.append((st, 0x90 | ch, n["pitch"], vel))
-        events.append((en, 0x80 | ch, n["pitch"], 0))
         lane = n["lane"]
         if lane is not None:
-            cn.append((st, lane, n["hold"], en, 0xffffffff,
+            # Playable note: the note-on is a keysound sent on key press.
+            ref = 0x80000000 | ((0x90 | ch) << 16) | (n["pitch"] << 8) | vel
+            cn.append((st, lane, n["hold"], en, ref,
                        vel / 127.0, (ch - 7.5) / 7.5 * 0.4))
+        else:
+            # Accompaniment stays on the chart clock.
+            events.append((st, 0x90 | ch, n["pitch"], vel))
+            events.append((en, 0x80 | ch, n["pitch"], 0))
     cn.sort(key=lambda c: c[0])
     dur = max([c[3] for c in cn] + [LEAD, x["secs"] * 1000.0]) + 2000.0
     points = sum(2 if c[2] else 1 for c in cn)
@@ -354,10 +358,11 @@ def eq(a, b, what):
 def check_common(x, r):
     eq(len(r["notes"]), 3, "playable notes")
     eq(len(r["auto"]), 0, "no waveform auto samples")
-    eq(r["note_ons"], len(x["notes"]), "one note-on per VOS note")
-    eq(r["note_offs"], len(x["notes"]), "one note-off per VOS note")
-    eq(len(r["events"]), 2 * len(x["notes"]) + r["programs"], "event total")
-    eq([c[4] for c in r["notes"]], [0xffffffff] * 3, "no waveform bank refs")
+    bg = len(x["notes"]) - len(r["notes"])
+    eq(r["note_ons"], bg, "one queued note-on per accompaniment note")
+    eq(r["note_offs"], bg, "one queued note-off per accompaniment note")
+    eq(len(r["events"]), 2 * bg + r["programs"], "event total")
+    assert all(c[4] & 0x80000000 for c in r["notes"]), "playable notes carry a MIDI keysound ref"
     eq([c[1] for c in r["notes"]], [0, 2, 6], "lanes")
     eq(r["points"], 4, "judgement points")
     eq(r["ordered"][0][0], min(e[0] for e in r["events"]), "queue is time-ordered")
@@ -392,7 +397,7 @@ def main():
     eq(r["max_hold"], 1000.0, "max hold")
     eq([c[0] for c in r["notes"]], [1500.0, 2000.0, 3000.0], "note times")
     eq(r["notes"][1][3], 3000.0, "hold end")
-    eq(r["note_ons"], 5, "5 VOS notes -> 5 note-on messages")
+    eq(r["note_ons"], 2, "5 VOS notes -> 2 accompaniment note-ons; 3 are key-driven")
     eq(r["ordered"][0], (1500.0, 0xc0, 40, 0), "first event: GM program of ch0")
     eq(r["notes"][0][5], 100 / 127.0, "volume")
     eq(r["notes"][1][6], -6.5 / 7.5 * 0.4, "pan")

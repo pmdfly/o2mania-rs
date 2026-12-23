@@ -5,10 +5,14 @@
 //!   * lazily rasterised glyphs (fontdue),
 //!   * the OJN cover (BGA), or four 512px BMS BGA layer quadrants, in the
 //!     lower half of the atlas.
-//! That keeps the whole frame to ONE pipeline, ONE bind group and ONE draw
-//! call, with all blending done by the GPU in submission order.
+//! That keeps the main pass to ONE pipeline, ONE bind group and ONE draw
+//! call, with all blending done by the GPU in submission order. DJMAX / video
+//! BGA is composed into a separate offscreen target by a second pass (with a
+//! pipeline per blend-factor pair, see `bga_gpu.rs`), then sampled as one
+//! extra instanced quad.
 
 use crate::color::Color;
+use crate::bga_gpu::{GpuBgaFrame, GpuSprite, VideoPlanes};
 use crate::draw::{BgaImage, CoverState, Draw, Viewport, TXT_LARGE};
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
@@ -125,6 +129,164 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+
+/// Offscreen target for DJMAX / video BGA. The original draws its
+/// 800x600 D3D canvas straight to the backbuffer; composing the same records
+/// on the GPU (rather than pixel-by-pixel into a CPU tile) is what removes the
+/// ~20-54 ms/frame scalar rasteriser and its fixed-resolution jaggies.
+const BGA_TARGET_W: u32 = 1024;
+const BGA_TARGET_H: u32 = 1024;
+/// Logical D3D canvas from `0x4fbd3c` / `0x4fe3d8`.
+const BGA_LOGICAL_W: f32 = 800.0;
+const BGA_LOGICAL_H: f32 = 600.0;
+
+const BGA_VS: &str = r#"
+struct Uni { screen: vec2<f32>, };
+@group(0) @binding(0) var<uniform> uni: Uni;
+
+struct VIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+@vertex
+fn vs(in: VIn) -> VOut {
+    var o: VOut;
+    o.position = vec4<f32>(
+        in.pos.x / uni.screen.x * 2.0 - 1.0,
+        1.0 - in.pos.y / uni.screen.y * 2.0, 0.0, 1.0);
+    o.uv = in.uv;
+    o.color = in.color;
+    return o;
+}
+"#;
+
+const BGA_TEX_SHADER: &str = r#"
+@group(1) @binding(0) var tex0: texture_2d<f32>;
+@group(1) @binding(1) var samp0: sampler;
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+@fragment
+fn fs_tex(in: VOut) -> @location(0) vec4<f32> {
+    return textureSample(tex0, samp0, in.uv) * in.color;
+}
+"#;
+
+const BGA_YUV_SHADER: &str = r#"
+@group(1) @binding(0) var ytex: texture_2d<f32>;
+@group(1) @binding(1) var uvtex: texture_2d<f32>;
+@group(1) @binding(2) var ysamp: sampler;
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+@fragment
+fn fs_yuv(in: VOut) -> @location(0) vec4<f32> {
+    // BT.601 limited-range YUV -> RGB, on the GPU. `uvtex` carries the
+    // chroma in R/G (NV12 / I420 / YV12 / YUY2 are normalised to that layout
+    // on upload); Rgb32 arrives as BGRA in a single Rgba8 texture instead.
+    let y = textureSample(ytex, ysamp, in.uv).r;
+    let uv = textureSample(uvtex, ysamp, in.uv).rg;
+    let u = uv.r - 0.5;
+    let v = uv.g - 0.5;
+    let yy = 1.164 * (y - 0.0625);
+    let r = yy + 1.596 * v;
+    let g = yy - 0.392 * u - 0.813 * v;
+    let b = yy + 2.017 * u;
+    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+/// One vertex of a DJMAX / video quad: 32 bytes, triangle-list.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BgaVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+#[derive(Default)]
+struct BgaGroup {
+    start: u32,
+    count: u32,
+    key: u64,
+    bind_key: usize,
+    sprite: bool,
+}
+
+#[derive(Default)]
+struct BgaPassPlan {
+    cover: Option<(u32, u32)>,
+    video: Option<(u32, u32, bool)>,
+    groups: Vec<BgaGroup>,
+}
+
+/// Six vertices for a full-target quad, in the same order as the main
+/// pipeline's TRIANGLE_LIST (0,0),(1,0),(0,1),(0,1),(1,0),(1,1).
+fn bga_full_quad(uv: [f32; 4], color: [f32; 4]) -> [BgaVertex; 6] {
+    let (w, h) = (BGA_TARGET_W as f32, BGA_TARGET_H as f32);
+    let mk = |x: f32, y: f32, u: f32, v: f32| BgaVertex { pos: [x, y], uv: [u, v], color };
+    [
+        mk(0.0, 0.0, uv[0], uv[1]), mk(w, 0.0, uv[2], uv[1]), mk(0.0, h, uv[0], uv[3]),
+        mk(0.0, h, uv[0], uv[3]), mk(w, 0.0, uv[2], uv[1]), mk(w, h, uv[2], uv[3]),
+    ]
+}
+
+fn bga_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<BgaVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+            wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+            wgpu::VertexAttribute { offset: 16, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+        ],
+    }
+}
+
+/// D3DBLEND -> wgpu::BlendFactor. The original installs the keyframe's
+/// +0x70 / +0x74 words with SetRenderState(0x13/0x14); letting the fixed
+/// function blender do `out = src*fs + dst*fd` is exactly equivalent, and
+/// removes the per-channel factor evaluation from the CPU hot loop.
+fn blend_factor(v: u32) -> wgpu::BlendFactor {
+    use wgpu::BlendFactor as F;
+    match v {
+        1 => F::Zero,
+        2 => F::One,
+        3 => F::Src,
+        4 => F::OneMinusSrc,
+        5 => F::SrcAlpha,
+        6 => F::OneMinusSrcAlpha,
+        7 => F::DstAlpha,
+        8 => F::OneMinusDstAlpha,
+        9 => F::Dst,
+        10 => F::OneMinusDst,
+        11 => F::SrcAlphaSaturated,
+        // BOTHSRCALPHA / BOTHINVSRCALPHA override both factors (d3d8 legacy).
+        12 => F::SrcAlpha,
+        13 => F::OneMinusSrcAlpha,
+        _ => F::One,
+    }
+}
+
+fn blend_pair(b: crate::bga_gpu::GpuBlend) -> (u32, u32) {
+    match b.src {
+        12 => (5, 6),
+        13 => (6, 5),
+        _ => (b.src, b.dest),
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Quad {
@@ -211,6 +373,44 @@ pub struct Gfx {
     /// Song-list covers: pointer -> (uv rect, scaled w, scaled h).
     thumbs: HashMap<usize, (Arc<BgaImage>, [f32; 4], u32, u32)>,
     thumb_next: u32,
+    /// GPU BGA: offscreen target plus the pipelines / caches used to fill it.
+    bga_uniform_buf: wgpu::Buffer,
+    bga_uni_bind: wgpu::BindGroup,
+    bga_uni_layout: wgpu::BindGroupLayout,
+    bga_tex_layout: wgpu::BindGroupLayout,
+    bga_yuv_layout: wgpu::BindGroupLayout,
+    bga_vs: wgpu::ShaderModule,
+    bga_tex_fs: wgpu::ShaderModule,
+    bga_yuv_fs: wgpu::ShaderModule,
+    bga_tex_pipe_layout: wgpu::PipelineLayout,
+    bga_yuv_pipe_layout: wgpu::PipelineLayout,
+    bga_copy_pipeline: wgpu::RenderPipeline,
+    bga_yuv_pipeline: wgpu::RenderPipeline,
+    /// One pipeline per (SRCBLEND, DESTBLEND) pair, created on first use.
+    bga_pipelines: HashMap<u64, wgpu::RenderPipeline>,
+    bga_target: wgpu::Texture,
+    bga_target_view: wgpu::TextureView,
+    /// Uses the main quad bind layout so the main pass can sample the target
+    /// with the existing pipeline (uniforms, texture, sampler).
+    bga_target_bind: wgpu::BindGroup,
+    bga_clamp_sampler: wgpu::Sampler,
+    bga_repeat_sampler: wgpu::Sampler,
+    bga_vbuf: wgpu::Buffer,
+    bga_vbuf_cap: usize,
+    /// One instanced Quad sampling the whole BGA target as the backdrop.
+    bga_quad_buf: wgpu::Buffer,
+    /// Decoded DJMAX sprite textures, keyed by the source bytes' pointer.
+    bga_sprites: HashMap<usize, (wgpu::Texture, wgpu::BindGroup)>,
+    bga_yuv_y: wgpu::Texture,
+    bga_yuv_uv: wgpu::Texture,
+    bga_yuv_bind: wgpu::BindGroup,
+    bga_video_rgb: wgpu::Texture,
+    bga_video_rgb_bind: wgpu::BindGroup,
+    /// Atlas view / white texel / imageless records bind groups (tex layout).
+    bga_atlas_bind: wgpu::BindGroup,
+    bga_white_bind: wgpu::BindGroup,
+    /// Alpha of Draw::BgaGpu in the current frame.
+    bga_gpu_alpha: Option<f32>,
     /// Frame counter driving the hover-scroll of clipped song-list lines.
     phase: u32,
     /// True when this frame actually contains a moving line. `draw` returns it
@@ -492,6 +692,224 @@ impl Gfx {
             mapped_at_creation: false,
         });
 
+        // ---- GPU BGA resources -------------------------------------------
+        let bga_uni_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                multisampled: false,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            },
+            count: None,
+        };
+        let samp_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let bga_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None, entries: &[tex_entry(0), samp_entry(1)],
+        });
+        let bga_yuv_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None, entries: &[tex_entry(0), tex_entry(1), samp_entry(2)],
+        });
+        let bga_tex_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bga_uni_layout), Some(&bga_tex_layout)],
+            immediate_size: 0,
+        });
+        let bga_yuv_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bga_uni_layout), Some(&bga_yuv_layout)],
+            immediate_size: 0,
+        });
+        let bga_vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bga vertex"), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(BGA_VS)),
+        });
+        let bga_tex_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bga texture"), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(BGA_TEX_SHADER)),
+        });
+        let bga_yuv_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bga yuv"), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(BGA_YUV_SHADER)),
+        });
+        let bga_state = |blend: Option<wgpu::BlendState>| wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let bga_copy_pipeline = {
+            let targets = [Some(bga_state(None))];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("bga copy"), layout: Some(&bga_tex_pipe_layout),
+                vertex: wgpu::VertexState {
+                    module: &bga_vs,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(bga_vertex_layout())],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &bga_tex_fs,
+                    entry_point: Some("fs_tex"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &targets,
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None, multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None, cache: None,
+            })
+        };
+        let yuv_targets = [Some(bga_state(None))];
+        let bga_yuv_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bga yuv"), layout: Some(&bga_yuv_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &bga_vs,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(bga_vertex_layout())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &bga_yuv_fs,
+                entry_point: Some("fs_yuv"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &yuv_targets,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None, multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None, cache: None,
+        });
+        let bga_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bga uniforms"), size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&bga_uniform_buf, 0,
+            bytemuck::cast_slice(&[BGA_TARGET_W as f32, BGA_TARGET_H as f32, 0.0f32, 0.0f32]));
+        let bga_uni_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &bga_uni_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: bga_uniform_buf.as_entire_binding() }],
+        });
+        let bga_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bga target"),
+            size: wgpu::Extent3d { width: BGA_TARGET_W, height: BGA_TARGET_H, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let bga_target_view = bga_target.create_view(&wgpu::TextureViewDescriptor::default());
+        let bga_clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bga_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
+        // Main-pass bind group: same layout as the quad pipeline, so one
+        // set_bind_group(0, ..) switch draws the BGA target as the backdrop.
+        let bga_target_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bga_target_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&bga_clamp_sampler) },
+            ],
+        });
+        let bga_vbuf_cap = 6usize * 512;
+        let bga_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bga vertices"), size: (bga_vbuf_cap * std::mem::size_of::<BgaVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bga_quad_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bga backdrop quad"), size: std::mem::size_of::<Quad>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Video planes: Y in R8Unorm, chroma in Rg8Unorm. Fixed maximum is
+        // enough for the 640x480 / 800x600 BGA videos in the real libraries.
+        let plane_tex = |label: &'static str, fmt: wgpu::TextureFormat| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+            });
+            t
+        };
+        let bga_yuv_y = plane_tex("video y", wgpu::TextureFormat::R8Unorm);
+        let bga_yuv_uv = plane_tex("video uv", wgpu::TextureFormat::Rg8Unorm);
+        let bga_yuv_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &bga_yuv_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(
+                    &bga_yuv_y.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(
+                    &bga_yuv_uv.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&bga_clamp_sampler) },
+            ],
+        });
+        let bga_video_rgb = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("video rgb32"),
+            size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let tex_bind = |view: &wgpu::TextureView, samp: &wgpu::Sampler| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &bga_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(samp) },
+                ],
+            })
+        };
+        let bga_video_rgb_bind = tex_bind(
+            &bga_video_rgb.create_view(&wgpu::TextureViewDescriptor::default()), &bga_clamp_sampler);
+        let bga_atlas_bind = tex_bind(&atlas_view, &bga_clamp_sampler);
+        let white = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bga white"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &white, mip_level: 0,
+                origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &[255u8, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let bga_white_bind = tex_bind(
+            &white.create_view(&wgpu::TextureViewDescriptor::default()), &bga_repeat_sampler);
+
         let gfx = Gfx {
             scale,
             glyph_px: (TXT_LARGE * scale).round().max(6.0) as u16,
@@ -521,6 +939,36 @@ impl Gfx {
             bga_scaled: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_next: 0,
+            bga_uniform_buf,
+            bga_uni_bind,
+            bga_uni_layout,
+            bga_tex_layout,
+            bga_yuv_layout,
+            bga_vs,
+            bga_tex_fs,
+            bga_yuv_fs,
+            bga_tex_pipe_layout,
+            bga_yuv_pipe_layout,
+            bga_copy_pipeline,
+            bga_yuv_pipeline,
+            bga_pipelines: HashMap::new(),
+            bga_target,
+            bga_target_view,
+            bga_target_bind,
+            bga_clamp_sampler,
+            bga_repeat_sampler,
+            bga_vbuf,
+            bga_vbuf_cap,
+            bga_quad_buf,
+            bga_sprites: HashMap::new(),
+            bga_yuv_y,
+            bga_yuv_uv,
+            bga_yuv_bind,
+            bga_video_rgb,
+            bga_video_rgb_bind,
+            bga_atlas_bind,
+            bga_white_bind,
+            bga_gpu_alpha: None,
             phase: 0,
             animating: false,
         };
@@ -1119,6 +1567,235 @@ impl Gfx {
 
     /// Turn one frame's Draw list into quads, rasterising any new glyphs into
     /// the atlas as needed. Returns the clear colour.
+    /// Lazily create one render pipeline per D3DBLEND pair. The blend is done
+    /// by the GPU's fixed-function blender using the original's own factors.
+    fn ensure_bga_pipeline(&mut self, key: u64) {
+        if self.bga_pipelines.contains_key(&key) {
+            return;
+        }
+        let (src, dest) = ((key >> 32) as u32, key as u32);
+        let comp = wgpu::BlendComponent {
+            src_factor: blend_factor(src),
+            dst_factor: blend_factor(dest),
+            operation: wgpu::BlendOperation::Add,
+        };
+        let (sf, df) = (comp.src_factor, comp.dst_factor);
+        let targets = [Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: Some(wgpu::BlendState {
+                color: comp,
+                alpha: wgpu::BlendComponent {
+                    src_factor: sf,
+                    dst_factor: df,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let p = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bga blend"), layout: Some(&self.bga_tex_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &self.bga_vs,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(bga_vertex_layout())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.bga_tex_fs,
+                entry_point: Some("fs_tex"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &targets,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None, multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None, cache: None,
+        });
+        self.bga_pipelines.insert(key, p);
+    }
+
+    /// One texture per decoded DJMAX sprite. UV WRAP is the sampler's Repeat
+    /// address mode, exactly like D3DTADDRESS_WRAP on stage 0 in `0x411017`.
+    fn ensure_bga_sprite(&mut self, s: &GpuSprite) -> usize {
+        let key = Arc::as_ptr(&s.rgba) as usize;
+        if !self.bga_sprites.contains_key(&key) {
+            if self.bga_sprites.len() >= 64 {
+                self.bga_sprites.clear();
+            }
+            let w = s.w.max(1);
+            let h = s.h.max(1);
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("djmax sprite"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+            });
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                s.rgba.as_slice(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &self.bga_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.bga_repeat_sampler) },
+                ],
+            });
+            self.bga_sprites.insert(key, (tex, bind));
+        }
+        key
+    }
+
+    /// Publish the native MF planes as textures. Only byte-level plane
+    /// reordering happens on the CPU; the BT.601 conversion and the rescale
+    /// to the BGA target are `fs_yuv` + the sampler on the GPU.
+    /// Returns true for YUV, false for packed Rgb32.
+    fn upload_video(&mut self, p: &VideoPlanes) -> bool {
+        let w = p.w.max(1) as usize;
+        let h = p.h.max(1) as usize;
+        let d = p.data.as_slice();
+        if p.format == 0 {
+            let n = (w * h * 4).min(d.len());
+            if n > 0 {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &self.bga_video_rgb, mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    &d[..n],
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * 4) as u32), rows_per_image: Some(h as u32) },
+                    wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+                );
+            }
+            return false;
+        }
+        let ylen = (w * h).min(d.len());
+        let mut ys: Vec<u8> = Vec::with_capacity(w * h);
+        if p.format == 2 {
+            // YUY2: every pixel has a Y byte, so de-interleave the Y plane.
+            for i in 0..w * h { ys.push(d.get(i * 2).copied().unwrap_or(16)); }
+        } else {
+            ys.extend_from_slice(&d[..ylen]);
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.bga_yuv_y, mip_level: 0,
+                origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &ys,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32), rows_per_image: Some(h as u32) },
+            wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+        );
+        let (cw, ch) = (w / 2, h / 2);
+        let mut uv = vec![128u8; cw * ch * 2];
+        match p.format {
+            1 => { // NV12: U/V already interleaved at 2x2 subsampling.
+                let start = w * h;
+                let n = (cw * ch * 2).min(d.len().saturating_sub(start));
+                if n > 0 { uv[..n].copy_from_slice(&d[start..start + n]); }
+            }
+            2 => { // YUY2: chroma words at (row, cx*4 + 1/3).
+                for cy in 0..ch {
+                    for cx in 0..cw {
+                        let base = cy * w * 2 + cx * 4;
+                        let j = (cy * cw + cx) * 2;
+                        uv[j] = d.get(base + 1).copied().unwrap_or(128);
+                        uv[j + 1] = d.get(base + 3).copied().unwrap_or(128);
+                    }
+                }
+            }
+            3 | 4 => { // I420/IYUV = U then V; YV12 = V then U.
+                let plane = cw * ch;
+                let (u0, v0) = if p.format == 3 { (w * h, w * h + plane) } else { (w * h + plane, w * h) };
+                for i in 0..plane {
+                    uv[i * 2] = d.get(u0 + i).copied().unwrap_or(128);
+                    uv[i * 2 + 1] = d.get(v0 + i).copied().unwrap_or(128);
+                }
+            }
+            _ => {}
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.bga_yuv_uv, mip_level: 0,
+                origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &uv,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((cw * 2) as u32), rows_per_image: Some(ch as u32) },
+            wgpu::Extent3d { width: cw as u32, height: ch as u32, depth_or_array_layers: 1 },
+        );
+        true
+    }
+
+    /// Build the vertex buffer and the ordered draw list for the offscreen
+    /// BGA pass. All of this is O(records), not O(pixels): a heavy frame with
+    /// 15 records is 90 vertices, versus ~1.4M scalar texel iterations before.
+    fn prepare_bga_gpu(
+        &mut self,
+        frame: Option<&GpuBgaFrame>,
+        cover: Option<&Arc<BgaImage>>,
+    ) -> BgaPassPlan {
+        let mut v: Vec<BgaVertex> = Vec::new();
+        let mut plan = BgaPassPlan::default();
+        if let Some(img) = cover {
+            if let Some((rx, ry, rw, rh)) = self.ensure_bga(img) {
+                let uv = [
+                    (rx as f32 + 0.5) / ATLAS_W as f32,
+                    (ry as f32 + 0.5) / ATLAS_H as f32,
+                    (rx as f32 + rw as f32 - 0.5) / ATLAS_W as f32,
+                    (ry as f32 + rh as f32 - 0.5) / ATLAS_H as f32,
+                ];
+                plan.cover = Some((v.len() as u32, 6));
+                v.extend_from_slice(&bga_full_quad(uv, [1.0, 1.0, 1.0, 1.0]));
+            }
+        }
+        if let Some(p) = frame.and_then(|f| f.video.as_ref()) {
+            let yuv = self.upload_video(p);
+            plan.video = Some((v.len() as u32, 6, yuv));
+            v.extend_from_slice(&bga_full_quad([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+        }
+        if let Some(f) = frame {
+            let sx = BGA_TARGET_W as f32 / BGA_LOGICAL_W;
+            let sy = BGA_TARGET_H as f32 / BGA_LOGICAL_H;
+            for q in &f.quads {
+                let (src, dest) = blend_pair(q.blend);
+                if src == 0 || dest == 0 { continue; }
+                let key = ((src as u64) << 32) | dest as u64;
+                self.ensure_bga_pipeline(key);
+                let bind_key = match q.sprite {
+                    Some(i) => f.sprites.get(i).map(|sp| self.ensure_bga_sprite(sp)).unwrap_or(0),
+                    None => 0,
+                };
+                let start = v.len() as u32;
+                // D3DPT_TRIANGLESTRIP (v0,v1,v2), (v1,v3,v2) as a triangle list.
+                for &k in &[0usize, 1, 2, 1, 3, 2] {
+                    v.push(BgaVertex {
+                        pos: [q.v[k][0] * sx, q.v[k][1] * sy],
+                        uv: q.uv[k],
+                        color: q.color,
+                    });
+                }
+                plan.groups.push(BgaGroup {
+                    start, count: 6, key, bind_key, sprite: q.sprite.is_some(),
+                });
+            }
+        }
+        if v.len() > self.bga_vbuf_cap {
+            let mut cap = self.bga_vbuf_cap;
+            while cap < v.len() { cap *= 2; }
+            self.bga_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bga vertices"),
+                size: (cap * std::mem::size_of::<BgaVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.bga_vbuf_cap = cap;
+        }
+        if !v.is_empty() {
+            self.queue.write_buffer(&self.bga_vbuf, 0, bytemuck::cast_slice(&v));
+        }
+        plan
+    }
+
     fn build_frame(
         &mut self,
         frame: &[Draw],
@@ -1215,6 +1892,12 @@ impl Gfx {
                         }
                     }
                 }
+                Draw::BgaGpu { alpha } => {
+                    // The offscreen pass has already filled the BGA target;
+                    // the main pass draws it as one instanced quad with the
+                    // existing pipeline (see draw()).
+                    self.bga_gpu_alpha = Some(*alpha);
+                }
                 Draw::CoverBig { x, y, w, h } => {
                     // 复用 BGA 的 <=1024px atlas 上传，而不是列表的 160px
                     // 瓦片；render.rs 已把 x/y/w/h letterbox 到图像比例。
@@ -1265,8 +1948,15 @@ impl Gfx {
         bga_frames: &[Arc<BgaImage>],
         covers: &[CoverState],
         vp: Viewport,
+        gpu_bga: Option<&GpuBgaFrame>,
     ) -> Result<bool, String> {
         self.phase = self.phase.wrapping_add(1);
+        self.bga_gpu_alpha = None;
+        let bga_plan = if gpu_bga.is_some() {
+            self.prepare_bga_gpu(gpu_bga, bga)
+        } else {
+            BgaPassPlan::default()
+        };
         self.glyph_full = false;
         let mut clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
@@ -1301,6 +1991,65 @@ impl Gfx {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // Fill the BGA target on the GPU: Eyecatch cover as the bottom layer,
+        // video planes converted by fs_yuv, then DJMAX records in record order
+        // with their original SRCBLEND / DESTBLEND factor pairs.
+        if gpu_bga.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bga compose"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.bga_target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.bga_uni_bind, &[]);
+            pass.set_vertex_buffer(0, self.bga_vbuf.slice(..));
+            if let Some((start, count)) = bga_plan.cover {
+                pass.set_pipeline(&self.bga_copy_pipeline);
+                pass.set_bind_group(1, &self.bga_atlas_bind, &[]);
+                pass.draw(start..start + count, 0..1);
+            }
+            if let Some((start, count, yuv)) = bga_plan.video {
+                if yuv {
+                    pass.set_pipeline(&self.bga_yuv_pipeline);
+                    pass.set_bind_group(1, &self.bga_yuv_bind, &[]);
+                } else {
+                    pass.set_pipeline(&self.bga_copy_pipeline);
+                    pass.set_bind_group(1, &self.bga_video_rgb_bind, &[]);
+                }
+                pass.draw(start..start + count, 0..1);
+            }
+            for g in &bga_plan.groups {
+                let Some(pipe) = self.bga_pipelines.get(&g.key) else { continue };
+                let bind = if g.sprite {
+                    self.bga_sprites.get(&g.bind_key).map(|(_, b)| b)
+                } else {
+                    Some(&self.bga_white_bind)
+                };
+                if let Some(bind) = bind {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(1, bind, &[]);
+                    pass.draw(g.start..g.start + g.count, 0..1);
+                }
+            }
+        }
+        if let Some(alpha) = self.bga_gpu_alpha {
+            let q = [Quad {
+                rect: [0.0, 0.0, vp.w, vp.h],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: Color::new(1.0, 1.0, 1.0, alpha),
+            }];
+            self.queue.write_buffer(&self.bga_quad_buf, 0, bytemuck::cast_slice(&q));
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -1319,6 +2068,11 @@ impl Gfx {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
+            if self.bga_gpu_alpha.is_some() {
+                pass.set_bind_group(0, &self.bga_target_bind, &[]);
+                pass.set_vertex_buffer(0, self.bga_quad_buf.slice(..));
+                pass.draw(0..6, 0..1);
+            }
             pass.set_bind_group(0, &self.bind_group, &[]);
             if !self.quads.is_empty() {
                 pass.set_vertex_buffer(0, self.instance_buf.slice(..));

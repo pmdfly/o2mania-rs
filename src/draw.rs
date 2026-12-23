@@ -6,8 +6,9 @@ use crate::color::Color;
 use std::sync::Arc;
 
 /// One decoded song cover, kept so `gfx.rs` can upload it into the atlas once
-/// and reuse the UVs on later frames. `Missing` is cached too, otherwise a
-/// chart without a cover would be re-decoded every single frame.
+/// and reuse the UVs on later frames. A coverless chart gets the shared
+/// bundled default stored as `Ready` (see `default_cover_for`), so its upload
+/// is cached too; `Missing` remains an unused variant.
 pub enum CoverState {
     Pending,
     Missing,
@@ -74,7 +75,7 @@ pub enum Draw {
     Bga {
         alpha: f32,
     },
-    /// Draw one BMS BGA layer (or the current video frame) full-screen.
+    /// Draw one BMS BGA layer full-screen (video goes through `BgaGpu`).
     /// `image` indexes the frame list supplied to `gfx::draw`; `layer` picks
     /// its fixed atlas quadrant. `stretch` maps the whole quadrant to the
     /// viewport instead of aspect-cropping it (DJMAX's 800x600 canvas).
@@ -83,6 +84,13 @@ pub enum Draw {
         layer: usize,
         alpha: f32,
         stretch: bool,
+    },
+    /// Draw the GPU-composed BGA target full-screen: DJMAX records and video
+    /// YUV conversion both render into it before the main pass. This replaces
+    /// the CPU-composed 512x512 tile (and thus the 20-54 ms/frame scalar
+    /// rasteriser) with native GPU sampling and D3D8-equivalent blending.
+    BgaGpu {
+        alpha: f32,
     },
     /// Draw song `song`'s cover into a `w x h` slot. The renderer letterboxes
     /// non-matching aspect ratios instead of stretching them.

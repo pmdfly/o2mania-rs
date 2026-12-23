@@ -5,7 +5,7 @@
 
 use o2mania_rs::chart::NoteKind;
 use o2mania_rs::songdb::{scan, SongFormat, FORMAT_IMPLEMENTED, FORMAT_NAMES};
-use o2mania_rs::vos::{ms_at_quarter, VosFile, VosFormat, CHANNEL_COUNT, GENRES, PLAY_CHANNEL};
+use o2mania_rs::vos::{ms_at_quarter, VosFile, VosFormat, CHANNEL_COUNT, GENRES, PLAY_CHANNEL, VOS_KEY_REF};
 use std::path::PathBuf;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -31,14 +31,16 @@ fn assert_common(vos: &VosFile, chart: &o2mania_rs::chart::Chart,
     assert_eq!(chart.notes.len(), 3);
     assert!(chart.auto.is_empty(), "accompaniment comes from the MIDI port, not a bank");
     assert_eq!(chart.total_judgement_points, 4, "tap + hold(2) + tap");
-    assert_eq!(events.len(), 14, "5 note-on + 5 note-off + 4 program changes");
-    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x9).count(), 5);
-    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x8).count(), 5);
+    // 2 accompaniment note-on + 2 note-off + 4 program changes; the 3
+    // playable notes are key-driven keysounds instead of clock events.
+    assert_eq!(events.len(), 8, "2 note-on + 2 note-off + 4 program changes");
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x9).count(), 2);
+    assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x8).count(), 2);
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 4);
     assert!(events.iter().all(|e| e.message() >> 24 == 0), "short MIDI messages only");
-    assert_eq!(chart.notes[0].sample_ref, u32::MAX, "no waveform bank");
-    assert_eq!(chart.notes[1].sample_ref, u32::MAX);
-    assert_eq!(chart.notes[2].sample_ref, u32::MAX);
+    assert_eq!(chart.notes[0].sample_ref, VOS_KEY_REF | 0x0090_3c64);
+    assert_eq!(chart.notes[1].sample_ref, VOS_KEY_REF | 0x0091_406e);
+    assert_eq!(chart.notes[2].sample_ref, VOS_KEY_REF | 0x0092_435a);
     assert_eq!(chart.notes[0].lane, 0);
     assert_eq!(chart.notes[1].lane, 2);
     assert_eq!(chart.notes[2].lane, 6);
@@ -276,7 +278,9 @@ fn real_contra_is_fully_playable() {
     assert!(chart.auto.is_empty());
     // 95 = 89 controller + 6 program events from the trailing SMF. With SMF
     // programs present the inferred-instrument fallback is disabled.
-    assert_eq!(events.len(), 57625, "28765 note-on + 28765 note-off + 95 SMF events");
+    // 3034 playable notes are key-driven; only the 25731 accompaniment
+    // notes contribute clock note-on / note-off events.
+    assert_eq!(events.len(), 51557, "25731 note-on + 25731 note-off + 95 SMF events");
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 6);
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xb).count(), 89);
     assert_eq!(chart.total_judgement_points, 3034);
@@ -306,7 +310,9 @@ fn real_salamander_holds_and_tempo_changes() {
     let (chart, events) = vos.build(1.0, 1.0).unwrap();
     assert_eq!(chart.notes.len(), 5795);
     assert!(chart.auto.is_empty());
-    assert_eq!(events.len(), 49845, "24771 note-on + 24771 note-off + 303 SMF events");
+    // 5795 playable notes are key-driven; 18976 accompaniment notes remain
+    // on the clock alongside the 303 SMF events.
+    assert_eq!(events.len(), 38255, "18976 note-on + 18976 note-off + 303 SMF events");
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 42);
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xb).count(), 261);
     // tap = 1, hold = head + tail = 2
@@ -375,15 +381,22 @@ fn damaged_files_are_rejected() {
 #[test]
 fn volume_sliders_scale_the_two_note_groups() {
     // The original has one performance master volume; this port keeps the
-    // playable / accompaniment split by scaling each group's velocity.
+    // playable / accompaniment split by scaling each group's velocity. The
+    // playable group's velocity now lives in the key-driven note-on refs.
     let vos = VosFile::load(fixture("example.vos")).unwrap();
-    let note_ons = |events: &[o2mania_rs::midi::MidiEvent]| -> Vec<u8> {
+    let bg_ons = |events: &[o2mania_rs::midi::MidiEvent]| -> Vec<u8> {
         events.iter().filter(|e| e.status >> 4 == 0x9).map(|e| e.data2).collect()
     };
-    let (_, full) = vos.build(1.0, 1.0).unwrap();
-    assert_eq!(note_ons(&full), [80, 70, 100, 110, 90]);
-    let (_, half_key) = vos.build(0.5, 1.0).unwrap();
-    assert_eq!(note_ons(&half_key), [80, 70, 50, 55, 45], "key slider hits playable notes");
-    let (_, half_bg) = vos.build(1.0, 0.5).unwrap();
-    assert_eq!(note_ons(&half_bg), [40, 35, 100, 110, 90], "bg slider hits accompaniment");
+    let key_vels = |chart: &o2mania_rs::chart::Chart| -> Vec<u8> {
+        chart.notes.iter().map(|n| (n.sample_ref & 0xff) as u8).collect()
+    };
+    let (full_chart, full) = vos.build(1.0, 1.0).unwrap();
+    assert_eq!(bg_ons(&full), [80, 70]);
+    assert_eq!(key_vels(&full_chart), [100, 110, 90]);
+    let (half_key_chart, half_key) = vos.build(0.5, 1.0).unwrap();
+    assert_eq!(bg_ons(&half_key), [80, 70]);
+    assert_eq!(key_vels(&half_key_chart), [50, 55, 45], "key slider hits playable notes");
+    let (half_bg_chart, half_bg) = vos.build(1.0, 0.5).unwrap();
+    assert_eq!(bg_ons(&half_bg), [40, 35], "bg slider hits accompaniment");
+    assert_eq!(key_vels(&half_bg_chart), [100, 110, 90]);
 }
