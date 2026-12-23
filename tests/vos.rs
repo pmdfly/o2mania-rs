@@ -38,9 +38,18 @@ fn assert_common(vos: &VosFile, chart: &o2mania_rs::chart::Chart,
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0x8).count(), 2);
     assert_eq!(events.iter().filter(|e| e.status >> 4 == 0xc).count(), 4);
     assert!(events.iter().all(|e| e.message() >> 24 == 0), "short MIDI messages only");
-    assert_eq!(chart.notes[0].sample_ref, VOS_KEY_REF | 0x0090_3c64);
-    assert_eq!(chart.notes[1].sample_ref, VOS_KEY_REF | 0x0091_406e);
-    assert_eq!(chart.notes[2].sample_ref, VOS_KEY_REF | 0x0092_435a);
+    // The status nibble follows the file's track byte (0x90..0x9F): the
+    // original fixture uses 0x90/0x91/0x92 while VOS022/VOS006 use
+    // 0x91/0x92/0x93. Derive it from the parsed notes, as
+    // tools/verify_vos.py does, so this helper covers all four generations.
+    let ch: Vec<u32> = vos.notes.iter()
+        .filter(|n| n.lane.is_some())
+        .map(|n| (n.track & 0x0f) as u32)
+        .collect();
+    assert_eq!(ch.len(), 3);
+    assert_eq!(chart.notes[0].sample_ref, VOS_KEY_REF | ((0x90 | ch[0]) << 16) | 0x3c64);
+    assert_eq!(chart.notes[1].sample_ref, VOS_KEY_REF | ((0x90 | ch[1]) << 16) | 0x406e);
+    assert_eq!(chart.notes[2].sample_ref, VOS_KEY_REF | ((0x90 | ch[2]) << 16) | 0x435a);
     assert_eq!(chart.notes[0].lane, 0);
     assert_eq!(chart.notes[1].lane, 2);
     assert_eq!(chart.notes[2].lane, 6);
