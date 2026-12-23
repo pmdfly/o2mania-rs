@@ -262,6 +262,7 @@ impl VideoReader {
                         let h = self.height as usize;
                         let need = self.format.buffer_len(w, h);
                         if !ptr.is_null() && len as usize >= need {
+                            let src = std::slice::from_raw_parts(ptr, len as usize);
                             // Copy the native planes verbatim. YUV -> RGB
                             // and the rescale to the BGA target are done by
                             // the GPU; the old per-pixel BT.601 loop and

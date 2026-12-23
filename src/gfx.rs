@@ -1977,6 +1977,16 @@ impl Gfx {
             self.flush_glyph_batch();
             break;
         }
+        // The offscreen compose pass only runs when the worker has published
+        // a snapshot (see `if gpu_bga.is_some()` below). On the first frame
+        // of a song or a restart, `Draw::BgaGpu` can already be in the draw
+        // list while the target still holds the previous song's last frame;
+        // sampling it would flash stale content. Keep both passes gated by
+        // the same condition. This must sit after the glyph replay loop,
+        // which re-runs build_frame and sets bga_gpu_alpha again.
+        if gpu_bga.is_none() {
+            self.bga_gpu_alpha = None;
+        }
 
         self.ensure_instance_buffer();
         if !self.quads.is_empty() {
@@ -2046,7 +2056,7 @@ impl Gfx {
             let q = [Quad {
                 rect: [0.0, 0.0, vp.w, vp.h],
                 uv: [0.0, 0.0, 1.0, 1.0],
-                color: Color::new(1.0, 1.0, 1.0, alpha),
+                color: [1.0, 1.0, 1.0, alpha],
             }];
             self.queue.write_buffer(&self.bga_quad_buf, 0, bytemuck::cast_slice(&q));
         }

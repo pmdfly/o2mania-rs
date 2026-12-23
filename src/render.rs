@@ -1084,7 +1084,7 @@ fn draw_select(
         }
     }
     // 轨道数 3 / 5 / 7 互斥单选；少于 7 键时其余轨道由原版等价的 AUTO 演奏。
-    for (i, &n) in [3u8, 5, 7].iter().enumerate() {
+    for &n in [3u8, 5, 7].iter() {
         let at = adv(&mut lx, KEY_BTN_W);
         toggle_button(out, hits, &format!("{}键", n), [at, row2_y, KEY_BTN_W, BB_H], BB_FS, app.key_count == n, Action::KeyCountSet(n), skin, mouse);
     }
