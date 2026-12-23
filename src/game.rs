@@ -2611,7 +2611,7 @@ impl Play {
                 // `0x45876c` stamps the slot with current music time +
                 // note length, not the note's absolute chart end: an early
                 // (extra) press must not ring until the note itself arrives.
-                return Some((n.sample_ref, n.volume, n.pan, n.end_ms() - n.time_ms()));
+                return Some((n.sample_ref, n.volume, n.pan, n.end_ms() - n.time_ms));
             }
         }
         None
@@ -2942,7 +2942,7 @@ impl Play {
                     }
                     let n = self.notes[idx].note.clone();
                     if n.sample_ref & VOS_KEY_REF != 0 {
-                        self.vos_key_on(lane, n.sample_ref, t + n.end_ms() - n.time_ms());
+                        self.vos_key_on(lane, n.sample_ref, t + n.end_ms() - n.time_ms);
                     } else {
                         audio.play_key(lane, n.sample_ref, n.volume, n.pan);
                     }
