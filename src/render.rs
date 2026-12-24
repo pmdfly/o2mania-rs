@@ -6,7 +6,8 @@ use crate::chart::{NoteKind, LANE_COUNT};
 use crate::color::Color;
 use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport, TXT_LARGE, TXT_SMALL};
 use crate::game::{
-    jump_items, App, ContextMenu, DisplayRow, EditField, ListCache, NoteState, Play, Screen, SortKey,
+    jump_items, App, ContextMenu, CoverSize, DisplayRow, EditField, ListCache, NoteState, Play,
+    Screen, SortKey,
 };
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
 use crate::keys::{
@@ -398,8 +399,10 @@ const BULK_BTN_W: f32 = 50.0;
 const SEARCH_BTN_W: f32 = 60.0;
 const MIN_SEARCH_W: f32 = 40.0;
 const MAX_SEARCH_W: f32 = 180.0;
-/// 搜索框与「搜索」按钮之间固定 2px，是唯一不参与统一间隔的例外。
-const SEARCH_GAP: f32 = 2.0;
+/// 搜索框与「搜索」按钮、以及筛选行上下两条分隔线的统一留白，三处相等。
+/// 不参与筛选行 18 处按钮间的统一 `gap`（默认窗口下 5.5px）；`select_layout`
+/// 把它计入 fixed 宽度，改变它只会反向微调 search_w，整行末端仍落在 count_x。
+const FILTER_PAD: f32 = 8.0;
 
 /// 默认窗口逻辑尺寸，也是窗口下限（main.rs 的 with_inner_size /
 /// with_min_inner_size 直接引用这两个常量）。所有随窗口放大的控件尺寸以此
@@ -480,11 +483,12 @@ fn format_btn_w() -> f32 {
 
 /// 选曲界面所有按钮共用的间隔与搜索框宽度。筛选行 18 处相邻按钮/控件
 /// 间隔、下侧按钮区两行的每个按钮间隔都取同一个值（不论是否同组），唯独
-/// 搜索框→搜索按钮固定 2px。间隔同时受下侧按钮区左右对齐约束：取其能让
-/// 13 个控件恰好铺满 left_w 的值，剩余宽度再补给搜索框。
+/// 搜索框→搜索按钮取 FILTER_PAD（与筛选行上下分隔线的留白相同）。间隔同时
+/// 受下侧按钮区左右对齐约束：取其能让 13 个控件恰好铺满 left_w 的值，剩余
+/// 宽度再补给搜索框。
 fn select_layout(w: f32, left_w: f32, sz: &SelectSizes) -> (f32, f32) {
     let fixed = sz.genre_sum + sz.level_area + 4.0 * sz.fw
-        + 2.0 * sz.search_btn_w + SEARCH_GAP;
+        + 2.0 * sz.search_btn_w + FILTER_PAD;
     let count_x = w - 142.0;
     let gaps = 18.0;
     let avail = (count_x - 58.0 - fixed - gaps * FILTER_GAP - sz.min_search_w).max(0.0);
@@ -543,7 +547,8 @@ fn draw_select(
     line(out, 24.0, divider1, w - 24.0, divider1, 1.0, skin.divider);
 
     // ---------- 第二行：流派复选 / 等级 / 歌曲类型 / 搜索 / 数量 ----------
-    let fy = divider1 + 8.0;
+    // 上分隔线 → 筛选行顶 = FILTER_PAD，与搜索框→搜索按钮、筛选行底→下分隔线相同。
+    let fy = divider1 + FILTER_PAD;
     // 筛选行按钮高度收窄，减少文字上下的空白。
     let fh = sz.fh;
     let f = &app.filter;
@@ -605,7 +610,7 @@ fn draw_select(
         fx += fw + gap;
     }
     // 曲库的启用 / 停用统一在曲库管理里处理，选曲筛选不再重复提供曲库下拉。
-    // 搜索框与「搜索」按钮固定 2px，其余按钮间隔仍是统一 gap。
+    // 搜索框→「搜索」按钮取 FILTER_PAD，其余按钮间隔仍是统一 gap。
     let search_x = fx;
     let search_focused = edit_text(app, EditField::Search).is_some();
     let search_text = edit_text(app, EditField::Search).unwrap_or(&f.search);
@@ -618,7 +623,7 @@ fn draw_select(
         Action::FocusSearch, skin,
     );
     let count_x = w - 142.0;
-    let search_btn_x = search_x + search_w + SEARCH_GAP;
+    let search_btn_x = search_x + search_w + FILTER_PAD;
     button_sized(
         out, hits, "搜索",
         [search_btn_x, fy, sz.search_btn_w, fh],
@@ -658,7 +663,7 @@ fn draw_select(
         &format!("共 {} / {} 首", shown, total),
         count_x.max(reset_x + sz.search_btn_w + gap), fy + fh * 0.5 + 6.0, FILTER_FS, skin.accent,
     );
-    line(out, 24.0, fy + fh + 6.0, w - 24.0, fy + fh + 6.0, 1.0, skin.divider);
+    line(out, 24.0, fy + fh + FILTER_PAD, w - 24.0, fy + fh + FILTER_PAD, 1.0, skin.divider);
 
     // ---------- 表头行：排序 + 封面尺寸 ----------
     let hy = fy + fh + 14.0;
@@ -794,8 +799,15 @@ fn draw_select(
                         _ => rect(out, x, y, cw_p, ch_p, skin.key_cap),
                     }
                 }
-                // 右上角标出张数，堆叠看不清时仍能分辨是聚合行。
-                center_in(out, &g.songs.len().to_string(), [cx + cw - 22.0, cy + 4.0, 20.0, 18.0], TXT_SMALL, skin.text);
+                // 右上角标出张数，堆叠看不清时仍能分辨是聚合行。大封面的
+                // 槽位有 160x120，数字改用 TXT_LARGE 并配更宽的居中盒；中/小
+                // 档槽位窄，保持 TXT_SMALL 与原来的 20x18 盒不变。
+                let (badge, badge_fs) = if app.cover_size == CoverSize::Large {
+                    ([cx + cw - 52.0, cy + 4.0, 48.0, 30.0], TXT_LARGE)
+                } else {
+                    ([cx + cw - 22.0, cy + 4.0, 20.0, 18.0], TXT_SMALL)
+                };
+                center_in(out, &g.songs.len().to_string(), badge, badge_fs, skin.text);
             } else {
                 match app.covers.get(row.song) {
                     Some(CoverState::Ready(_)) => {

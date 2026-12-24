@@ -91,6 +91,28 @@ const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
 /// MF_VERSION = (MF_SDK_VERSION << 16) | MF_API_VERSION; flags 0 = FULL.
 const MF_INIT: (u32, u32) = (0x0002_0070, 0);
 
+/// Bring COM and the Media Foundation platform up once, before playback.
+///
+/// MFStartup is process-wide: it starts MF's work queues and raises the
+/// multimedia timer resolution from the ~15.6 ms default. Historically it ran
+/// lazily inside `VideoReader::open` / `wma::decode_pcm`, so a run whose first
+/// song had neither a video BGA nor a WMA keysound never initialised MF. In
+/// that state the event loop cannot dispatch `RedrawRequested` faster than
+/// ~44.5 ms (~22 fps) regardless of `fps_limit`, while a run starting with a
+/// video BGA reaches the configured cap for the whole set. `resumed()` calls
+/// this once so every playback order matches the already-verified good path.
+///
+/// Both calls are idempotent for our purposes: a second CoInitializeEx
+/// returns S_FALSE (or RPC_E_CHANGED_MODE on the GUI thread, where winit has
+/// already set up an STA), and a second MFStartup returns S_OK. MF stays up
+/// for the process lifetime, so there is no paired shutdown.
+pub fn init_media_foundation() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_INIT.0, MF_INIT.1);
+    }
+}
+
 pub struct VideoReader {
     reader: IMFSourceReader,
     width: u32,
@@ -110,11 +132,8 @@ unsafe impl Send for VideoReader {}
 
 impl VideoReader {
     pub fn open(path: &Path) -> Option<Self> {
+        init_media_foundation();
         unsafe {
-            // Both calls are idempotent enough for our purposes: a second
-            // CoInitializeEx returns S_FALSE, a second MFStartup S_OK.
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = MFStartup(MF_INIT.0, MF_INIT.1);
             let wide: Vec<u16> = path
                 .to_string_lossy()
                 .encode_utf16()

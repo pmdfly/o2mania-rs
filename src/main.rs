@@ -401,6 +401,14 @@ impl ApplicationHandler for State {
         };
         self.scale = (window.scale_factor() as f32).max(1.0);
         self.sync_monitor(&window);
+        // Media Foundation used to be started lazily by the first video BGA /
+        // WMA keysound. When that song is absent, the process keeps the default
+        // ~15.6 ms timer and the play loop settles near 22 fps no matter what
+        // fps_limit says; starting with a video BGA reaches the cap for the
+        // whole set. Initialise once here, after winit's own COM setup, so the
+        // frame cadence no longer depends on which song was chosen first.
+        #[cfg(target_os = "windows")]
+        o2mania_rs::video::init_media_foundation();
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
         // only leave ASCII keys and committed text never reaches the input box.
         window.set_ime_allowed(true);

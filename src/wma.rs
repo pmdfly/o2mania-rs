@@ -8,7 +8,6 @@
 use std::path::Path;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 const MF_MT_MAJOR_TYPE: GUID = GUID::from_values(
     0x48eba18e, 0xf8c9, 0x4687, [0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f],
@@ -35,13 +34,11 @@ const MFAUDIO_FORMAT_PCM: GUID = GUID::from_values(
 
 const MF_SOURCE_READER_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
 const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
-const MF_INIT: (u32, u32) = (0x0002_0070, 0);
 
 /// Decode the whole file to interleaved f32 PCM; returns (samples, channels, rate).
 pub fn decode_pcm(path: &Path) -> Option<(Vec<f32>, u16, u32)> {
+    crate::video::init_media_foundation();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = MFStartup(MF_INIT.0, MF_INIT.1);
         let wide: Vec<u16> = path
             .to_string_lossy()
             .encode_utf16()
