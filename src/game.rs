@@ -32,6 +32,59 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Debug-log counters for the hypotheses raised while chasing play-frame
+/// stalls: Media Foundation startup, the 60 Hz BGA worker, video decode /
+/// plane splitting, video texture rebuilds, and select-list layout rebuilds.
+/// Each field is read by exactly one log line; no title, path or user text is
+/// stored. Producers are worker / render threads, consumers the event loop,
+/// so every counter is a relaxed atomic with a single `take()` drain.
+pub mod diag {
+    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    /// -1 = MFStartup never requested, 0 = success, other = HRESULT low 16 bits.
+    pub static MF_CODE: AtomicI32 = AtomicI32::new(-1);
+    /// BGA worker `advance` calls in the window (the 60 Hz clock).
+    pub static WORKER_TICKS: AtomicU32 = AtomicU32::new(0);
+    /// Fresh `GpuBgaFrame` Arc snapshots published by `BgaTrack::advance`.
+    pub static SNAPSHOTS: AtomicU32 = AtomicU32::new(0);
+    /// Decoded video frames (a new `VideoPlanes`, not a `frame_at` call).
+    pub static DECODE_FRAMES: AtomicU32 = AtomicU32::new(0);
+    /// Worker-side `ReadSample` + plane-split wall time, summed microseconds.
+    pub static DECODE_US_SUM: AtomicU64 = AtomicU64::new(0);
+    pub static DECODE_US_MAX: AtomicU32 = AtomicU32::new(0);
+    /// Full `list_rows` + `build_groups` + `jump_groups` recomputations.
+    pub static LAYOUT_REBUILDS: AtomicU32 = AtomicU32::new(0);
+
+    pub struct Diag {
+        pub mf: i32,
+        pub wk: u32,
+        pub snap: u32,
+        pub dec: u32,
+        pub dec_us_sum: u64,
+        pub dec_us_max: u32,
+        pub layout: u32,
+    }
+
+    pub fn note_decode(us: u32) {
+        DECODE_FRAMES.fetch_add(1, Relaxed);
+        DECODE_US_SUM.fetch_add(us as u64, Relaxed);
+        DECODE_US_MAX.fetch_max(us, Relaxed);
+    }
+
+    /// Drain one log window. `MF_CODE` is a lasting state, not a counter.
+    pub fn take() -> Diag {
+        Diag {
+            mf: MF_CODE.load(Relaxed),
+            wk: WORKER_TICKS.swap(0, Relaxed),
+            snap: SNAPSHOTS.swap(0, Relaxed),
+            dec: DECODE_FRAMES.swap(0, Relaxed),
+            dec_us_sum: DECODE_US_SUM.swap(0, Relaxed),
+            dec_us_max: DECODE_US_MAX.swap(0, Relaxed),
+            layout: LAYOUT_REBUILDS.swap(0, Relaxed),
+        }
+    }
+}
+
 /// Windowing-neutral input snapshot. winit edge events are folded into this by
 /// `main.rs`; the game state machine never sees a `PhysicalKey` or `KeyCode`.
 #[derive(Debug, Clone, Default)]
@@ -407,12 +460,20 @@ fn common_name(names: &[String]) -> String {
     if names.len() == 1 {
         return first.clone();
     }
-    let threshold = names.len() / 2 + 1;
     // 用局部 fn 而非闭包：返回 &str 的闭包无法表达「输出与输入同寿」，
     // rustc 会把返回引用的生命周期钉在捕获环境上而报 E0521 类错误。
     fn trim(s: &str) -> &str {
         s.trim_matches(|c: char| c.is_whitespace() || "[]()（）-_~:：".contains(c))
     }
+    // Most folded groups (same-tag DJMAX charts, same-song BMS difficulties)
+    // share one exact title. The substring enumeration below is O(title_len^2)
+    // allocations per name; skip it when the answer is already known. Same
+    // result as taking the longest (trimmed) substring of an all-identical set.
+    if names.iter().all(|n| n == first) {
+        let t = trim(first);
+        return if t.chars().count() >= 2 { t.to_string() } else { first.clone() };
+    }
+    let threshold = names.len() / 2 + 1;
     // 每个名称的子串先局部去重，再累计出现在多少个名称里。
     let mut counts: HashMap<String, usize> = HashMap::new();
     for name in names {
@@ -516,17 +577,29 @@ fn audio_overlap(a: &str, b: &str) -> f32 {
 /// 的桶编号（按首次出现顺序）。桶的代表清单固定为创建时的第一张，不与后续
 /// 成员合并，避免一张张漂移把不相干的谱面串成一组。
 fn cluster_audio(entries: &[(PathBuf, String)]) -> Vec<usize> {
-    let mut reps: Vec<(PathBuf, String)> = Vec::new();
+    // Reps are only ever compared within the same group root, but the old
+    // flat vector still walked every earlier chart and ran `audio_overlap`
+    // (a full keysound-list merge) on each one. Cost was O(N^2 * list_len),
+    // driven by *what* the library contains -- a few BMS charts with 800+
+    // keysounds each -- not by the song count. Index by root so the match
+    // only scans the reps that could ever match; ids stay globally increasing
+    // so "same list in another directory" remains a different group.
+    let mut by_root: HashMap<&PathBuf, Vec<(usize, &String)>> = HashMap::new();
     let mut ids = Vec::with_capacity(entries.len());
+    let mut next_id = 0usize;
     for (root, audio) in entries {
+        let reps = by_root.entry(root).or_default();
         let found = reps
             .iter()
-            .position(|(r, a)| r == root && audio_overlap(a, audio) >= BMS_AUDIO_OVERLAP_MIN);
+            .find(|(_, a)| audio_overlap(a.as_str(), audio.as_str()) >= BMS_AUDIO_OVERLAP_MIN)
+            .map(|(id, _)| *id);
         let id = match found {
             Some(i) => i,
             None => {
-                reps.push((root.clone(), audio.clone()));
-                reps.len() - 1
+                let id = next_id;
+                next_id += 1;
+                reps.push((id, audio));
+                id
             }
         };
         ids.push(id);
@@ -2002,6 +2075,7 @@ impl BgaTrack {
                     .map_or(true, |old| !Arc::ptr_eq(old, &planes));
                 if fresh {
                     self.gpu = Some(GpuBgaFrame::video_only(planes));
+                    diag::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -2012,6 +2086,9 @@ impl BgaTrack {
         if let Some(p) = &mut self.djmax {
             let frame = ((now_ms - LEAD_IN_MS).max(0.0) / 1000.0 * djmax_bga::FPS) as u32;
             if let Some(gpu) = p.frame_at(frame) {
+                if self.gpu.as_ref().map_or(true, |old| !Arc::ptr_eq(old, &gpu)) {
+                    diag::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.gpu = Some(gpu);
             }
             // Keep the layer lit even when the player has no records yet:
@@ -3845,6 +3922,7 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     if cache.rev == app.layout_rev {
         return;
     }
+    diag::LAYOUT_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (rows, pinned_len) = list_rows(app);
     let grouping = app.sort == SortKey::Title;
     let collapsed = if grouping {
@@ -3884,6 +3962,11 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
 /// 展开组的所有成员行都滚出当前显示区域时自动收起，恢复聚合显示。
 /// 组行在收起态位于 pos，展开后成员正好占据 [pos, pos + 成员数)。
 fn collapse_offscreen(app: &mut App) {
+    // Called from Select-only bookkeeping; keep the guard here too so a future
+    // caller cannot reintroduce an O(library) walk into the play frame.
+    if !matches!(app.screen, Screen::Select) {
+        return;
+    }
     let Some(gid) = app.expanded_group else { return };
     if app.sort != SortKey::Title {
         app.expanded_group = None;
@@ -4834,14 +4917,23 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                      ; gate_skip=窗口内因落后被跳过节流的帧数\n\
                      ; timer=1ms定时器请求结果(-1未请求/0成功/其它失败码)\n\
                      ; dt_avg/dt_min/dt_max=相邻绘制帧周期均值/最小/最大(ms)\n\
-                     ; build_avg/build_max=场景构建耗时均值/最大(ms)\n\
+                     ; build_avg/build_max=场景构建耗时均值/最大(ms)，拆为三段：\n\
+                     ; cache_avg=列表缓存+首次render构建 / upd_avg=game::update / post_avg=重建与快照获取\n\
                      ; cpu_avg/cpu_max=gfx.draw耗时均值/最大(ms)\n\
                      ; acq_avg/acq_max=获取纹理到present耗时均值/最大(ms)\n\
                      ; gate_avg=软件节流等待均值(ms)；无绘制帧的窗口各均值可能为 0\n\
                      ; dt = build + cpu + gate + 事件循环其余部分；cpu 内含 acq\n\
+                     ; 事件循环其余部分 = dt_avg - build_avg - cpu_avg - gate_avg（可由现有列相减得到）\n\
                      ; quads=主pass实例数 compose=窗口内离屏合成次数 uploads=视频上传次数\n\
                      ; video=视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算)\n\
-                     ; bga=背景类型枚举(0无/1静态封面/2GPU合成/3BMS图层)\n",
+                     ; bga=背景类型枚举(0无/1静态封面/2GPU合成/3BMS图层)\n\
+                     ; mf=MFStartup结果(-1未请求/0成功/其它失败码低16位) songs=曲库歌曲数\n\
+                     ; libs=启用曲库数 bank=keysound样本数 lrev=窗口内layout_rev增量\n\
+                     ; layout=窗口内列表布局重算次数(播放页应为0，非零即O(曲库)遍历复发)\n\
+                     ; wk=BGA worker advance次数 snap=发布的新GpuBgaFrame快照数\n\
+                     ; dec=解码帧数 dec_avg/dec_max=worker侧ReadSample+平面拆分耗时均值/最大(ms)\n\
+                     ; vtex=视频纹理重建次数 vtw/vth=当前按需纹理宽/高(0=本窗口无视频quad)\n\
+                     ; glyph=字形atlas满触发的Draw列表重放次数 spin=gate内yield_now次数(自旋CPU代价)\n",
                 );
             }
             None
@@ -5040,7 +5132,17 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         return;
     }
-    let fp_before = layout_fingerprint(app);
+    // Layout fingerprinting clones `song_difficulty` (O(song count)), while
+    // `collapse_offscreen` runs `list_rows` + `build_groups`: that path does
+    // BMS keysound-list clustering and longest-common-substring group names,
+    // so its cost tracks *what the library contains* (BMS charts in one folder,
+    // keysound list length, title length), not the number of songs. Both only
+    // mean anything on Select. On Playing they used to run every frame and
+    // bump layout_rev, which made ensure_list_cache redo the same work: a
+    // small library with heavy BMS charts pinned the play loop near 22 fps
+    // while a larger OJN-only library did not. Gate the whole block by screen.
+    let on_select = matches!(app.screen, Screen::Select);
+    let fp_before = on_select.then(|| layout_fingerprint(app));
     let scroll_before = app.select.scroll;
     let sort_before = app.sort;
     // 切上一首 / 下一首在下面的点击分支就 early-return，走不到 Playing
@@ -5448,16 +5550,22 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         app.screen = screen;
     }
-    // 展开的组滚出当前显示区域后重新聚合；它会改布局指纹，下面自然会重算缓存。
-    collapse_offscreen(app);
-    // 布局输入变了就作废列表缓存，让本次帧的第二次 build 重算一次。
-    let layout_changed = layout_fingerprint(app) != fp_before;
-    if layout_changed {
-        app.layout_rev = app.layout_rev.wrapping_add(1);
-    }
-    // 滚动列表 / 换排序后自动展开到所属锚点并高亮它。
-    if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
-        sync_jump(app, hits);
+    // Select-only layout bookkeeping. `collapse_offscreen` runs list_rows +
+    // build_groups and the fingerprint clones O(library) state; neither is
+    // needed while playing, and running them there made the frame cost scale
+    // with how many libraries were enabled.
+    if let Some(fp_before) = fp_before {
+        // 展开的组滚出当前显示区域后重新聚合；它会改布局指纹，下面自然会重算缓存。
+        collapse_offscreen(app);
+        // 布局输入变了就作废列表缓存，让本次帧的第二次 build 重算一次。
+        let layout_changed = layout_fingerprint(app) != fp_before;
+        if layout_changed {
+            app.layout_rev = app.layout_rev.wrapping_add(1);
+        }
+        // 滚动列表 / 换排序后自动展开到所属锚点并高亮它。
+        if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
+            sync_jump(app, hits);
+        }
     }
 }
 

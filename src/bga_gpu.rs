@@ -142,6 +142,7 @@ impl BgaWorker {
                     if now != last_now && clock_frame != last_frame {
                         last_now = now;
                         last_frame = clock_frame;
+                        crate::game::diag::WORKER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         track.advance(now);
                         let gpu = track.gpu_frame();
                         let layers = track.layers();

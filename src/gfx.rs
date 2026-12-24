@@ -70,6 +70,14 @@ pub struct PerfCounters {
     /// when nothing in the draw list changed.
     pub present_ms_sum: f64,
     pub present_ms_max: f64,
+    /// Glyph-atlas-full replays of the Draw list in this window; the old
+    /// multi-size replay stall was a suspected periodic frame drop.
+    pub glyph_replays: u32,
+    /// On-demand video texture rebuilds (a changed (w,h,format) key).
+    pub video_tex_builds: u32,
+    /// Current on-demand video texture w/h (0 when no video is loaded).
+    pub video_tex_w: u32,
+    pub video_tex_h: u32,
 }
 /// Parsed `fontdue::Font`s are kept for the lifetime of the renderer. They
 /// expand every outline in a CJK face, so both parsing and dropping them are
@@ -1764,6 +1772,9 @@ impl Gfx {
     fn ensure_video_textures(&mut self, w: u32, h: u32, format: u8) -> bool {
         let key = (w, h, format);
         if self.video_tex_key == Some(key) { return format != 0; }
+        self.perf.video_tex_builds += 1;
+        self.perf.video_tex_w = w;
+        self.perf.video_tex_h = h;
         // Drop handles first; wgpu releases the underlying resources lazily,
         // so this never blocks the frame that is about to upload.
         self.bga_yuv_bind = None;
@@ -2137,6 +2148,7 @@ impl Gfx {
             if self.glyph_full && attempt == 0 {
                 // Discard the partial batch: after the cache reset every UV
                 // is rebuilt from (2,2), so those pixels belong to no quad.
+                self.perf.glyph_replays += 1;
                 self.reset_glyph_cache();
                 continue;
             }

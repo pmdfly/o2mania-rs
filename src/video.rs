@@ -141,7 +141,16 @@ pub fn init_media_foundation() {
     raise_timer_resolution();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = MFStartup(MF_INIT.0, MF_INIT.1);
+        let hr = MFStartup(MF_INIT.0, MF_INIT.1);
+        // 0 = S_OK; otherwise keep the HRESULT low 16 bits for the debug log.
+        // MFStartup is idempotent, so a later S_OK cannot tell us whether the
+        // platform was up when the play loop started -- that was the original
+        // "first song decides the frame rate" hypothesis.
+        let code = match hr {
+            Ok(()) => 0,
+            Err(e) => (e.code().0 as u32 & 0xffff) as i32,
+        };
+        crate::game::diag::MF_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -292,6 +301,10 @@ impl VideoReader {
     }
 
     fn read_one(&mut self) -> bool {
+        // `ReadSample` + the plane split below run on the BGA worker. Time them
+        // here so the log can separate worker decode cost from render-frame
+        // cost; the suspicion was a synchronous MF read throttling the loop.
+        let decode_start = std::time::Instant::now();
         unsafe {
             let mut index = 0u32;
             let mut flags = 0u32;
@@ -385,6 +398,9 @@ impl VideoReader {
                                 format: self.format.code(),
                                 rgb, y, uv,
                             }));
+                            crate::game::diag::note_decode(
+                                decode_start.elapsed().as_micros().min(u32::MAX as u128) as u32,
+                            );
                         }
                         let _ = buffer.Unlock();
                     }

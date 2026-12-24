@@ -166,9 +166,20 @@ struct State {
     /// RedrawRequested entry -> gfx.draw entry (scene build + update).
     perf_build_sum: f64,
     perf_build_max: f64,
+    /// The same segment split into: list cache + first render::build,
+    /// game::update, and everything up to gfx.draw (snapshots / covers).
+    perf_cache_sum: f64,
+    perf_upd_sum: f64,
+    perf_post_sum: f64,
     /// Whether the debug log was on during the previous fps window; used to
     /// discard counters accumulated before it was enabled.
     perf_log_active: bool,
+    /// yield_now spins spent in the software gate this window (the CPU cost
+    /// of high-resolution pacing, suspected when the gate moved off sleep).
+    perf_spin: u64,
+    /// layout_rev at the previous log window; the per-window delta shows
+    /// whether the select-layout invalidation ever fires on play frames.
+    perf_lrev_last: u64,
     /// Hit regions of the last built scene. Hover is detected against these
     /// so moving inside one control does not rebuild the whole draw list.
     hits: Vec<o2mania_rs::draw::Hit>,
@@ -227,7 +238,12 @@ impl State {
             perf_cpu_max: 0.0,
             perf_build_sum: 0.0,
             perf_build_max: 0.0,
+            perf_cache_sum: 0.0,
+            perf_upd_sum: 0.0,
+            perf_post_sum: 0.0,
             perf_log_active: false,
+            perf_spin: 0,
+            perf_lrev_last: 0,
             hits: Vec::new(),
             hover: None,
             next_frame: Instant::now(),
@@ -300,10 +316,10 @@ impl State {
     /// acquire, so this gate must never be stacked on top of them.
     ///
     /// `present_paces` is the Fifo-only fallback: acquire / present is already
-    /// the sole pacer, so no gate is added. Fifo's phase relative to the event
-    /// loop produced stable 1x / 2x / ~10.7x vsync periods (240 / 118 / 22.5
-    /// fps on a 240 Hz display) for identical songs, which is why it is no
-    /// longer chosen when Mailbox is available.
+    /// the sole pacer, so no gate is added. The 240 / 118 / 22.5 fps buckets
+    /// seen earlier were NOT a Fifo phase problem -- the debug log placed
+    /// ~44 ms in the build segment, from Select-only layout work running on
+    /// every play frame. Mailbox is still preferred so the gate is explicit.
     fn frame_interval(&self) -> Option<Duration> {
         let limit = self.app.config.fps_limit.max(1);
         if self.present_paces {
@@ -354,9 +370,18 @@ impl State {
             },
             _ => 0,
         };
+        let d = o2mania_rs::game::diag::take();
+        let lrev = self.app.layout_rev.wrapping_sub(self.perf_lrev_last);
+        self.perf_lrev_last = self.app.layout_rev;
+        let spin = self.perf_spin;
+        self.perf_spin = 0;
+        let songs = self.app.songs.len();
+        let libs = self.app.libraries.iter().filter(|l| l.enabled).count();
+        let bank = self.app.audio.len();
+        let dec_n = d.dec.max(1) as f64;
         let n = self.perf_dt_count.max(1) as f64;
         let line = format!(
-            "t={}ms fps={:.1} frames={} span={:.1} limit={} vsync={} paced={} pmode={} refresh={} gate_us={} gate_skip={} timer={} dt_avg={:.2} dt_min={:.2} dt_max={:.2} build_avg={:.2} build_max={:.2} cpu_avg={:.2} cpu_max={:.2} acq_avg={:.2} acq_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={}",
+            "t={}ms fps={:.1} frames={} span={:.1} limit={} vsync={} paced={} pmode={} refresh={} gate_us={} gate_skip={} timer={} dt_avg={:.2} dt_min={:.2} dt_max={:.2} cache_avg={:.2} upd_avg={:.2} post_avg={:.2} build_avg={:.2} build_max={:.2} cpu_avg={:.2} cpu_max={:.2} acq_avg={:.2} acq_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={} mf={} songs={} libs={} bank={} lrev={} layout={} wk={} snap={} dec={} dec_avg={:.2} dec_max={:.2} vtex={} vtw={} vth={} glyph={} spin={}",
             self.perf_start.elapsed().as_millis(),
             fps,
             frames,
@@ -372,6 +397,9 @@ impl State {
             self.perf_dt_sum / n,
             dt_min,
             self.perf_dt_max,
+            self.perf_cache_sum / n,
+            self.perf_upd_sum / n,
+            self.perf_post_sum / n,
             self.perf_build_sum / n,
             self.perf_build_max,
             self.perf_cpu_sum / n,
@@ -387,6 +415,22 @@ impl State {
             p.video_format,
             screen,
             bga,
+            d.mf,
+            songs,
+            libs,
+            bank,
+            lrev,
+            d.layout,
+            d.wk,
+            d.snap,
+            d.dec,
+            d.dec_us_sum as f64 / dec_n / 1000.0,
+            d.dec_us_max as f64 / 1000.0,
+            p.video_tex_builds,
+            p.video_tex_w,
+            p.video_tex_h,
+            p.glyph_replays,
+            spin,
         );
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -405,6 +449,9 @@ impl State {
         self.perf_cpu_max = 0.0;
         self.perf_build_sum = 0.0;
         self.perf_build_max = 0.0;
+        self.perf_cache_sum = 0.0;
+        self.perf_upd_sum = 0.0;
+        self.perf_post_sum = 0.0;
     }
 
     /// Monitor refresh drives both the vsync cap and the settings-page label.
@@ -690,18 +737,25 @@ impl ApplicationHandler for State {
                 // If a click changed the layout or switched screen, rebuild
                 // once afterwards to keep the displayed frame and the next
                 // frame's hit regions in sync; otherwise reuse this scene.
-                o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                // Only draw_select consumes the cache. Skipping it off Select
+                // guarantees no layout_rev change can ever make the play frame
+                // pay for list_rows / build_groups / the keysound clustering.
+                if matches!(self.app.screen, Screen::Select) {
+                    o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                }
                 let scene = o2mania_rs::render::build(
                     &self.app,
                     vp,
                     self.mouse,
                     &self.list_cache,
                 );
+                let cache_done = Instant::now();
                 let input = std::mem::take(&mut self.pending_input);
                 self.app.list_visible = scene.list_visible;
                 let rev_before = self.app.layout_rev;
                 let screen_before = std::mem::discriminant(&self.app.screen);
                 game::update(&mut self.app, &input, &scene.hits);
+                let upd_done = Instant::now();
                 self.sync_ime(&window);
                 // `update` bumps layout_rev when filters / sort / selection
                 // change, and swaps `screen` on a screen transition. Those are
@@ -711,7 +765,9 @@ impl ApplicationHandler for State {
                 let rebuild = self.app.layout_rev != rev_before
                     || std::mem::discriminant(&self.app.screen) != screen_before;
                 let scene = if rebuild {
-                    o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                    if matches!(self.app.screen, Screen::Select) {
+                        o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
+                    }
                     o2mania_rs::render::build(
                         &self.app,
                         vp,
@@ -765,6 +821,9 @@ impl ApplicationHandler for State {
                     self.perf_cpu_max = self.perf_cpu_max.max(cpu);
                     self.perf_build_sum += build;
                     self.perf_build_max = self.perf_build_max.max(build);
+                    self.perf_cache_sum += cache_done.duration_since(t).as_secs_f64() * 1000.0;
+                    self.perf_upd_sum += upd_done.duration_since(cache_done).as_secs_f64() * 1000.0;
+                    self.perf_post_sum += cpu0.duration_since(upd_done).as_secs_f64() * 1000.0;
                 }
                 // `update` may just have switched to Play, and `animating` is
                 // only known after the draw. The next actual redraw is queued by
@@ -799,6 +858,9 @@ impl ApplicationHandler for State {
                 if let Some(gfx) = self.gfx.as_mut() {
                     let _ = gfx.take_perf();
                 }
+                let _ = o2mania_rs::game::diag::take();
+                self.perf_spin = 0;
+                self.perf_lrev_last = self.app.layout_rev;
                 self.perf_dt_sum = 0.0;
                 self.perf_dt_max = 0.0;
                 self.perf_dt_min = f64::MAX;
@@ -809,6 +871,9 @@ impl ApplicationHandler for State {
                 self.perf_cpu_max = 0.0;
                 self.perf_build_sum = 0.0;
                 self.perf_build_max = 0.0;
+                self.perf_cache_sum = 0.0;
+                self.perf_upd_sum = 0.0;
+                self.perf_post_sum = 0.0;
             }
         }
         // Settle the fps window by elapsed time, not by frame count. Static
@@ -950,6 +1015,9 @@ impl ApplicationHandler for State {
                     std::thread::sleep(wait - Duration::from_millis(2));
                 }
                 while Instant::now() < self.next_frame {
+                    if self.app.config.debug_log {
+                        self.perf_spin += 1;
+                    }
                     std::thread::yield_now();
                 }
                 self.next_frame += f;

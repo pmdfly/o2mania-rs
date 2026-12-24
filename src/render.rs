@@ -49,6 +49,17 @@ fn rect_px(out: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color, scale:
     rect(out, a, c, b - a, d - c, color);
 }
 
+/// 1 物理像素闭合描边，四条边都对齐物理像素网格。厚度只由 `vp.scale`
+/// 决定，不随窗口尺寸变化；与「填充整块背景」是两种不同的形状。
+fn outline_px(out: &mut Frame, r: [f32; 4], color: Color, scale: f32) {
+    let t = hair(scale);
+    let [x, y, w, h] = r;
+    rect_px(out, x, y, w, t, color, scale);
+    rect_px(out, x, y + h - t, w, t, color, scale);
+    rect_px(out, x, y, t, h, color, scale);
+    rect_px(out, x + w - t, y, t, h, color, scale);
+}
+
 fn line(out: &mut Frame, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Color) {
     out.push(Draw::Line { x1, y1, x2, y2, thickness, color });
 }
@@ -1401,16 +1412,20 @@ fn draw_libraries(
         }
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
-            // 启用曲库与选曲页「已选中」歌曲同款：select_hi 背景 + 3px
-            // accent 左边蓝线；光标行沿用同一外观。
-            let active = l.enabled || k == ui.cursor;
-            if active {
+            // 启用是持久状态，用「面」：与选曲页已选中歌曲同款的 select_hi
+            // 背景 + 3px accent 左边蓝线。光标是临时状态，用「线」：1 物理
+            // 像素 text 色闭合描边，与蓝线色相、宽度、形状都不同。两者可叠
+            // 加；描边画在蓝线之后，左边缘成为 1px 白 + 2px 蓝，仍各自可辨。
+            if l.enabled {
                 rect(out, row[0], row[1], row[2], row[3], skin.select_hi);
             } else if hovered(row, mouse) {
                 rect(out, row[0], row[1], row[2], row[3], skin.hover);
             }
-            if active {
+            if l.enabled {
                 rect(out, row[0], row[1], 3.0, row[3], skin.accent);
+            }
+            if k == ui.cursor {
+                outline_px(out, row, skin.text, vp.scale);
             }
             let count = app.songs.iter().filter(|s| s.path.starts_with(&l.path)).count();
             label(out, &format!(
