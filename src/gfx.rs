@@ -17,6 +17,7 @@ use crate::draw::{BgaImage, CoverState, Draw, Viewport, TXT_LARGE};
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 use winit::window::Window;
 
 /// Resident font source: just the file bytes. `fontdue::Font::from_bytes`
@@ -64,6 +65,11 @@ pub struct PerfCounters {
     pub video_w: u32,
     pub video_h: u32,
     pub video_format: u8,
+    /// Wall time of `get_current_texture` -> `queue.present`, summed over the
+    /// window. This is the one segment that can block on the swapchain even
+    /// when nothing in the draw list changed.
+    pub present_ms_sum: f64,
+    pub present_ms_max: f64,
 }
 /// Parsed `fontdue::Font`s are kept for the lifetime of the renderer. They
 /// expand every outline in a CJK face, so both parsing and dropping them are
@@ -79,20 +85,27 @@ const WHITE_UV: [f32; 4] = {
 /// pixels (`TXT_LARGE * scale`). `TXT_SMALL` draws the same UVs with logically
 /// scaled metrics, so the cache key is just `char`: no per-size bitmaps, no
 /// 4px quantisation, and no multi-size replay stall when the atlas fills.
-/// Choose a concrete present mode from the surface capabilities. AutoNoVsync
-/// silently falls back to Fifo when the backend has no no-vsync mode, which
-/// makes the GUI switch look like a no-op; pick Immediate / Mailbox explicitly
-/// when available. FifoRelaxed is still refresh-aligned, but avoids a strict
-/// queue on backends that expose no Immediate mode.
+/// Choose a concrete present mode from the surface capabilities. Auto*
+/// modes are deliberately absent: wgpu resolves them to whatever it likes,
+/// so the main loop could not know whether present() paces the frame.
+/// With vsync off pick Immediate / Mailbox explicitly so the GUI switch can
+/// never silently land on Fifo. With vsync on prefer Mailbox, which still
+/// presents on the refresh but leaves pacing to the event loop's gate.
 fn choose_present_mode(caps: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
     use wgpu::PresentMode as P;
-    // OFF must never land on Fifo unless the backend has nothing else: Fifo
-    // is refresh-synchronised and would make the switch (and the fps cap)
-    // look like a no-op. Auto* modes are deliberately absent -- wgpu resolves
-    // them to whatever it likes, so the main loop could not know whether
-    // present() paces the frame or not.
+    // Auto* modes are deliberately absent -- wgpu resolves them to whatever
+    // it likes, so the main loop could not know whether present() paces the
+    // frame or not.
+    //
+    // Fifo is NOT used as the frame pacer even with vsync on. Its acquire /
+    // present phase relative to the event loop produced stable 1-, 2- and
+    // ~10-vsync periods (240 / 118 / 22.5 fps on a 240 Hz monitor) for the
+    // same song and the same settings. Mailbox still presents on the display
+    // refresh (no tearing) but never blocks acquire, so the event loop owns
+    // the cadence explicitly via its high-resolution gate. Fifo is only the
+    // fallback on backends that expose nothing else.
     let want: &[P] = if vsync {
-        &[P::Fifo, P::FifoRelaxed]
+        &[P::Mailbox, P::Fifo, P::FifoRelaxed]
     } else {
         &[P::Immediate, P::Mailbox, P::FifoRelaxed, P::Fifo]
     };
@@ -1073,8 +1086,23 @@ impl Gfx {
         }
     }
 
+    /// Numeric id of the concrete present mode actually configured, for the
+    /// debug log. `paced` only distinguishes Fifo-like from everything else;
+    /// this distinguishes the Mailbox path from the Immediate and Fifo paths.
+    pub fn present_mode_code(&self) -> u8 {
+        match self.config.present_mode {
+            wgpu::PresentMode::Fifo => 0,
+            wgpu::PresentMode::FifoRelaxed => 1,
+            wgpu::PresentMode::Mailbox => 2,
+            wgpu::PresentMode::Immediate => 3,
+            _ => 4,
+        }
+    }
+
     /// Whether `present()` blocks until the next display refresh. The event
-    /// loop uses this to avoid adding a software gate on top of it.
+    /// loop uses this to avoid adding a software gate on top of it. Mailbox
+    /// presents on the refresh but does not block acquire, so it is not paced;
+    /// only the Fifo fallbacks are.
     pub fn refresh_paced(&self) -> bool {
         matches!(
             self.config.present_mode,
@@ -2132,6 +2160,7 @@ impl Gfx {
             self.queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.quads));
         }
 
+        let acq0 = Instant::now();
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             other => return Err(format!("get_current_texture: {other:?}")),
@@ -2238,6 +2267,9 @@ impl Gfx {
             return Err("queue.submit failed".to_string());
         }
         self.queue.present(output);
+        let ms = acq0.elapsed().as_secs_f64() * 1000.0;
+        self.perf.present_ms_sum += ms;
+        self.perf.present_ms_max = self.perf.present_ms_max.max(ms);
         // The parsed-font pool is deliberately not evicted here: dropping a
         // CJK fontdue::Font frees tens of MB on the render thread, and doing
         // it on an idle timer produced a regular frame-rate dip during play.

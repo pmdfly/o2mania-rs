@@ -16,10 +16,18 @@
 
 use crate::bga_gpu::VideoPlanes;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+// Raw FFI keeps this independent of which `Win32_Media` feature the Windows
+// crate exposes; winmm.lib is already linked by the MIDI output bindings.
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+}
 
 // mfapi.h / mfobjects.h GUIDs, kept here so the module does not depend on
 // which GUID constants a particular `windows` feature set exports.
@@ -91,22 +99,46 @@ const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
 /// MF_VERSION = (MF_SDK_VERSION << 16) | MF_API_VERSION; flags 0 = FULL.
 const MF_INIT: (u32, u32) = (0x0002_0070, 0);
 
+/// Hold a 1 ms multimedia timer resolution for the whole process.
+///
+/// MFStartup also raises it as a side effect, but that request belongs to MF's
+/// work queues and is released when they go idle (e.g. after a video reader is
+/// dropped and the user sits on the select screen). Then the event loop falls
+/// back to the ~15.6 ms default and `RedrawRequested` settles near 22 fps;
+/// a later `MFStartup` is idempotent (S_OK) and does NOT re-raise it, so the
+/// whole following playback set stays slow. Owning the request ourselves makes
+/// the frame cadence independent of MF's idle state. Since Windows 10 2004
+/// the setting applies to this process only; it is never paired with
+/// `timeEndPeriod` and ends with the process.
+static TIMER_ONCE: Once = Once::new();
+/// -1 = never requested, 0 = TIMERR_NOERROR, other = the MMRESULT failure code.
+/// Exposed for the debug log: the timer fix fails silently otherwise.
+static TIMER_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+fn raise_timer_resolution() {
+    TIMER_ONCE.call_once(|| {
+        let code = unsafe { timeBeginPeriod(1) } as i32;
+        TIMER_RESULT.store(code, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+pub fn timer_resolution_code() -> i32 {
+    TIMER_RESULT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Bring COM and the Media Foundation platform up once, before playback.
 ///
-/// MFStartup is process-wide: it starts MF's work queues and raises the
-/// multimedia timer resolution from the ~15.6 ms default. Historically it ran
-/// lazily inside `VideoReader::open` / `wma::decode_pcm`, so a run whose first
-/// song had neither a video BGA nor a WMA keysound never initialised MF. In
-/// that state the event loop cannot dispatch `RedrawRequested` faster than
-/// ~44.5 ms (~22 fps) regardless of `fps_limit`, while a run starting with a
-/// video BGA reaches the configured cap for the whole set. `resumed()` calls
-/// this once so every playback order matches the already-verified good path.
+/// Historically this ran lazily inside `VideoReader::open` /
+/// `wma::decode_pcm`, so a run whose first song had neither a video BGA nor a
+/// WMA keysound never initialised MF and started in the slow timer state.
+/// `resumed()` calls this once so every playback order matches the
+/// already-verified good path.
 ///
 /// Both calls are idempotent for our purposes: a second CoInitializeEx
 /// returns S_FALSE (or RPC_E_CHANGED_MODE on the GUI thread, where winit has
 /// already set up an STA), and a second MFStartup returns S_OK. MF stays up
 /// for the process lifetime, so there is no paired shutdown.
 pub fn init_media_foundation() {
+    raise_timer_resolution();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_INIT.0, MF_INIT.1);

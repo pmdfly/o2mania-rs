@@ -156,8 +156,19 @@ struct State {
     perf_last: Instant,
     perf_dt_sum: f64,
     perf_dt_max: f64,
+    perf_dt_min: f64,
     perf_dt_count: u32,
     perf_gate_sum: f64,
+    /// Frames whose deadline was already in the past (gate skipped).
+    perf_gate_skip: u32,
+    perf_cpu_sum: f64,
+    perf_cpu_max: f64,
+    /// RedrawRequested entry -> gfx.draw entry (scene build + update).
+    perf_build_sum: f64,
+    perf_build_max: f64,
+    /// Whether the debug log was on during the previous fps window; used to
+    /// discard counters accumulated before it was enabled.
+    perf_log_active: bool,
     /// Hit regions of the last built scene. Hover is detected against these
     /// so moving inside one control does not rebuild the whole draw list.
     hits: Vec<o2mania_rs::draw::Hit>,
@@ -208,8 +219,15 @@ impl State {
             perf_last: Instant::now(),
             perf_dt_sum: 0.0,
             perf_dt_max: 0.0,
+            perf_dt_min: f64::MAX,
             perf_dt_count: 0,
             perf_gate_sum: 0.0,
+            perf_gate_skip: 0,
+            perf_cpu_sum: 0.0,
+            perf_cpu_max: 0.0,
+            perf_build_sum: 0.0,
+            perf_build_max: 0.0,
+            perf_log_active: false,
             hits: Vec::new(),
             hover: None,
             next_frame: Instant::now(),
@@ -275,36 +293,51 @@ impl State {
         }
     }
 
-    /// Software pacing deadline. `fps_limit` is a *cap*, but it must never be
-    /// applied on top of a refresh-synchronised `present()`: the two spacings
-    /// add up, so 240 fps on a 240 Hz display settled at ~110-120 fps.
+    /// Software pacing deadline, and the only frame pacer when it applies.
+    /// With vsync on the gate is the measured refresh rate (the settings page
+    /// promises "follow the monitor"); with vsync off it is `fps_limit`.
+    /// Mailbox / Immediate present on or near the refresh but never block
+    /// acquire, so this gate must never be stacked on top of them.
     ///
-    /// `present_paces` means Fifo / FifoRelaxed is already the only pacer
-    /// (vsync on, or a Fifo-only backend). In that case there is no gate at
-    /// all -- the old extra conditions (limit >= refresh, refresh unknown)
-    /// still left a gate running on some cap / monitor combinations, which is
-    /// exactly where the ~30 fps half-rate came from. The frame rate is the
-    /// refresh rate; the settings page greys the cap out for the same reason.
-    /// Otherwise (Immediate / Mailbox) the software gate paces to `fps_limit`.
+    /// `present_paces` is the Fifo-only fallback: acquire / present is already
+    /// the sole pacer, so no gate is added. Fifo's phase relative to the event
+    /// loop produced stable 1x / 2x / ~10.7x vsync periods (240 / 118 / 22.5
+    /// fps on a 240 Hz display) for identical songs, which is why it is no
+    /// longer chosen when Mailbox is available.
     fn frame_interval(&self) -> Option<Duration> {
         let limit = self.app.config.fps_limit.max(1);
         if self.present_paces {
+            // Fifo-only fallback: present() is the sole pacer.
             return None;
         }
-        Some(Duration::from_micros(
-            (1_000_000.0 / limit as f64) as u64,
-        ))
+        // With vsync on, the settings page promises "follow the monitor";
+        // gate explicitly at the measured refresh rate instead of letting the
+        // swapchain's acquire/present phase pick a divisor of it. Mailbox
+        // still presents on the refresh, so this does not tear.
+        let hz = if self.app.config.vsync && self.app.refresh_hz > 0 {
+            self.app.refresh_hz.max(1) as f64
+        } else {
+            limit as f64
+        };
+        Some(Duration::from_micros((1_000_000.0 / hz) as u64))
     }
 
     /// One row per fps window. Only numbers and internal enum codes reach the
     /// file: no song title, path, filename or user text is ever logged, so the
     /// log can be shared without exposing the library or personal folders.
-    fn write_debug_line(&mut self, fps: f64) {
+    fn write_debug_line(&mut self, fps: f64, frames: u32, span_ms: f64) {
         use std::io::Write;
         let p = self.gfx.as_mut().map_or_else(
             o2mania_rs::gfx::PerfCounters::default,
             |g| g.take_perf(),
         );
+        let pmode = self.gfx.as_ref().map_or(255, |g| g.present_mode_code());
+        let gate_us = self.frame_interval().map_or(0, |d| d.as_micros() as u64);
+        #[cfg(target_os = "windows")]
+        let timer = o2mania_rs::video::timer_resolution_code();
+        #[cfg(not(target_os = "windows"))]
+        let timer = -1;
+        let dt_min = if self.perf_dt_min == f64::MAX { 0.0 } else { self.perf_dt_min };
         let screen = match &self.app.screen {
             Screen::Select => 0,
             Screen::Libraries => 1,
@@ -323,14 +356,28 @@ impl State {
         };
         let n = self.perf_dt_count.max(1) as f64;
         let line = format!(
-            "t={}ms fps={:.1} limit={} vsync={} paced={} dt_avg={:.2} dt_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={}",
+            "t={}ms fps={:.1} frames={} span={:.1} limit={} vsync={} paced={} pmode={} refresh={} gate_us={} gate_skip={} timer={} dt_avg={:.2} dt_min={:.2} dt_max={:.2} build_avg={:.2} build_max={:.2} cpu_avg={:.2} cpu_max={:.2} acq_avg={:.2} acq_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={}",
             self.perf_start.elapsed().as_millis(),
             fps,
+            frames,
+            span_ms,
             self.app.config.fps_limit,
             u8::from(self.app.config.vsync),
             u8::from(self.present_paces),
+            pmode,
+            self.app.refresh_hz,
+            gate_us,
+            self.perf_gate_skip,
+            timer,
             self.perf_dt_sum / n,
+            dt_min,
             self.perf_dt_max,
+            self.perf_build_sum / n,
+            self.perf_build_max,
+            self.perf_cpu_sum / n,
+            self.perf_cpu_max,
+            p.present_ms_sum / n,
+            p.present_ms_max,
             self.perf_gate_sum / n,
             p.quads,
             p.compose_passes,
@@ -350,8 +397,14 @@ impl State {
         }
         self.perf_dt_sum = 0.0;
         self.perf_dt_max = 0.0;
+        self.perf_dt_min = f64::MAX;
         self.perf_dt_count = 0;
         self.perf_gate_sum = 0.0;
+        self.perf_gate_skip = 0;
+        self.perf_cpu_sum = 0.0;
+        self.perf_cpu_max = 0.0;
+        self.perf_build_sum = 0.0;
+        self.perf_build_max = 0.0;
     }
 
     /// Monitor refresh drives both the vsync cap and the settings-page label.
@@ -421,7 +474,7 @@ impl ApplicationHandler for State {
                 return;
             }
         };
-        // Gfx::new starts on AutoVsync; correct it once from settings.ini.
+        // Gfx::new starts with vsync on; correct it once from settings.ini.
         gfx.set_vsync(self.app.config.vsync);
         self.present_paces = gfx.refresh_paced();
         self.gfx = Some(gfx);
@@ -607,6 +660,7 @@ impl ApplicationHandler for State {
                 if self.app.config.debug_log && dt < 1000.0 {
                     self.perf_dt_sum += dt;
                     self.perf_dt_max = self.perf_dt_max.max(dt);
+                    self.perf_dt_min = self.perf_dt_min.min(dt);
                     self.perf_dt_count += 1;
                 }
                 self.perf_last = t;
@@ -693,12 +747,24 @@ impl ApplicationHandler for State {
                         Screen::Playing(p) => (Some(&p.cover), &[]),
                         _ => (self.app.cover_big.as_ref().map(|(_, img)| img), &[]),
                     };
+                let cpu0 = Instant::now();
+                let build = cpu0.duration_since(t).as_secs_f64() * 1000.0;
                 if let Some(gfx) = self.gfx.as_mut() {
                     match gfx.draw(&scene.draws, &self.app.font, bga, bga_frames, &self.app.covers, vp,
                                    gpu_bga.as_ref()) {
                         Ok(a) => self.animating = a,
                         Err(_) => self.animating = false,
                     }
+                }
+                // Same sample condition as dt. dt = build + cpu + gate +
+                // event-loop remainder; these three columns locate which part
+                // of the period is actually consumed.
+                if self.app.config.debug_log && dt < 1000.0 {
+                    let cpu = cpu0.elapsed().as_secs_f64() * 1000.0;
+                    self.perf_cpu_sum += cpu;
+                    self.perf_cpu_max = self.perf_cpu_max.max(cpu);
+                    self.perf_build_sum += build;
+                    self.perf_build_max = self.perf_build_max.max(build);
                 }
                 // `update` may just have switched to Play, and `animating` is
                 // only known after the draw. The next actual redraw is queued by
@@ -724,6 +790,27 @@ impl ApplicationHandler for State {
         if self.gfx.is_none() || self.window.is_none() {
             return;
         }
+        // The renderer's counters accumulate from Gfx::new. Discard that
+        // backlog when logging is switched on, so the first logged window
+        // contains only its own 0.5 s of compose / upload / quad counts.
+        if self.app.config.debug_log != self.perf_log_active {
+            self.perf_log_active = self.app.config.debug_log;
+            if self.perf_log_active {
+                if let Some(gfx) = self.gfx.as_mut() {
+                    let _ = gfx.take_perf();
+                }
+                self.perf_dt_sum = 0.0;
+                self.perf_dt_max = 0.0;
+                self.perf_dt_min = f64::MAX;
+                self.perf_dt_count = 0;
+                self.perf_gate_sum = 0.0;
+                self.perf_gate_skip = 0;
+                self.perf_cpu_sum = 0.0;
+                self.perf_cpu_max = 0.0;
+                self.perf_build_sum = 0.0;
+                self.perf_build_max = 0.0;
+            }
+        }
         // Settle the fps window by elapsed time, not by frame count. Static
         // on-demand screens can go seconds with zero frames; the old
         // ">= 2 frames in 0.5 s" guard then left the HUD frozen at the last
@@ -741,10 +828,10 @@ impl ApplicationHandler for State {
                 self.dirty = true;
             }
             self.fps_window = now;
-            self.fps_frames = 0;
             if self.app.config.debug_log {
-                self.write_debug_line(measured);
+                self.write_debug_line(measured, self.fps_frames, span * 1000.0);
             }
+            self.fps_frames = 0;
         }
         let window = self.window.as_ref().map(Arc::clone);
         if let Some(w) = &window {
@@ -845,6 +932,9 @@ impl ApplicationHandler for State {
                 if self.next_frame <= now {
                     // Behind schedule (draw + GPU cost exceeded one gate):
                     // resume immediately instead of paying another interval.
+                    if self.app.config.debug_log {
+                        self.perf_gate_skip += 1;
+                    }
                     self.next_frame = now;
                 } else if self.next_frame > now + f {
                     // Only a wildly stale deadline needs re-anchoring.
@@ -864,10 +954,11 @@ impl ApplicationHandler for State {
                 }
                 self.next_frame += f;
             }
-            // When present, the software gate caps the cadence. Whenever
-            // present() is refresh-synchronised (Fifo / FifoRelaxed)
-            // frame_interval() returned None, so present() is the only pacer
-            // and no second interval is folded into the period.
+            // When present, the software gate is the sole pacer: with vsync
+            // on it is the measured refresh rate, otherwise fps_limit.
+            // Mailbox presents on the refresh but never blocks acquire, so no
+            // second interval is folded into the period. Only a Fifo-only
+            // backend returns None here and lets present() pace alone.
             self.dirty = false;
             if let Some(window) = &self.window {
                 window.request_redraw();

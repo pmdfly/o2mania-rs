@@ -4827,8 +4827,18 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                 let _ = std::fs::write(
                     crate::settings::log_path(),
                     "; o2mania-rs 性能记录（每 0.5 秒一行，仅数值与内部枚举，不含歌曲名/路径等隐私信息）\n\
-                     ; t=相对毫秒 fps=实测帧率 limit=帧率上限 vsync=垂直同步 paced=present是否随刷新同步\n\
-                     ; dt_avg/dt_max=相邻绘制帧周期均值/最大(ms) gate_avg=软件节流等待均值(ms)\n\
+                     ; t=相对毫秒 fps=实测帧率 frames=窗口内绘制帧数 span=窗口实测时长(ms)\n\
+                     ; limit=帧率上限 vsync=垂直同步 paced=present是否随刷新同步\n\
+                     ; pmode=实际present模式(0 Fifo/1 FifoRelaxed/2 Mailbox/3 Immediate/4其它/255未知)\n\
+                     ; refresh=实读显示器刷新率 gate_us=软件节流周期(us,0=无)\n\
+                     ; gate_skip=窗口内因落后被跳过节流的帧数\n\
+                     ; timer=1ms定时器请求结果(-1未请求/0成功/其它失败码)\n\
+                     ; dt_avg/dt_min/dt_max=相邻绘制帧周期均值/最小/最大(ms)\n\
+                     ; build_avg/build_max=场景构建耗时均值/最大(ms)\n\
+                     ; cpu_avg/cpu_max=gfx.draw耗时均值/最大(ms)\n\
+                     ; acq_avg/acq_max=获取纹理到present耗时均值/最大(ms)\n\
+                     ; gate_avg=软件节流等待均值(ms)；无绘制帧的窗口各均值可能为 0\n\
+                     ; dt = build + cpu + gate + 事件循环其余部分；cpu 内含 acq\n\
                      ; quads=主pass实例数 compose=窗口内离屏合成次数 uploads=视频上传次数\n\
                      ; video=视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算)\n\
                      ; bga=背景类型枚举(0无/1静态封面/2GPU合成/3BMS图层)\n",
