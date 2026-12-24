@@ -49,17 +49,6 @@ fn rect_px(out: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color, scale:
     rect(out, a, c, b - a, d - c, color);
 }
 
-/// 1 物理像素闭合描边，四条边都对齐物理像素网格。厚度只由 `vp.scale`
-/// 决定，不随窗口尺寸变化；与「填充整块背景」是两种不同的形状。
-fn outline_px(out: &mut Frame, r: [f32; 4], color: Color, scale: f32) {
-    let t = hair(scale);
-    let [x, y, w, h] = r;
-    rect_px(out, x, y, w, t, color, scale);
-    rect_px(out, x, y + h - t, w, t, color, scale);
-    rect_px(out, x, y, t, h, color, scale);
-    rect_px(out, x + w - t, y, t, h, color, scale);
-}
-
 fn line(out: &mut Frame, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Color) {
     out.push(Draw::Line { x1, y1, x2, y2, thickness, color });
 }
@@ -1216,7 +1205,8 @@ fn draw_select(
         let max_h = (h - top - 64.0).max(1.0);
         // 按原始封面比例 letterbox；Draw::CoverBig 直接按 UV 铺满这个矩形。
         // 显示上限固定 800x600（曲库大封面的原始尺寸），窗口再大也不插值
-        // 放大；atlas 上传的 1024x768 在这里只会被下采样，画质无损。
+        // 放大；atlas 上传最长边 ≤1024（800x600 等比后为 1024x768），在这里
+        // 只会被下采样，画质无损。
         const BIG_MAX_W: f32 = 800.0;
         const BIG_MAX_H: f32 = 600.0;
         let k = (max_w / img.w as f32)
@@ -1412,10 +1402,10 @@ fn draw_libraries(
         }
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
-            // 启用是持久状态，用「面」：与选曲页已选中歌曲同款的 select_hi
-            // 背景 + 3px accent 左边蓝线。光标是临时状态，用「线」：1 物理
-            // 像素 text 色闭合描边，与蓝线色相、宽度、形状都不同。两者可叠
-            // 加；描边画在蓝线之后，左边缘成为 1px 白 + 2px 蓝，仍各自可辨。
+            // 启用是唯一需要表达的状态：与选曲页已选中歌曲同款的 select_hi
+            // 背景 + 3px accent 左边蓝线。每行都自带重命名 / 启用 / 移除
+            // 按钮，没有任何操作需要先选中，所以光标行不加描边、前缀或文字
+            // 色差；ui.cursor 只用于滚动定位与键盘上下移动。
             if l.enabled {
                 rect(out, row[0], row[1], row[2], row[3], skin.select_hi);
             } else if hovered(row, mouse) {
@@ -1424,17 +1414,13 @@ fn draw_libraries(
             if l.enabled {
                 rect(out, row[0], row[1], 3.0, row[3], skin.accent);
             }
-            if k == ui.cursor {
-                outline_px(out, row, skin.text, vp.scale);
-            }
             let count = app.songs.iter().filter(|s| s.path.starts_with(&l.path)).count();
             label(out, &format!(
-                    "{} {}    [{}]    {} 首",
-                    if k == ui.cursor { ">" } else { " " },
+                    "  {}    [{}]    {} 首",
                     l.name,
                     if l.enabled { "启用" } else { "停用" },
                     count
-                ), 26.0, y, TXT_SMALL, if k == ui.cursor { skin.text } else { skin.dim });
+                ), 26.0, y, TXT_SMALL, skin.dim);
             label(out, &format!("    {}", l.path.display()), 26.0, y + 23.0, TXT_SMALL, skin.dim);
             hits.push(Hit { rect: [20.0, row[1], w - 400.0, 50.0], action: Action::SelectLibrary(k) });
             let bw = 108.0;
@@ -1594,7 +1580,7 @@ fn draw_settings(
     let y_show = y_fps + SET_GAP;
     label(out, "帧率显示", x, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.show_fps { "显示" } else { "隐藏" }, [x + 120.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.show_fps, Action::ToggleShowFps, skin, mouse);
-    // 调试模式占该行中间空档，左右都不新增行高。
+    // 调试模式占该行中间空档，左右都不新增行高；仅当前会话有效，重启即关。
     label(out, "调试模式", x + 240.0, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.debug_log { "开" } else { "关" }, [x + 330.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.debug_log, Action::ToggleDebugLog, skin, mouse);
     // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。

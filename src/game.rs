@@ -1845,10 +1845,12 @@ impl DjmaxBgaPlayer {
 
 /// The original's D3D canvas is 800x600 stretched to the backbuffer
 /// (`0x4fbd3c` = 800.0, `0x4fe3d8` = 600.0 in the no-image draw path).
-/// GPU records keep that logical space; `gfx.rs` scales them into its BGA
-/// target (1024x1024) with independent x/y factors, then a full-screen quad
-/// stretches the target to the viewport. A uniform scale + pad would
-/// letterbox a second time and crop the top/bottom on non-4:3 windows.
+/// GPU records keep that logical space; `gfx.rs` scales them into its 4:3
+/// BGA target (1024x768) with one uniform 1.28 factor (sx == sy), then a
+/// full-screen quad stretches the target to the viewport. A uniform scale +
+/// pad would letterbox a second time and crop the top/bottom on non-4:3
+/// windows. The old square target needed independent x/y factors; it no
+/// longer does.
 /// Build one D3DPT_TRIANGLESTRIP draw record from an evaluated keyframe.
 /// `0x45f06a`..`0x45f1cd` rotates the keyframe quad about its origin and
 /// writes four vertices in slot order 0,1,3,2 (`0x45f15b`):
@@ -3645,7 +3647,8 @@ fn reset_settings(app: &mut App) {
     app.config.vsync = d.vsync;
     app.config.show_fps = d.show_fps;
     app.config.play_bga = d.play_bga;
-    app.config.debug_log = d.debug_log;
+    // 调试模式不进 settings.ini，复位时也一并关掉。
+    app.config.debug_log = false;
     app.config.field_position = d.field_position;
     app.config.midi_port = d.midi_port;
     // Default off: the confirmation panel's 「同时恢复默认键位」 toggle is
@@ -3796,7 +3799,11 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
             }
             SortKey::Duration | SortKey::Title | SortKey::File => {
                 let text: &str = match app.sort {
-                    SortKey::Title => app.songs.get(r.song).map(|x| x.title.as_str()).unwrap_or(""),
+                    // 与 title_sort 同一口径：忽略开头的 [...] 标签，锚点
+                    // 分类才会落在列表顺序里那首歌实际的首字上。
+                    SortKey::Title => app.songs.get(r.song)
+                        .map(|x| crate::songdb::title_sort_text(x.title.as_str()))
+                        .unwrap_or(""),
                     _ => app.songs.get(r.song).map(|x| x.file_stem()).unwrap_or(""),
                 };
                 match text.chars().next() {
@@ -3886,9 +3893,10 @@ pub fn jump_items(app: &App, groups: &[JumpGroup]) -> Vec<JumpItem> {
     items
 }
 
-/// 选曲列表的一次布局结果。`render::build` 通常每帧只调一次；只有
-/// `game::update` 改了布局输入或切换屏幕时才再调一次。无论哪种情况，
-/// 只有布局输入变化时才重算 `list_rows` + `jump_groups`，多次调用共用同一份。
+/// 选曲列表的一次布局结果。仅选曲页每帧取用；`render::build` 通常每帧只
+/// 调一次，只有 `game::update` 改了布局输入或切换屏幕时才再调一次。无论
+/// 哪种情况，只有布局输入变化时才重算 `list_rows` + `jump_groups`，多次
+/// 调用共用同一份。
 #[derive(Debug, Clone)]
 pub struct ListCache {
     rev: u64,
@@ -3994,8 +4002,8 @@ fn collapse_offscreen(app: &mut App) {
     }
 }
 
-/// 布局输入（`list_rows`）的全部输入。帧初/帧末比较它来决定是否让缓存失效，
-/// 比在每个 Action 分支里手工标记更不容易漏。
+/// 布局输入（`list_rows`）的全部输入。仅在选曲页帧初/帧末比较它来决定是否
+/// 让缓存失效，比在每个 Action 分支里手工标记更不容易漏；播放页根本不取指纹。
 #[derive(PartialEq)]
 struct LayoutFingerprint {
     sort: SortKey,
@@ -4901,8 +4909,8 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ToggleDebugLog => {
+            // 会话态开关：不调用 save_cfg，settings.ini 不记录它。
             app.config.debug_log = !app.config.debug_log;
-            save_cfg(app);
             if app.config.debug_log {
                 // Start a clean session. The header explains every field;
                 // the log itself only ever receives numbers and internal
@@ -4929,7 +4937,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                      ; bga=背景类型枚举(0无/1静态封面/2GPU合成/3BMS图层)\n\
                      ; mf=MFStartup结果(-1未请求/0成功/其它失败码低16位) songs=曲库歌曲数\n\
                      ; libs=启用曲库数 bank=keysound样本数 lrev=窗口内layout_rev增量\n\
-                     ; layout=窗口内列表布局重算次数(播放页应为0，非零即O(曲库)遍历复发)\n\
+                     ; layout=窗口内列表布局重算次数(播放页应为0，非零即选曲布局遍历在播放帧复发)\n\
                      ; wk=BGA worker advance次数 snap=发布的新GpuBgaFrame快照数\n\
                      ; dec=解码帧数 dec_avg/dec_max=worker侧ReadSample+平面拆分耗时均值/最大(ms)\n\
                      ; vtex=视频纹理重建次数 vtw/vth=当前按需纹理宽/高(0=本窗口无视频quad)\n\
@@ -5552,8 +5560,10 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     // Select-only layout bookkeeping. `collapse_offscreen` runs list_rows +
     // build_groups and the fingerprint clones O(library) state; neither is
-    // needed while playing, and running them there made the frame cost scale
-    // with how many libraries were enabled.
+    // needed while playing. Their cost tracks what a library *contains*
+    // (clustered BMS keysound lists, title lengths), not how many songs or
+    // libraries are enabled: a small BMS-heavy library pinned every play
+    // frame near 22 fps, a larger OJN-only one did not.
     if let Some(fp_before) = fp_before {
         // 展开的组滚出当前显示区域后重新聚合；它会改布局指纹，下面自然会重算缓存。
         collapse_offscreen(app);

@@ -103,11 +103,13 @@ const MF_INIT: (u32, u32) = (0x0002_0070, 0);
 ///
 /// MFStartup also raises it as a side effect, but that request belongs to MF's
 /// work queues and is released when they go idle (e.g. after a video reader is
-/// dropped and the user sits on the select screen). Then the event loop falls
-/// back to the ~15.6 ms default and `RedrawRequested` settles near 22 fps;
-/// a later `MFStartup` is idempotent (S_OK) and does NOT re-raise it, so the
-/// whole following playback set stays slow. Owning the request ourselves makes
-/// the frame cadence independent of MF's idle state. Since Windows 10 2004
+/// dropped and the user sits on the select screen). Then short gate sleeps
+/// and WaitUntil quantise back to the ~15.6 / 31.2 ms buckets; a later
+/// `MFStartup` is idempotent (S_OK) and does NOT re-raise it, so the whole
+/// following playback set stays on the slow timer. Owning the request
+/// ourselves makes the frame cadence independent of MF's idle state.
+/// (The separate ~22 fps play stall came from Select-only layout work on
+/// play frames; both had to be fixed.) Since Windows 10 2004
 /// the setting applies to this process only; it is never paired with
 /// `timeEndPeriod` and ends with the process.
 static TIMER_ONCE: Once = Once::new();
@@ -125,13 +127,15 @@ pub fn timer_resolution_code() -> i32 {
     TIMER_RESULT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Bring COM and the Media Foundation platform up once, before playback.
+/// Bring COM, the Media Foundation platform and the 1 ms timer resolution up
+/// once, before playback.
 ///
-/// Historically this ran lazily inside `VideoReader::open` /
+/// Historically the COM/MF part ran lazily inside `VideoReader::open` /
 /// `wma::decode_pcm`, so a run whose first song had neither a video BGA nor a
-/// WMA keysound never initialised MF and started in the slow timer state.
-/// `resumed()` calls this once so every playback order matches the
-/// already-verified good path.
+/// WMA keysound never initialised MF; MFStartup's timer-resolution side
+/// effect was also released when its work queues went idle. `resumed()` now
+/// calls this once: `raise_timer_resolution()` holds the 1 ms resolution for
+/// the process, independent of MF's idle state and of which song plays first.
 ///
 /// Both calls are idempotent for our purposes: a second CoInitializeEx
 /// returns S_FALSE (or RPC_E_CHANGED_MODE on the GUI thread, where winit has

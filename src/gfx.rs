@@ -105,13 +105,14 @@ fn choose_present_mode(caps: &[wgpu::PresentMode], vsync: bool) -> wgpu::Present
     // it likes, so the main loop could not know whether present() paces the
     // frame or not.
     //
-    // Fifo is NOT used as the frame pacer even with vsync on. Its acquire /
-    // present phase relative to the event loop produced stable 1-, 2- and
-    // ~10-vsync periods (240 / 118 / 22.5 fps on a 240 Hz monitor) for the
-    // same song and the same settings. Mailbox still presents on the display
-    // refresh (no tearing) but never blocks acquire, so the event loop owns
-    // the cadence explicitly via its high-resolution gate. Fifo is only the
-    // fallback on backends that expose nothing else.
+    // Fifo is NOT used as the frame pacer even with vsync on. The old
+    // 240 / 118 / 22.5 fps buckets were once blamed on its acquire/present
+    // phase, but the debug log placed ~44 ms per play frame in the build
+    // segment (Select-only layout work); they were NOT a Fifo phase problem.
+    // Mailbox still presents on the display refresh (no tearing) but never
+    // blocks acquire, so the event loop owns the cadence explicitly via its
+    // high-resolution gate. Fifo is only the fallback on backends that
+    // expose nothing else.
     let want: &[P] = if vsync {
         &[P::Mailbox, P::Fifo, P::FifoRelaxed]
     } else {
@@ -509,11 +510,11 @@ pub struct Gfx {
     bga_white_bind: wgpu::BindGroup,
     /// Identity of the last uploaded video planes. The worker publishes the
     /// same `Arc<VideoPlanes>` until the source reader decodes a new one;
-    /// re-uploading those bytes at every render frame was the render-thread
-    /// bottleneck (the 110/30 fps ceilings came from the software gate being
-    /// stacked on top of a refresh-paced present, see `main.rs`). The plane
-    /// split now happens on the worker too, so this gate is the only thing
-    /// keeping `write_texture` at the video cadence.
+    /// re-uploading those bytes at every render frame was pure waste. The
+    /// plane split now happens on the worker too, so this gate is the only
+    /// thing keeping `write_texture` at the video cadence. Debug logs later
+    /// measured the whole video chain (decode, upload, compose) at ~1 ms per
+    /// frame -- not the frame-rate ceiling, which came from elsewhere.
     /// Holding the Arc (not just its address) keeps the key unique across a
     /// restart, where the allocator may reuse an address for a new frame.
     last_video: Option<Arc<VideoPlanes>>,

@@ -174,8 +174,9 @@ struct State {
     /// Whether the debug log was on during the previous fps window; used to
     /// discard counters accumulated before it was enabled.
     perf_log_active: bool,
-    /// yield_now spins spent in the software gate this window (the CPU cost
-    /// of high-resolution pacing, suspected when the gate moved off sleep).
+    /// yield_now spins spent in the final GATE_SPIN_MARGIN of each gate this
+    /// window: the remaining CPU cost of high-resolution pacing after the
+    /// bulk of the wait was moved back to sleep.
     perf_spin: u64,
     /// layout_rev at the previous log window; the per-window delta shows
     /// whether the select-layout invalidation ever fires on play frames.
@@ -313,7 +314,8 @@ impl State {
     /// With vsync on the gate is the measured refresh rate (the settings page
     /// promises "follow the monitor"); with vsync off it is `fps_limit`.
     /// Mailbox / Immediate present on or near the refresh but never block
-    /// acquire, so this gate must never be stacked on top of them.
+    /// acquire, so this gate is not serially stacked on a present-side wait:
+    /// they are exactly the modes where `frame_interval()` returns Some.
     ///
     /// `present_paces` is the Fifo-only fallback: acquire / present is already
     /// the sole pacer, so no gate is added. The 240 / 118 / 22.5 fps buckets
@@ -502,11 +504,13 @@ impl ApplicationHandler for State {
         self.scale = (window.scale_factor() as f32).max(1.0);
         self.sync_monitor(&window);
         // Media Foundation used to be started lazily by the first video BGA /
-        // WMA keysound. When that song is absent, the process keeps the default
-        // ~15.6 ms timer and the play loop settles near 22 fps no matter what
-        // fps_limit says; starting with a video BGA reaches the cap for the
-        // whole set. Initialise once here, after winit's own COM setup, so the
-        // frame cadence no longer depends on which song was chosen first.
+        // WMA keysound. `init_media_foundation` now also owns the 1 ms timer
+        // resolution directly, so short gate sleeps and WaitUntil are not
+        // quantised to the ~15.6 ms default. Call once here, after winit's
+        // own COM setup: neither the timer resolution nor MF availability
+        // then depends on which song was chosen first. (The ~22 fps play
+        // stall was later traced to Select-only layout work on play frames,
+        // not to MF startup; see game::update's screen gate.)
         #[cfg(target_os = "windows")]
         o2mania_rs::video::init_media_foundation();
         // winit 0.30's IME is still opt-in; without it CJK/JP/KR candidates
@@ -928,7 +932,10 @@ impl ApplicationHandler for State {
             || self.held.contains(&PhysicalKey::Code(KeyCode::ControlRight))
             || self.held.contains(&PhysicalKey::Code(KeyCode::SuperLeft))
             || self.held.contains(&PhysicalKey::Code(KeyCode::SuperRight));
-        let kb = self.app.config.keybinds.clone();
+        // Read-only for the whole loop; the other mutable borrows below are
+        // on disjoint State fields, so cloning 23 Strings every frame (5520
+        // allocations/s at 240 fps) is pure waste.
+        let kb = &self.app.config.keybinds;
         let just = std::mem::take(&mut self.just);
         for pk in just {
             let Some(name) = key_name(pk) else { continue };
@@ -986,13 +993,15 @@ impl ApplicationHandler for State {
         let frame = self.frame_interval();
         if animate {
             if let Some(f) = frame {
-                // Absolute deadline, reached with a high-resolution spin.
-                // Windows' default timer is ~15.6ms: both thread::sleep for a
-                // short gate and winit's WaitUntil quantise 4.17ms (240 cap)
-                // or 16.67ms (60 cap) to 15.6 / 31.2ms, which is exactly
-                // where the discrete ~120 / ~30 / ~22 fps buckets came from.
-                // Instant + yield_now has no such granularity, so the gate is
-                // never longer than f and present() stays the only GPU wait.
+                // Absolute deadline. The process holds a 1 ms timer
+                // resolution (timer=0 in the log), so short sleeps no longer
+                // quantise to the old 15.6 / 31.2 ms buckets that produced
+                // the discrete ~120 / ~30 fps rates. (The ~22 fps stall was
+                // a separate build-segment problem.) Sleep the bulk of
+                // the wait and spin only the last millisecond to absorb
+                // wake-up jitter: a pure yield_now spin burned a whole core
+                // (~2.6M spins per 0.5 s window at 240 fps) for the same
+                // deadline, with fps / gate_avg identical.
                 let now = Instant::now();
                 if self.next_frame <= now {
                     // Behind schedule (draw + GPU cost exceeded one gate):
@@ -1009,10 +1018,9 @@ impl ApplicationHandler for State {
                 if self.app.config.debug_log {
                     self.perf_gate_sum += wait.as_secs_f64() * 1000.0;
                 }
-                // Only sleep when the wait clearly exceeds the timer
-                // granularity (static screens / an extremely low cap).
-                if wait > Duration::from_millis(20) {
-                    std::thread::sleep(wait - Duration::from_millis(2));
+                const GATE_SPIN_MARGIN: Duration = Duration::from_millis(1);
+                if wait > GATE_SPIN_MARGIN {
+                    std::thread::sleep(wait - GATE_SPIN_MARGIN);
                 }
                 while Instant::now() < self.next_frame {
                     if self.app.config.debug_log {

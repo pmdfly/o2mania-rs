@@ -154,8 +154,22 @@ pub fn pinyin_sort_char(c: char) -> u32 {
     (rank << 24) | (low & 0x00FF_FFFF)
 }
 
+/// 歌曲名排序时忽略开头的 `[...]` 标签（碟名 / 版本 / 难度标记），连同其后
+/// 的空白一起跳过；可连续剥离多个前缀。只有以 `[` 开头且找得到 `]` 才算
+/// 标签，未闭合的方括号按普通字符处理。返回原串切片，不分配。
+pub fn title_sort_text(title: &str) -> &str {
+    let mut s = title;
+    while s.starts_with('[') {
+        let Some(i) = s.find(']') else { break };
+        s = s[i + 1..].trim_start();
+    }
+    s
+}
+
+/// 歌曲名排序键：先剥离开头的方括号标签，再逐字符映射。`title_sort` 与
+/// 快速跳转的首字分类都必须经这里，否则锚点会与列表顺序错位。
 pub fn pinyin_sort_key(s: &str) -> Vec<u32> {
-    s.chars().map(pinyin_sort_char).collect()
+    title_sort_text(s).chars().map(pinyin_sort_char).collect()
 }
 
 #[derive(Debug, Clone)]

@@ -153,12 +153,13 @@ impl BgaWorker {
                             st.bms = bms;
                         }
                     }
-                    // The BGA clock is 60 Hz; 8 x 1 ms keeps the poll finer
-                    // than one BGA frame while letting the thread notice
-                    // `stop` within 1 ms instead of a full 8 ms sleep.
-                    for _ in 0..8 {
-                        if s.stop.load(Ordering::Relaxed) { break; }
-                        std::thread::sleep(Duration::from_millis(1));
+                    // The BGA clock is 60 Hz; one 8 ms sleep is finer than a
+                    // BGA frame. `Drop` detaches the worker instead of
+                    // joining, so an 8 ms stop-notice delay no longer blocks
+                    // a song change -- the eight 1 ms sleeps only bought
+                    // ~420 extra wakeups per second.
+                    if !s.stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(8));
                     }
                 }
             })

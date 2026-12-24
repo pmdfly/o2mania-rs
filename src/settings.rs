@@ -78,9 +78,7 @@ pub struct Settings {
     pub show_fps: bool,
     /// 播放界面是否播放 BGA（含视频背景）；设置页开关，立即生效。
     pub play_bga: bool,
-    /// 调试模式：把帧时间与渲染计数写入 exe 旁的 log.txt，用于定位卡顿。
-    /// 只写数值与内部枚举，不写歌曲名、路径、文件名或任何用户文本。
-    pub debug_log: bool,
+    // 调试模式刻意不在这里：它只活在当前会话的 Config 中，不进 settings.ini。
     /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
     pub field_position: FieldPosition,
     /// 系统 MIDI 输出端口名（原版 `[Config] MidiPort`）：VOS 谱面用它发声。
@@ -110,7 +108,6 @@ impl Default for Settings {
             vsync: false,
             show_fps: false,
             play_bga: true,
-            debug_log: false,
             field_position: FieldPosition::Center,
             midi_port: String::new(),
             // Microsoft GS Wavetable Synth 支持混响，原版默认开启余响；
@@ -202,8 +199,6 @@ pub fn serialize(s: &Settings) -> String {
          show_fps = {}\n\
          ; 是否播放 BGA（含视频背景）\n\
          play_bga = {}\n\
-         ; 调试模式：把帧时间等性能数值写入 log.txt（不含歌曲名/路径等隐私信息）\n\
-         debug_log = {}\n\
          ; 弹奏区位置：0 居左 / 1 居中 / 2 居右\n\
          field_position = {}\n\
          ; VOS 使用的系统 MIDI 输出端口名，留空为第一个端口\n\
@@ -223,7 +218,6 @@ pub fn serialize(s: &Settings) -> String {
         if s.vsync { 1 } else { 0 },
         if s.show_fps { 1 } else { 0 },
         if s.play_bga { 1 } else { 0 },
-        if s.debug_log { 1 } else { 0 },
         s.field_position.index(),
         s.midi_port,
         if s.midi_reverb { 1 } else { 0 },
@@ -290,7 +284,7 @@ pub fn parse(text: &str) -> Settings {
             "vsync" => s.vsync = flag(v, s.vsync),
             "show_fps" => s.show_fps = flag(v, s.show_fps),
             "play_bga" => s.play_bga = flag(v, s.play_bga),
-            "debug_log" => s.debug_log = flag(v, s.debug_log),
+            // 旧版本写下的 `debug_log` 行落进 `_ => {}`，被静默忽略。
             "field_position" => {
                 if let Ok(x) = v.parse::<usize>() {
                     s.field_position = FieldPosition::from_index(x);
