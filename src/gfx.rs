@@ -136,8 +136,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 /// ~20-54 ms/frame scalar rasteriser and its fixed-resolution jaggies.
 /// 4:3 like the logical canvas, so sx == sy == 1.28 for DJMAX records (a
 /// square target stretched them vertically by 33%). 25% less area than 1024x1024
-/// for the offscreen Clear/compose. The compose pass now runs only when the
-/// snapshot changes, so this is a 30 Hz cost, not a per-render-frame cost.
+/// for the offscreen Clear/compose. The compose pass now runs only on a new
+/// worker snapshot (60 Hz for DJMAX, the video's own 15/29.97 Hz cadence),
+/// not on every render frame.
 const BGA_TARGET_W: u32 = 1024;
 const BGA_TARGET_H: u32 = 768;
 /// Logical D3D canvas from `0x4fbd3c` / `0x4fe3d8`.
@@ -464,11 +465,14 @@ pub struct Gfx {
     bga_atlas_bind: wgpu::BindGroup,
     bga_white_bind: wgpu::BindGroup,
     /// Identity of the last uploaded video planes. The worker publishes the
-    /// same `Arc<VideoPlanes>` for every render frame until the source
-    /// reader decodes a new one; re-uploading (and CPU-reordering) those
-    /// bytes at 240 Hz was pinning the render loop to ~110 fps. Holding the
-    /// Arc (not just its address) keeps the key unique across a restart,
-    /// where the allocator may hand out the same address to a new frame.
+    /// same `Arc<VideoPlanes>` until the source reader decodes a new one;
+    /// re-uploading those bytes at every render frame was the render-thread
+    /// bottleneck (the 110/30 fps ceilings came from the software gate being
+    /// stacked on top of a refresh-paced present, see `main.rs`). The plane
+    /// split now happens on the worker too, so this gate is the only thing
+    /// keeping `write_texture` at the video cadence.
+    /// Holding the Arc (not just its address) keeps the key unique across a
+    /// restart, where the allocator may reuse an address for a new frame.
     last_video: Option<Arc<VideoPlanes>>,
     /// Cached answer of `upload_video` for `last_video`.
     last_video_yuv: bool,
@@ -1283,8 +1287,9 @@ impl Gfx {
         const TILE: u32 = 512;
         let x = (layer as u32 % 2) * TILE;
         let y = BGA_Y + (layer as u32 / 2) * TILE;
-        // Video frames arrive already at TILE x TILE: one straight upload,
-        // no RGBA clone and no Triangle resize on the render thread.
+        // A #BMPxx layer image already at TILE x TILE needs one straight
+        // upload: no RGBA clone and no Triangle resize on the render thread.
+        // (Video BGA planes never reach this path; they go to fs_yuv.)
         if img.w == TILE && img.h == TILE && img.rgba.len() >= (TILE * TILE * 4) as usize {
             self.write_region(x, y, TILE, TILE, &img.rgba);
             let rect = (x, y, TILE, TILE);
@@ -1746,9 +1751,10 @@ impl Gfx {
         format != 0
     }
 
-    /// Publish the native MF planes as textures. Only byte-level plane
-    /// reordering happens on the CPU; the BT.601 conversion and the rescale
-    /// to the BGA target are `fs_yuv` + the sampler on the GPU.
+    /// Upload the worker's already-split planes. The de-interleave / chroma
+    /// gather now happens in `VideoReader::read_one` on the BGA worker, so
+    /// this render-thread function allocates nothing and runs no per-pixel
+    /// loop; BT.601 conversion and the rescale are `fs_yuv` on the GPU.
     /// Returns true for YUV, false for packed Rgb32.
     fn upload_video(&mut self, p: &VideoPlanes) -> bool {
         let w = p.w.max(1) as usize;
@@ -1759,9 +1765,9 @@ impl Gfx {
             return self.last_video_yuv;
         }
         let yuv = self.ensure_video_textures(w as u32, h as u32, p.format);
-        let d = p.data.as_slice();
         if !yuv {
             let Some(tex) = self.bga_video_rgb.as_ref() else { return false; };
+            let Some(d) = p.rgb.as_ref() else { return false; };
             let n = (w * h * 4).min(d.len());
             if n > 0 {
                 self.queue.write_texture(
@@ -1774,61 +1780,27 @@ impl Gfx {
             }
             return false;
         }
-        let ylen = (w * h).min(d.len());
-        let mut ys: Vec<u8> = Vec::with_capacity(w * h);
-        if p.format == 2 {
-            // YUY2: every pixel has a Y byte, so de-interleave the Y plane.
-            for i in 0..w * h { ys.push(d.get(i * 2).copied().unwrap_or(16)); }
-        } else {
-            ys.extend_from_slice(&d[..ylen]);
-        }
         let Some(ytex) = self.bga_yuv_y.as_ref() else { return true; };
         let Some(uvtex) = self.bga_yuv_uv.as_ref() else { return true; };
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: ytex, mip_level: 0,
-                origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &ys,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32), rows_per_image: Some(h as u32) },
-            wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
-        );
-        let (cw, ch) = (w / 2, h / 2);
-        let mut uv = vec![128u8; cw * ch * 2];
-        match p.format {
-            1 => { // NV12: U/V already interleaved at 2x2 subsampling.
-                let start = w * h;
-                let n = (cw * ch * 2).min(d.len().saturating_sub(start));
-                if n > 0 { uv[..n].copy_from_slice(&d[start..start + n]); }
-            }
-            2 => { // YUY2: chroma words at (even row, cx*4 + 1/3).
-                // The UV texture is 4:2:0 (cw x ch); take every second
-                // source row rather than the first ch rows, or the top
-                // half's colours would be stretched over the whole frame.
-                for cy in 0..ch {
-                    for cx in 0..cw {
-                        let base = 2 * cy * w * 2 + cx * 4;
-                        let j = (cy * cw + cx) * 2;
-                        uv[j] = d.get(base + 1).copied().unwrap_or(128);
-                        uv[j + 1] = d.get(base + 3).copied().unwrap_or(128);
-                    }
-                }
-            }
-            3 | 4 => { // I420/IYUV = U then V; YV12 = V then U.
-                let plane = cw * ch;
-                let (u0, v0) = if p.format == 3 { (w * h, w * h + plane) } else { (w * h + plane, w * h) };
-                for i in 0..plane {
-                    uv[i * 2] = d.get(u0 + i).copied().unwrap_or(128);
-                    uv[i * 2 + 1] = d.get(v0 + i).copied().unwrap_or(128);
-                }
-            }
-            _ => {}
+        if let Some(ys) = p.y.as_ref() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: ytex, mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                ys.as_slice(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32), rows_per_image: Some(h as u32) },
+                wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+            );
         }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: uvtex, mip_level: 0,
-                origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &uv,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((cw * 2) as u32), rows_per_image: Some(ch as u32) },
-            wgpu::Extent3d { width: cw as u32, height: ch as u32, depth_or_array_layers: 1 },
-        );
+        let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+        if let Some(uv) = p.uv.as_ref() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: uvtex, mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                uv.as_slice(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((cw * 2) as u32), rows_per_image: Some(ch as u32) },
+                wgpu::Extent3d { width: cw as u32, height: ch as u32, depth_or_array_layers: 1 },
+            );
+        }
         true
     }
 
@@ -2077,7 +2049,7 @@ impl Gfx {
         // Compose the offscreen target only when the worker published a new
         // snapshot. Between two snapshots the main pass keeps sampling the
         // already-composed target; re-running the Clear + video/DJMAX quads
-        // at fps_limit for identical content was the 30 fps anchor.
+        // at fps_limit for identical content was pure per-frame waste.
         let snapshot_changed = match (self.last_bga_snapshot.as_ref(), gpu_bga) {
             (None, Some(_)) => true,
             (Some(old), Some(new)) => !Arc::ptr_eq(old, new),

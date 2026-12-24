@@ -1907,7 +1907,8 @@ impl BgaTrack {
     }
 
     /// A DJMAX BGA has no `#BMPxx` events: the script player publishes a
-    /// fresh `GpuBgaFrame` of draw records on every 60 fps clock change.
+    /// `GpuBgaFrame` of draw records for the 60 fps clock, reusing the same
+    /// `Arc` while the frame number or record signature is unchanged.
     fn from_djmax(player: DjmaxBgaPlayer) -> Self {
         // Before the first VCQ clip the panel shows the Eyecatch, not an
         // empty 1x1 pixel stretched across the screen.
@@ -1990,7 +1991,18 @@ impl BgaTrack {
         #[cfg(windows)]
         if let Some(v) = &mut self.video {
             if let Some(planes) = v.frame_at((now_ms - LEAD_IN_MS).max(0.0)) {
-                self.gpu = Some(GpuBgaFrame::video_only(planes));
+                // `frame_at` returns the same Arc between decoded frames, but
+                // `video_only` allocates a fresh GpuBgaFrame on every call.
+                // Publishing it at the 60 Hz worker tick made gfx::draw's
+                // Arc::ptr_eq snapshot gate fire every tick, so the offscreen
+                // compose pass never dropped to the video's real 15/29.97 Hz.
+                // Only republish when the decoded planes actually changed.
+                let fresh = self.gpu.as_ref()
+                    .and_then(|f| f.video.as_ref())
+                    .map_or(true, |old| !Arc::ptr_eq(old, &planes));
+                if fresh {
+                    self.gpu = Some(GpuBgaFrame::video_only(planes));
+                }
             }
         }
         // VCQ frames stay on the rate-scaled chart clock at 60 frames per
@@ -5350,6 +5362,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 app.audio.clear_bank();
                 need_reset = true;
                 next = Some(Screen::Select);
+            } else if input.auto_play || input.play_start {
+                // F5 自动播放 / F6 播放：与播放页同义，按新演奏方式重开
+                // 当前曲；连播队列与槽位成绩都保留，逐首覆盖。
+                app.results_scroll = 0;
+                restart_auto = Some(input.auto_play);
             }
         }
     }

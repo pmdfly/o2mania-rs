@@ -275,16 +275,64 @@ impl VideoReader {
                         let need = self.format.buffer_len(w, h);
                         if !ptr.is_null() && len as usize >= need {
                             let src = std::slice::from_raw_parts(ptr, len as usize);
-                            // Copy the native planes verbatim. YUV -> RGB
-                            // and the rescale to the BGA target are done by
-                            // the GPU; the old per-pixel BT.601 loop and
-                            // nearest-neighbour rescale ran for every decoded
-                            // video frame on the render thread.
+                            let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+                            // Split into the exact textures gfx.rs uploads.
+                            // This used to run in upload_video() on the render
+                            // thread (up to 2M iterations + two Vec allocations
+                            // per decoded 1080p frame); doing it here on the
+                            // worker keeps the render frame's CPU work to a
+                            // couple of write_texture calls.
+                            let (rgb, y, uv) = if self.format == OutputFormat::Rgb32 {
+                                (Some(Arc::new(src[..w * h * 4].to_vec())), None, None)
+                            } else {
+                                let mut ys = Vec::with_capacity(w * h);
+                                if self.format == OutputFormat::Yuy2 {
+                                    // Every pixel has a Y byte, de-interleave.
+                                    for i in 0..w * h { ys.push(src.get(i * 2).copied().unwrap_or(16)); }
+                                } else {
+                                    ys.extend_from_slice(&src[..w * h]);
+                                }
+                                let mut uv = vec![128u8; cw * ch * 2];
+                                match self.format {
+                                    OutputFormat::Nv12 => {
+                                        let start = w * h;
+                                        let n = (cw * ch * 2).min(src.len().saturating_sub(start));
+                                        if n > 0 { uv[..n].copy_from_slice(&src[start..start + n]); }
+                                    }
+                                    OutputFormat::Yuy2 => {
+                                        // The UV texture is 4:2:0; take every
+                                        // second source row rather than the
+                                        // first ch rows, or the top half's
+                                        // colours are stretched over the frame.
+                                        for cy in 0..ch {
+                                            for cx in 0..cw {
+                                                let base = 2 * cy * w * 2 + cx * 4;
+                                                let j = (cy * cw + cx) * 2;
+                                                uv[j] = src.get(base + 1).copied().unwrap_or(128);
+                                                uv[j + 1] = src.get(base + 3).copied().unwrap_or(128);
+                                            }
+                                        }
+                                    }
+                                    // I420/IYUV = U then V; YV12 = V then U.
+                                    OutputFormat::I420 | OutputFormat::Iyuv | OutputFormat::Yv12 => {
+                                        let plane = cw * ch;
+                                        let (u0, v0) = if self.format == OutputFormat::Yv12 {
+                                            (w * h + plane, w * h)
+                                        } else { (w * h, w * h + plane) };
+                                        for i in 0..plane {
+                                            uv[i * 2] = src.get(u0 + i).copied().unwrap_or(128);
+                                            uv[i * 2 + 1] = src.get(v0 + i).copied().unwrap_or(128);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                (None, Some(Arc::new(ys)), Some(Arc::new(uv)))
+                            };
                             self.last = Some(Arc::new(VideoPlanes {
                                 w: self.width,
                                 h: self.height,
                                 format: self.format.code(),
-                                data: Arc::new(src[..need].to_vec()),
+                                rgb, y, uv,
                             }));
                         }
                         let _ = buffer.Unlock();

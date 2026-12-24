@@ -53,16 +53,23 @@ pub struct GpuSprite {
     pub rgba: Arc<Vec<u8>>,
 }
 
-/// Media Foundation's native output, unchanged: Y plane followed by chroma,
-/// or interleaved YUY2 / packed RGB32. Conversion to RGB and the rescale to
-/// the BGA target happen in `BGA_YUV_SHADER`, so no per-pixel CPU loop runs.
+/// Media Foundation's frame already split into upload-ready planes. The
+/// de-interleave / chroma gather happens once in `VideoReader::read_one` on
+/// the BGA worker thread, so the render thread only calls `write_texture`.
+/// Conversion to RGB and the rescale to the BGA target happen in
+/// `BGA_YUV_SHADER` on the GPU.
 pub struct VideoPlanes {
     pub w: u32,
     pub h: u32,
     /// Mirrors `video::OutputFormat`: 0 Rgb32, 1 Nv12, 2 Yuy2, 3 I420/IYUV,
     /// 4 Yv12.
     pub format: u8,
-    pub data: Arc<Vec<u8>>,
+    /// Rgb32 fallback: `w*h*4` BGRA bytes.
+    pub rgb: Option<Arc<Vec<u8>>>,
+    /// YUV: full-resolution Y plane, `w*h` bytes.
+    pub y: Option<Arc<Vec<u8>>>,
+    /// YUV: interleaved U/V at (`w/2`, `h/2`), `cw*2` bytes per row.
+    pub uv: Option<Arc<Vec<u8>>>,
 }
 
 /// One 60 Hz BGA frame, produced on the worker and consumed on the renderer.

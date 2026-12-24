@@ -6,6 +6,7 @@ use o2mania_rs::config::Config;
 use o2mania_rs::draw::{BgaImage, Viewport};
 use o2mania_rs::game::{self, App, Input, Screen};
 use o2mania_rs::gfx::Gfx;
+use o2mania_rs::render::{BASE_H, BASE_W};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -268,12 +269,15 @@ impl State {
     ///   cap is ignored (the settings page greys it out).
     /// * vsync off but the backend only offers Fifo -> present() still aligns;
     ///   stand the gate down when the cap cannot beat the refresh rate.
+    /// * refresh unknown (current_monitor returned no rate): a Fifo present
+    ///   is still the only pacer. Leaving the gate on adds 1/limit to 1/refresh
+    ///   and halves the observed rate (~110 fps at a 240 Hz cap, ~30 at 60).
     /// * otherwise the software gate paces to exactly `fps_limit`.
     fn frame_interval(&self) -> Option<Duration> {
         let limit = self.app.config.fps_limit.max(1);
         let refresh = self.app.refresh_hz;
         if self.present_paces
-            && (self.app.config.vsync || (refresh > 0 && limit >= refresh))
+            && (self.app.config.vsync || refresh == 0 || limit >= refresh)
         {
             return None;
         }
@@ -309,10 +313,12 @@ impl ApplicationHandler for State {
         let icon = app_icon();
         let mut attrs = WindowAttributes::default()
             .with_title("o2mania-rs")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 820.0f64))
-            // Drag-resize floor: window manager enforces this via WM_GETMINMAXINFO
-            // / equivalent, so the play-field layout never gets a smaller viewport.
-            .with_min_inner_size(winit::dpi::LogicalSize::new(1280.0f64, 720.0f64))
+            // render.rs 的 BASE_W/BASE_H 同时是默认尺寸、窗口下限
+            // （WM_GETMINMAXINFO）与控件缩放的 1.0 基准，三处不能分叉。
+            // BASE_H=768 是「小封面完整 11 行 / 中封面 6 行 / 大封面 4 行」
+            // 的最小高度。
+            .with_inner_size(winit::dpi::LogicalSize::new(BASE_W as f64, BASE_H as f64))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(BASE_W as f64, BASE_H as f64))
             .with_window_icon(icon.clone());
         #[cfg(target_os = "windows")]
         {
