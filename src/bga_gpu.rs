@@ -152,9 +152,13 @@ impl BgaWorker {
                             st.bms = bms;
                         }
                     }
-                    // The BGA clock is 60 Hz; polling at 8 ms is finer than
-                    // one BGA frame and costs one atomic load per wake.
-                    std::thread::sleep(Duration::from_millis(8));
+                    // The BGA clock is 60 Hz; 8 x 1 ms keeps the poll finer
+                    // than one BGA frame while letting the thread notice
+                    // `stop` within 1 ms instead of a full 8 ms sleep.
+                    for _ in 0..8 {
+                        if s.stop.load(Ordering::Relaxed) { break; }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
             })
             .ok();
@@ -203,8 +207,14 @@ impl BgaWorker {
 impl Drop for BgaWorker {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        // Do not join. The outgoing Play is dropped on the render thread
+        // while `start_song` builds the next one; joining waits out the
+        // worker's current poll AND, if it is inside `track.advance`, a
+        // synchronous Media Foundation decode (tens of ms). `Shared` is an
+        // Arc the worker owns, and `BgaTrack` (including the video reader)
+        // lives in that closure, so detaching keeps every resource alive
+        // until the thread exits on its own; nothing is shared with the new
+        // worker. This removes the visible hitch on every song transition.
+        let _ = self.join.take();
     }
 }

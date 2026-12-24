@@ -3,8 +3,8 @@
 //! Everything on screen is an instanced quad sampled from one RGBA8 atlas:
 //!   * a single white texel for solid rectangles,
 //!   * lazily rasterised glyphs (fontdue),
-//!   * the OJN cover (BGA), or four 512px BMS BGA layer quadrants, in the
-//!     lower half of the atlas.
+//!   * the OJN cover (BGA) in its own strip, and four 512px BMS BGA layer
+//!     quadrants in a disjoint region of the lower atlas half.
 //! That keeps the main pass to ONE pipeline, ONE bind group and ONE draw
 //! call, with all blending done by the GPU in submission order. DJMAX / video
 //! BGA is composed into a separate offscreen target by a second pass (with a
@@ -31,13 +31,19 @@ pub struct FontBytes {
 }
 
 const ATLAS_W: u32 = 2048;
-const ATLAS_H: u32 = 2048;
+const ATLAS_H: u32 = 3072;
 const BGA_Y: u32 = 1024;
 const BGA_MAX: u32 = 1024;
-/// The full-screen OJN cover occupies x 0..1024 of the lower atlas half; for
-/// BMS the same 1024x1024 area is split into four 512px BGA layer quadrants.
-/// The right half is a grid of 160px cover tiles; both can be live in the same
-/// frame without overwriting each other.
+/// Full-size `Draw::Bga` / Eyecatch backdrop strip, below the four 512x512
+/// `#BMPxx` layer quadrants (which end exactly at BGA_Y + 1024). They used to
+/// share the left lower half of the atlas: a layer upload overwrote part of
+/// the cached cover, and a subsequent song reusing the stable fallback Arc
+/// hit `ensure_bga`'s ptr_eq cache and sampled the leftover layer pixels.
+const COVER_Y: u32 = 2048;
+/// BMS splits x 0..1024 / y 1024..2048 into four 512px layer quadrants; the
+/// full-size cover lives in its own strip at COVER_Y..ATLAS_H, so the two can
+/// be live in the same frame without overwriting each other. The right half
+/// is a grid of 160px cover tiles.
 const THUMB_X0: u32 = 1024;
 const THUMB_Y0: u32 = BGA_Y;
 const THUMB_TILE: u32 = 160;
@@ -45,6 +51,20 @@ const THUMB_COLS: u32 = 6;
 // Matches `App::COVER_CACHE_MAX`: `thumbs` holds an Arc to each decoded image,
 // so it too must be bounded or evicted covers would stay resident anyway.
 const THUMB_SLOTS: u32 = 24;
+
+/// Numeric-only counters read once per 0.5 s by the debug log. Deliberately
+/// contains no song title, path, filename or user text: just frame timings,
+/// instance counts and internal enum / dimension values, which are enough to
+/// tell a pacer problem from a compose / upload / draw-call problem.
+#[derive(Default, Clone, Copy)]
+pub struct PerfCounters {
+    pub compose_passes: u32,
+    pub video_uploads: u32,
+    pub quads: u32,
+    pub video_w: u32,
+    pub video_h: u32,
+    pub video_format: u8,
+}
 /// Parsed `fontdue::Font`s are kept for the lifetime of the renderer. They
 /// expand every outline in a CJK face, so both parsing and dropping them are
 /// multi-megabyte jobs; a timed idle eviction showed up as periodic frame drops
@@ -393,10 +413,12 @@ pub struct Gfx {
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
-    /// Last uploaded cover (pointer-compared) and its rect inside the atlas.
+    /// Last uploaded full-size cover (pointer-compared) and its rect in the
+    /// dedicated COVER_Y strip, disjoint from the layer quadrants.
     bga: Option<(Arc<BgaImage>, (u32, u32, u32, u32))>,
     /// BMS BGA layers: one fixed 512x512 quadrant of the left lower atlas
     /// half each, so up to four different images coexist in one frame.
+    /// Ends at COVER_Y; keep the two regions disjoint.
     bga_layers: [Option<(Arc<BgaImage>, (u32, u32, u32, u32))>; 4],
     /// 512x512 resampled copies of BMS `#BMPxx` frames, keyed by the source
     /// image's pointer. Holding the source Arc keeps the key from being
@@ -485,6 +507,8 @@ pub struct Gfx {
     last_bga_snapshot: Option<Arc<GpuBgaFrame>>,
     /// Alpha of Draw::BgaGpu in the current frame.
     bga_gpu_alpha: Option<f32>,
+    /// Reset by the event loop's debug window; always cheap to update.
+    perf: PerfCounters,
     /// Frame counter driving the hover-scroll of clipped song-list lines.
     phase: u32,
     /// True when this frame actually contains a moving line. `draw` returns it
@@ -1017,6 +1041,7 @@ impl Gfx {
             last_video_yuv: false,
             last_bga_snapshot: None,
             bga_gpu_alpha: None,
+            perf: PerfCounters::default(),
             phase: 0,
             animating: false,
         };
@@ -1030,6 +1055,11 @@ impl Gfx {
             0,
             bytemuck::cast_slice(&[w, h, 0.0f32, 0.0f32]),
         );
+    }
+
+    /// Drain the counters for one debug-log window.
+    pub fn take_perf(&mut self) -> PerfCounters {
+        std::mem::take(&mut self.perf)
     }
 
     /// Pick the best concrete mode the surface actually reports. AutoNoVsync
@@ -1267,8 +1297,8 @@ impl Gfx {
             .resize(BGA_MAX, BGA_MAX, image::imageops::FilterType::Triangle)
             .to_rgba8();
         let (w, h) = (scaled.width(), scaled.height());
-        self.write_region(0, BGA_Y, w, h, &scaled.into_raw());
-        let rect = (0, BGA_Y, w, h);
+        self.write_region(0, COVER_Y, w, h, &scaled.into_raw());
+        let rect = (0, COVER_Y, w, h);
         self.bga = Some((Arc::clone(img), rect));
         Some(rect)
     }
@@ -1764,6 +1794,10 @@ impl Gfx {
         if w > VIDEO_MAX_DIM as usize || h > VIDEO_MAX_DIM as usize {
             return self.last_video_yuv;
         }
+        self.perf.video_uploads += 1;
+        self.perf.video_w = p.w;
+        self.perf.video_h = p.h;
+        self.perf.video_format = p.format;
         let yuv = self.ensure_video_textures(w as u32, h as u32, p.format);
         if !yuv {
             let Some(tex) = self.bga_video_rgb.as_ref() else { return false; };
@@ -2056,6 +2090,7 @@ impl Gfx {
             _ => false,
         };
         let bga_plan = if snapshot_changed {
+            self.perf.compose_passes += 1;
             self.prepare_bga_gpu(gpu_bga.map(|a| a.as_ref()), bga)
         } else {
             BgaPassPlan::default()
@@ -2092,6 +2127,7 @@ impl Gfx {
         }
 
         self.ensure_instance_buffer();
+        self.perf.quads = self.quads.len() as u32;
         if !self.quads.is_empty() {
             self.queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.quads));
         }

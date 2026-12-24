@@ -150,6 +150,14 @@ struct State {
     /// Frames presented in the current fps measurement window.
     fps_frames: u32,
     fps_window: Instant,
+    /// Debug-log accumulators for the same 0.5 s window. Numbers only: no
+    /// song title, path, filename or user text is ever stored or written.
+    perf_start: Instant,
+    perf_last: Instant,
+    perf_dt_sum: f64,
+    perf_dt_max: f64,
+    perf_dt_count: u32,
+    perf_gate_sum: f64,
     /// Hit regions of the last built scene. Hover is detected against these
     /// so moving inside one control does not rebuild the whole draw list.
     hits: Vec<o2mania_rs::draw::Hit>,
@@ -196,6 +204,12 @@ impl State {
             left_held: false,
             fps_frames: 0,
             fps_window: Instant::now(),
+            perf_start: Instant::now(),
+            perf_last: Instant::now(),
+            perf_dt_sum: 0.0,
+            perf_dt_max: 0.0,
+            perf_dt_count: 0,
+            perf_gate_sum: 0.0,
             hits: Vec::new(),
             hover: None,
             next_frame: Instant::now(),
@@ -265,25 +279,79 @@ impl State {
     /// applied on top of a refresh-synchronised `present()`: the two spacings
     /// add up, so 240 fps on a 240 Hz display settled at ~110-120 fps.
     ///
-    /// * vsync on -> present() aligns every frame to the monitor refresh, the
-    ///   cap is ignored (the settings page greys it out).
-    /// * vsync off but the backend only offers Fifo -> present() still aligns;
-    ///   stand the gate down when the cap cannot beat the refresh rate.
-    /// * refresh unknown (current_monitor returned no rate): a Fifo present
-    ///   is still the only pacer. Leaving the gate on adds 1/limit to 1/refresh
-    ///   and halves the observed rate (~110 fps at a 240 Hz cap, ~30 at 60).
-    /// * otherwise the software gate paces to exactly `fps_limit`.
+    /// `present_paces` means Fifo / FifoRelaxed is already the only pacer
+    /// (vsync on, or a Fifo-only backend). In that case there is no gate at
+    /// all -- the old extra conditions (limit >= refresh, refresh unknown)
+    /// still left a gate running on some cap / monitor combinations, which is
+    /// exactly where the ~30 fps half-rate came from. The frame rate is the
+    /// refresh rate; the settings page greys the cap out for the same reason.
+    /// Otherwise (Immediate / Mailbox) the software gate paces to `fps_limit`.
     fn frame_interval(&self) -> Option<Duration> {
         let limit = self.app.config.fps_limit.max(1);
-        let refresh = self.app.refresh_hz;
-        if self.present_paces
-            && (self.app.config.vsync || refresh == 0 || limit >= refresh)
-        {
+        if self.present_paces {
             return None;
         }
         Some(Duration::from_micros(
             (1_000_000.0 / limit as f64) as u64,
         ))
+    }
+
+    /// One row per fps window. Only numbers and internal enum codes reach the
+    /// file: no song title, path, filename or user text is ever logged, so the
+    /// log can be shared without exposing the library or personal folders.
+    fn write_debug_line(&mut self, fps: f64) {
+        use std::io::Write;
+        let p = self.gfx.as_mut().map_or_else(
+            o2mania_rs::gfx::PerfCounters::default,
+            |g| g.take_perf(),
+        );
+        let screen = match &self.app.screen {
+            Screen::Select => 0,
+            Screen::Libraries => 1,
+            Screen::Settings => 2,
+            Screen::Playing(_) => 3,
+            Screen::Results => 4,
+        };
+        let bga = match &self.app.screen {
+            Screen::Playing(play) if !self.app.config.play_bga || !self.app.skin.show_bga => 1,
+            Screen::Playing(play) => match play.bga_track.as_ref() {
+                Some(t) if t.gpu_mode() => 2,
+                Some(t) if !t.is_empty() => 3,
+                _ => 1,
+            },
+            _ => 0,
+        };
+        let n = self.perf_dt_count.max(1) as f64;
+        let line = format!(
+            "t={}ms fps={:.1} limit={} vsync={} paced={} dt_avg={:.2} dt_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={}",
+            self.perf_start.elapsed().as_millis(),
+            fps,
+            self.app.config.fps_limit,
+            u8::from(self.app.config.vsync),
+            u8::from(self.present_paces),
+            self.perf_dt_sum / n,
+            self.perf_dt_max,
+            self.perf_gate_sum / n,
+            p.quads,
+            p.compose_passes,
+            p.video_uploads,
+            p.video_w,
+            p.video_h,
+            p.video_format,
+            screen,
+            bga,
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(o2mania_rs::settings::log_path())
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        self.perf_dt_sum = 0.0;
+        self.perf_dt_max = 0.0;
+        self.perf_dt_count = 0;
+        self.perf_gate_sum = 0.0;
     }
 
     /// Monitor refresh drives both the vsync cap and the settings-page label.
@@ -523,6 +591,17 @@ impl ApplicationHandler for State {
                 // Count real presented frames; the window is settled in
                 // about_to_wait, which also runs when no frame was presented.
                 self.fps_frames += 1;
+                let t = Instant::now();
+                let dt = t.duration_since(self.perf_last).as_secs_f64() * 1000.0;
+                // Keep the timestamp current even with logging off, so
+                // switching it on cannot produce a multi-second first dt.
+                // A long gap after a static screen is not a slow frame.
+                if self.app.config.debug_log && dt < 1000.0 {
+                    self.perf_dt_sum += dt;
+                    self.perf_dt_max = self.perf_dt_max.max(dt);
+                    self.perf_dt_count += 1;
+                }
+                self.perf_last = t;
                 if self.app.config.vsync != self.applied_vsync {
                     self.applied_vsync = self.app.config.vsync;
                     if let Some(gfx) = self.gfx.as_mut() {
@@ -655,6 +734,9 @@ impl ApplicationHandler for State {
             }
             self.fps_window = now;
             self.fps_frames = 0;
+            if self.app.config.debug_log {
+                self.write_debug_line(measured);
+            }
         }
         let window = self.window.as_ref().map(Arc::clone);
         if let Some(w) = &window {
@@ -744,25 +826,30 @@ impl ApplicationHandler for State {
         let frame = self.frame_interval();
         if animate {
             if let Some(f) = frame {
-                // Absolute deadline: advance by f, never by "now + f" after a
-                // draw (that folded draw cost + scheduler jitter into the
-                // period). Windows' default timer is ~15.6ms, so WaitUntil
-                // rounds 16.67ms to 15.6 or 31.2 and the cadence flips
-                // between ~64 and ~32 fps. Sleep most of the wait and yield
-                // for the last fraction of a millisecond under Poll instead.
+                // Absolute deadline, reached with a high-resolution spin.
+                // Windows' default timer is ~15.6ms: both thread::sleep for a
+                // short gate and winit's WaitUntil quantise 4.17ms (240 cap)
+                // or 16.67ms (60 cap) to 15.6 / 31.2ms, which is exactly
+                // where the discrete ~120 / ~30 / ~22 fps buckets came from.
+                // Instant + yield_now has no such granularity, so the gate is
+                // never longer than f and present() stays the only GPU wait.
                 let now = Instant::now();
                 if self.next_frame <= now {
-                    // Behind schedule (draw + vsync cost exceeded one gate):
-                    // resume immediately instead of paying another whole
-                    // interval. The deadline still advances absolutely below.
+                    // Behind schedule (draw + GPU cost exceeded one gate):
+                    // resume immediately instead of paying another interval.
                     self.next_frame = now;
                 } else if self.next_frame > now + f {
                     // Only a wildly stale deadline needs re-anchoring.
                     self.next_frame = now + f;
                 }
                 let wait = self.next_frame.saturating_duration_since(now);
-                if wait > Duration::from_micros(700) {
-                    std::thread::sleep(wait - Duration::from_micros(700));
+                if self.app.config.debug_log {
+                    self.perf_gate_sum += wait.as_secs_f64() * 1000.0;
+                }
+                // Only sleep when the wait clearly exceeds the timer
+                // granularity (static screens / an extremely low cap).
+                if wait > Duration::from_millis(20) {
+                    std::thread::sleep(wait - Duration::from_millis(2));
                 }
                 while Instant::now() < self.next_frame {
                     std::thread::yield_now();
@@ -770,10 +857,9 @@ impl ApplicationHandler for State {
                 self.next_frame += f;
             }
             // When present, the software gate caps the cadence. Whenever
-            // present() is refresh-synchronised (vsync on, or a Fifo-only
-            // backend with a cap at/above refresh) frame_interval() returned
-            // None, so present() is the only pacer and no second interval is
-            // folded into the period.
+            // present() is refresh-synchronised (Fifo / FifoRelaxed)
+            // frame_interval() returned None, so present() is the only pacer
+            // and no second interval is folded into the period.
             self.dirty = false;
             if let Some(window) = &self.window {
                 window.request_redraw();

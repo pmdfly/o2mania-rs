@@ -3568,6 +3568,7 @@ fn reset_settings(app: &mut App) {
     app.config.vsync = d.vsync;
     app.config.show_fps = d.show_fps;
     app.config.play_bga = d.play_bga;
+    app.config.debug_log = d.debug_log;
     app.config.field_position = d.field_position;
     app.config.midi_port = d.midi_port;
     // Default off: the confirmation panel's 「同时恢复默认键位」 toggle is
@@ -4814,6 +4815,25 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::TogglePlayBga => {
             app.config.play_bga = !app.config.play_bga;
             save_cfg(app);
+            None
+        }
+        Action::ToggleDebugLog => {
+            app.config.debug_log = !app.config.debug_log;
+            save_cfg(app);
+            if app.config.debug_log {
+                // Start a clean session. The header explains every field;
+                // the log itself only ever receives numbers and internal
+                // enum values -- no titles, paths, filenames or user text.
+                let _ = std::fs::write(
+                    crate::settings::log_path(),
+                    "; o2mania-rs 性能记录（每 0.5 秒一行，仅数值与内部枚举，不含歌曲名/路径等隐私信息）\n\
+                     ; t=相对毫秒 fps=实测帧率 limit=帧率上限 vsync=垂直同步 paced=present是否随刷新同步\n\
+                     ; dt_avg/dt_max=相邻绘制帧周期均值/最大(ms) gate_avg=软件节流等待均值(ms)\n\
+                     ; quads=主pass实例数 compose=窗口内离屏合成次数 uploads=视频上传次数\n\
+                     ; video=视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算)\n\
+                     ; bga=背景类型枚举(0无/1静态封面/2GPU合成/3BMS图层)\n",
+                );
+            }
             None
         }
         Action::ToggleMidiReverb => {

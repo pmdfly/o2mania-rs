@@ -54,6 +54,8 @@ pub struct Config {
     pub show_fps: bool,
     /// 播放界面是否播放 BGA（含视频解码与绘制）。
     pub play_bga: bool,
+    /// 调试模式：帧时间等数值写入 exe 旁的 log.txt（不含歌曲名/路径）。
+    pub debug_log: bool,
     /// 播放界面弹奏区的水平位置（居左 / 居中 / 居右）。
     pub field_position: FieldPosition,
     /// VOS 使用的系统 MIDI 输出端口名，空串为默认端口。
@@ -89,6 +91,7 @@ impl Config {
             vsync: s.vsync,
             show_fps: s.show_fps,
             play_bga: s.play_bga,
+            debug_log: s.debug_log,
             field_position: s.field_position,
             midi_port: s.midi_port,
             midi_reverb: s.midi_reverb,
@@ -111,6 +114,7 @@ impl Config {
             vsync: self.vsync,
             show_fps: self.show_fps,
             play_bga: self.play_bga,
+            debug_log: self.debug_log,
             field_position: self.field_position,
             midi_port: self.midi_port.clone(),
             midi_reverb: self.midi_reverb,

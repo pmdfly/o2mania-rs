@@ -1567,6 +1567,9 @@ fn draw_settings(
     let y_show = y_fps + SET_GAP;
     label(out, "帧率显示", x, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.show_fps { "显示" } else { "隐藏" }, [x + 120.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.show_fps, Action::ToggleShowFps, skin, mouse);
+    // 调试模式占该行中间空档，左右都不新增行高。
+    label(out, "调试模式", x + 240.0, baseline(y_show), TXT_SMALL, skin.text);
+    toggle_button(out, hits, if app.config.debug_log { "开" } else { "关" }, [x + 330.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.debug_log, Action::ToggleDebugLog, skin, mouse);
     // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。
     label(out, "播放 BGA", x + 560.0, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.play_bga { "开" } else { "关" }, [x + 660.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.play_bga, Action::TogglePlayBga, skin, mouse);
@@ -1619,6 +1622,9 @@ fn draw_settings(
     label(out, "合唱", x + 596.0, baseline(y_midi), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.midi_chorus { "开" } else { "关" }, [x + 660.0, y_midi, 96.0, SET_H], TXT_SMALL, app.config.midi_chorus, Action::ToggleMidiChorus, skin, mouse);
         label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, TXT_SMALL, skin.dim);
+    if app.config.debug_log {
+        label(out, &format!("性能数据写入 {}（仅帧时间等数值，不含歌曲名或路径）", crate::settings::log_path().display()), x, h - 62.0, TXT_SMALL, skin.dim);
+    }
     if let Some(err) = crate::game::notice_text(app) {
         center(out, err, h - 78.0, TXT_SMALL, skin.error);
     }
