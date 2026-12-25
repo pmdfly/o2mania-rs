@@ -265,7 +265,7 @@ fn scan_adds_djmax_entry_and_filter() {
     std::fs::create_dir_all(&snd).unwrap();
     std::fs::write(snd.join("a.ogg"), b"OggSdemo").unwrap();
 
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     assert_eq!(songs.len(), 1);
     let s = &songs[0];
     assert_eq!(s.format, SongFormat::Djmax);
@@ -302,12 +302,12 @@ fn scan_adds_djmax_entry_and_filter() {
 fn stray_pt_without_pak_is_hidden() {
     let dir = temp_dir("nodb");
     std::fs::write(dir.join("MyTag_5nm.pt"), sample_pt()).unwrap();
-    assert!(scan(&dir, "DJMAX").is_empty(), "no .pak -> no playable keysounds");
+    assert!(scan(&dir, "DJMAX", false).is_empty(), "no .pak -> no playable keysounds");
 
     // Tag-matched pak restores the chart, still without a di.dat row.
     std::fs::write(dir.join("testtag_resources.pak"), RESOURCES).unwrap();
     std::fs::write(dir.join("TestTag_5nm.pt"), sample_pt()).unwrap();
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     assert_eq!(songs.len(), 1, "only the pak-backed chart appears");
     assert_eq!(songs[0].title, "TestTag");
     assert_eq!(songs[0].levels, [0, 0, 0]);

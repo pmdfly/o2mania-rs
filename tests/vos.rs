@@ -210,7 +210,7 @@ fn scan_finds_every_generation_as_vos() {
     }
     // VOS Creator writes `.vow`; the library must accept that spelling too.
     std::fs::copy(fixture("example_vos022.vos"), dir.join("creator.vow")).unwrap();
-    let songs = scan(&dir, "VOS");
+    let songs = scan(&dir, "VOS", false);
     assert_eq!(songs.len(), names.len() + 1);
     assert_eq!(FORMAT_IMPLEMENTED, 4);
     assert_eq!(FORMAT_NAMES[3], "VOS");
@@ -334,7 +334,7 @@ fn real_salamander_holds_and_tempo_changes() {
 
 #[test]
 fn real_charts_scan_into_the_library() {
-    let songs = scan(std::path::Path::new(REAL), "VOS");
+    let songs = scan(std::path::Path::new(REAL), "VOS", false);
     // `scan` deliberately also looks one directory up for XIP2 paks; the
     // synthetic `tests/fixtures/djmax_chart.pak` and `djmax_alt_chart.pak`
     // each contribute a pak-resident DJMAX chart. Only the two real `.vos`

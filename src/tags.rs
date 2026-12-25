@@ -12,7 +12,6 @@ use rodio::Sample;
 use crate::songdb::{pinyin_sort_key, SongEntry, SongFormat};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Extensions a song library treats as songs. `.ogg` is included but an Ogg
 /// Opus stream is explicitly rejected (Symphonia has no Opus codec here).
@@ -396,4 +395,4 @@ pub fn song_entry(path: &Path, library: &str) -> Option<SongEntry> {
         encrypted: false,
         djmax: None,
     })
-}\n
+}

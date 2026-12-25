@@ -109,7 +109,7 @@ fn real_di_dat_row_for_ai() {
 #[test]
 fn real_charts_share_one_group_key() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real");
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     let ai: Vec<_> = songs
         .iter()
         .filter(|s| s.djmax.as_ref().is_some_and(|d| d.tag == "ai"))
@@ -131,7 +131,7 @@ fn real_charts_share_one_group_key() {
 #[test]
 fn real_charts_scan_as_djmax_songs() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real");
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     // `scan` deliberately also looks one directory up for paks; the synthetic
     // `tests/fixtures/djmax_chart.pak` contributes its own pak-resident chart.
     // Only the four disk charts belong to this test.

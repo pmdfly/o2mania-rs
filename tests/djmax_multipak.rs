@@ -39,7 +39,7 @@ fn find_pak_resources_collects_numbered_siblings() {
 #[test]
 fn keysounds_resolve_across_both_paks() {
     let dir = fixture_dir("play");
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     assert_eq!(songs.len(), 1);
     let s = &songs[0];
     assert_eq!(s.format, SongFormat::Djmax);

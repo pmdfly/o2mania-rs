@@ -179,6 +179,7 @@ pub fn cached_summary(path: &Path) -> (f32, u32) {
             let cache_key_prefix = format!("{}\t", key);
             let keep: Vec<&str> = old.lines().filter(|l| !l.starts_with(&cache_key_prefix)).collect();
             let mut text = keep.join("\n");
+            if !text.is_empty() { text.push('\n'); }
             text.push_str(&format!("{}\t{},{}\n", key, a.bpm_max, dur));
             let _ = fs::write(&key_path, text);
         } else {

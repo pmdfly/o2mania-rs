@@ -77,7 +77,7 @@ fn chart_and_keysound_inside_pak_are_read_directly() {
 fn pak_charts_appear_in_song_scan() {
     let dir = temp_dir("scan");
     std::fs::write(dir.join("djmax_chart.pak"), CHART).unwrap();
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     assert_eq!(songs.len(), 1);
     let s = &songs[0];
     assert_eq!(s.format, SongFormat::Djmax);

@@ -63,7 +63,7 @@ fn alt_charts_appear_in_song_scan() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("djmax_alt_chart.pak"), ALT_CHART).unwrap();
-    let songs = scan(&dir, "DJMAX");
+    let songs = scan(&dir, "DJMAX", false);
     assert_eq!(songs.len(), 1);
     let s = &songs[0];
     assert_eq!(s.format, SongFormat::Djmax);
