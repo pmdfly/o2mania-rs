@@ -360,7 +360,7 @@ pub fn hidden_path() -> std::path::PathBuf {
 pub fn load_hidden_songs() -> Vec<std::path::PathBuf> {
     let Ok(text) = std::fs::read_to_string(hidden_path()) else { return Vec::new() };
     text.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
-        .map(crate::library::resolve).collect()
+        .map(|l| library::resolve(std::path::Path::new(l))).collect()
 }
 
 pub fn save_hidden_songs(paths: &[std::path::PathBuf]) -> std::io::Result<()> {
