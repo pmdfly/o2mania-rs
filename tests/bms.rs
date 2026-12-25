@@ -635,7 +635,10 @@ fn bmp_video_definition_resolves() {
     for name in ["_bga.mpg", "cover.jpg", "other.mp4", "declared.avi"] {
         std::fs::write(dir.join(name), b"dummy").unwrap();
     }
-    let f = BmsFile::parse("#BPM 120\n#BMP01 _bga.mpg\n#00004:01", dir.clone());
+    // build() requires at least one playable note, so every fixture that
+    // calls it carries a #00011 event (channel 11 is not a BGA channel and
+    // therefore does not change the timeline assertions below).
+    let f = BmsFile::parse("#BPM 120\n#BMP01 _bga.mpg\n#00004:01\n#00011:01", dir.clone());
     assert_eq!(f.video_path(), Some(dir.join("_bga.mpg")));
     let (_, tl) = f.build(Difficulty::Easy).unwrap();
     assert_eq!(tl.video, None);
@@ -646,7 +649,7 @@ fn bmp_video_definition_resolves() {
     // so 04/06/07/0A events can switch between them and overlay them.
     let multi = BmsFile::parse(
         "#BPM 120\n#BMP01 _bga.mpg\n#BMP02 declared.avi\n#BMP03 cover.jpg\n\
-         #00004:01\n#00107:02\n#0020A:03",
+         #00004:01\n#00107:02\n#0020A:03\n#00011:01",
         dir.clone(),
     );
     assert_eq!(multi.video_path(), Some(dir.join("_bga.mpg")));
@@ -670,7 +673,7 @@ fn bmp_video_definition_resolves() {
 
     // `#VIDEOFILE` wins; when it is missing the `#BMPxx` video is the fallback.
     let both = BmsFile::parse(
-        "#BPM 120\n#BMP01 _bga.mpg\n#VIDEOFILE declared.avi\n#00004:01",
+        "#BPM 120\n#BMP01 _bga.mpg\n#VIDEOFILE declared.avi\n#00004:01\n#00011:01",
         dir.clone(),
     );
     assert_eq!(both.video_path(), Some(dir.join("declared.avi")));
