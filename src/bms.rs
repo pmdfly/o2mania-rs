@@ -136,7 +136,15 @@ pub fn base36(s: &str) -> Option<u16> {
 fn decode_text(bytes: &[u8]) -> String {
     // Some editors write a UTF-8 BOM; strip it before deciding (BMS has no
     // encoding declaration, so the BOM is the only explicit hint there is).
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    // Generated charts (and editors that declare UTF-8) write a BOM: that is
+    // an explicit encoding declaration, so never run the legacy-encoding
+    // scoring on it -- a CJK title with one Latin/emoji character could
+    // otherwise be decoded as GBK and mangle the absolute #WAV01 path.
+    if let Some(b) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        if let Ok(s) = std::str::from_utf8(b) {
+            return s.trim_start_matches('\u{FEFF}').to_string();
+        }
+    }
     // Legacy byte strings can accidentally be valid UTF-8 ("Ψһ" for GBK
     // "唯一"), so validity alone is not proof of a UTF-8 chart.
     if let Some(s) = utf8_reading(bytes) {
@@ -721,7 +729,16 @@ impl BmsFile {
     /// omit the extension or declare .wav for what is actually an .ogg.
     fn resolve(&self, name: &str, exts: &[&str]) -> Option<PathBuf> {
         let name = name.replace('\\', "/");
-        let base = self.dir.join(&name);
+        // Generated charts declare absolute audio/video paths (they live in
+        // assets/chart, the files in the song's folder); do not join those
+        // onto the chart directory. `Path::join` replaces the base on Windows
+        // for a drive-letter path, but being explicit also covers UNC and
+        // avoids a platform-dependent silent failure.
+        let base = if crate::library::is_abs_path(Path::new(&name)) {
+            PathBuf::from(&name)
+        } else {
+            self.dir.join(&name)
+        };
         let mut candidates = vec![base.clone()];
         for ext in exts {
             candidates.push(base.with_extension(ext));
@@ -755,7 +772,12 @@ impl BmsFile {
     /// when the declared video is gone, only the same stem with another video
     /// extension is tried, otherwise `None`.
     fn resolve_video(&self, name: &str) -> Option<PathBuf> {
-        let base = self.dir.join(name.replace('\\', "/"));
+        let norm = name.replace('\\', "/");
+        let base = if crate::library::is_abs_path(Path::new(&norm)) {
+            PathBuf::from(&norm)
+        } else {
+            self.dir.join(&norm)
+        };
         let mut candidates = Vec::with_capacity(crate::bmson::VIDEO_EXTS.len() + 1);
         if is_video_name(name) {
             candidates.push(base.clone());

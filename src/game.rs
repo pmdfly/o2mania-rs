@@ -279,7 +279,9 @@ pub fn default_cover_for(use_thumbnail: bool) -> Arc<BgaImage> {
 
 /// The song's cover: OJN's embedded JPEG/BMP, BMS/bmson's `#STAGEFILE` /
 /// `#BANNER` image, DJMAX's Eyecatch, or a no-chart song's embedded picture
-/// followed by `cover.jpg` / `封面.jpg` / `<stem>.jpg` in its folder.
+/// followed by `cover.jpg` / `封面.jpg` / `<stem>.jpg` in its folder. A
+/// generated chart resolves its `#WAV01` source audio and uses that same
+/// chain, because the chart itself lives in `assets/chart`.
 /// `None` lets the caller fall back to the bundled default artwork.
 /// Used by the list preview and the full-size viewer.
 pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaImage>> {
@@ -296,6 +298,16 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
             decode_bga(first).or_else(|| decode_bga(second))
         }
         SongFormat::Bms => {
+            // A generated chart sits in assets/chart, but its cover belongs
+            // to the source audio: an embedded picture or a jpg beside it.
+            // The ordinary #STAGEFILE lookup below would search assets/chart,
+            // find nothing, and leave the play screen on the bundled default.
+            if crate::chartgen::is_generated_chart(song) {
+                let cover = crate::chartgen::generated_audio_path(&song.path)
+                    .and_then(|a| crate::tags::cover_bytes_for(&a))
+                    .and_then(|b| decode_bga(&b));
+                if cover.is_some() { return cover; }
+            }
             let f = BmsFile::load_fixed(&song.path).ok()?;
             let p = f.stagefile_path()?;
             decode_bga(&fs::read(&p).ok()?)
@@ -1013,13 +1025,45 @@ pub struct LibUi {
 }
 
 /// Prompt shown before the first play of a no-chart song: the difficulties
-/// typed here decide which charts are generated, then the pending action
-/// (PLAY or AUTO) continues with the newly generated chart.
+/// typed here decide which charts are generated. Generation returns to the
+/// refocused song list; no playback is started.
 #[derive(Debug, Clone)]
 pub struct ChartPrompt {
     pub row: Row,
-    pub autoplay: bool,
+    /// 右键「重新生成」：确认后只重写谱面，同样不启动播放。
+    pub regenerate: bool,
     pub text: String,
+}
+
+/// One step of chart generation per frame, so the progress panel can be
+/// drawn while the (expensive) whole-song decode and each chart write run.
+/// `stage` 0 = analyze, 1..=diffs.len() = one difficulty each, then finish.
+#[derive(Debug, Clone)]
+pub struct ChartJob {
+    pub song: SongEntry,
+    pub diffs: Vec<u32>,
+    /// 右键「重新生成」：与首次生成共用同一条完成路径，只影响提示文案。
+    pub regenerate: bool,
+    pub stage: usize,
+    pub analysis: Option<crate::chartgen::Analysis>,
+}
+
+impl ChartJob {
+    pub fn total(&self) -> usize { self.diffs.len() + 2 }
+}
+
+/// Text for the generation progress panel. `stage` is still the step about
+/// to run, so stage 0 means "analysing" and the last stage is the final
+/// rescan and song-list focus.
+pub fn chart_progress_text(job: &ChartJob) -> String {
+    if job.stage == 0 {
+        format!("正在分析音频… 0 / {}", job.total())
+    } else if job.stage <= job.diffs.len() {
+        format!("正在生成谱面 {} / {}（难度 {}）",
+                job.stage, job.diffs.len(), job.diffs[job.stage - 1])
+    } else {
+        format!("正在刷新曲库… {} / {}", job.stage, job.total())
+    }
 }
 
 impl LibUi {
@@ -1161,6 +1205,8 @@ pub struct App {
     pub lib_ui: LibUi,
     /// 无谱面歌曲首次播放时的难度输入弹框。
     pub chart_prompt: Option<ChartPrompt>,
+    /// 生成谱面的分帧任务；Some 时显示进度面板并吞掉输入。
+    pub chart_job: Option<ChartJob>,
     /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移 /
     /// 无谱面歌曲的生成难度）。
     pub edit: Option<(EditField, String)>,
@@ -1346,6 +1392,7 @@ impl App {
             libraries,
             lib_ui: LibUi::new(),
             chart_prompt: None,
+            chart_job: None,
             edit: None,
             notice: None,
             notice_at: Instant::now(),
@@ -3417,12 +3464,13 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
     // A hidden song is kept on disk; only its virtual entry is suppressed.
     let hidden = crate::settings::load_hidden_songs();
     songs.retain(|s| !s.format.is_song() || !hidden.iter().any(|p| p == &s.path));
-    // BPM / duration come from decoding the file (tag values are only hints).
+    // A no-chart song shows no BPM until its first chart has been generated:
+    // the detected tempo is written as that chart's #BPM. Reading one text
+    // line is O(1); decoding the whole audio here used to stall every rescan
+    // (and especially adding a song library, where the cache was empty).
     #[cfg(feature = "game")]
     for s in songs.iter_mut().filter(|s| s.format.is_song()) {
-        let (bpm, dur) = crate::chartgen::cached_summary(&s.path);
-        if bpm > 0.0 { s.bpm = bpm; }
-        if dur > 0 { s.durations_s[0] = dur; }
+        s.bpm = crate::chartgen::generated_bpm(&*s).unwrap_or(0.0);
     }
     // Keep the deterministic order regardless of worker completion order.
     songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
@@ -4357,9 +4405,12 @@ fn playback_targets(app: &App) -> Vec<Row> {
 }
 
 /// Read `<song stem>.lrc` when the generated chart's video BGA is missing.
-/// LRC timestamps are `[mm:ss.xx]`; multiple stamps on one line share text.
+/// Accepts `[mm:ss.xx]` and `[mm:ss:xx]` (centiseconds), multiple stamps on
+/// one line, and `[offset:±ms]` (positive shifts lyrics earlier). Other
+/// bracketed tags (`[ti:]`, `[ar:]`, ...) are metadata, not timestamps.
 pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
     let mut out = Vec::new();
+    let mut offset_ms = 0.0f64;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() { continue }
@@ -4368,17 +4419,28 @@ pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
         while rest.starts_with('[') {
             let Some(end) = rest.find(']') else { break };
             let tag = &rest[1..end];
-            let mut parts = tag.split(':');
-            let m = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
-            let sec = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
-            if let (Some(m), Some(sec)) = (m, sec) {
-                stamps.push((m * 60.0 + sec) * 1000.0);
+            if let Some(v) = tag.to_ascii_lowercase().strip_prefix("offset:") {
+                if let Ok(ms) = v.trim().replace(' ', "").parse::<f64>() { offset_ms = ms; }
+            } else {
+                let parts: Vec<&str> = tag.split(':').collect();
+                let m = parts.first().and_then(|s| s.trim().parse::<f64>().ok());
+                let sec = parts.get(1).and_then(|s| s.trim().parse::<f64>().ok());
+                if let (Some(m), Some(sec)) = (m, sec) {
+                    // [mm:ss:xx] carries centiseconds in a third field;
+                    // [mm:ss.xx] already has them as the fraction of sec.
+                    let sub = parts.get(2)
+                        .and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) / 100.0;
+                    stamps.push((m * 60.0 + sec + sub) * 1000.0);
+                }
             }
             rest = &rest[end + 1..];
         }
         let text = rest.trim();
         if text.is_empty() { continue }
         for t in stamps { out.push((t, text.to_string())); }
+    }
+    if offset_ms != 0.0 {
+        for (t, _) in &mut out { *t -= offset_ms; }
     }
     out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     out
@@ -4396,12 +4458,12 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         return None;
     }
     // Virtual "song library" entry: first play asks for difficulties, then
-    // generates charts and plays one of them. Any later play reuses them.
+    // generates them and returns to the list. Any later play reuses them.
     if app.songs[row.song].format.is_song() {
         let charts = crate::chartgen::charts_for(&app.songs[row.song]);
         if charts.is_empty() {
             app.chart_prompt = Some(ChartPrompt {
-                row, autoplay, text: String::new(),
+                row, regenerate: false, text: String::new(),
             });
             app.edit = Some((EditField::ChartDiff, String::new()));
             return None;
@@ -4530,7 +4592,7 @@ fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<S
     app.set_life = max;
     app.set_entry_life = max;
     let screen = start_at(app, 1);
-    if screen.is_none() {
+    if screen.is_none() && app.chart_prompt.is_none() && app.chart_job.is_none() {
         reset_set(app);
     }
     screen
@@ -4546,6 +4608,12 @@ fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
         let (row, autoplay) = app.set_list[idx - 1];
         if let Some(s) = start_song(app, row, autoplay) {
             return Some(s);
+        }
+        // A no-chart song opened the difficulty prompt: hold the queue here
+        // instead of stepping to the next song. The job clears the set when
+        // it finishes, since generation no longer starts playback.
+        if app.chart_prompt.is_some() || app.chart_job.is_some() {
+            return None;
         }
         idx += 1;
     }
@@ -4825,19 +4893,69 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     }
     app.chart_prompt = None;
     app.edit = None;
-    let song = app.songs.get(p.row.song)?.clone();
-    let _ = crate::chartgen::generate_many(&song, &diffs);
-    rescan(app);
-    // Row indices changed after rescan; find the generated chart again.
-    let charts = crate::chartgen::charts_for(&song);
-    let idx = charts.first().and_then(|c| app.songs.iter().position(|q| &q.path == c));
-    let Some(i) = idx else {
-        set_notice(app, "谱面已生成，请再次点击播放".to_string());
-        return None;
-    };
-    let mut r = p.row;
-    r.song = i;
-    start_song(app, r, p.autoplay)
+    let Some(song) = app.songs.get(p.row.song).cloned() else { return None };
+    if p.regenerate {
+        crate::chartgen::delete_charts(&song);
+        rescan(app);
+    }
+    // Generation runs one step per frame so the progress panel can be drawn;
+    // pump_chart_job finishes with a rescan and focuses the new charts.
+    app.chart_job = Some(ChartJob {
+        song, diffs, regenerate: p.regenerate,
+        stage: 0, analysis: None,
+    });
+    None
+}
+
+/// Advance the chart-generation job by exactly one stage this frame. The
+/// modal update branch swallows input while it is running, and the progress
+/// panel is drawn from `chart_progress_text` / `ChartJob::total`.
+fn pump_chart_job(app: &mut App) {
+    let Some(mut job) = app.chart_job.take() else { return };
+    match job.stage {
+        0 => {
+            job.analysis = Some(crate::chartgen::analyze(&job.song.path));
+            job.stage = 1;
+            app.chart_job = Some(job);
+        }
+        s if s <= job.diffs.len() => {
+            let a = job.analysis.clone().unwrap_or_default();
+            let _ = crate::chartgen::generate(&job.song, job.diffs[s - 1], &a);
+            job.stage = s + 1;
+            app.chart_job = Some(job);
+        }
+        _ => {
+            rescan(app);
+            // Generation never starts playback: the set that was kept alive
+            // while the prompt was open is dropped, and the list is left on
+            // the new charts so the user picks a difficulty to play.
+            reset_set(app);
+            let charts = crate::chartgen::charts_for(&job.song);
+            let new_idx: Vec<usize> = charts
+                .iter()
+                .filter_map(|c| app.songs.iter().position(|q| &q.path == c))
+                .collect();
+            if !new_idx.is_empty() {
+                // A generated chart may be hidden inside a collapsed group;
+                // scroll to that group's row instead of leaving the cursor on
+                // row 0 where rescan put it.
+                if let Some(pos) = display_rows(app).iter().position(|d| match d {
+                    DisplayRow::Song(r) => new_idx.contains(&r.song),
+                    DisplayRow::Group(g) => g.songs.iter().any(|i| new_idx.contains(i)),
+                }) {
+                    app.select.scroll = pos;
+                    app.select.cursor = pos;
+                }
+            }
+            if job.regenerate {
+                set_notice(app, "谱面已重新生成".to_string());
+            } else if new_idx.is_empty() {
+                set_notice(app, "谱面已生成，请刷新曲库".to_string());
+            } else {
+                set_notice(app, "谱面已生成，请选择难度播放".to_string());
+            }
+        }
+    }
 }
 
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
@@ -4861,6 +4979,19 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ChartGenCancel => {
             app.chart_prompt = None;
             app.edit = None;
+            None
+        }
+        Action::ContextRegenerate => {
+            let song = app.context.map(|m| m.song);
+            app.context = None;
+            if let Some(i) = song.filter(|&i| app.songs.get(i).is_some_and(|s| s.format.is_song())) {
+                app.chart_prompt = Some(ChartPrompt {
+                    row: Row { song: i, difficulty: app.select.difficulty },
+                    regenerate: true,
+                    text: String::new(),
+                });
+                app.edit = Some((EditField::ChartDiff, String::new()));
+            }
             None
         }
         Action::ContextExport => {
@@ -5548,6 +5679,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         if close {
             app.cover_big = None;
         }
+        return;
+    }
+    // Generation progress is modal: one stage per frame, no input leaks
+    // through the backdrop while the whole-song decode is running.
+    if app.chart_job.is_some() {
+        pump_chart_job(app);
         return;
     }
     // Capturing a binding is modal for keyboard input: the next physical key

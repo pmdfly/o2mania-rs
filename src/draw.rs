@@ -206,10 +206,13 @@ pub enum Action {
     BrowseAddSongLib,
     /// 右键菜单「导出歌曲」：打开文件夹选择，确认后复制到独立子目录。
     ContextExport,
+    /// 无谱面歌曲右键「重新生成」：弹难度输入框，按新难度重写整套谱面。
+    ContextRegenerate,
     /// 导出模式下的文件夹选择确认 / 取消。
     ExportConfirm,
     ExportCancel,
-    /// 首次播放无谱面歌曲时的难度输入框：确认后生成谱面并继续播放。
+    /// 首次播放无谱面歌曲时的难度输入框：确认后批量生成谱面并刷新列表，
+    /// 不启动播放。
     ChartGenConfirm,
     ChartGenCancel,
     /// 点击路径显示区，进入可直接输入 / 粘贴路径的编辑框。

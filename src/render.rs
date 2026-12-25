@@ -2,7 +2,7 @@
 //! same layout, so the two can never drift apart. It knows nothing about
 //! windowing or the GPU API; `gfx.rs` consumes the draws, `game.rs` the hits.
 
-use crate::chart::{NoteKind, LANE_COUNT};
+use crate::chart::{NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::color::Color;
 use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport, TXT_LARGE, TXT_SMALL};
 use crate::game::{
@@ -519,7 +519,8 @@ fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, v
     rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
     rect(out, x, y, w, h, skin.key_cap);
     let title = app.songs.get(pr.row.song).map(|s| s.title.as_str()).unwrap_or("");
-    label(out, &format!("为「{}」生成谱面", title.chars().take(20).collect::<String>()),
+    label(out, &format!("{}「{}」", if pr.regenerate { "重新生成" } else { "为" },
+                        title.chars().take(20).collect::<String>()),
           x + 20.0, y + 36.0, TXT_SMALL, skin.text);
     label(out, "难度：多个整数，中英文分隔均可", x + 20.0, y + 62.0, TXT_SMALL, skin.dim);
     let text = app.edit.as_ref()
@@ -529,8 +530,28 @@ fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, v
     rect(out, box_r[0], box_r[1], box_r[2], box_r[3], skin.field);
     label(out, text, box_r[0] + 8.0, box_r[1] + 23.0, TXT_SMALL, skin.text);
     hits.push(Hit { rect: box_r, action: Action::Noop });
-    button(out, hits, "确定并播放", [x + 20.0, y + 130.0, 180.0, 38.0], Action::ChartGenConfirm, skin, mouse);
+    button(out, hits, "生成谱面",
+           [x + 20.0, y + 130.0, 180.0, 38.0], Action::ChartGenConfirm, skin, mouse);
     button(out, hits, "取消", [x + 220.0, y + 130.0, 180.0, 38.0], Action::ChartGenCancel, skin, mouse);
+}
+
+/// Modal progress panel for the per-frame chart-generation job. The backdrop
+/// swallows clicks; the bar is `stage / total`, and the text names the stage
+/// about to run (analyse / one difficulty each / final rescan).
+fn draw_chart_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport) {
+    let Some(job) = &app.chart_job else { return };
+    backdrop(hits, vp);
+    let w = 420.0;
+    let h = 150.0;
+    let x = (vp.w - w) * 0.5;
+    let y = (vp.h - h) * 0.5;
+    rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
+    rect(out, x, y, w, h, skin.key_cap);
+    center(out, "正在生成谱面", y + 40.0, TXT_LARGE, skin.text);
+    label(out, &crate::game::chart_progress_text(job), x + 20.0, y + 78.0, TXT_SMALL, skin.dim);
+    let frac = (job.stage as f32 / job.total().max(1) as f32).clamp(0.0, 1.0);
+    rect(out, x + 20.0, y + 100.0, w - 40.0, 14.0, skin.field);
+    rect(out, x + 20.0, y + 100.0, (w - 40.0) * frac, 14.0, skin.accent);
 }
 
 fn draw_select(
@@ -890,7 +911,13 @@ fn draw_select(
             let file = song.display_filename().into_owned();
             let dur = fmt_duration(song.duration_s(d));
             let lv = level_text(song, d);
-            let bpm = format!("BPM {:.1}", song.bpm);
+            // No-chart songs have no detected BPM until a chart is generated;
+            // show a dash rather than a misleading "BPM 0.0".
+            let bpm = if song.bpm > 0.0 {
+                format!("BPM {:.1}", song.bpm)
+            } else {
+                "—".to_string()
+            };
             let fields: Vec<String> = if let Some(g) = group {
                 vec![
                     format!("{} {}", mark, g.name),
@@ -1257,6 +1284,10 @@ fn draw_select(
     if app.chart_prompt.is_some() {
         draw_chart_prompt(out, hits, app, skin, vp, mouse);
     }
+    // ---------- 生成谱面进度（最上层模态） ----------
+    if app.chart_job.is_some() {
+        draw_chart_progress(out, hits, app, skin, vp);
+    }
 
     (start, max_rows)
 }
@@ -1274,10 +1305,15 @@ fn draw_context(
     hits.push(Hit { rect: [0.0, 0.0, vp.w, vp.h], action: Action::CloseContext });
     let bw = 180.0;
     let bulk = app.multi_select;
+    // 无谱面歌曲多一项「重新生成」；多选态不显示，避免与批量操作挤在一起。
+    let regen = !bulk && !m.confirm_delete && !m.confirm_bulk_delete
+        && app.songs.get(m.song).is_some_and(|s| s.format.is_song());
     let bh = if m.confirm_delete || m.confirm_bulk_delete {
         132.0
     } else if bulk {
         246.0
+    } else if regen {
+        196.0
     } else {
         160.0
     };
@@ -1319,6 +1355,13 @@ fn draw_context(
             [x + 10.0, y + 128.0, bw - 20.0, 26.0],
             Action::ContextExport, skin, mouse,
         );
+        if regen {
+            button(
+                out, hits, "重新生成",
+                [x + 10.0, y + 158.0, bw - 20.0, 26.0],
+                Action::ContextRegenerate, skin, mouse,
+            );
+        }
         if bulk {
             // 多选态额外给出已选数量与两个批量操作，与单选的收藏/删除分开。
             label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 160.0, TXT_SMALL, skin.dim);
@@ -2026,7 +2069,10 @@ fn combo_bar(
 fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
                skin: &Skin, vp: Viewport) {
     if play.lyrics.is_empty() { return }
-    let now = play.now_ms;
+    // LRC timestamps are relative to the audio start; the chart clock starts
+    // at LEAD_IN_MS and the whole-song BGM is triggered there, so subtract it
+    // or every line appears 1.5 s early.
+    let now = play.now_ms - LEAD_IN_MS;
     let line = play.lyrics.iter().rev().find(|&(t, _)| *t <= now).map(|(_, s)| s.as_str());
     let Some(line) = line else { return };
     let (x, w) = match pos {

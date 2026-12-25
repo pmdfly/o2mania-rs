@@ -10,9 +10,16 @@
 //! `<stem>.mp4` (absolute), and `#00004` places it on the BASE layer: that is
 //! the video BGA the user asked to be recorded in the chart.
 //!
-//! Onset strength -> density/difficulty is calibrated against the real OJN
-//! packs supplied with the project (63 OJN / 189 difficulty charts): see
-//! `tools/calibrate_onset.py` for the measurement and the constants below.
+//! Difficulty style is calibrated against the real OJN packs supplied with
+//! the project (63 OJN / 189 difficulty charts): `LEVEL_STATS` holds the
+//! per-level note density, chord ratios and long-note share/length measured
+//! from the notes actually played, and `tools/verify_chartgen.py` recomputes
+//! the table and checks generated charts against it (including the retry
+//! that keeps the real density within 3% of the level's reference). The
+//! onset envelope decides *which* peaks win inside each 8-second segment;
+//! the per-level budget decides how many. Generated files start with a UTF-8
+//! BOM so the BMS text decoder never guesses a legacy encoding and mangles
+//! the absolute `#WAV01` declaration.
 
 use crate::songdb::SongEntry;
 use crate::tags;
@@ -70,8 +77,9 @@ pub fn parse_difficulties(text: &str) -> Vec<u32> {
     out
 }
 
-/// Analysis result consumed by `generate` (onsets, duration, tempo) and by
-/// the song list through `cached_summary` (highest BPM, duration).
+/// Result of the one-off whole-song decode done by `generate`. Nothing in a
+/// library scan or rescan calls `analyze`: the song list reads the detected
+/// BPM from the generated chart's `#BPM` line instead (see `generated_bpm`).
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
     /// Highest BPM over the whole file; a changing BPM shows this maximum.
@@ -150,43 +158,17 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
     bpm as f32
 }
 
-/// Cached summary of the expensive decode: keyed by path + file length +
-/// modified time so rescan does not re-decode a whole library.
-pub fn cached_summary(path: &Path) -> (f32, u32) {
-    let key_path = chart_dir().join("analysis.cfg");
-    let Ok(meta) = fs::metadata(path) else { return (0.0, 0) };
-    let modified = meta.modified().ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs()).unwrap_or(0);
-    let key = format!("{}|{}|{}", path.to_string_lossy(), meta.len(), modified);
-    if let Ok(text) = fs::read_to_string(&key_path) {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('\t') {
-                if k == key {
-                    let mut it = v.split(',');
-                    let bpm = it.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-                    let dur = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-                    return (bpm, dur);
-                }
-            }
-        }
-    }
-    let a = analyze(path);
-    let dur = (a.duration_ms / 1000.0).ceil() as u32;
-    if a.bpm_max > 0.0 {
-        let _ = fs::create_dir_all(chart_dir());
-        if let Ok(old) = fs::read_to_string(&key_path) {
-            let cache_key_prefix = format!("{}\t", key);
-            let keep: Vec<&str> = old.lines().filter(|l| !l.starts_with(&cache_key_prefix)).collect();
-            let mut text = keep.join("\n");
-            if !text.is_empty() { text.push('\n'); }
-            text.push_str(&format!("{}\t{},{}\n", key, a.bpm_max, dur));
-            let _ = fs::write(&key_path, text);
-        } else {
-            let _ = fs::write(&key_path, format!("{}\t{},{}\n", key, a.bpm_max, dur));
-        }
-    }
-    (a.bpm_max, dur)
+/// Detected BPM of a no-chart song, read from its first generated chart.
+/// `None` (shown as no BPM) until generation has happened; `analyze` is only
+/// ever called by the generator, never by a library scan or rescan.
+pub fn generated_bpm(song: &SongEntry) -> Option<f32> {
+    let first = charts_for(song).into_iter().next()?;
+    let text = fs::read_to_string(first).ok()?;
+    text.lines().find_map(|l| {
+        l.trim().strip_prefix("#BPM ")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+    })
 }
 
 pub fn analyze(path: &Path) -> Analysis {
@@ -210,14 +192,201 @@ pub fn analyze(path: &Path) -> Analysis {
     Analysis { bpm_max, onsets, duration_ms }
 }
 
-/// Difficulty (1..99) -> target notes/s. Weighted least squares over the 23
-/// levels of the supplied OJN packs (189 charts, median density 1.27 ..
-/// 11.22 notes/s, see `tools/calibrate_onset.py`) gives 1.017 + 0.4824 *
-/// level, capped at 15 beyond the observed 1..26 range. Onset strength then
-/// decides how many candidate onsets are kept to reach that target.
-fn density_for(difficulty: u32) -> f32 {
-    let lv = difficulty.max(1).min(99) as f32;
-    (1.017 + 0.4824 * lv).min(15.0)
+/// Per-level style measured from the playable notes of the supplied real OJN
+/// packs (63 OJN / 189 difficulty charts). Fields are
+/// (level, notes/s, chord>=2 ratio, chord>=3 ratio, hold share, hold ms):
+/// note *starts* only (note_type 0/2), divided by the header duration, and
+/// chord ratios over 15 ms buckets. Values are 0.7 * level median +
+/// 0.3 * per-chart linear fit, clamped to sane ranges; see
+/// `tools/verify_chartgen.py`, which recomputes and checks this table.
+///
+/// This replaces the earlier `1.017 + 0.4824 * level` curve: that one was
+/// fitted to the OJN header's `note_counts`, which in these packs is much
+/// smaller than the notes actually played (e.g. 377 vs 545 for level 6), so
+/// low-level generated charts were ~3x too easy and high-level ones too hard.
+const LEVEL_STATS: &[(u32, f64, f64, f64, f64, f64)] = &[
+    (1, 4.96, 0.415, 0.182, 0.0050, 398.0),
+    (2, 5.62, 0.362, 0.064, 0.0050, 395.0),
+    (3, 5.02, 0.371, 0.099, 0.0050, 392.0),
+    (4, 5.86, 0.286, 0.081, 0.0050, 390.0),
+    (5, 6.34, 0.340, 0.056, 0.0050, 387.0),
+    (6, 6.27, 0.408, 0.079, 0.0050, 384.0),
+    (7, 7.02, 0.375, 0.069, 0.0050, 382.0),
+    (8, 6.23, 0.306, 0.054, 0.0050, 379.0),
+    (9, 6.91, 0.406, 0.102, 0.0050, 376.0),
+    (10, 7.29, 0.373, 0.069, 0.0050, 374.0),
+    (11, 6.89, 0.326, 0.052, 0.0056, 371.0),
+    (12, 8.23, 0.462, 0.154, 0.0064, 368.0),
+    (13, 8.47, 0.417, 0.111, 0.0072, 366.0),
+    (14, 9.63, 0.603, 0.212, 0.0501, 415.0),
+    (15, 11.11, 0.564, 0.195, 0.0088, 360.0),
+    (16, 9.56, 0.554, 0.170, 0.0237, 389.0),
+    (17, 10.46, 0.495, 0.199, 0.0534, 230.0),
+    (18, 10.61, 0.508, 0.181, 0.0557, 359.0),
+    (20, 10.18, 0.534, 0.186, 0.0684, 275.0),
+    (21, 10.64, 0.641, 0.228, 0.0421, 273.0),
+    (23, 10.94, 0.495, 0.214, 0.0970, 203.0),
+    (25, 11.49, 0.509, 0.149, 0.0759, 250.0),
+    (26, 12.12, 0.555, 0.228, 0.0673, 217.0),
+];
+
+#[derive(Debug, Clone, Copy)]
+struct LevelStats { density: f64, p2: f64, p3: f64, hold: f64, hold_ms: f64 }
+
+/// Style for a requested difficulty. Levels absent from the reference packs
+/// interpolate between neighbours; beyond 26 the last measured style is held
+/// (the reference data stops there), so 27..99 do not invent a harder chart.
+fn stats_for(difficulty: u32) -> LevelStats {
+    let lv = difficulty.max(1).min(99);
+    let row = |i: usize| -> (f64, LevelStats) {
+        let &(l, d, p2, p3, h, hm) = &LEVEL_STATS[i];
+        (l as f64, LevelStats { density: d, p2, p3, hold: h, hold_ms: hm })
+    };
+    let (l0, a) = row(0);
+    if lv as f64 <= l0 { return a }
+    let last = LEVEL_STATS.len() - 1;
+    let (ln, b) = row(last);
+    if lv as f64 >= ln { return b }
+    for i in 1..LEVEL_STATS.len() {
+        let (li, s) = row(i);
+        if lv as f64 <= li {
+            let (lp, p) = row(i - 1);
+            let f = (lv as f64 - lp) / (li - lp);
+            return LevelStats {
+                density: p.density + (s.density - p.density) * f,
+                p2: p.p2 + (s.p2 - p.p2) * f,
+                p3: p.p3 + (s.p3 - p.p3) * f,
+                hold: p.hold + (s.hold - p.hold) * f,
+                hold_ms: p.hold_ms + (s.hold_ms - p.hold_ms) * f,
+            };
+        }
+    }
+    b
+}
+
+/// One note on the 1/192-measure grid. `hold_end` is set for the long notes
+/// (written as a paired 51..57 channel); its share comes from `LevelStats`.
+#[derive(Debug, Clone, Copy)]
+struct Planned {
+    slot: u32,
+    lane: usize,
+    hold_end: Option<u32>,
+}
+
+/// 8-second segments: real packs fill essentially 100% of them, so each gets
+/// its own note budget and onset strength only chooses *which* peaks win.
+const SEG_MS: f64 = 8000.0;
+
+fn hash32(k: usize, s: f32) -> u32 {
+    let mut h = (k as u64).wrapping_mul(2_654_435_761) ^ ((s * 1000.0) as u64);
+    h ^= h >> 16;
+    (h & 0xffff) as u32
+}
+
+/// Split the song into 8-second segments and give each its own note budget,
+/// so a loud chorus cannot consume the whole difficulty budget. Onsets are
+/// ranked by strength inside a segment; missing peaks are filled with a
+/// coarse grid so a quiet segment is still playable (real packs have 100%
+/// 8-second segment coverage).
+fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
+              scale: f64) -> Vec<(f64, f32)> {
+    // Note starts per time = 1 + P(>=2) + P(>=3). The wanted *note* density
+    // is st.density, so divide by that average to get the number of times.
+    let avg = 1.0 + st.p2 + st.p3;
+    let budget = (st.density * end_ms / 1000.0 / avg * scale).max(8.0) as usize;
+    let segs = ((end_ms / SEG_MS).ceil() as usize).max(1);
+    let mut out = Vec::with_capacity(budget);
+    for seg in 0..segs {
+        let a0 = seg as f64 * SEG_MS;
+        let a1 = ((seg + 1) as f64 * SEG_MS).min(end_ms);
+        if a1 <= a0 { continue }
+        let want = ((budget as f64 * (a1 - a0) / end_ms).round() as usize).max(1);
+        let mut cand: Vec<(f64, f32)> = a.onsets.iter().copied()
+            .filter(|&(t, s)| t >= a0 && t < a1 && s >= 0.08)
+            .collect();
+        cand.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
+        cand.truncate(want);
+        if cand.len() < want {
+            // Fill with an even grid, offset from detected peaks so a sparse
+            // segment never turns into an empty stretch of the chart.
+            let beat = 60_000.0 / bpm.max(1.0) as f64 / 2.0;
+            let step = ((a1 - a0) / (want as f64)).max(beat.min(100.0));
+            let mut t = a0 + step * 0.5;
+            while cand.len() < want && t < a1 {
+                cand.push((t, 0.25));
+                t += step;
+            }
+        }
+        cand.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        out.extend(cand);
+    }
+    out
+}
+
+fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
+                   slots: u32, slot_ms: f64, scale: f64) -> Vec<Planned> {
+    let times = plan_times(a, st, bpm, end_ms, scale);
+    let hold_slots = (st.hold_ms / slot_ms.max(0.1)).round().max(2.0) as u32;
+    // Hold share is measured over *notes*. Holds only start on single-note
+    // times (fraction 1 - p2) and each note time yields `avg` notes, so the
+    // stride over single times is (1 - p2) / (share * avg).
+    let avg = 1.0 + st.p2 + st.p3;
+    let single_share = (1.0 - st.p2).max(0.05);
+    let hold_every = (single_share / (st.hold.max(0.0001) * avg)).round().max(1.0) as usize;
+    let mut lane_busy: [i64; 7] = [-1; 7];
+    let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
+    let mut last_slot = -1i64;
+    let mut singles = 0usize;
+    for (k, &(t, s)) in times.iter().enumerate() {
+        let slot = (t / slot_ms).round().max(0.0) as i64;
+        if slot == last_slot { continue }
+        last_slot = slot;
+        let h = hash32(k, s) % 1000;
+        let count = if h < (st.p3 * 1000.0) as u32 { 3 }
+                    else if h < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
+        // Coprime stride: every seven first-notes visit all seven lanes.
+        let base = (k * 3 + k / 7) % 7;
+        let single = count == 1;
+        let hold_time = single && singles % hold_every == hold_every / 3;
+        if single { singles += 1; }
+        for j in 0..count {
+            let lane = (base + j * 3) % 7;
+            // `>=` also blocks the hold's end slot: a tap or a new hold there
+            // would collide with the LN tail object on the same lane.
+            if lane_busy[lane] >= slot { continue }
+            // Only single-note times, never a chord; a lane with a running
+            // hold was already excluded above.
+            let hold = hold_time && j == 0;
+            let hold_end = if hold {
+                let e = (slot as u32 + hold_slots).min((slot as u32 / slots + 1) * slots - 1);
+                if e > slot as u32 + 1 {
+                    lane_busy[lane] = e as i64;
+                    Some(e)
+                } else { None }
+            } else { None };
+            out.push(Planned { slot: slot as u32, lane, hold_end });
+        }
+    }
+    out
+}
+
+/// Some planned times collapse onto the same 1/192 slot or onto a busy lane,
+/// so the note count can fall short of the reference density. Retry with a
+/// proportionally larger time budget until the actual count is within 3% of
+/// the level's observed notes/s (or four passes are spent).
+fn plan_notes(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
+              slots: u32, slot_ms: f64) -> Vec<Planned> {
+    let target = (st.density * end_ms / 1000.0).max(8.0);
+    let mut scale = 1.0;
+    let mut result = Vec::new();
+    for _ in 0..4 {
+        let notes = plan_notes_once(a, st, bpm, end_ms, slots, slot_ms, scale);
+        let n = notes.len() as f64;
+        result = notes;
+        if n >= target * 0.97 || n >= target { break }
+        scale = (scale * (target / n.max(1.0)).min(2.0)).min(8.0);
+    }
+    result
 }
 
 /// Write one BMS chart. Returns the path, or None on I/O failure.
@@ -228,8 +397,11 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     // Charts live in assets/chart, the audio/video in the song's folder.
     // Declaring absolute names lets bms.rs's resolve()/resolve_video() find
     // them without a folder glob or a copy of the (often large) video.
-    let audio = song.path.to_string_lossy().into_owned();
-    let video = song.path.with_extension("mp4").to_string_lossy().into_owned();
+    // canonicalize keeps UNC / relative library roots from producing a
+    // declaration that resolves against assets/chart by accident.
+    let audio = fs::canonicalize(&song.path).unwrap_or_else(|_| song.path.clone())
+        .to_string_lossy().into_owned();
+    let video = Path::new(&audio).with_extension("mp4").to_string_lossy().into_owned();
 
     // Measure grid: BMS times are measured in 4/4 bars at `bpm`, with
     // `MS_PER_MEASURE_NUM = 240000` (see bms.rs). 192 slots per measure gives
@@ -240,54 +412,13 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     let slot_ms = measure_ms / slots as f64;
     let end_ms = if a.duration_ms > 0.0 { a.duration_ms } else { 120_000.0 };
     let measures = ((end_ms / measure_ms).ceil() as u32).max(1).min(999);
+    let st = stats_for(difficulty);
+    let notes = plan_notes(a, st, bpm, end_ms, slots, slot_ms);
 
-    // Pick onsets: strength-gated thinning to hit the target density.
-    let target = density_for(difficulty) as f64;
-    let budget = (target * end_ms / 1000.0) as usize;
-    let mut chosen: Vec<(f64, f32)> = a.onsets.iter().copied()
-        .filter(|&(t, _)| t > 150.0 && t < end_ms)
-        .filter(|&(_, s)| s >= 0.12)
-        .collect();
-    if chosen.is_empty() {
-        // No detectable onsets: a coarse beat grid still gives a playable chart.
-        let beat = 60_000.0 / bpm as f64 / 2.0;
-        let mut t = 500.0;
-        while t < end_ms { chosen.push((t, 0.5)); t += beat; }
-    }
-    if chosen.len() > budget.max(16) {
-        // Keep the strongest, then restore time order.
-        chosen.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
-        chosen.truncate(budget.max(16));
-    }
-    chosen.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-
-    // 7 lanes, chosen by a coprime step (3 mod 7) so every seven notes visit
-    // all seven lanes, with a period-7 offset to break the exact repetition.
-    // An accumulating step like `last + 2 + k%3` collapses onto 2-3 lanes;
-    // this fixed stride never repeats a lane back to back.
-    let mut lanes: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 7]; // (global slot, lane)
-    let mut last_lane = 8usize;
-    let mut last_slot = -1i64;
-    for (k, &(t, s)) in chosen.iter().enumerate() {
-        let slot = (t / slot_ms).round().max(0.0) as i64;
-        if slot == last_slot { continue }
-        last_slot = slot;
-        let lane = if s > 0.6 && k % 5 == 0 {
-            // occasional chord: a second note in the same time slot
-            ((k * 3 + 3) % 7)
-        } else {
-            ((k * 3 + k / 7) % 7)
-        };
-        last_lane = lane;
-        lanes[lane].push((slot as u32, lane as u32));
-        if s > 0.75 && difficulty >= 8 {
-            let other = (lane + 4) % 7;
-            if other != last_lane { lanes[other].push((slot as u32, other as u32)); }
-        }
-    }
-
-    let mut s = String::new();
-    s.push_str("// Generated by o2mania-rs chartgen (no keysounds)\n");
+    // A UTF-8 BOM is an explicit encoding declaration: bms::decode_text
+    // honours it instead of scoring the file as a legacy encoding, which
+    // would mangle CJK titles and the absolute #WAV01 declaration.
+    let mut s = String::from("\u{FEFF}// Generated by o2mania-rs chartgen (no keysounds)\n");
     s.push_str("#PLAYER 1\n");
     s.push_str(&format!("#TITLE {} [{}]\n", song.title.replace('\n', " "), difficulty));
     if !song.artist.is_empty() { s.push_str(&format!("#ARTIST {}\n", song.artist.replace('\n', " "))); }
@@ -304,33 +435,47 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     s.push_str("#00001:01\n");
     s.push_str("#00004:01\n");
     // Note channels 11..17 are the 7 lanes; "02" has no #WAV definition so
-    // hits are silent. Two-character base-36 ids keep the parser's format.
+    // hits are silent. Long notes use the paired 51..57 channels (#LNTYPE 1
+    // default), two objects on the same lane: start and end.
     let note_id = "02";
-    let mut by_measure: Vec<Vec<(u32, usize)>> = vec![Vec::new(); measures as usize + 1];
-    for (lane, evs) in lanes.iter().enumerate() {
-        for &(slot, _) in evs {
-            let m = (slot / slots) as usize;
-            if m >= by_measure.len() { continue }
-            by_measure[m].push((slot % slots, lane));
-        }
+    let mut by_measure: Vec<Vec<Planned>> = vec![Vec::new(); measures as usize + 1];
+    for n in notes {
+        let m = (n.slot / slots) as usize;
+        if m < by_measure.len() { by_measure[m].push(n); }
     }
     for (m, evs) in by_measure.iter().enumerate() {
         if evs.is_empty() { continue }
         for lane in 0..7 {
-            // Dense 192-object (384-char) stream per measure is cheap for
-            // generated charts and avoids fractional-density maths.
             let mut cells = vec!["00"; slots as usize];
-            for &(p, l) in evs.iter() {
-                if l == lane { cells[p as usize] = note_id; }
+            let mut ln_cells: Option<Vec<&str>> = None;
+            for n in evs.iter().filter(|n| n.lane == lane) {
+                let p = (n.slot % slots) as usize;
+                if let Some(e) = n.hold_end {
+                    let c = ln_cells.get_or_insert_with(|| vec!["00"; slots as usize]);
+                    c[p] = note_id;
+                    if (e / slots) as usize == m { c[(e % slots) as usize] = note_id; }
+                } else {
+                    cells[p] = note_id;
+                }
             }
-            if cells.iter().all(|c| *c == "00") { continue }
-            // Concatenate into the standard 2-char-per-object stream.
-            let line: String = cells.concat();
-            s.push_str(&format!("#{:03}{}:{}\n", m, 11 + lane, line));
+            // The 11..17 row and the 51..57 row are independent: a lane whose
+            // measure contains only a long note still needs its LN channel.
+            if cells.iter().any(|c| *c != "00") {
+                s.push_str(&format!("#{:03}{}:{}\n", m, 11 + lane, cells.concat()));
+            }
+            if let Some(c) = ln_cells {
+                s.push_str(&format!("#{:03}{}:{}\n", m, 51 + lane, c.concat()));
+            }
         }
     }
     fs::write(&out, s.as_bytes()).ok()?;
     Some(out)
+}
+
+/// Remove every generated chart for this song (right-click 重新生成 replaces
+/// the whole set, so a narrower difficulty list cannot leave stale charts).
+pub fn delete_charts(song: &SongEntry) {
+    for p in charts_for(song) { let _ = fs::remove_file(p); }
 }
 
 /// Generate every requested difficulty that does not already exist, and
@@ -344,21 +489,26 @@ pub fn generate_many(song: &SongEntry, difficulties: &[u32]) -> Vec<PathBuf> {
     charts_for(song)
 }
 
+/// The `#WAV01` declaration of a generated chart, as a path. Charts in
+/// `assets/chart` declare an absolute path to the source audio; exported
+/// copies carry a bare filename (see `relative_declarations`).
+pub fn generated_audio_path(chart: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(chart).ok()?;
+    text.lines().find_map(|l| {
+        l.trim().strip_prefix("#WAV01 ").map(|s| {
+            // Declared names are absolute paths on the generating platform;
+            // normalise separators before inspecting them.
+            PathBuf::from(s.trim().replace('\\', "/"))
+        })
+    })
+}
+
 /// A generated chart carries `#WAV01 <audio filename>` naming its source.
 /// Returns that filename so the select list can fold it back onto the song.
 pub fn generated_source(chart: &SongEntry) -> Option<String> {
     if !is_generated_chart(chart) { return None }
-    let text = fs::read_to_string(&chart.path).ok()?;
-    text.lines().find_map(|l| {
-        let l = l.trim();
-        l.strip_prefix("#WAV01 ").map(|s| {
-            // Declared names are absolute paths on the generating platform;
-            // normalise separators before taking the file name.
-            let norm = s.trim().replace('\\', "/");
-            Path::new(&norm).file_name()
-                .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-        })
-    })
+    generated_audio_path(&chart.path)?
+        .file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
 pub fn is_generated_chart(chart: &SongEntry) -> bool {

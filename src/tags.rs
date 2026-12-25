@@ -51,7 +51,9 @@ pub struct AudioTags {
     /// Album name parsed for completeness; the song list does not show it.
     pub album: String,
     pub genre: String,
-    /// BPM from the tag, if the file carries one (used only as a hint).
+    /// BPM from the tag, if the file carries one. Parsed for completeness
+    /// but deliberately not shown: the list stays BPM-less until a chart
+    /// exists, then reads the detected tempo from that chart.
     pub bpm: f32,
     /// Seconds; 0 when the container does not say.
     pub duration_s: u32,
@@ -59,22 +61,50 @@ pub struct AudioTags {
     pub picture: Option<Vec<u8>>,
 }
 
-/// Decode ID3v2 text frames: UTF-16 with a BOM, otherwise UTF-8 with the
-/// encoding byte stripped. Latin-1 / GBK tags stay lossy here; the filename
-/// fallback still gives a usable title when that happens.
-fn text_of(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-        let be = bytes[0] == 0xfe;
-        let body = &bytes[2..];
-        let u: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
-            .collect();
-        return String::from_utf16_lossy(&u).trim_matches('\0').trim().to_string();
-    }
-    let b = bytes.strip_prefix(&[0x03]).or_else(|| bytes.strip_prefix(&[0x00])).unwrap_or(bytes);
-    let s = String::from_utf8_lossy(b);
+fn clean(s: &str) -> String {
     s.trim_matches('\0').trim().to_string()
+}
+
+fn utf16_text(bytes: &[u8], be: bool) -> String {
+    let u: Vec<u16> = bytes.chunks_exact(2)
+        .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+        .collect();
+    clean(&String::from_utf16_lossy(&u))
+}
+
+/// Legacy single-byte text: UTF-8 if valid, otherwise GBK (Chinese tags are
+/// common in these packs: ID3 encoding 0 and ID3v1 are routinely filled with
+/// GBK bytes), then Shift-JIS, then Latin-1. `encoding_rs` is already a core
+/// dependency for BMS/OJN headers, so this adds no crate.
+fn legacy_text(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) { return clean(s) }
+    for enc in [encoding_rs::GBK, encoding_rs::SHIFT_JIS] {
+        let (s, _, had_errors) = enc.decode(bytes);
+        if !had_errors { return clean(&s) }
+    }
+    clean(&bytes.iter().map(|&b| char::from(b)).collect::<String>())
+}
+
+/// Decode ID3v2 text frames: UTF-16 with a BOM, UTF-16BE (encoding 2),
+/// UTF-8 (3), or legacy bytes (0). Without the encoding byte (ID3v1, RIFF
+/// INFO, Vorbis comments) the same legacy/UTF-8 chain applies.
+fn text_of(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) { return utf16_text(&bytes[2..], false) }
+    if bytes.starts_with(&[0xfe, 0xff]) { return utf16_text(&bytes[2..], true) }
+    match bytes.first().copied() {
+        Some(0x00) | Some(0x03) => legacy_text(&bytes[1..]),
+        Some(0x02) => utf16_text(&bytes[1..], true),
+        Some(0x01) if bytes.len() >= 3 => {
+            if bytes[1] == 0xff && bytes[2] == 0xfe {
+                utf16_text(&bytes[3..], false)
+            } else if bytes[1] == 0xfe && bytes[2] == 0xff {
+                utf16_text(&bytes[3..], true)
+            } else {
+                legacy_text(&bytes[1..])
+            }
+        }
+        _ => legacy_text(bytes),
+    }
 }
 
 fn synchsafe(b: &[u8]) -> usize {
@@ -165,13 +195,7 @@ fn parse_flac(data: &[u8], t: &mut AudioTags) {
             parse_vorbis_comment(body, t);
         }
         if h & 0x7f == 6 && body.len() > 32 { // PICTURE
-            let mut i = 4usize; // type
-            let mime = u32::from_be_bytes(body[i..i + 4].try_into().unwrap()) as usize; i += 4 + mime;
-            let desc = u32::from_be_bytes(body.get(i..i + 4).unwrap_or(&[0; 4]).try_into().unwrap()) as usize;
-            i += 4 + desc + 20;
-            let len = u32::from_be_bytes(body.get(i..i + 4).unwrap_or(&[0; 4]).try_into().unwrap()) as usize;
-            i += 4;
-            if i + len <= body.len() { t.picture = Some(body[i..i + len].to_vec()); }
+            if let Some(p) = flac_picture_data(body) { t.picture = Some(p); }
         }
         off += 4 + sz;
         if h & 0x80 != 0 { break; }
@@ -190,7 +214,7 @@ fn parse_vorbis_comment(body: &[u8], t: &mut AudioTags) {
         off += 4;
         let Some(e) = body.get(off..off + n) else { break };
         off += n;
-        let s = String::from_utf8_lossy(e);
+        let s = legacy_text(e);
         if let Some((k, v)) = s.split_once('=') {
             if k.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") && t.picture.is_none() {
                 t.picture = decode_flac_picture_b64(v.trim());
@@ -199,6 +223,23 @@ fn parse_vorbis_comment(body: &[u8], t: &mut AudioTags) {
             }
         }
     }
+}
+
+/// FLAC PICTURE block layout after the 4-byte picture type:
+/// `mime_len(4) mime desc_len(4) desc w/h/depth/colors(16) data_len(4) data`.
+/// The 16-byte dimension block is only 4 u32s; skipping 20 here would land
+/// on the first JPEG byte and read `ffd8ffe2` as the data length. Shared by
+/// native PICTURE blocks and base64 `METADATA_BLOCK_PICTURE` comments so the
+/// two offsets cannot drift apart again.
+fn flac_picture_data(body: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 4usize; // skip picture type
+    let mime = u32::from_be_bytes(body.get(i..i + 4)?.try_into().ok()?) as usize;
+    i += 4 + mime;
+    let desc = u32::from_be_bytes(body.get(i..i + 4)?.try_into().ok()?) as usize;
+    i += 4 + desc + 16;
+    let len = u32::from_be_bytes(body.get(i..i + 4)?.try_into().ok()?) as usize;
+    i += 4;
+    body.get(i..i + len).map(|s| s.to_vec())
 }
 
 fn decode_flac_picture_b64(s: &str) -> Option<Vec<u8>> {
@@ -220,12 +261,7 @@ fn decode_flac_picture_b64(s: &str) -> Option<Vec<u8>> {
         acc = (acc << 6) | v; bits += 6;
         if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
     }
-    // FLAC PICTURE block: type(4) + mime(4+len) + desc(4+len) + w,h,depth,colors(20)
-    let mut i = 4usize;
-    let mime = u32::from_be_bytes(out.get(i..i + 4)?.try_into().ok()?) as usize; i += 4 + mime;
-    let desc = u32::from_be_bytes(out.get(i..i + 4)?.try_into().ok()?) as usize; i += 4 + desc + 20;
-    let len = u32::from_be_bytes(out.get(i..i + 4)?.try_into().ok()?) as usize; i += 4;
-    out.get(i..i + len).map(|s| s.to_vec())
+    flac_picture_data(&out)
 }
 
 fn parse_comments(data: &[u8], t: &mut AudioTags) {
@@ -291,10 +327,17 @@ pub fn mono_pcm(path: &Path) -> Option<(Vec<f32>, u32)> {
 /// `<song stem>.jpg` in the same directory. `None` means the caller's
 /// bundled default cover takes over.
 pub fn cover_bytes(song: &SongEntry) -> Option<Vec<u8>> {
-    let tags = read_tags(&song.path);
+    cover_bytes_for(&song.path)
+}
+
+/// Same cover chain rooted at an audio file instead of a `SongEntry`.
+/// Generated charts live in `assets/chart`, so the play screen needs the
+/// *source* song's embedded picture and sibling jpgs, not the chart folder's.
+pub fn cover_bytes_for(audio: &Path) -> Option<Vec<u8>> {
+    let tags = read_tags(audio);
     if let Some(p) = tags.picture { return Some(p); }
-    let dir = song.path.parent()?;
-    let stem = song.path.file_stem()?.to_string_lossy();
+    let dir = audio.parent()?;
+    let stem = audio.file_stem()?.to_string_lossy();
     let same_stem = format!("{}.jpg", stem);
     for name in ["cover.jpg", "封面.jpg", same_stem.as_str()] {
         let p = dir.join(name);
@@ -367,9 +410,9 @@ pub fn song_files(song: &SongEntry) -> Vec<PathBuf> {
     out
 }
 
-/// Construct the virtual song entry. BPM and duration are filled from the
-/// analysis in `chartgen.rs` (game layer), so scanning stays cheap enough to
-/// run on a worker pool.
+/// Construct the virtual song entry from tags only -- no whole-file decode.
+/// The list shows no BPM until a chart exists; `collect_songs` then reads the
+/// detected tempo from that chart. Duration comes from the container tag.
 pub fn song_entry(path: &Path, library: &str) -> Option<SongEntry> {
     let t = read_tags(path);
     let file_stem = path.file_stem()?.to_string_lossy().into_owned();
@@ -388,7 +431,10 @@ pub fn song_entry(path: &Path, library: &str) -> Option<SongEntry> {
         genre: crate::songdb::bms_genre(&t.genre).to_string(),
         genre_display: t.genre,
         bgm_key: String::new(),
-        bpm: t.bpm,
+        // The tag BPM is parsed but deliberately unused; the list shows no
+        // BPM until a chart has been generated, then reads the detected
+        // tempo from that chart.
+        bpm: 0.0,
         levels: [0, 0, 0],
         durations_s: [t.duration_s, 0, 0],
         sections: [true, false, false],
