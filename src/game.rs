@@ -4534,7 +4534,8 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         app.note_fx,
     ) {
         Ok(mut p) => {
-            // Lyrics are the fallback when the declared video BGA is absent.
+            // Lyrics are parsed for generated charts but only drawn once no
+            // video can reach the screen (see draw_lyrics / BgaWorker).
             if crate::chartgen::is_generated_chart(&p.song) {
                 // Find the virtual song that owns this generated chart.
                 let src = crate::chartgen::generated_source(&p.song).and_then(|audio| {
@@ -4542,7 +4543,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
                         && q.path.file_name().is_some_and(|n| n.to_string_lossy() == audio)).cloned()
                 });
                 if let Some(src) = src {
-                    p.lyrics = maybe_lyrics(&src, &p.song.path);
+                    p.lyrics = maybe_lyrics(&src);
                 }
             }
             Some(Screen::Playing(p))
