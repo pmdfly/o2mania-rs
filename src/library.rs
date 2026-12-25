@@ -4,24 +4,47 @@
 //! One `key = value` line per field. Splitting on the first `=` (and keeping
 //! the rest of the line verbatim for `path`) means song folders with spaces,
 //! Chinese characters, colons, `=` and `;` all survive unchanged.
+//! `kind = 1` marks a no-chart song library; older files without it are chart
+//! libraries, so adding the field does not invalidate existing settings.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// A "song library" scans audio files recursively and treats each one as a
+/// song; charts are generated on demand. Its display name gains the
+/// `[无谱面歌曲]` suffix and its enabled bar is green instead of blue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryKind {
+    Chart,
+    Song,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
     pub name: String,
     pub path: PathBuf,
     pub enabled: bool,
+    pub kind: LibraryKind,
+}
+
+impl Library {
+    /// Suffix shown in the library list only; `name` itself stays the user's.
+    pub fn display_name(&self) -> String {
+        if self.kind == LibraryKind::Song {
+            format!("{}[无谱面歌曲]", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 impl Library {
     /// The default name is the folder's own name.
     pub fn new(path: PathBuf) -> Self {
         let name = folder_name(&path);
-        Self { name, path, enabled: true }
+        Self { name, path, enabled: true, kind: LibraryKind::Chart }
     }
 }
 
@@ -55,6 +78,7 @@ pub fn serialize(libs: &[Library]) -> String {
         out.push_str(&l.path.to_string_lossy());
         out.push('\n');
         out.push_str(&format!("enabled = {}\n", if l.enabled { 1 } else { 0 }));
+        out.push_str(&format!("kind = {}\n", if l.kind == LibraryKind::Song { 1 } else { 0 }));
     }
     out
 }
@@ -98,7 +122,10 @@ pub fn parse(text: &str) -> Vec<Library> {
             }
             in_lib = t.starts_with("[曲库.");
             if in_lib {
-                cur = Some(Library { name: String::new(), path: PathBuf::new(), enabled: true });
+                cur = Some(Library {
+                    name: String::new(), path: PathBuf::new(), enabled: true,
+                    kind: LibraryKind::Chart,
+                });
             }
             continue;
         }
@@ -119,6 +146,12 @@ pub fn parse(text: &str) -> Vec<Library> {
                         l.path = resolve(&PathBuf::from(v));
                     }
                     "enabled" => l.enabled = v.trim() == "1",
+                    // Absent in older settings.ini: those are all chart libs.
+                    "kind" => l.kind = if v.trim() == "1" {
+                        LibraryKind::Song
+                    } else {
+                        LibraryKind::Chart
+                    },
                     _ => {}
                 }
             }

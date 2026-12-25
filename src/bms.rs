@@ -13,7 +13,11 @@
 //! 11..19, 31..39, 51..59 are read into one absolute-time timeline, with
 //! O2Mania 1.4.2's internal-channel remapping (IIDX-like when 19/59 appears).
 //! 31-39 invisible notes follow the spec instead of the original's rejection.
-//! BGA images and video are decoded by the `game` layer.
+//! BGA images and video are decoded by the `game` layer. A `#BMPxx` may
+//! declare a video file (LR2 / beatoraja packs use this instead of
+//! `#VIDEOFILE`); every such name is resolved by same-stem video extension
+//! and gets its own `VideoReader`, played while its id is in display on a BGA
+//! channel (Angolmois INTERNALS' "multiple movie playback" semantics).
 
 use crate::binary::{decode_with, score, utf8_sane, TextEncoding};
 use crate::chart::{
@@ -228,6 +232,9 @@ pub struct BmsEvent {
 }
 
 /// A `#BMPxx` file, or a `#BGAxx` cropped view of another definition.
+/// The file may be an image or a video; video names are filtered out of the
+/// image decode and resolved through `BmsFile::bmp_video_paths` instead, so
+/// the id can still appear as a BGA channel event.
 /// The crop is `(x1, y1, x2, y2)` in the source image; the draw rectangle
 /// from `#BGAxx` is not used (frames are letterboxed full-screen).
 #[derive(Debug, Clone)]
@@ -281,10 +288,22 @@ pub struct BgaEvent {
 pub struct BgaTimeline {
     pub events: Vec<BgaEvent>,
     pub bmps: HashMap<u16, BmpDef>,
+    /// `#VIDEOFILE`: one global BGA video played from `#000` on the base layer.
+    /// A 04-channel image/video can replace it, and nothing restores it after
+    /// that (it is not a channel object).
     pub video: Option<PathBuf>,
+    /// Every `#BMPxx` / `bga_header` definition whose name resolves to a video
+    /// file, keyed by the same id the 04/06/07/0A channel events carry. Angolmois
+    /// INTERNALS: "There may be multiple video files loaded and played"; each
+    /// plays only while its id is in display on one of those layers.
+    pub bmp_videos: HashMap<u16, PathBuf>,
     /// `#STAGEFILE` / `#BANNER`, used as the song-list cover.
     pub stagefile: Option<PathBuf>,
 }
+
+/// Synthetic id for `#VIDEOFILE`, which has no `#BMPxx` slot. Base-36 ids are
+/// `0..1295`, so `u16::MAX` cannot collide with a real definition.
+pub const VIDEOFILE_ID: u16 = u16::MAX;
 
 #[derive(Debug, Clone)]
 pub struct BmsFile {
@@ -713,12 +732,14 @@ impl BmsFile {
     fn resolve_wav(&self, name: &str) -> Option<PathBuf> {
         // Charts routinely declare `foo.wav` when the file is `foo.ogg` (or
         // reverse), omit the extension, or use an upper-case one. Every
-        // listed format is also enabled on rodio's Decoder in Cargo.toml.
+        // listed format is also enabled on rodio's Decoder in Cargo.toml,
+        // except `wma`, which audio.rs detects by its ASF header on Windows.
+        // Generated no-chart charts use this slot for the whole-song BGM.
         self.resolve(
             name,
             &[
-                "wav", "ogg", "oga", "mp3", "flac", "m4a", "mp4", "aac",
-                "WAV", "OGG", "OGA", "MP3", "FLAC", "M4A", "MP4", "AAC",
+                "wav", "ogg", "oga", "mp3", "flac", "m4a", "mp4", "aac", "wma",
+                "WAV", "OGG", "OGA", "MP3", "FLAC", "M4A", "MP4", "AAC", "WMA",
             ],
         )
     }
@@ -727,25 +748,65 @@ impl BmsFile {
         self.resolve(name, &["bmp", "png", "jpg", "jpeg", "BMP", "PNG", "JPG", "mpg", "wmv", "avi", "mp4"])
     }
 
-    /// `#VIDEOFILE`, or O2Mania's `@*.mpg / *.wmv / *.avi` folder glob.
-    pub fn video_path(&self) -> Option<PathBuf> {
-        if let Some(v) = &self.video {
-            if let Some(p) = self.resolve_visual(v) {
-                return Some(p);
+    /// Same-name lookup for a declared video (`#VIDEOFILE` or a `#BMPxx`
+    /// video), restricted to video extensions. The declared path is a
+    /// candidate only when its own extension is a video one, so a declaration
+    /// pointing at a .jpg never resolves to that image. No folder-wide glob:
+    /// when the declared video is gone, only the same stem with another video
+    /// extension is tried, otherwise `None`.
+    fn resolve_video(&self, name: &str) -> Option<PathBuf> {
+        let base = self.dir.join(name.replace('\\', "/"));
+        let mut candidates = Vec::with_capacity(crate::bmson::VIDEO_EXTS.len() + 1);
+        if is_video_name(name) {
+            candidates.push(base.clone());
+        }
+        for ext in crate::bmson::VIDEO_EXTS {
+            candidates.push(base.with_extension(ext));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Every `#BMPxx` that declares a video instead of an image (LR2 / ruvit /
+    /// Angolmois / beatoraja), resolved to a real file and keyed by the id the
+    /// BGA channels use. Only same-stem video extensions are tried -- no image
+    /// fallbacks and no folder glob. Multiple definitions are kept so each can
+    /// own a reader and play while it is in display (Angolmois INTERNALS).
+    fn bmp_video_paths(&self) -> HashMap<u16, PathBuf> {
+        let mut out = HashMap::new();
+        let mut ids: Vec<u16> = self.bmps.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(name) = self.bmps[&id].file.as_deref().filter(|n| is_video_name(n)) {
+                if let Some(path) = self.resolve_video(name) {
+                    out.insert(id, path);
+                }
             }
         }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| ["mpg", "wmv", "avi", "mp4", "webm"].contains(&e.to_ascii_lowercase().as_str()))
-            })
-            .collect();
-        found.sort();
-        found.into_iter().next()
+        out
+    }
+
+    /// `#VIDEOFILE` first, then the best `#BMPxx` video definition (04-referenced
+    /// ids win, then lowest id): the declared file, or the same stem with
+    /// another video extension in the chart's directory. This is the single
+    /// "primary video" used by the legacy lookup; playback itself uses the
+    /// full `bmp_video_paths` set. No image fallbacks, no other names.
+    pub fn video_path(&self) -> Option<PathBuf> {
+        if let Some(p) = self.videofile_path() {
+            return Some(p);
+        }
+        let paths = self.bmp_video_paths();
+        let on_base = |id: u16| {
+            self.events.iter().any(|e| e.channel_text.eq_ignore_ascii_case("04") && e.value == id)
+        };
+        let mut ids: Vec<u16> = paths.keys().copied().collect();
+        ids.sort_unstable_by(|a, b| on_base(*b).cmp(&on_base(*a)).then(a.cmp(b)));
+        ids.into_iter().find_map(|id| paths.get(&id).cloned())
+    }
+
+    /// `#VIDEOFILE` only; `#BMPxx` videos live in `bmp_video_paths()` so they
+    /// can be tied to their channel events instead of playing from `#000`.
+    fn videofile_path(&self) -> Option<PathBuf> {
+        self.video.as_deref().and_then(|v| self.resolve_video(v))
     }
 
     /// `#STAGEFILE` / `#BANNER` fallbacks for the song-list cover, then the
@@ -1077,11 +1138,23 @@ impl BmsFile {
         let timeline = BgaTimeline {
             events: bga_events,
             bmps: self.bmps.clone(),
-            video: self.video_path(),
+            video: self.videofile_path(),
+            bmp_videos: self.bmp_video_paths(),
             stagefile: self.stagefile_path(),
         };
         Ok((chart, timeline))
     }
+}
+
+/// Whether a declared resource name carries one of the video extensions the
+/// BMS / bmson paths recognise. Shared by `BmsFile::resolve_video` /
+/// `bmp_video_paths` and the BGA track's image-decode filter, so a video
+/// definition never silently becomes an image job.
+pub(crate) fn is_video_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| crate::bmson::VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn non_empty(s: &str) -> Option<String> {

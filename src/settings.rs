@@ -102,8 +102,8 @@ impl Default for Settings {
             judge_difficulty: JudgeDifficulty::Normal,
             key_volume: 1.0,
             bg_volume: 1.0,
-            // 选曲页默认大封面（160x120）；循环按钮仍按小/中/大顺序切换。
-            cover_size: 2,
+            // 选曲页默认中封面（80x80）；循环按钮仍按小/中/大顺序切换。
+            cover_size: 1,
             fps_limit: FPS_MIN,
             vsync: false,
             show_fps: false,
@@ -348,4 +348,29 @@ pub fn save(s: &Settings) -> io::Result<()> {
 
 pub fn path() -> PathBuf {
     config_path()
+}
+
+/// Hidden songs of no-chart libraries. Persisted one absolute path per line
+/// in `hidden_songs.cfg` beside the exe, like `favorites.cfg`. Removing a
+/// library from the library manager clears the entries under its root.
+pub fn hidden_path() -> std::path::PathBuf {
+    crate::library::exe_dir().join("hidden_songs.cfg")
+}
+
+pub fn load_hidden_songs() -> Vec<std::path::PathBuf> {
+    let Ok(text) = std::fs::read_to_string(hidden_path()) else { return Vec::new() };
+    text.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+        .map(crate::library::resolve).collect()
+}
+
+pub fn save_hidden_songs(paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+    let mut s = String::new();
+    for p in paths { s.push_str(&p.to_string_lossy()); s.push('\n'); }
+    std::fs::write(hidden_path(), s)
+}
+
+pub fn clear_hidden_under(root: &std::path::Path) {
+    let keep: Vec<std::path::PathBuf> = load_hidden_songs().into_iter()
+        .filter(|p| !p.starts_with(root)).collect();
+    let _ = save_hidden_songs(&keep);
 }

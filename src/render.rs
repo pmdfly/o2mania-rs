@@ -17,7 +17,7 @@ use crate::keys::{
 use crate::library::BrowseItem;
 use crate::ojn::{Difficulty, OjnHeader};
 use crate::settings::FieldPosition;
-use crate::songdb::{SongEntry, SongFormat, FORMAT_IMPLEMENTED, FORMAT_NAMES};
+use crate::songdb::{SongEntry, SongFormat, FORMAT_COUNT, FORMAT_IMPLEMENTED, FORMAT_NAMES};
 use crate::skin::Skin;
 
 type Hits = Vec<Hit>;
@@ -400,7 +400,7 @@ const SEARCH_BTN_W: f32 = 60.0;
 const MIN_SEARCH_W: f32 = 40.0;
 const MAX_SEARCH_W: f32 = 180.0;
 /// 搜索框与「搜索」按钮、以及筛选行上下两条分隔线的统一留白，三处相等。
-/// 不参与筛选行 18 处按钮间的统一 `gap`（默认窗口下 5.5px）；`select_layout`
+/// 不参与筛选行 19 处按钮间的统一 `gap`（默认窗口下 5.5px）；`select_layout`
 /// 把它计入 fixed 宽度，改变它只会反向微调 search_w，整行末端仍落在 count_x。
 const FILTER_PAD: f32 = 8.0;
 
@@ -481,16 +481,18 @@ fn format_btn_w() -> f32 {
     FORMAT_NAMES.iter().map(|n| filter_w(n)).fold(0.0, f32::max)
 }
 
-/// 选曲界面所有按钮共用的间隔与搜索框宽度。筛选行 18 处相邻按钮/控件
+/// 选曲界面所有按钮共用的间隔与搜索框宽度。筛选行 19 处相邻按钮/控件
 /// 间隔、下侧按钮区两行的每个按钮间隔都取同一个值（不论是否同组），唯独
 /// 搜索框→搜索按钮取 FILTER_PAD（与筛选行上下分隔线的留白相同）。间隔同时
 /// 受下侧按钮区左右对齐约束：取其能让 13 个控件恰好铺满 left_w 的值，剩余
 /// 宽度再补给搜索框。
 fn select_layout(w: f32, left_w: f32, sz: &SelectSizes) -> (f32, f32) {
-    let fixed = sz.genre_sum + sz.level_area + 4.0 * sz.fw
+    let fixed = sz.genre_sum + sz.level_area + FORMAT_COUNT as f32 * sz.fw
         + 2.0 * sz.search_btn_w + FILTER_PAD;
     let count_x = w - 142.0;
-    let gaps = 18.0;
+    // One gap per adjacency on the filter row; FORMAT_COUNT format checkboxes
+    // add one more adjacency than the original four.
+    let gaps = 18.0 + (FORMAT_COUNT - 4) as f32;
     let avail = (count_x - 58.0 - fixed - gaps * FILTER_GAP - sz.min_search_w).max(0.0);
     let half_w = (sz.min_search_w + avail * 0.5).clamp(sz.min_search_w, sz.max_search_w);
     let filter_gap = FILTER_GAP + (avail - (half_w - sz.min_search_w)) / gaps;
@@ -502,6 +504,33 @@ fn select_layout(w: f32, left_w: f32, sz: &SelectSizes) -> (f32, f32) {
     let search_w = (count_x - 58.0 - fixed - gaps * gap)
         .clamp(sz.min_search_w, sz.max_search_w);
     (gap, search_w)
+}
+
+/// Modal difficulty prompt shown before a no-chart song is first played.
+/// The text box accepts Chinese or English separated integers; confirming
+/// generates one chart per difficulty and resumes PLAY / AUTO.
+fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport, mouse: Mouse) {
+    let Some(pr) = &app.chart_prompt else { return };
+    backdrop(hits, vp);
+    let w = 420.0;
+    let h = 190.0;
+    let x = (vp.w - w) * 0.5;
+    let y = (vp.h - h) * 0.5;
+    rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
+    rect(out, x, y, w, h, skin.key_cap);
+    let title = app.songs.get(pr.row.song).map(|s| s.title.as_str()).unwrap_or("");
+    label(out, &format!("为「{}」生成谱面", title.chars().take(20).collect::<String>()),
+          x + 20.0, y + 36.0, TXT_SMALL, skin.text);
+    label(out, "难度：多个整数，中英文分隔均可", x + 20.0, y + 62.0, TXT_SMALL, skin.dim);
+    let text = app.edit.as_ref()
+        .filter(|(f, _)| *f == EditField::ChartDiff)
+        .map(|(_, t)| t.as_str()).unwrap_or("");
+    let box_r = [x + 20.0, y + 76.0, w - 40.0, 34.0];
+    rect(out, box_r[0], box_r[1], box_r[2], box_r[3], skin.field);
+    label(out, text, box_r[0] + 8.0, box_r[1] + 23.0, TXT_SMALL, skin.text);
+    hits.push(Hit { rect: box_r, action: Action::Noop });
+    button(out, hits, "确定并播放", [x + 20.0, y + 130.0, 180.0, 38.0], Action::ChartGenConfirm, skin, mouse);
+    button(out, hits, "取消", [x + 220.0, y + 130.0, 180.0, 38.0], Action::ChartGenCancel, skin, mouse);
 }
 
 fn draw_select(
@@ -1224,6 +1253,11 @@ fn draw_select(
         center(out, "点击任意处或按 Esc 关闭", h - 26.0, TXT_SMALL, skin.dim);
     }
 
+    // ---------- 无谱面歌曲难度输入（最上层模态） ----------
+    if app.chart_prompt.is_some() {
+        draw_chart_prompt(out, hits, app, skin, vp, mouse);
+    }
+
     (start, max_rows)
 }
 
@@ -1243,9 +1277,9 @@ fn draw_context(
     let bh = if m.confirm_delete || m.confirm_bulk_delete {
         132.0
     } else if bulk {
-        216.0
+        246.0
     } else {
-        130.0
+        160.0
     };
     let x = m.x.min(vp.w - bw - 12.0);
     let y = m.y.min(vp.h - bh - 12.0);
@@ -1280,9 +1314,14 @@ fn draw_context(
             [x + 10.0, y + 98.0, bw - 20.0, 26.0],
             Action::ContextOpenLocation, skin, mouse,
         );
+        button(
+            out, hits, "导出歌曲",
+            [x + 10.0, y + 128.0, bw - 20.0, 26.0],
+            Action::ContextExport, skin, mouse,
+        );
         if bulk {
             // 多选态额外给出已选数量与两个批量操作，与单选的收藏/删除分开。
-            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 146.0, TXT_SMALL, skin.dim);
+            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 160.0, TXT_SMALL, skin.dim);
             // 混合或全未收藏时是「收藏已选」（补齐未收藏的）；全部已收藏
             // 时改成「取消收藏已选」，判定与动作同源，不会各判各的。
             let fav_caption = if app.selected_all_favorited() {
@@ -1292,12 +1331,12 @@ fn draw_context(
             };
             button(
                 out, hits, fav_caption,
-                [x + 10.0, y + 154.0, bw - 20.0, 26.0],
+                [x + 10.0, y + 168.0, bw - 20.0, 26.0],
                 Action::ContextFavoriteSelected, skin, mouse,
             );
             button(
                 out, hits, "删除已选",
-                [x + 10.0, y + 184.0, bw - 20.0, 26.0],
+                [x + 10.0, y + 198.0, bw - 20.0, 26.0],
                 Action::ContextDeleteSelected, skin, mouse,
             );
         }
@@ -1338,7 +1377,9 @@ fn draw_libraries(
         button(out, hits, "取消", [px + 132.0, 268.0, 120.0, 38.0], Action::RenameCancel, skin, mouse);
     } else if let Some(b) = &ui.browse {
         // 路径显示区可点击直接输入：支持粘贴、绝对路径与相对当前目录的路径。
-        let path_rect = [30.0, 100.0, (w - 326.0).max(200.0), 32.0];
+        // Three action buttons start at w-496; keep the path box clear of
+        // them so the edit-box background never overlaps a button hit area.
+        let path_rect = [30.0, 100.0, (w - 534.0).max(200.0), 32.0];
         if let Some(text) = &b.path_edit {
             edit_box(
                 out, hits, path_rect, text, "输入路径（支持相对路径），回车跳转",
@@ -1356,8 +1397,14 @@ fn draw_libraries(
             hits.push(Hit { rect: path_rect, action: Action::FocusBrowsePath });
         }
         // 文件夹列表第一行已经是「（返回上级）」，操作按钮放在原返回按钮那一行。
-        button(out, hits, "添加此文件夹", [w - 288.0, 98.0, 160.0, 36.0], Action::BrowseAdd, skin, mouse);
-        button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ClosePanel, skin, mouse);
+        if app.lib_ui.export.is_some() {
+            button(out, hits, "导出到此文件夹", [w - 288.0, 98.0, 160.0, 36.0], Action::ExportConfirm, skin, mouse);
+            button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
+        } else {
+            button(out, hits, "添加此文件夹", [w - 496.0, 98.0, 160.0, 36.0], Action::BrowseAdd, skin, mouse);
+            button(out, hits, "添加为无谱面歌曲库", [w - 328.0, 98.0, 200.0, 36.0], Action::BrowseAddSongLib, skin, mouse);
+            button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ClosePanel, skin, mouse);
+        }
         // 首行到「添加此文件夹」按钮的间隔，与按钮到上方分隔线的 8px 一致；
         // 行数相应增加，列表底部仍留在原处。
         let max_rows = ((h - 220.0) / 28.0).max(3.0) as usize;
@@ -1386,7 +1433,12 @@ fn draw_libraries(
             hits.push(Hit { rect: row, action: Action::BrowseSelect(k) });
             y += 28.0;
         }
-        label(out, "点击文件夹进入，滚轮翻页，右键返回。", 28.0, h - 46.0, TXT_SMALL, skin.dim);
+        label(
+            out,
+            if app.lib_ui.export.is_some() { "选择导出路径，点「导出到此文件夹」。" }
+            else { "点击文件夹进入，滚轮翻页，右键返回。" },
+            28.0, h - 46.0, TXT_SMALL, skin.dim,
+        );
     } else {
         // 与「返回」共用分隔线下的同一行；曲库列表随之上移，保持按钮到
         // 首行的间距不变，底部提示的留白也不变。
@@ -1403,7 +1455,8 @@ fn draw_libraries(
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
             // 启用是唯一需要表达的状态：与选曲页已选中歌曲同款的 select_hi
-            // 背景 + 3px accent 左边蓝线。每行都自带重命名 / 启用 / 移除
+            // 背景 + 3px 左边线（普通库用 accent 蓝，无谱面歌曲库用绿）。
+            // 每行都自带重命名 / 启用 / 移除
             // 按钮，没有任何操作需要先选中，所以光标行不加描边、前缀或文字
             // 色差；ui.cursor 只用于滚动定位与键盘上下移动。
             if l.enabled {
@@ -1412,12 +1465,18 @@ fn draw_libraries(
                 rect(out, row[0], row[1], row[2], row[3], skin.hover);
             }
             if l.enabled {
-                rect(out, row[0], row[1], 3.0, row[3], skin.accent);
+                // Song libraries are green instead of the usual accent blue.
+                let c = if l.kind == crate::library::LibraryKind::Song {
+                    Color::new(0.25, 0.85, 0.35, 1.0)
+                } else {
+                    skin.accent
+                };
+                rect(out, row[0], row[1], 3.0, row[3], c);
             }
             let count = app.songs.iter().filter(|s| s.path.starts_with(&l.path)).count();
             label(out, &format!(
                     "  {}    [{}]    {} 首",
-                    l.name,
+                    l.display_name(),
                     if l.enabled { "启用" } else { "停用" },
                     count
                 ), 26.0, y, TXT_SMALL, skin.dim);
@@ -1961,6 +2020,23 @@ fn combo_bar(
     bar_strips(out, x, y, w, h, 1.0, fy, y + h, |_| fill, scale);
 }
 
+/// LRC fallback: shown when the declared video BGA is missing. Centered /
+/// right-positioned play fields get lyrics on the left, a left-positioned
+/// field gets them on the right.
+fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
+               skin: &Skin, vp: Viewport) {
+    if play.lyrics.is_empty() { return }
+    let now = play.now_ms;
+    let line = play.lyrics.iter().rev().find(|&(t, _)| *t <= now).map(|(_, s)| s.as_str());
+    let Some(line) = line else { return };
+    let (x, w) = match pos {
+        FieldPosition::Left => (l.x0 + l.field_w + 24.0, (vp.w - l.x0 - l.field_w - 48.0).max(80.0)),
+        _ => (24.0, (l.x0 - 48.0).max(80.0)),
+    };
+    let y = vp.h * 0.55;
+    box_text(out, line, [x, y - 18.0, w, 36.0], TXT_LARGE, skin.text, true);
+}
+
 fn draw_play(
     out: &mut Frame,
     hits: &mut Hits,
@@ -1983,8 +2059,9 @@ fn draw_play(
         // cover in `play.bga`, exactly like an OJN chart without BGA layers.
         let track = play.bga_track.as_ref().filter(|t| !t.is_empty());
         if let Some(track) = track {
-            // BASE / POOR / LAYER / LAYER2 in that order; each samples its own
-            // atlas quadrant. Video occupies the base layer.
+            // BASE / POOR / LAYER / LAYER2 in that order; each image layer
+            // samples its own atlas quadrant. A video can occupy any of them:
+            // those quads are composed into the GPU target, not the atlas.
             let djmax_bga = play.song.format == crate::songdb::SongFormat::Djmax;
             let gpu_mode = track.gpu_mode();
             if gpu_mode {
@@ -1998,7 +2075,16 @@ fn draw_play(
                 out.push(Draw::BgaGpu { alpha: 1.0 });
             }
             let layers = track.layers();
-            let first = if gpu_mode { 1 } else { 0 };
+            // The composed target carries the cover and every video that is
+            // currently in display. Skip the BASE atlas layer only when the
+            // GPU target is sampled at all and a video (or the DJMAX player)
+            // actually owns that layer; Angolmois lets a channel event replace
+            // a base video with an image, and that image must then be drawn
+            // here instead of being swallowed. Without `gpu_mode` a chart
+            // declaring a video on a non-Windows build would skip BASE with
+            // no composed target to take its place.
+            let base_video = track.video_layers()[0].is_some();
+            let first = if gpu_mode && (djmax_bga || base_video) { 1 } else { 0 };
             for layer in first..4 {
                 if let Some((image, opacity)) = layers[layer] {
                     out.push(Draw::BgaFrame {
@@ -2520,6 +2606,9 @@ fn draw_play(
     button_sized(out, hits, &fav_text, [top_x(1.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::TogglePlayFavorite, skin, mouse);
     button_sized(out, hits, "重新开始", [top_x(2.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::RestartSong, skin, mouse);
     button_sized(out, hits, "退出", [top_x(3.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::BackToSelect, skin, mouse);
+    // 视频 BGA 不存在时的歌词回退，按弹奏区位置放在对侧。
+    draw_lyrics(out, play, &l, field_pos, skin, vp);
+
 }
 
 fn draw_results(

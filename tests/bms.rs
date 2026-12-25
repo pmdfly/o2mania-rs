@@ -617,11 +617,71 @@ fn bga_and_opacity_channels_build_a_timeline() {
     assert_eq!(f.video.as_deref(), Some("movie.mpg"));
     assert!(f.bmps.contains_key(&1));
     let (_, tl) = f.build(Difficulty::Easy).unwrap();
+    assert_eq!(tl.video, None); // movie.mpg is only declared, not on disk
+    assert!(tl.bmp_videos.is_empty());
     assert_eq!(tl.events.len(), 3);
     assert_eq!(tl.events[0].bmp, 1);
     assert_eq!(tl.events[0].layer.index(), 0);
     assert!(tl.events[1].opacity.unwrap() > 0.49 && tl.events[1].opacity.unwrap() < 0.51);
     assert_eq!(tl.events[2].layer.index(), 2);
+}
+
+#[test]
+fn bmp_video_definition_resolves() {
+    // `#BMPxx` may declare a video instead of an image; LR2 / beatoraja
+    // packs place that id on channel 04 exactly like an image.
+    let dir = std::env::temp_dir().join(format!("o2mania_bms_bmpvideo_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["_bga.mpg", "cover.jpg", "other.mp4", "declared.avi"] {
+        std::fs::write(dir.join(name), b"dummy").unwrap();
+    }
+    let f = BmsFile::parse("#BPM 120\n#BMP01 _bga.mpg\n#00004:01", dir.clone());
+    assert_eq!(f.video_path(), Some(dir.join("_bga.mpg")));
+    let (_, tl) = f.build(Difficulty::Easy).unwrap();
+    assert_eq!(tl.video, None);
+    assert_eq!(tl.bmp_videos.get(&1), Some(&dir.join("_bga.mpg")));
+
+    // Angolmois INTERNALS: "There may be multiple video files loaded and
+    // played". Every `#BMPxx` video is resolved by id, not just the best one,
+    // so 04/06/07/0A events can switch between them and overlay them.
+    let multi = BmsFile::parse(
+        "#BPM 120\n#BMP01 _bga.mpg\n#BMP02 declared.avi\n#BMP03 cover.jpg\n\
+         #00004:01\n#00107:02\n#0020A:03",
+        dir.clone(),
+    );
+    assert_eq!(multi.video_path(), Some(dir.join("_bga.mpg")));
+    let (_, mtl) = multi.build(Difficulty::Easy).unwrap();
+    assert_eq!(mtl.bmp_videos.len(), 2);
+    assert_eq!(mtl.bmp_videos.get(&1), Some(&dir.join("_bga.mpg")));
+    assert_eq!(mtl.bmp_videos.get(&2), Some(&dir.join("declared.avi")));
+    assert!(!mtl.bmp_videos.contains_key(&3));
+    assert_eq!(mtl.events.len(), 3);
+
+    // Same stem, another video extension.
+    let alt = BmsFile::parse("#BPM 120\n#BMP01 _bga.wmv\n#00004:01", dir.clone());
+    assert_eq!(alt.video_path(), Some(dir.join("_bga.mpg")));
+
+    // An image declaration is not a video, and no folder glob picks another
+    // name's video file.
+    let img = BmsFile::parse("#BPM 120\n#BMP01 cover.jpg\n#00004:01", dir.clone());
+    assert_eq!(img.video_path(), None);
+    let bare = BmsFile::parse("#BPM 120\n#00004:01", dir.clone());
+    assert_eq!(bare.video_path(), None);
+
+    // `#VIDEOFILE` wins; when it is missing the `#BMPxx` video is the fallback.
+    let both = BmsFile::parse(
+        "#BPM 120\n#BMP01 _bga.mpg\n#VIDEOFILE declared.avi\n#00004:01",
+        dir.clone(),
+    );
+    assert_eq!(both.video_path(), Some(dir.join("declared.avi")));
+    let (_, btl) = both.build(Difficulty::Easy).unwrap();
+    assert_eq!(btl.video, Some(dir.join("declared.avi")));
+    assert_eq!(btl.bmp_videos.get(&1), Some(&dir.join("_bga.mpg")));
+    let fallback = BmsFile::parse(
+        "#BPM 120\n#BMP01 _bga.mpg\n#VIDEOFILE gone.wmv\n#00004:01",
+        dir.clone(),
+    );
+    assert_eq!(fallback.video_path(), Some(dir.join("_bga.mpg")));
 }
 
 #[test]

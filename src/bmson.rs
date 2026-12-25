@@ -40,7 +40,7 @@ const AUDIO_EXTS: &[&str] = &[
 const IMAGE_EXTS: &[&str] = &[
     "bmp", "png", "jpg", "jpeg", "BMP", "PNG", "JPG", "JPEG",
 ];
-const VIDEO_EXTS: &[&str] = &["mpg", "wmv", "avi", "mp4", "webm"];
+pub(crate) const VIDEO_EXTS: &[&str] = &["mpg", "wmv", "avi", "mp4", "webm"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BmsonVersion {
@@ -520,31 +520,36 @@ impl BmsonFile {
         None
     }
 
-    /// Video resource declared in `bga_header`, or O2Mania's folder glob.
-    pub fn video_path(&self) -> Option<PathBuf> {
+    /// Video resources declared in `bga_header`, keyed by the same id the
+    /// `bga_events` / `layer_events` / `poor_events` carry: the declared file,
+    /// or the same stem with another video extension. `resolve` is gated on
+    /// the declared extension being a video one, so no image can be picked
+    /// up; there is no folder-wide glob for other names. All definitions are
+    /// kept so each can own a reader and play while in display.
+    pub fn video_paths(&self) -> HashMap<u16, PathBuf> {
+        let mut out = HashMap::new();
         for h in &self.bga_header {
             let is_video = Path::new(&h.name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()));
-            if is_video {
-                if let Some(p) = self.resolve(&h.name, VIDEO_EXTS) {
-                    return Some(p);
-                }
+            if !is_video {
+                continue;
+            }
+            if let Some(p) = self.resolve(&h.name, VIDEO_EXTS) {
+                out.insert(h.id, p);
             }
         }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-            })
-            .collect();
-        found.sort();
-        found.into_iter().next()
+        out
+    }
+
+    /// Legacy single-video lookup, kept as a public convenience: the first
+    /// video in `bga_header` order that resolves. Playback uses the full
+    /// `video_paths()` set; this shares that resolution so the two cannot
+    /// disagree about which extensions count as video.
+    pub fn video_path(&self) -> Option<PathBuf> {
+        let paths = self.video_paths();
+        self.bga_header.iter().find_map(|h| paths.get(&h.id).cloned())
     }
 
     /// Upper bound on the song length for the song-list duration column.
@@ -586,11 +591,26 @@ impl BmsonFile {
                 });
             }
         }
+        // A "video only chart" may declare a video in bga_header without any
+        // event referencing it. Put it on the base layer at #000 so it is in
+        // display from the start, like `#VIDEOFILE` in BMS.
+        let bmp_videos = self.video_paths();
+        for (&id, _) in &bmp_videos {
+            if !events.iter().any(|e| e.bmp == id) {
+                events.push(BgaEvent {
+                    time_ms: LEAD_IN_MS,
+                    layer: BgaLayer::Base,
+                    bmp: id,
+                    opacity: None,
+                });
+            }
+        }
         events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
         BgaTimeline {
             events,
             bmps,
-            video: self.video_path(),
+            video: None,
+            bmp_videos,
             stagefile: self.stagefile_path(),
         }
     }

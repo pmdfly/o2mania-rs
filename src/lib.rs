@@ -46,6 +46,10 @@ pub mod gfx;
 #[cfg(feature = "game")]
 pub mod render;
 #[cfg(feature = "game")]
+pub mod tags;
+#[cfg(feature = "game")]
+pub mod chartgen;
+#[cfg(feature = "game")]
 pub mod skin;
 #[cfg(all(feature = "game", windows))]
 pub mod video;

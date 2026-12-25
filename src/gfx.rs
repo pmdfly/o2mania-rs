@@ -179,8 +179,8 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 /// 4:3 like the logical canvas, so sx == sy == 1.28 for DJMAX records (a
 /// square target stretched them vertically by 33%). 25% less area than 1024x1024
 /// for the offscreen Clear/compose. The compose pass now runs only on a new
-/// worker snapshot (60 Hz for DJMAX, the video's own 15/29.97 Hz cadence),
-/// not on every render frame.
+/// worker snapshot (60 Hz for DJMAX, any video's own 15/29.97 Hz cadence, or
+/// a change in the set of displayed videos), not on every render frame.
 const BGA_TARGET_W: u32 = 1024;
 const BGA_TARGET_H: u32 = 768;
 /// Logical D3D canvas from `0x4fbd3c` / `0x4fe3d8`.
@@ -281,10 +281,25 @@ struct BgaGroup {
     sprite: bool,
 }
 
+/// Plane textures and bind group for one video definition id. Multiple videos
+/// can be in display at once, so each keeps its own exact-size texture set and
+/// its own last-uploaded-plane identity instead of a single global slot.
+struct VideoTexSet {
+    key: (u32, u32, u8),
+    last: Option<Arc<VideoPlanes>>,
+    yuv: bool,
+    y: Option<wgpu::Texture>,
+    uv: Option<wgpu::Texture>,
+    rgb: Option<wgpu::Texture>,
+    yuv_bind: Option<wgpu::BindGroup>,
+    rgb_bind: Option<wgpu::BindGroup>,
+}
+
 #[derive(Default)]
 struct BgaPassPlan {
     cover: Option<(u32, u32)>,
-    video: Option<(u32, u32, bool)>,
+    /// (vertex start, vertex count, video definition id), in BGA layer order.
+    videos: Vec<(u32, u32, u32)>,
     groups: Vec<BgaGroup>,
 }
 
@@ -493,39 +508,24 @@ pub struct Gfx {
     /// released old one -- reusing this long-lived cache would then bind the
     /// old texture to a different sprite (the "wrong texture on restart" bug).
     bga_sprites: HashMap<usize, (Arc<Vec<u8>>, wgpu::Texture, wgpu::BindGroup)>,
-    /// Video plane textures, created on demand for the current stream size.
-    /// Only one of the two sets is live: (y, uv, bind) for native YUV planes,
-    /// (rgb, rgb_bind) for the Rgb32 fallback. `video_tex_key` is the
-    /// (w, h, format-code) they were built for; a different stream rebuilds
-    /// them before the next upload. Holding the handles (rather than a bare
-    /// address) is what keeps the bind groups valid across a restart.
-    bga_yuv_y: Option<wgpu::Texture>,
-    bga_yuv_uv: Option<wgpu::Texture>,
-    bga_yuv_bind: Option<wgpu::BindGroup>,
-    bga_video_rgb: Option<wgpu::Texture>,
-    bga_video_rgb_bind: Option<wgpu::BindGroup>,
-    video_tex_key: Option<(u32, u32, u8)>,
+    /// Per-video-definition plane textures, created on demand at exactly the
+    /// stream's size. Keyed by the `#BMPxx` id (or `VIDEOFILE_ID`) so several
+    /// videos can be uploaded and drawn in one compose pass. Each set holds
+    /// the handles (rather than a bare address) so a bind group stays valid
+    /// across a restart, plus the last-uploaded `VideoPlanes` identity: the
+    /// worker reuses that Arc until its reader decodes a new frame, which is
+    /// what keeps `write_texture` at the video's cadence rather than 240 Hz.
+    video_textures: HashMap<u32, VideoTexSet>,
     /// Atlas view / white texel / imageless records bind groups (tex layout).
     bga_atlas_bind: wgpu::BindGroup,
     bga_white_bind: wgpu::BindGroup,
-    /// Identity of the last uploaded video planes. The worker publishes the
-    /// same `Arc<VideoPlanes>` until the source reader decodes a new one;
-    /// re-uploading those bytes at every render frame was pure waste. The
-    /// plane split now happens on the worker too, so this gate is the only
-    /// thing keeping `write_texture` at the video cadence. Debug logs later
-    /// measured the whole video chain (decode, upload, compose) at ~1 ms per
-    /// frame -- not the frame-rate ceiling, which came from elsewhere.
-    /// Holding the Arc (not just its address) keeps the key unique across a
-    /// restart, where the allocator may reuse an address for a new frame.
-    last_video: Option<Arc<VideoPlanes>>,
-    /// Cached answer of `upload_video` for `last_video`.
-    last_video_yuv: bool,
     /// Identity of the snapshot last composed into `bga_target`. The worker
-    /// publishes at 60 Hz (DJMAX) or at the video's own cadence (29.97/15
-    /// fps), while the render loop can run at 240 Hz; a compose pass on every
-    /// render frame re-Cleared and re-sampled the whole 1024x768 target for
-    /// identical content. Holding the Arc keeps the address unique across a
-    /// restart so an allocator reuse cannot suppress a genuine new frame.
+    /// publishes at 60 Hz (DJMAX), on any video's decoded frame (their own
+    /// 29.97/15 fps cadences), or when the set of displayed videos changes;
+    /// while the render loop can run at 240 Hz, a compose pass on every render
+    /// frame re-Cleared and re-sampled the whole 1024x768 target for identical
+    /// content. Holding the Arc keeps the address unique across a restart so an
+    /// allocator reuse cannot suppress a genuine new frame.
     last_bga_snapshot: Option<Arc<GpuBgaFrame>>,
     /// Alpha of Draw::BgaGpu in the current frame.
     bga_gpu_alpha: Option<f32>,
@@ -1051,16 +1051,9 @@ impl Gfx {
             bga_vbuf_cap,
             bga_quad_buf,
             bga_sprites: HashMap::new(),
-            bga_yuv_y: None,
-            bga_yuv_uv: None,
-            bga_yuv_bind: None,
-            bga_video_rgb: None,
-            bga_video_rgb_bind: None,
-            video_tex_key: None,
+            video_textures: HashMap::new(),
             bga_atlas_bind,
             bga_white_bind,
-            last_video: None,
-            last_video_yuv: false,
             last_bga_snapshot: None,
             bga_gpu_alpha: None,
             perf: PerfCounters::default(),
@@ -1765,26 +1758,27 @@ impl Gfx {
         key
     }
 
-    /// (Re)create the plane textures for exactly `w x h` at `format` (the
-    /// `VideoPlanes::format` code). Only one set is live: native YUV planes
-    /// (Y at w x h, chroma at w/2 x h/2), or the Rgb32 fallback. Called when
-    /// the key changes, i.e. on a video's first frame or when switching to a
-    /// stream of another size; the steady-state render loop never reaches it.
-    fn ensure_video_textures(&mut self, w: u32, h: u32, format: u8) -> bool {
+    /// (Re)create one video id's plane textures for exactly `w x h` at
+    /// `format` (the `VideoPlanes::format` code). Only one of the two sets is
+    /// live inside that id: native YUV planes (Y at w x h, chroma at w/2 x
+    /// h/2), or the Rgb32 fallback. Called when the key changes, i.e. on a
+    /// video's first frame or when its stream changes size; other ids keep
+    /// their own textures so several videos can be drawn in one compose pass.
+    fn ensure_video_textures(&mut self, id: u32, w: u32, h: u32, format: u8) -> bool {
         let key = (w, h, format);
-        if self.video_tex_key == Some(key) { return format != 0; }
+        if self.video_textures.get(&id).is_some_and(|s| s.key == key) {
+            return format != 0;
+        }
         self.perf.video_tex_builds += 1;
         self.perf.video_tex_w = w;
         self.perf.video_tex_h = h;
-        // Drop handles first; wgpu releases the underlying resources lazily,
-        // so this never blocks the frame that is about to upload.
-        self.bga_yuv_bind = None;
-        self.bga_yuv_y = None;
-        self.bga_yuv_uv = None;
-        self.bga_video_rgb_bind = None;
-        self.bga_video_rgb = None;
-        let (mut ytex, mut uvtex, mut yuv_bind) = (None, None, None);
-        let (mut rgbtex, mut rgb_bind) = (None, None);
+        // Replace the whole entry: wgpu releases the old resources lazily, so
+        // this never blocks the frame that is about to upload.
+        self.video_textures.remove(&id);
+        let mut set = VideoTexSet {
+            key, last: None, yuv: format != 0,
+            y: None, uv: None, rgb: None, yuv_bind: None, rgb_bind: None,
+        };
         if format != 0 {
             let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
             let y = video_plane_tex(&self.device, "video y", w, h, wgpu::TextureFormat::R8Unorm);
@@ -1799,7 +1793,9 @@ impl Gfx {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bga_clamp_sampler) },
                 ],
             });
-            (ytex, uvtex, yuv_bind) = (Some(y), Some(uv), Some(bind));
+            set.y = Some(y);
+            set.uv = Some(uv);
+            set.yuv_bind = Some(bind);
         } else {
             let rgb = video_plane_tex(&self.device, "video rgb32", w, h, wgpu::TextureFormat::Bgra8Unorm);
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1810,38 +1806,38 @@ impl Gfx {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.bga_clamp_sampler) },
                 ],
             });
-            (rgbtex, rgb_bind) = (Some(rgb), Some(bind));
+            set.rgb = Some(rgb);
+            set.rgb_bind = Some(bind);
         }
-        self.bga_yuv_y = ytex;
-        self.bga_yuv_uv = uvtex;
-        self.bga_yuv_bind = yuv_bind;
-        self.bga_video_rgb = rgbtex;
-        self.bga_video_rgb_bind = rgb_bind;
-        self.video_tex_key = Some(key);
+        self.video_textures.insert(id, set);
         format != 0
     }
 
-    /// Upload the worker's already-split planes. The de-interleave / chroma
-    /// gather now happens in `VideoReader::read_one` on the BGA worker, so
-    /// this render-thread function allocates nothing and runs no per-pixel
-    /// loop; BT.601 conversion and the rescale are `fs_yuv` on the GPU.
-    /// Returns true for YUV, false for packed Rgb32.
-    fn upload_video(&mut self, p: &VideoPlanes) -> bool {
+    /// Upload the worker's already-split planes for one video id. The
+    /// de-interleave / chroma gather happens in `VideoReader::read_one` on the
+    /// BGA worker, so this render-thread function allocates nothing and runs
+    /// no per-pixel loop; BT.601 conversion and the rescale are `fs_yuv` on
+    /// the GPU. Returns true for YUV, false for packed Rgb32.
+    fn upload_video(&mut self, id: u32, p: &Arc<VideoPlanes>) -> bool {
         let w = p.w.max(1) as usize;
         let h = p.h.max(1) as usize;
         // Sanity ceiling on a corrupt header; textures are now sized to the
         // stream, so there is no fixed extent that write_texture can overrun.
         if w > VIDEO_MAX_DIM as usize || h > VIDEO_MAX_DIM as usize {
-            return self.last_video_yuv;
+            return self.video_textures.get(&id).is_some_and(|s| s.yuv);
+        }
+        let yuv = self.ensure_video_textures(id, w as u32, h as u32, p.format);
+        let Some(set) = self.video_textures.get_mut(&id) else { return yuv };
+        if set.last.as_ref().is_some_and(|old| Arc::ptr_eq(old, p)) {
+            return yuv;
         }
         self.perf.video_uploads += 1;
         self.perf.video_w = p.w;
         self.perf.video_h = p.h;
         self.perf.video_format = p.format;
-        let yuv = self.ensure_video_textures(w as u32, h as u32, p.format);
         if !yuv {
-            let Some(tex) = self.bga_video_rgb.as_ref() else { return false; };
-            let Some(d) = p.rgb.as_ref() else { return false; };
+            let Some(tex) = set.rgb.as_ref() else { return false };
+            let Some(d) = p.rgb.as_ref() else { return false };
             let n = (w * h * 4).min(d.len());
             if n > 0 {
                 self.queue.write_texture(
@@ -1852,10 +1848,11 @@ impl Gfx {
                     wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
                 );
             }
+            set.last = Some(Arc::clone(p));
             return false;
         }
-        let Some(ytex) = self.bga_yuv_y.as_ref() else { return true; };
-        let Some(uvtex) = self.bga_yuv_uv.as_ref() else { return true; };
+        let Some(ytex) = set.y.as_ref() else { return true };
+        let Some(uvtex) = set.uv.as_ref() else { return true };
         if let Some(ys) = p.y.as_ref() {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: ytex, mip_level: 0,
@@ -1875,6 +1872,7 @@ impl Gfx {
                 wgpu::Extent3d { width: cw as u32, height: ch as u32, depth_or_array_layers: 1 },
             );
         }
+        set.last = Some(Arc::clone(p));
         true
     }
 
@@ -1906,19 +1904,21 @@ impl Gfx {
                 v.extend_from_slice(&bga_full_quad(uv, [1.0, 1.0, 1.0, 1.0]));
             }
         }
-        if let Some(p) = frame.and_then(|f| f.video.as_ref()) {
-            let fresh = self.last_video.as_ref()
-                .map_or(true, |old| !Arc::ptr_eq(old, p));
-            if fresh {
-                self.last_video_yuv = self.upload_video(p);
-                self.last_video = Some(Arc::clone(p));
-            }
-            // The compose pass only runs on a new snapshot, so emitting the
-            // video quad here and uploading the planes above coincide.
-            plan.video = Some((v.len() as u32, 6, self.last_video_yuv));
+        // Bound the per-id texture table the same way as bga_sprites, before
+        // any id is taken for this compose (clearing mid-loop would drop the
+        // textures those quads bind).
+        if self.video_textures.len() >= 64 {
+            self.video_textures.clear();
+        }
+        // Several videos may be in display at once, each with its own planes,
+        // size and format. The compose pass runs only on a new snapshot, so
+        // emitting these quads and uploading their planes coincide.
+        for vl in frame.map_or(&[][..], |f| f.videos.as_slice()) {
+            self.upload_video(vl.id, &vl.planes);
             // Plane textures are created on demand at exactly this frame's
             // size, so the whole texture is the valid region: UV [0,1] on
             // both planes. fs_yuv no longer halves the chroma coordinate.
+            plan.videos.push((v.len() as u32, 6, vl.id));
             v.extend_from_slice(&bga_full_quad([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
         }
         if let Some(f) = frame {
@@ -2183,10 +2183,10 @@ impl Gfx {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // Fill the BGA target on the GPU: Eyecatch cover as the bottom layer,
-        // video planes converted by fs_yuv, then DJMAX records in record order
-        // with their original SRCBLEND / DESTBLEND factor pairs. Only on a
-        // new worker snapshot; the main pass samples the same target every
-        // render frame.
+        // one full-target quad per video in display (BGA layer order, planes
+        // converted by fs_yuv), then DJMAX records in record order with their
+        // original SRCBLEND / DESTBLEND factor pairs. Only on a new worker
+        // snapshot; the main pass samples the same target every render frame.
         if snapshot_changed {
             self.last_bga_snapshot = gpu_bga.cloned();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2212,15 +2212,16 @@ impl Gfx {
                 pass.set_bind_group(1, &self.bga_atlas_bind, &[]);
                 pass.draw(start..start + count, 0..1);
             }
-            if let Some((start, count, yuv)) = bga_plan.video {
-                // The bind group matching this path is always Some after
-                // ensure_video_textures(); guard anyway so a missing texture
-                // can never reach set_bind_group with a stale layout.
-                let bind = if yuv { self.bga_yuv_bind.as_ref() } else { self.bga_video_rgb_bind.as_ref() };
+            for (start, count, id) in &bga_plan.videos {
+                // Each video keeps its own texture set and bind group; guard
+                // anyway so a missing texture can never reach set_bind_group
+                // with a stale layout. Quads are already in BGA layer order.
+                let Some(set) = self.video_textures.get(id) else { continue };
+                let bind = if set.yuv { set.yuv_bind.as_ref() } else { set.rgb_bind.as_ref() };
                 if let Some(bind) = bind {
-                    pass.set_pipeline(if yuv { &self.bga_yuv_pipeline } else { &self.bga_copy_pipeline });
+                    pass.set_pipeline(if set.yuv { &self.bga_yuv_pipeline } else { &self.bga_copy_pipeline });
                     pass.set_bind_group(1, bind, &[]);
-                    pass.draw(start..start + count, 0..1);
+                    pass.draw(*start..*start + *count, 0..1);
                 }
             }
             for g in &bga_plan.groups {

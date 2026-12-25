@@ -32,10 +32,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-struct DecodedSample {
-    pcm: Arc<Vec<Sample>>,
-    channels: u16,
-    rate: u32,
+pub(crate) struct DecodedSample {
+    pub(crate) pcm: Arc<Vec<Sample>>,
+    pub(crate) channels: u16,
+    pub(crate) rate: u32,
     name: String,
     /// bmson slices share the stem's `pcm` and only differ in this window
     /// (sample indices). Whole-file samples use 0..pcm.len().
@@ -113,7 +113,7 @@ const ASF_HEADER: [u8; 16] = [
     0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
 ];
 
-fn is_asf(data: &[u8]) -> bool {
+pub(crate) fn is_asf(data: &[u8]) -> bool {
     data.len() >= 16 && data[..16] == ASF_HEADER[..]
 }
 
@@ -150,7 +150,7 @@ fn mp3_in_wav_payload(data: &[u8]) -> Option<Vec<u8>> {
     Some(data[p..p + n].to_vec())
 }
 
-fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<DecodedSample> {
+pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<DecodedSample> {
     // ASF/WMA has no demuxer in Symphonia; on Windows decode it with the same
     // Media Foundation Source Reader the video BGA uses.
     let _ = path; // Windows-only below; keep the signature uniform.

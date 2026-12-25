@@ -1,8 +1,9 @@
-//! The two things that can silently break named libraries: the default name
-//! and the on-disk format (Chinese names, spaces, colons, disabled entries).
+//! The things that can silently break named libraries: the default name,
+//! the on-disk format (Chinese names, spaces, colons, disabled entries) and
+//! the library kind (a no-chart song library must survive a restart).
 //! Libraries now share settings.ini with the `[设置]` section.
 
-use o2mania_rs::library::{exe_dir, folder_name, is_abs_path, parse, resolve, serialize, Library};
+use o2mania_rs::library::{exe_dir, folder_name, is_abs_path, parse, resolve, serialize, Library, LibraryKind};
 use o2mania_rs::settings::{parse as parse_settings, serialize as serialize_settings, Settings};
 use std::path::PathBuf;
 
@@ -23,11 +24,13 @@ fn config_roundtrip_keeps_names_paths_and_enabled_flag() {
             name: "我的曲库".into(),
             path: PathBuf::from("D:/O2Jam/Music"),
             enabled: true,
+            kind: LibraryKind::Chart,
         },
         Library {
             name: "O2Jam Songs = 2".into(),
             path: PathBuf::from("C:\\Program Files\\O2Jam"),
             enabled: false,
+            kind: LibraryKind::Chart,
         },
     ];
     let text = serialize(&libs);
@@ -49,6 +52,7 @@ fn settings_and_libraries_share_one_file_without_colliding() {
         name: "音乐 = 库; 一".into(),
         path: PathBuf::from("D:/O2Jam/Music = A; B"),
         enabled: false,
+        kind: LibraryKind::Chart,
     }];
     let text = format!("{}{}", serialize_settings(&s), serialize(&libs));
     // Each parser reads only its own half, even though both live in one file.
@@ -79,4 +83,26 @@ fn malformed_library_sections_are_ignored() {
     assert!(parse("[曲库.1]\nname = 无路径\nenabled = 1\n").is_empty());
     assert_eq!(parse("[曲库.1]\npath = music\n")[0].name, "");
     assert!(parse("[其它]\npath = music\n").is_empty());
+}
+
+#[test]
+fn song_library_kind_survives_config_roundtrip() {
+    let libs = vec![Library {
+        name: "我的音乐".into(),
+        path: PathBuf::from("D:/Music"),
+        enabled: true,
+        kind: LibraryKind::Song,
+    }];
+    let text = serialize(&libs);
+    assert!(text.contains("kind = 1"));
+    assert_eq!(parse(&text), libs);
+    assert_eq!(parse(&text)[0].display_name(), "我的音乐[无谱面歌曲]");
+}
+
+#[test]
+fn legacy_section_without_kind_is_a_chart_library() {
+    let libs = parse("[曲库.1]\nname = old\npath = music\nenabled = 1\n");
+    assert_eq!(libs.len(), 1);
+    assert_eq!(libs[0].kind, LibraryKind::Chart);
+    assert_eq!(libs[0].display_name(), "old");
 }

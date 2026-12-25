@@ -1,6 +1,10 @@
 //! Video BGA decoding through Windows Media Foundation's Source Reader.
 //!
 //! O2Mania 1.4.2 plays `#VIDEOFILE` / `@*.mpg,*.wmv,*.avi` with DirectShow;
+//! the rebuild resolves only declared video names -- `#VIDEOFILE` plus every
+//! `#BMPxx` that declares a video -- by same stem with another video
+//! extension, and does not use the folder-wide glob. Multiple definitions get
+//! one `VideoReader` each while their id is in display on a BGA channel.
 //! MF's Source Reader is the supported Win32 replacement and needs no extra
 //! crate. Frames are pulled synchronously on demand as native `VideoPlanes`
 //! (Y / chroma planes or packed Rgb32); BT.601 conversion and the rescale to

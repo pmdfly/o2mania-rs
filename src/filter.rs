@@ -45,7 +45,8 @@ pub struct SelectFilter {
     pub level_max: u16,
     /// Checkbox per chart format, indexed by `songdb::FORMAT_NAMES`.
     /// No checked format means "no format restriction"; checked ones are OR'ed.
-    /// DJMAX / VOS boxes are disabled in the UI until a parser exists.
+    /// All five boxes are enabled (`FORMAT_IMPLEMENTED == FORMAT_COUNT`);
+    /// the no-chart "song" entry is built by `tags::song_entry`.
     pub formats: [bool; FORMAT_COUNT],
     /// Checkbox per genre, indexed by `OjnHeader::GENRES`.
     /// No checked genre means "no genre restriction"; checked genres are OR'ed.

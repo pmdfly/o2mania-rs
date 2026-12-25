@@ -57,6 +57,8 @@ pub fn bms_genre(raw: &str) -> &'static str {
 /// JSON parser but shares the "BMS" format checkbox and the single-chart UI.
 /// DJMAX Online uses `PTFF` charts with keysounds unpacked from XIP2 paks.
 /// VOS is a MIDI-derived chart whose keysounds are synthesised at load time.
+/// `Song` is an audio file in a no-chart library, folded with the charts
+/// generated from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SongFormat {
     Ojn,
@@ -64,13 +66,16 @@ pub enum SongFormat {
     Bmson,
     Djmax,
     Vos,
+    /// An audio file in a "no-chart song library". It is a virtual song: its
+    /// playable .bms chart is generated on demand into assets/chart.
+    Song,
 }
 
 /// Song-select format checkboxes, in display order.
-pub const FORMAT_COUNT: usize = 4;
-pub const FORMAT_NAMES: [&str; FORMAT_COUNT] = ["O2JAM", "BMS", "DJMAX", "VOS"];
+pub const FORMAT_COUNT: usize = 5;
+pub const FORMAT_NAMES: [&str; FORMAT_COUNT] = ["O2JAM", "BMS", "DJMAX", "VOS", "歌曲"];
 /// Index of the first format whose parser is not implemented.
-pub const FORMAT_IMPLEMENTED: usize = 4;
+pub const FORMAT_IMPLEMENTED: usize = 5;
 
 impl SongFormat {
     /// Index into `FORMAT_NAMES` / `SelectFilter::formats`.
@@ -80,12 +85,18 @@ impl SongFormat {
             SongFormat::Bms | SongFormat::Bmson => 1,
             SongFormat::Djmax => 2,
             SongFormat::Vos => 3,
+            SongFormat::Song => 4,
         }
     }
 
     /// One file is one chart: no EX/NM/HD difficulty sections to switch.
     pub fn is_single_chart(self) -> bool {
         self != SongFormat::Ojn
+    }
+
+    /// True for the virtual audio-only entries of no-chart song libraries.
+    pub fn is_song(self) -> bool {
+        self == SongFormat::Song
     }
 }
 
@@ -247,12 +258,20 @@ impl SongEntry {
     /// 同一首歌的 5K / 7K、EZ~SC 谱面共享 `di.dat` 的 tag，但各自的 OGG
     /// 引用表可以不同（真实曲包里 HD 是 249 个音源、MX 是 207 个），按清单
     /// 会把它们拆成几组。OJN 一个文件已是一首歌，不参与，以免扁平的
-    /// Music 目录被整包并成一组。
+    /// Music 目录被整包并成一组。无谱面歌曲返回 `song:` + 规范化源音频
+    /// 路径，生成谱面由 `assign_group_keys` 用同一个键折叠回该歌曲。
     pub fn group_key(&self) -> Option<String> {
         match self.format {
             // One file is one self-contained song for OJN and VOS; grouping
             // either would flatten the library into one entry.
             SongFormat::Ojn | SongFormat::Vos => None,
+            // The virtual song and every chart generated from it must fold
+            // into one group; the generated .bms is matched back by
+            // `assign_group_keys` using this exact key.
+            SongFormat::Song => Some(format!(
+                "song:{}",
+                self.path.to_string_lossy().to_ascii_lowercase().replace('\\', "/")
+            )),
             SongFormat::Bms | SongFormat::Bmson => {
                 (!self.bgm_key.is_empty()).then(|| self.bgm_key.clone())
             }
@@ -616,6 +635,7 @@ fn song_from_path(
     library: &str,
     db: &DjmaxDb,
     paks: &[(PathBuf, PakArchive)],
+    song_lib: bool,
 ) -> Option<SongEntry> {
     let e = p.extension().and_then(|x| x.to_str())?;
     if e.eq_ignore_ascii_case("ojn") {
@@ -633,6 +653,15 @@ fn song_from_path(
         // `.vow` is VOS Creator's own output (VOS022 / VOS006);
         // the game reads both extensions from Album/.
         from_vos_file(p, library)
+    } else if song_lib {
+        // The headless core has no rodio decoder and never scans song libs.
+        #[cfg(feature = "game")]
+        {
+            if crate::tags::is_song_audio(p) {
+                return crate::tags::song_entry(p, library);
+            }
+        }
+        None
     } else {
         None
     }
@@ -644,17 +673,21 @@ fn walk(
     library: &str,
     db: &DjmaxDb,
     paks: &[(PathBuf, PakArchive)],
+    song_lib: bool,
     out: &mut Vec<SongEntry>,
 ) {
-    if depth > 4 {
+    // Song libraries recurse 32 levels deep (deep music folders are real);
+    // chart libraries keep the old bound of 4.
+    let depth_cap = if song_lib { 32 } else { 4 };
+    if depth > depth_cap {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk(&p, depth + 1, library, db, paks, out);
-        } else if let Some(song) = song_from_path(&p, library, db, paks) {
+            walk(&p, depth + 1, library, db, paks, song_lib, out);
+        } else if let Some(song) = song_from_path(&p, library, db, paks, song_lib) {
             out.push(song);
         }
     }
@@ -669,6 +702,7 @@ fn walk_parallel(
     library: &str,
     db: &DjmaxDb,
     paks: &[(PathBuf, PakArchive)],
+    song_lib: bool,
     out: &mut Vec<SongEntry>,
 ) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -684,8 +718,8 @@ fn walk_parallel(
             scope.spawn(move || {
                 for (i, p) in jobs.iter().enumerate() {
                     if p.is_dir() {
-                        walk(p, 1, library, db, paks, &mut part[i]);
-                    } else if let Some(song) = song_from_path(p, library, db, paks) {
+                        walk(p, 1, library, db, paks, song_lib, &mut part[i]);
+                    } else if let Some(song) = song_from_path(p, library, db, paks, song_lib) {
                         part[i].push(song);
                     }
                 }
@@ -697,11 +731,12 @@ fn walk_parallel(
     }
 }
 
-pub fn scan(dir: &Path, library: &str) -> Vec<SongEntry> {
+pub fn scan(dir: &Path, library: &str, song_lib: bool) -> Vec<SongEntry> {
     let mut songs = Vec::new();
-    let paks = scan_paks(dir);
-    let db = DjmaxDb::load_near_with(dir, &paks);
-    walk_parallel(dir, library, &db, &paks, &mut songs);
+    // A song library has no paks or DJMAX tables; skip that setup entirely.
+    let paks = if song_lib { Vec::new() } else { scan_paks(dir) };
+    let db = if song_lib { DjmaxDb::default() } else { DjmaxDb::load_near_with(dir, &paks) };
+    walk_parallel(dir, library, &db, &paks, song_lib, &mut songs);
     // XIP2 paks are read in place, exactly like the original client: every
     // `.pt` inside becomes a playable song without unpacking anything. Each
     // entry is independent, so parse them on bounded workers; the directory

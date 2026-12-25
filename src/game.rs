@@ -6,7 +6,11 @@
 
 use crate::audio::AudioEngine;
 use crate::bga_gpu::{BgaWorker, GpuBgaFrame, GpuBlend, GpuQuad, GpuSprite};
+#[cfg(windows)]
+use crate::bga_gpu::{VideoLayer, VideoPlanes};
 use crate::bms::{BgaTimeline, BmsFile};
+#[cfg(windows)]
+use crate::bms::VIDEOFILE_ID;
 use crate::bmson::BmsonFile;
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::config::Config;
@@ -16,7 +20,7 @@ use crate::draw::{crop_bga, hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
 use crate::filter::{song_matches, SelectFilter};
 use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
-use crate::library::{browse, exe_dir, folder_name, is_abs_path, load as load_libraries, save as save_libraries, BrowseItem, Library};
+use crate::library::{browse, exe_dir, folder_name, is_abs_path, load as load_libraries, save as save_libraries, BrowseItem, Library, LibraryKind};
 use crate::midi::MidiPlayer;
 use crate::ojm::{M30Mode, SampleBank};
 use crate::ojn::{Difficulty, OjnFile};
@@ -273,8 +277,11 @@ pub fn default_cover_for(use_thumbnail: bool) -> Arc<BgaImage> {
     if use_thumbnail { default_cover_thumb() } else { default_cover() }
 }
 
-/// The song's cover: OJN's embedded JPEG/BMP, or BMS's `#STAGEFILE` /
-/// `#BANNER` image. Used by the list preview and the full-size viewer.
+/// The song's cover: OJN's embedded JPEG/BMP, BMS/bmson's `#STAGEFILE` /
+/// `#BANNER` image, DJMAX's Eyecatch, or a no-chart song's embedded picture
+/// followed by `cover.jpg` / `封面.jpg` / `<stem>.jpg` in its folder.
+/// `None` lets the caller fall back to the bundled default artwork.
+/// Used by the list preview and the full-size viewer.
 pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaImage>> {
     match song.format {
         SongFormat::Ojn => {
@@ -327,6 +334,7 @@ pub fn load_song_cover(song: &SongEntry, prefer_thumb: bool) -> Option<Arc<BgaIm
         }
         // VOS files carry no artwork; the play screen keeps its plain backdrop.
         SongFormat::Vos => None,
+        SongFormat::Song => crate::tags::cover_bytes(song).and_then(|b| decode_bga(&b)),
     }
 }
 
@@ -608,7 +616,9 @@ fn cluster_audio(entries: &[(PathBuf, String)]) -> Vec<usize> {
 }
 
 /// 给每个显示行分配分组键；`None` 表示不参与聚合。DJMAX 用 tag 精确匹配，
-/// BMS / bmson 走 keysound 重叠聚类，OJN 不参与。
+/// BMS / bmson 走 keysound 重叠聚类，OJN / VOS 不参与。无谱面歌曲库的虚拟
+/// 条目与它生成的 .bms 谱面共用「源音频路径」键，因此同一首歌的多难度
+/// 谱面折叠成一组。
 fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey>> {
     let mut keys = vec![None; rows.len()];
     let mut bms: Vec<(usize, PathBuf, String)> = Vec::new();
@@ -622,9 +632,25 @@ fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<G
                 }
             }
             SongFormat::Bms | SongFormat::Bmson => {
+                // Charts generated for a song library fold onto the virtual
+                // song entry instead of clustering by keysound list.
+                if crate::chartgen::is_generated_chart(s) {
+                    if let Some(audio) = crate::chartgen::generated_source(s) {
+                        if let Some((j, src)) = app.songs.iter().enumerate()
+                            .find(|(_, q)| q.format.is_song()
+                                && q.path.file_name().is_some_and(|n| n.to_string_lossy() == audio))
+                        {
+                            keys[i] = Some((group_root(src), app.songs[j].group_key().unwrap()));
+                            continue;
+                        }
+                    }
+                }
                 if let Some(audio) = s.group_key() {
                     bms.push((i, group_root(s), audio));
                 }
+            }
+            SongFormat::Song => {
+                if let Some(k) = s.group_key() { keys[i] = Some((group_root(s), k)); }
             }
         }
     }
@@ -781,6 +807,8 @@ pub enum EditField {
     LevelMax,
     Speed,
     Offset,
+    /// 生成谱面难度输入框：中文或英文分隔的多个整数。
+    ChartDiff,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -979,11 +1007,24 @@ pub struct LibUi {
     pub rename: Option<(usize, String)>,
     pub browse: Option<BrowseState>,
     pub error: Option<String>,
+    /// Folder picker is also used to choose an export destination; holds the
+    /// song indices to export (single or multi-select), or None normally.
+    pub export: Option<Vec<usize>>,
+}
+
+/// Prompt shown before the first play of a no-chart song: the difficulties
+/// typed here decide which charts are generated, then the pending action
+/// (PLAY or AUTO) continues with the newly generated chart.
+#[derive(Debug, Clone)]
+pub struct ChartPrompt {
+    pub row: Row,
+    pub autoplay: bool,
+    pub text: String,
 }
 
 impl LibUi {
     fn new() -> Self {
-        Self { cursor: 0, rename: None, browse: None, error: None }
+        Self { cursor: 0, rename: None, browse: None, error: None, export: None }
     }
 }
 
@@ -1118,7 +1159,10 @@ pub struct App {
     pub results_scroll: usize,
     pub libraries: Vec<Library>,
     pub lib_ui: LibUi,
-    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移）。
+    /// 无谱面歌曲首次播放时的难度输入弹框。
+    pub chart_prompt: Option<ChartPrompt>,
+    /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移 /
+    /// 无谱面歌曲的生成难度）。
     pub edit: Option<(EditField, String)>,
     /// 短状态 / 警告文字，在选曲页的「已选歌曲信息」处显示。
     pub notice: Option<String>,
@@ -1301,6 +1345,7 @@ impl App {
             results_scroll: 0,
             libraries,
             lib_ui: LibUi::new(),
+            chart_prompt: None,
             edit: None,
             notice: None,
             notice_at: Instant::now(),
@@ -1433,16 +1478,35 @@ impl App {
 }
 
 /// One BGA switch / opacity event with the image already resolved to an
-/// index in `BgaTrack::frames`.
+/// index in `BgaTrack::frames`. A `#BMPxx` video definition carries `video`
+/// instead of `image`; both `None` means an opacity-only event.
 struct TrackEvent {
     time_ms: f64,
     layer: usize,
     image: Option<usize>,
+    video: Option<u32>,
     opacity: Option<f32>,
 }
 
+/// One video file and its playback state, keyed by the `#BMPxx` / `bga_header`
+/// id (or `VIDEOFILE_ID` for `#VIDEOFILE`). Angolmois INTERNALS: a video
+/// "plays while it is in display", so the reader exists only while some BGA
+/// layer shows this id; re-entering display restarts it from the beginning,
+/// unless the file failed to open in the first place. `since_ms` is the chart
+/// time at which the current display began.
+/// `open_failed` keeps a missing/corrupt file from being retried on every
+/// 60 Hz tick (and printing an error each time) while its id stays displayed.
+#[cfg(windows)]
+struct VideoSlot {
+    path: std::path::PathBuf,
+    reader: Option<crate::video::VideoReader>,
+    since_ms: f64,
+    last: Option<Arc<VideoPlanes>>,
+    open_failed: bool,
+}
+
 /// Runtime state of the BMS BGA: the decoded `#BMPxx` images, the layer
-/// timeline, and (on Windows) a video frame pulled from Media Foundation.
+/// timeline, and (on Windows) one Media Foundation reader per video in display.
 pub struct BgaTrack {
     /// Decoded `#BMPxx` images; `TrackEvent.image` / `Draw::BgaFrame` index
     /// into this vector, so its order stays stable across frames. Video
@@ -1451,9 +1515,11 @@ pub struct BgaTrack {
     events: Vec<TrackEvent>,
     cursor: usize,
     active: [Option<usize>; 4],
+    /// Video definition id in display on each BGA layer.
+    active_video: [Option<u32>; 4],
     opacity: [f32; 4],
     #[cfg(windows)]
-    video: Option<crate::video::VideoReader>,
+    videos: std::collections::HashMap<u32, VideoSlot>,
     /// VCQ/VCM script player for DJMAX Online BGA (pure Rust, all platforms).
     djmax: Option<DjmaxBgaPlayer>,
     /// Latest 60 Hz GPU draw records, published for the render thread.
@@ -1476,6 +1542,16 @@ fn decode_bms_image(path: &Path, crop: Option<[u32; 4]>) -> Option<Arc<BgaImage>
     let Some([x1, y1, x2, y2]) = crop else { return Some(img) };
     Some(crop_bga(&img, x1, y1, x2, y2).unwrap_or(img))
 }
+
+/// Video ids are only meaningful where Media Foundation readers exist.
+/// On other platforms `video_layers()` must stay all-None so the BASE atlas
+/// layer is drawn (and a video-only chart falls back to the cover).
+#[cfg(windows)]
+fn track_video_id(t: &BgaTimeline, bmp: u16) -> Option<u32> {
+    t.bmp_videos.contains_key(&bmp).then_some(bmp as u32)
+}
+#[cfg(not(windows))]
+fn track_video_id(_t: &BgaTimeline, _bmp: u16) -> Option<u32> { None }
 
 /// One decoded DJMAX BGA sprite (PNG / JPEG -> RGBA8).
 struct DjmaxSprite {
@@ -1830,7 +1906,7 @@ impl DjmaxBgaPlayer {
                 quads.push(gpu_quad(&t, Some(idx)));
             }
         }
-        let frame = Arc::new(GpuBgaFrame { quads, sprites, video: None });
+        let frame = Arc::new(GpuBgaFrame { quads, sprites, videos: Vec::new() });
         self.last = Some(frame.clone());
         Some(frame)
     }
@@ -1929,6 +2005,13 @@ impl BgaTrack {
                 },
                 _ => continue,
             };
+            // A `#BMPxx` may declare a video file (LR2 / beatoraja packs do
+            // this instead of `#VIDEOFILE`). It goes to its own VideoReader via
+            // BgaTimeline.bmp_videos; feeding it to image::load_from_memory
+            // would read the whole movie and always fail.
+            if crate::bms::is_video_name(&name) {
+                continue;
+            }
             jobs.push((id, name, crop));
         }
         let workers = std::thread::available_parallelism()
@@ -1963,19 +2046,43 @@ impl BgaTrack {
                 time_ms: e.time_ms,
                 layer: e.layer.index(),
                 image: index.get(&e.bmp).copied(),
+                video: track_video_id(t, e.bmp),
                 opacity: e.opacity,
             })
             .collect();
+        // Every declared video gets its own slot, so multiple `#BMPxx` videos
+        // can be loaded and played (Angolmois INTERNALS). `#VIDEOFILE` uses a
+        // synthetic id and is in display on the base layer from `#000`.
         #[cfg(windows)]
-        let video = t.video.as_deref().and_then(crate::video::VideoReader::open);
+        let videos: HashMap<u32, VideoSlot> = t
+            .bmp_videos
+            .iter()
+            .map(|(&id, path)| (id as u32, VideoSlot {
+                path: path.clone(), reader: None, since_ms: 0.0, last: None, open_failed: false,
+            }))
+            .chain(t.video.as_deref().map(|path| (VIDEOFILE_ID as u32, VideoSlot {
+                path: path.to_path_buf(), reader: None, since_ms: LEAD_IN_MS as f64,
+                last: None, open_failed: false,
+            })))
+            .collect();
+        #[cfg(windows)]
+        let mut active_video: [Option<u32>; 4] = [None; 4];
+        #[cfg(windows)]
+        if videos.contains_key(&(VIDEOFILE_ID as u32)) {
+            active_video[0] = Some(VIDEOFILE_ID as u32);
+        }
         Self {
             frames: images,
             events,
             cursor: 0,
             active: [None; 4],
+            #[cfg(windows)]
+            active_video,
+            #[cfg(not(windows))]
+            active_video: [None; 4],
             opacity: [1.0; 4],
             #[cfg(windows)]
-            video,
+            videos,
             djmax: None,
             gpu: None,
         }
@@ -1998,35 +2105,46 @@ impl BgaTrack {
             // the first frame has its Eyecatch backdrop (GPU mode samples it
             // from the atlas as the bottom layer).
             active: [Some(0), None, None, None],
+            active_video: [None; 4],
             opacity: [1.0; 4],
             #[cfg(windows)]
-            video: None,
+            videos: HashMap::new(),
             djmax: Some(player),
             // The cover is the backdrop until the first clip; the GPU pass
             // samples it from the atlas as the bottom layer.
-            gpu: Some(Arc::new(GpuBgaFrame { quads: Vec::new(), sprites: Vec::new(), video: None })),
+            gpu: Some(Arc::new(GpuBgaFrame { quads: Vec::new(), sprites: Vec::new(), videos: Vec::new() })),
         }
     }
 
-    /// True when no event ever lights a BGA frame and there is no video.
-    /// Pure opacity/0B-0E events do not count: they only modulate a layer.
-    /// Used to fall back to the song cover as the playing background.
+    /// True when no event ever lights a BGA frame or video and there is no
+    /// DJMAX player. Pure opacity/0B-0E events do not count: they only
+    /// modulate a layer. Used to fall back to the song cover as the playing
+    /// background.
     pub fn is_empty(&self) -> bool {
-        #[cfg(windows)]
-        if self.video.is_some() {
-            return false;
-        }
         if self.djmax.is_some() {
             return false;
         }
-        self.events.iter().all(|e| e.image.is_none())
+        if self.has_video() {
+            return false;
+        }
+        self.events.iter().all(|e| e.image.is_none() && e.video.is_none())
     }
 
-    /// True when the chart has a video BGA (its planes are converted on GPU).
+    /// True when a video will actually be in display at some point: seeded by
+    /// `#VIDEOFILE`, or referenced by a channel event. A `#BMPxx` video that
+    /// is declared but never placed must NOT turn on GPU mode, or the offscreen
+    /// target would be cleared with neither a video nor a cover to fill it.
+    /// Always false off Windows, where no Media Foundation reader exists.
     pub fn has_video(&self) -> bool {
         #[cfg(windows)]
-        if self.video.is_some() { return true; }
+        if self.active_video.iter().any(|v| v.is_some())
+            || self.events.iter().any(|e| e.video.is_some()) { return true; }
         false
+    }
+
+    /// Video definition id in display on each BGA layer (BASE..LAYER2).
+    pub fn video_layers(&self) -> [Option<u32>; 4] {
+        self.active_video
     }
 
     /// True for DJMAX / video charts: their BGA is assembled on the GPU.
@@ -2048,7 +2166,7 @@ impl BgaTrack {
         self.gpu.clone()
     }
 
-    /// Apply every event up to `now_ms`, then refresh the video frame.
+    /// Apply every event up to `now_ms`, then refresh every video in display.
     pub fn advance(&mut self, now_ms: f64) {
         while let Some(e) = self.events.get(self.cursor) {
             if e.time_ms > now_ms {
@@ -2057,6 +2175,10 @@ impl BgaTrack {
             let l = e.layer.min(3);
             if let Some(i) = e.image {
                 self.active[l] = Some(i);
+                self.active_video[l] = None;
+            } else if let Some(v) = e.video {
+                self.active_video[l] = Some(v);
+                self.active[l] = None;
             }
             if let Some(a) = e.opacity {
                 self.opacity[l] = a;
@@ -2064,21 +2186,70 @@ impl BgaTrack {
             self.cursor += 1;
         }
         #[cfg(windows)]
-        if let Some(v) = &mut self.video {
-            if let Some(planes) = v.frame_at((now_ms - LEAD_IN_MS).max(0.0)) {
-                // `frame_at` returns the same Arc between decoded frames, but
-                // `video_only` allocates a fresh GpuBgaFrame on every call.
-                // Publishing it at the 60 Hz worker tick made gfx::draw's
-                // Arc::ptr_eq snapshot gate fire every tick, so the offscreen
-                // compose pass never dropped to the video's real 15/29.97 Hz.
-                // Only republish when the decoded planes actually changed.
-                let fresh = self.gpu.as_ref()
-                    .and_then(|f| f.video.as_ref())
-                    .map_or(true, |old| !Arc::ptr_eq(old, &planes));
-                if fresh {
-                    self.gpu = Some(GpuBgaFrame::video_only(planes));
-                    diag::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.videos.is_empty() {
+            // `#VIDEOFILE` was seeded onto the base layer in `from_timeline`
+            // and plays from `#000`; it is not a channel object, so once an
+            // image or another video replaces it on 04 nothing brings it back.
+            // Angolmois INTERNALS: "There may be multiple video files loaded
+            // and played. It plays while it is 'in display', that is, not
+            // replaced by other image or video via data command ... If one
+            // video is shared among multiple layers, the playback status is
+            // shared among them and may restart unexpectedly." Keep one reader
+            // per id, shared by every layer showing it, and only while shown.
+            let mut shown: Vec<(u32, usize)> = Vec::new();
+            for l in 0..4 {
+                if let Some(id) = self.active_video[l] {
+                    if self.videos.contains_key(&id) && !shown.iter().any(|&(x, _)| x == id) {
+                        shown.push((id, l));
+                    }
                 }
+            }
+            for (id, slot) in self.videos.iter_mut() {
+                let displayed = shown.iter().any(|&(x, _)| x == *id);
+                if displayed && slot.reader.is_none() && !slot.open_failed {
+                    match crate::video::VideoReader::open(&slot.path) {
+                        Some(reader) => {
+                            slot.reader = Some(reader);
+                            // `#VIDEOFILE` plays from `#000`; a `#BMPxx` video
+                            // starts at the chart time its id came into display.
+                            slot.since_ms = if *id == VIDEOFILE_ID as u32 {
+                                LEAD_IN_MS as f64
+                            } else { now_ms };
+                            slot.last = None;
+                        }
+                        None => slot.open_failed = true,
+                    }
+                } else if !displayed && slot.reader.is_some() {
+                    slot.reader = None;
+                    slot.last = None;
+                }
+            }
+            let mut layers: Vec<VideoLayer> = Vec::new();
+            let mut fresh = false;
+            for (id, layer) in shown {
+                let Some(slot) = self.videos.get_mut(&id) else { continue };
+                let Some(reader) = slot.reader.as_mut() else { continue };
+                let planes = reader.frame_at((now_ms - slot.since_ms).max(0.0));
+                let Some(planes) = planes else { continue };
+                // `frame_at` reuses the same Arc between decoded frames; a new
+                // GpuBgaFrame at every 60 Hz worker tick would make gfx's
+                // Arc::ptr_eq compose gate fire every tick instead of at the
+                // video's own 15/29.97 Hz cadence.
+                if slot.last.as_ref().map_or(true, |old| !Arc::ptr_eq(old, &planes)) {
+                    slot.last = Some(Arc::clone(&planes));
+                    fresh = true;
+                }
+                layers.push(VideoLayer { id, layer, planes });
+            }
+            // Entering/leaving display changes the draw list even when no new
+            // frame was decoded, so compare the displayed set as well.
+            let same_set = self.gpu.as_ref().is_some_and(|f| {
+                f.videos.len() == layers.len()
+                    && f.videos.iter().zip(&layers).all(|(a, b)| a.id == b.id && a.layer == b.layer)
+            });
+            if (fresh || !same_set) && self.djmax.is_none() {
+                self.gpu = Some(GpuBgaFrame::video_only(layers));
+                diag::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         // VCQ frames stay on the rate-scaled chart clock at 60 frames per
@@ -2181,6 +2352,9 @@ pub struct Play {
     /// 分段练习：谱面时刻（毫秒）的起点 / 终点。
     pub seg_start: Option<f64>,
     pub seg_end: Option<f64>,
+    /// LRC lyrics, shown only when the declared video BGA cannot be played.
+    /// Each entry is (time in ms, text); the renderer picks the current line.
+    pub lyrics: Vec<(f64, String)>,
     /// F5 / F6 触发的选区单次播放：播完暂停而不是循环。
     pub sel_once: bool,
     /// Static cover shown when BGA playback is switched off; always present,
@@ -2454,6 +2628,11 @@ impl Play {
                 midi_player = Some(player);
                 (chart, None, None, warning, None)
             }
+            // A virtual song is never played directly: `start_song` swaps the
+            // row for one of its generated charts before calling `Play::new`.
+            SongFormat::Song => {
+                return Err(Error::Parse("无谱面歌曲需要先生成谱面".into()));
+            }
         };
         if chart.notes.is_empty() {
             return Err(Error::Parse("该难度没有可演奏的音符".into()));
@@ -2546,6 +2725,7 @@ impl Play {
         Ok(Play {
             song,
             chart,
+            lyrics: Vec::new(),
             clock: Clock::new(config.offset_ms, music_rate(music_gear)),
             notes,
             lane_index,
@@ -3221,12 +3401,29 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
         for (libs, out) in enabled.chunks(chunk).zip(parts.chunks_mut(chunk)) {
             scope.spawn(move || {
                 for (i, l) in libs.iter().enumerate() {
-                    out[i] = scan(&l.path, &l.name);
+                    out[i] = scan(&l.path, &l.name, l.kind == LibraryKind::Song);
                 }
             });
         }
     });
     let mut songs: Vec<SongEntry> = parts.into_iter().flatten().collect();
+    // Implicit scan source: charts generated by `chartgen` are always in the
+    // list alongside their source song, but this folder is deliberately NOT
+    // a library in the library manager (no enable/rename/remove entry).
+    let chart_root = crate::chartgen::chart_dir();
+    if chart_root.is_dir() {
+        songs.extend(scan(&chart_root, "生成谱面", false));
+    }
+    // A hidden song is kept on disk; only its virtual entry is suppressed.
+    let hidden = crate::settings::load_hidden_songs();
+    songs.retain(|s| !s.format.is_song() || !hidden.iter().any(|p| p == &s.path));
+    // BPM / duration come from decoding the file (tag values are only hints).
+    #[cfg(feature = "game")]
+    for s in songs.iter_mut().filter(|s| s.format.is_song()) {
+        let (bpm, dur) = crate::chartgen::cached_summary(&s.path);
+        if bpm > 0.0 { s.bpm = bpm; }
+        if dur > 0 { s.durations_s[0] = dur; }
+    }
     // Keep the deterministic order regardless of worker completion order.
     songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     songs
@@ -3334,6 +3531,9 @@ fn toggle_lib(c: &mut LibCtx, k: usize) {
 
 fn delete_lib(c: &mut LibCtx, k: usize) {
     if k < c.libs.len() {
+        // Removing a library also clears its hidden-song records; no audio
+        // or generated chart file is deleted here.
+        crate::settings::clear_hidden_under(&c.libs[k].path);
         c.libs.remove(k);
         c.ui.cursor = c.ui.cursor.min(c.libs.len().saturating_sub(1));
         persist_ctx(c);
@@ -3376,7 +3576,11 @@ fn browse_up(c: &mut LibCtx) {
     b.path_edit = None;
 }
 
-fn browse_add(c: &mut LibCtx) {
+fn browse_add(c: &mut LibCtx) { browse_add_kind(c, LibraryKind::Chart); }
+
+fn browse_add_song_lib(c: &mut LibCtx) { browse_add_kind(c, LibraryKind::Song); }
+
+fn browse_add_kind(c: &mut LibCtx, kind: LibraryKind) {
     // 输入框里打了路径但还没回车时，直接按「添加此文件夹」也生效。
     let mut bad: Option<String> = None;
     let dir: Option<PathBuf> = match &mut c.ui.browse {
@@ -3405,7 +3609,9 @@ fn browse_add(c: &mut LibCtx) {
     }
     let Some(dir) = dir else { return };
     c.ui.error = None;
-    c.libs.push(Library::new(dir));
+    let mut lib = Library::new(dir);
+    lib.kind = kind;
+    c.libs.push(lib);
     c.ui.cursor = c.libs.len() - 1;
     c.ui.browse = None;
     persist_ctx(c);
@@ -3415,7 +3621,10 @@ fn browse_add(c: &mut LibCtx) {
 fn lib_action(c: &mut LibCtx, a: Action) {
     match a {
         Action::SelectLibrary(k) => c.ui.cursor = k,
-        Action::AddLibrary => open_browse(c),
+        Action::AddLibrary => {
+            c.ui.export = None;
+            open_browse(c);
+        },
         Action::RenameLibrary(k) => {
             if k < c.libs.len() {
                 c.ui.cursor = k;
@@ -3427,6 +3636,7 @@ fn lib_action(c: &mut LibCtx, a: Action) {
         Action::BrowseSelect(k) => browse_enter(c, k),
         Action::BrowseUp => browse_up(c),
         Action::BrowseAdd => browse_add(c),
+        Action::BrowseAddSongLib => browse_add_song_lib(c),
         Action::FocusBrowsePath => {
             // 点路径显示区开始一次全新输入；已处于编辑状态时不覆盖内容。
             if let Some(b) = c.ui.browse.as_mut() {
@@ -3496,7 +3706,10 @@ fn update_libraries(c: &mut LibCtx, input: &Input) -> bool {
             return false;
         }
         if input.escape {
-            return false;
+            // Esc closes the folder picker. Coming from "导出歌曲" it should
+            // also leave the library screen and go back to song select.
+            let was_export = c.ui.export.take().is_some();
+            return was_export;
         }
         if input.enter {
             let k = b.cursor;
@@ -3576,6 +3789,7 @@ fn open_edit(app: &mut App, field: EditField) {
         EditField::LevelMax => app.filter.level_max.to_string(),
         EditField::Speed => format!("{:.2}", app.config.scroll_speed),
         EditField::Offset => format!("{:+.0}", app.config.offset_ms),
+        EditField::ChartDiff => String::new(),
     };
     app.edit = Some((field, text));
     app.context = None;
@@ -3614,6 +3828,8 @@ fn commit_edit(app: &mut App) {
                 set_notice(app, format!("请输入 {:.1} ~ {:.1} 之间的数字", MIN_SPEED, MAX_SPEED));
             }
         },
+        // The chart-difficulty box is committed by its own prompt action.
+        EditField::ChartDiff => {},
         EditField::Offset => match text.trim().parse::<i32>() {
             Ok(v) if (-500..=500).contains(&v) => {
                 set_offset(app, v as f64);
@@ -4140,8 +4356,68 @@ fn playback_targets(app: &App) -> Vec<Row> {
     v.iter().copied().find(|r| app.selected.contains(r)).into_iter().collect()
 }
 
+/// Read `<song stem>.lrc` when the generated chart's video BGA is missing.
+/// LRC timestamps are `[mm:ss.xx]`; multiple stamps on one line share text.
+pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue }
+        let mut stamps = Vec::new();
+        let mut rest = line;
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else { break };
+            let tag = &rest[1..end];
+            let mut parts = tag.split(':');
+            let m = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
+            let sec = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
+            if let (Some(m), Some(sec)) = (m, sec) {
+                stamps.push((m * 60.0 + sec) * 1000.0);
+            }
+            rest = &rest[end + 1..];
+        }
+        let text = rest.trim();
+        if text.is_empty() { continue }
+        for t in stamps { out.push((t, text.to_string())); }
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    out
+}
+
+fn maybe_lyrics(song: &SongEntry, chart: &std::path::Path) -> Vec<(f64, String)> {
+    // Priority: play the video BGA whenever it exists; lyrics are the fallback.
+    if crate::chartgen::video_exists(chart) { return Vec::new() }
+    let p = song.path.with_extension("lrc");
+    std::fs::read_to_string(&p).ok().map(|s| parse_lrc(&s)).unwrap_or_default()
+}
+
 fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
     if row.song >= app.songs.len() {
+        return None;
+    }
+    // Virtual "song library" entry: first play asks for difficulties, then
+    // generates charts and plays one of them. Any later play reuses them.
+    if app.songs[row.song].format.is_song() {
+        let charts = crate::chartgen::charts_for(&app.songs[row.song]);
+        if charts.is_empty() {
+            app.chart_prompt = Some(ChartPrompt {
+                row, autoplay, text: String::new(),
+            });
+            app.edit = Some((EditField::ChartDiff, String::new()));
+            return None;
+        }
+        let source = app.songs[row.song].clone();
+        let idx = app.songs.iter().position(|q| q.path == charts[0]);
+        if let Some(i) = idx {
+            let mut r = row;
+            r.song = i;
+            let mut screen = start_song(app, r, autoplay);
+            if let Some(Screen::Playing(p)) = &mut screen {
+                p.lyrics = maybe_lyrics(&source, &charts[0]);
+            }
+            return screen;
+        }
+        set_notice(app, "生成谱面尚未进入曲库，请刷新曲库".to_string());
         return None;
     }
     // 追加显示的「筛选外已选歌曲」也必须能播放，所以查完整列表而非筛选结果。
@@ -4176,7 +4452,20 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         app.music_gear,
         app.note_fx,
     ) {
-        Ok(p) => Some(Screen::Playing(p)),
+        Ok(mut p) => {
+            // Lyrics are the fallback when the declared video BGA is absent.
+            if crate::chartgen::is_generated_chart(&p.song) {
+                // Find the virtual song that owns this generated chart.
+                let src = crate::chartgen::generated_source(&p.song).and_then(|audio| {
+                    app.songs.iter().find(|q| q.format.is_song()
+                        && q.path.file_name().is_some_and(|n| n.to_string_lossy() == audio)).cloned()
+                });
+                if let Some(src) = src {
+                    p.lyrics = maybe_lyrics(&src, &p.song.path);
+                }
+            }
+            Some(Screen::Playing(p))
+        },
         Err(e) => {
             set_notice(app, format!("无法读取谱面：{e}"));
             None
@@ -4349,12 +4638,30 @@ fn open_file_location(path: &Path) -> std::io::Result<()> {
 }
 
 /// 删除歌曲文件：OJN 连同配对的 .ojm，BMS 只删谱面文件本身（`#WAVxx`
-/// 样本可能由多份谱面共用，一律不动）。
+/// 样本可能由多份谱面共用，一律不动）。无谱面歌曲例外：只删它生成的
+/// 谱面，还没生成过就持久化隐藏，音频文件永不删除。
 fn delete_song_files(app: &mut App, song: usize) {
-    let (ojn, ojm) = {
-        let Some(s) = app.songs.get(song) else { return };
-        (s.path.clone(), s.ojm_path.clone())
-    };
+    let Some(entry) = app.songs.get(song).cloned() else { return };
+    if entry.format.is_song() {
+        // "Delete" on a no-chart song only removes its generated charts; the
+        // audio file is never touched. With no chart yet, hide the entry
+        // (persisted) instead of deleting the file.
+        let charts = crate::chartgen::charts_for(&entry);
+        if charts.is_empty() {
+            let mut hidden = crate::settings::load_hidden_songs();
+            if !hidden.contains(&entry.path) { hidden.push(entry.path.clone()); }
+            let _ = crate::settings::save_hidden_songs(&hidden);
+            set_notice(app, "已从歌曲列表隐藏（文件未删除）".to_string());
+        } else {
+            for c in &charts { let _ = fs::remove_file(c); }
+            set_notice(app, format!("已删除 {} 份谱面（歌曲文件保留）", charts.len()));
+        }
+        app.context = None;
+        app.edit = None;
+        rescan(app);
+        return;
+    }
+    let (ojn, ojm) = (entry.path.clone(), entry.ojm_path.clone());
     let mut failed = Vec::new();
     if let Err(e) = fs::remove_file(&ojn) {
         failed.push(format!("{}: {e}", ojn.display()));
@@ -4377,15 +4684,26 @@ fn delete_song_files(app: &mut App, song: usize) {
 }
 
 /// 批量删除已选歌曲的文件；按歌曲去重，规则与单曲删除相同。
+/// 无谱面歌曲走同一套「删谱面 / 持久化隐藏」分流，不进文件删除链。
 /// 与单曲删除共用同一套失败收集与收藏清理，但收藏列表只保存一次。
 fn delete_selected_files(app: &mut App, songs: &[usize]) {
     let mut failed = Vec::new();
     let mut deleted = 0usize;
+    let mut chart_only = Vec::new();
+    let mut hidden = crate::settings::load_hidden_songs();
     for &song in songs {
-        let (ojn, ojm) = {
-            let Some(s) = app.songs.get(song) else { continue };
-            (s.path.clone(), s.ojm_path.clone())
-        };
+        let Some(entry) = app.songs.get(song).cloned() else { continue };
+        if entry.format.is_song() {
+            let charts = crate::chartgen::charts_for(&entry);
+            if charts.is_empty() {
+                if !hidden.contains(&entry.path) { hidden.push(entry.path.clone()); }
+            } else {
+                chart_only.extend(charts);
+            }
+            deleted += 1;
+            continue;
+        }
+        let (ojn, ojm) = (entry.path.clone(), entry.ojm_path.clone());
         let mut ok = true;
         if let Err(e) = fs::remove_file(&ojn) {
             failed.push(format!("{}: {e}", ojn.display()));
@@ -4405,6 +4723,8 @@ fn delete_selected_files(app: &mut App, songs: &[usize]) {
             app.favorites.remove(&ojn);
         }
     }
+    let _ = crate::settings::save_hidden_songs(&hidden);
+    for c in &chart_only { let _ = fs::remove_file(c); }
     let msg = match save_favorites(&app.favorites) {
         Err(e) => format!("收藏列表保存失败：{e}"),
         Ok(()) if failed.is_empty() => format!("已删除 {} 首", deleted),
@@ -4438,6 +4758,75 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
     start_song(app, row, auto)
 }
 
+/// Copy every file a song uses into its own subdirectory of `dest`.
+/// Missing files are skipped; an ungenerated song gets its charts first.
+fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String {
+    let mut copied = 0usize;
+    let mut dirs = 0usize;
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // `app.selected` holds Rows, so one song may appear under several
+    // difficulties. Export each song exactly once.
+    let mut seen_songs = std::collections::HashSet::new();
+    for &i in indices.iter().filter(|&&i| seen_songs.insert(i)) {
+        let Some(song) = app.songs.get(i) else { continue };
+        if song.format.is_song() && crate::chartgen::charts_for(song).is_empty() {
+            crate::chartgen::generate_many(song, &[1]);
+        }
+        let name = if song.title.trim().is_empty() {
+            song.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        } else {
+            song.title.trim().to_string()
+        };
+        let safe: String = name.chars().map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        }).collect();
+        // Same title in two folders still gets its own subdirectory.
+        let mut folder = safe.clone();
+        let mut n = 2;
+        while !used.insert(folder.clone()) {
+            folder = format!("{}_{}", safe, n);
+            n += 1;
+        }
+        let dir = dest.join(folder);
+        if std::fs::create_dir_all(&dir).is_err() { continue }
+        dirs += 1;
+        for src in crate::tags::song_files(song) {
+            let Some(n) = src.file_name() else { continue };
+            if !src.is_file() { continue }
+            if std::fs::copy(&src, dir.join(n)).is_ok() { copied += 1; }
+        }
+    }
+    format!("已导出 {} 首 / {} 个文件", dirs, copied)
+}
+
+/// Confirm the difficulty prompt: generate charts, refresh the list, then
+/// resume the pending PLAY / AUTO action with the first generated chart.
+fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
+    let p = app.chart_prompt.clone()?;
+    let diffs = crate::chartgen::parse_difficulties(&p.text);
+    if diffs.is_empty() {
+        // Keep the prompt and the typed text so the user can fix it in place.
+        set_notice(app, "请输入至少一个难度整数".to_string());
+        return None;
+    }
+    app.chart_prompt = None;
+    app.edit = None;
+    let song = app.songs.get(p.row.song)?.clone();
+    let _ = crate::chartgen::generate_many(&song, &diffs);
+    rescan(app);
+    // Row indices changed after rescan; find the generated chart again.
+    let charts = crate::chartgen::charts_for(&song);
+    let idx = charts.first().and_then(|c| app.songs.iter().position(|q| &q.path == c));
+    let Some(i) = idx else {
+        set_notice(app, "谱面已生成，请再次点击播放".to_string());
+        return None;
+    };
+    let mut r = p.row;
+    r.song = i;
+    start_song(app, r, p.autoplay)
+}
+
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     // 「触发选择或取消选择即视为已选信息变化」：动作发生时清掉正在显示的
@@ -4455,6 +4844,47 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     }
     match a {
         Action::Noop => None,
+        Action::ChartGenConfirm => confirm_chart_prompt(app),
+        Action::ChartGenCancel => {
+            app.chart_prompt = None;
+            app.edit = None;
+            None
+        }
+        Action::ContextExport => {
+            let idx = app.context.map(|m| m.song)
+                .map(|s| vec![s])
+                .unwrap_or_else(|| {
+                    app.selected.iter().map(|r| r.song).collect::<Vec<usize>>()
+                });
+            app.context = None;
+            if idx.is_empty() {
+                set_notice(app, "没有可导出的歌曲".to_string());
+                return None;
+            }
+            app.lib_ui.export = Some(idx);
+            app.screen = Screen::Libraries;
+            open_browse(&mut LibCtx {
+                libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false,
+            });
+            None
+        }
+        Action::ExportCancel => {
+            app.lib_ui.export = None;
+            app.lib_ui.browse = None;
+            app.screen = Screen::Select;
+            None
+        }
+        Action::ExportConfirm => {
+            let dest = app.lib_ui.browse.as_ref().map(|b| b.dir.clone());
+            let idx = app.lib_ui.export.take().unwrap_or_default();
+            app.lib_ui.browse = None;
+            app.screen = Screen::Select;
+            if let Some(d) = dest {
+                let msg = export_songs(app, &d, &idx);
+                set_notice(app, msg);
+            }
+            None
+        }
         Action::ViewCover(s) => {
             // 列表缓存里小/中档是 80x80 缩略图，大图必须单独读 cover 段；
             // 只在点击那一刻解一次，之后由 cover_big 持有。
@@ -4851,6 +5281,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             if app.lib_ui.rename.is_some() || app.lib_ui.browse.is_some() {
                 app.lib_ui.rename = None;
                 app.lib_ui.browse = None;
+                app.lib_ui.export = None;
                 None
             } else {
                 app.notice = None;
@@ -4932,15 +5363,15 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                      ; gate_avg=软件节流等待均值(ms)；无绘制帧的窗口各均值可能为 0\n\
                      ; dt = build + cpu + gate + 事件循环其余部分；cpu 内含 acq\n\
                      ; 事件循环其余部分 = dt_avg - build_avg - cpu_avg - gate_avg（可由现有列相减得到）\n\
-                     ; quads=主pass实例数 compose=窗口内离屏合成次数 uploads=视频上传次数\n\
-                     ; video=视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算)\n\
-                     ; bga=背景类型枚举(0无/1静态封面/2GPU合成/3BMS图层)\n\
+                     ; quads=主pass实例数 compose=窗口内离屏合成次数 uploads=视频上传次数(各视频id分别计)\n\
+                     ; video=最后一次上传的视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算)\n\
+                     ; bga=背景类型枚举(0无/1静态封面/2视频或DJMAX的GPU目标/3BMS图层)\n\
                      ; mf=MFStartup结果(-1未请求/0成功/其它失败码低16位) songs=曲库歌曲数\n\
                      ; libs=启用曲库数 bank=keysound样本数 lrev=窗口内layout_rev增量\n\
                      ; layout=窗口内列表布局重算次数(播放页应为0，非零即选曲布局遍历在播放帧复发)\n\
-                     ; wk=BGA worker advance次数 snap=发布的新GpuBgaFrame快照数\n\
+                     ; wk=BGA worker advance次数 snap=发布的新GpuBgaFrame快照数(新解码帧或显示视频集合变化)\n\
                      ; dec=解码帧数 dec_avg/dec_max=worker侧ReadSample+平面拆分耗时均值/最大(ms)\n\
-                     ; vtex=视频纹理重建次数 vtw/vth=当前按需纹理宽/高(0=本窗口无视频quad)\n\
+                     ; vtex=视频纹理重建次数(每个视频id一套) vtw/vth=最近一次按需纹理宽/高(0=本窗口无视频quad)\n\
                      ; glyph=字形atlas满触发的Draw列表重放次数 spin=gate内yield_now次数(自旋CPU代价)\n",
                 );
             }
@@ -5029,6 +5460,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         | Action::BrowseSelect(_)
         | Action::BrowseUp
         | Action::BrowseAdd
+        | Action::BrowseAddSongLib
         | Action::FocusBrowsePath
         | Action::RenameConfirm
         | Action::RenameCancel => {
@@ -5248,7 +5680,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 | Action::FocusLevelMax
                 | Action::FocusOffset
                 | Action::FocusSpeed
-        )
+        ) || (app.chart_prompt.is_some()
+            && !matches!(a, Action::ChartGenConfirm | Action::ChartGenCancel))
     });
     if !keeps_edit && app.edit.is_some() && (clicked.is_some() || input.click.is_some()) {
         commit_edit(app);
@@ -5345,6 +5778,19 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 }
                 if input.backspace {
                     text.pop();
+                }
+                if field == EditField::ChartDiff {
+                    if let Some(pr) = &mut app.chart_prompt { pr.text = text.clone(); }
+                    if input.enter {
+                        if let Some(screen) = confirm_chart_prompt(app) { app.screen = screen; }
+                        return;
+                    }
+                    if input.escape {
+                        app.chart_prompt = None;
+                        return;
+                    }
+                    app.edit = Some((field, text));
+                    return;
                 }
                 // 搜索框不因返回快捷键失焦：它是边打边筛的，按返回键时
                 // 保留文本与光标，走下面的普通分支继续持有 edit。其余字段

@@ -140,7 +140,8 @@ pub enum Action {
     FocusLevelMin,
     FocusLevelMax,
     ToggleGenre(u8),
-    /// 等级筛选右侧的谱面格式复选（0 O2JAM / 1 BMS / 2 DJMAX / 3 VOS）。
+    /// 等级筛选右侧的谱面格式复选（0 O2JAM / 1 BMS / 2 DJMAX / 3 VOS /
+    /// 4 歌曲，即无谱面歌曲库的虚拟条目）。
     ToggleFormat(u8),
     /// 搜索框右侧按钮：提交搜索词并把列表滚到已选歌曲。
     Search,
@@ -201,6 +202,16 @@ pub enum Action {
     BrowseSelect(usize),
     BrowseUp,
     BrowseAdd,
+    /// 与 BrowseAdd 并列：把当前目录登记为「无谱面歌曲库」。
+    BrowseAddSongLib,
+    /// 右键菜单「导出歌曲」：打开文件夹选择，确认后复制到独立子目录。
+    ContextExport,
+    /// 导出模式下的文件夹选择确认 / 取消。
+    ExportConfirm,
+    ExportCancel,
+    /// 首次播放无谱面歌曲时的难度输入框：确认后生成谱面并继续播放。
+    ChartGenConfirm,
+    ChartGenCancel,
     /// 点击路径显示区，进入可直接输入 / 粘贴路径的编辑框。
     FocusBrowsePath,
     RenameConfirm,

@@ -9,9 +9,10 @@
 //! at ~39 ns/texel of scalar f32 work pinned the whole game to ~30 fps.
 //!
 //! This module restores the division of labour. `BgaWorker` owns the stateful
-//! clip array and the Media Foundation source reader on a dedicated thread and
-//! publishes an `Arc<GpuBgaFrame>` (vertices + decoded sprite bytes + YUV
-//! planes). The render thread only uploads and submits GPU commands.
+//! clip array and one Media Foundation source reader per video currently in
+//! display on a dedicated thread, and publishes an `Arc<GpuBgaFrame>`
+//! (vertices + decoded sprite bytes + YUV planes). The render thread only
+//! uploads and submits GPU commands.
 //!
 //! The worker polls an atomic clock rather than receiving a message per
 //! render frame: at 240 fps that would queue four times as many ticks as the
@@ -72,22 +73,39 @@ pub struct VideoPlanes {
     pub uv: Option<Arc<Vec<u8>>>,
 }
 
+/// One video file currently in display, on one of the four BGA layers.
+/// `id` is the `#BMPxx` / `bga_header` definition id (`VIDEOFILE_ID` for
+/// `#VIDEOFILE`); the renderer keeps one texture set per id so two videos can
+/// be uploaded and drawn independently. Angolmois INTERNALS: "There may be
+/// multiple video files loaded and played ... it plays while it is 'in
+/// display'"; a video shared among layers yields one entry (shared playback
+/// status) rather than two readers.
+#[derive(Clone)]
+pub struct VideoLayer {
+    pub id: u32,
+    pub layer: usize,
+    pub planes: Arc<VideoPlanes>,
+}
+
 /// One 60 Hz BGA frame, produced on the worker and consumed on the renderer.
 pub struct GpuBgaFrame {
     pub quads: Vec<GpuQuad>,
     pub sprites: Vec<GpuSprite>,
-    pub video: Option<Arc<VideoPlanes>>,
+    /// Videos in display, ordered by BGA layer (BASE -> POOR -> LAYER -> LAYER2).
+    pub videos: Vec<VideoLayer>,
 }
 
 impl GpuBgaFrame {
-    pub fn video_only(planes: Arc<VideoPlanes>) -> Arc<Self> {
-        Arc::new(Self { quads: Vec::new(), sprites: Vec::new(), video: Some(planes) })
+    pub fn video_only(videos: Vec<VideoLayer>) -> Arc<Self> {
+        Arc::new(Self { quads: Vec::new(), sprites: Vec::new(), videos })
     }
 }
 
 struct WorkerState {
     frame: Option<Arc<GpuBgaFrame>>,
     layers: [Option<(usize, f32)>; 4],
+    /// Video definition id currently in display on each BGA layer, if any.
+    video_layers: [Option<u32>; 4],
     /// BMS `#BMPxx` layers still go through the atlas quadrants; published as
     /// an Arc snapshot so `gfx::draw` can borrow them without locking.
     bms: Arc<Vec<Arc<BgaImage>>>,
@@ -120,6 +138,7 @@ impl BgaWorker {
             state: Mutex::new(WorkerState {
                 frame: None,
                 layers: track.layers(),
+                video_layers: track.video_layers(),
                 bms: Arc::new(track.frame_images().to_vec()),
             }),
         });
@@ -146,10 +165,12 @@ impl BgaWorker {
                         track.advance(now);
                         let gpu = track.gpu_frame();
                         let layers = track.layers();
+                        let video_layers = track.video_layers();
                         let bms = Arc::new(track.frame_images().to_vec());
                         if let Ok(mut st) = s.state.lock() {
                             st.frame = gpu;
                             st.layers = layers;
+                            st.video_layers = video_layers;
                             st.bms = bms;
                         }
                     }
@@ -201,6 +222,17 @@ impl BgaWorker {
             .unwrap_or([None; 4])
     }
 
+    /// Video definition id in display on each BGA layer (BASE..LAYER2).
+    /// `draw_play` uses index 0, together with `gpu_mode()`, to decide whether
+    /// the base atlas layer is skipped in favour of the composed video quad.
+    pub fn video_layers(&self) -> [Option<u32>; 4] {
+        self.shared
+            .state
+            .lock()
+            .map(|s| s.video_layers)
+            .unwrap_or([None; 4])
+    }
+
     pub fn has_video(&self) -> bool {
         self.has_video
     }
@@ -213,7 +245,7 @@ impl Drop for BgaWorker {
         // while `start_song` builds the next one; joining waits out the
         // worker's current poll AND, if it is inside `track.advance`, a
         // synchronous Media Foundation decode (tens of ms). `Shared` is an
-        // Arc the worker owns, and `BgaTrack` (including the video reader)
+        // Arc the worker owns, and `BgaTrack` (including the video readers)
         // lives in that closure, so detaching keeps every resource alive
         // until the thread exits on its own; nothing is shared with the new
         // worker. This removes the visible hitch on every song transition.
