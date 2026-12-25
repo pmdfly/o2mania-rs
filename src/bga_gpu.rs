@@ -114,11 +114,18 @@ struct WorkerState {
 struct Shared {
     now: AtomicU64,
     stop: AtomicBool,
+    /// Published by the worker after each `advance`: true once every declared
+    /// video reader has failed. The render thread reads this to decide the
+    /// LRC fallback, so "a video file exists" can no longer suppress lyrics
+    /// when Media Foundation cannot decode it.
+    video_failed: AtomicBool,
     state: Mutex<WorkerState>,
 }
 
-/// Handle kept in `Play`. `tick` is a single relaxed atomic store; `frame`
-/// and `bms_frames` are short Mutex-protected clones of Arcs.
+/// Handle kept in `Play`. `tick` is a single relaxed atomic store, and
+/// `video_playback_failed` a single relaxed load of the failure bit the worker
+/// publishes after each `advance`; `frame` and `bms_frames` are short
+/// Mutex-protected clones of Arcs.
 pub struct BgaWorker {
     shared: Arc<Shared>,
     join: Option<JoinHandle<()>>,
@@ -135,6 +142,7 @@ impl BgaWorker {
         let shared = Arc::new(Shared {
             now: AtomicU64::new(f64::to_bits(-1.0)),
             stop: AtomicBool::new(false),
+            video_failed: AtomicBool::new(false),
             state: Mutex::new(WorkerState {
                 frame: None,
                 layers: track.layers(),
@@ -163,6 +171,7 @@ impl BgaWorker {
                         last_frame = clock_frame;
                         crate::game::diag::WORKER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         track.advance(now);
+                        s.video_failed.store(track.video_playback_failed(), Ordering::Relaxed);
                         let gpu = track.gpu_frame();
                         let layers = track.layers();
                         let video_layers = track.video_layers();
@@ -235,6 +244,15 @@ impl BgaWorker {
 
     pub fn has_video(&self) -> bool {
         self.has_video
+    }
+
+    /// Mirrors `BgaTrack::video_playback_failed` as published by the worker:
+    /// true when no video is in display on the timeline, or every declared
+    /// reader failed to open. Used to release the LRC fallback on the play
+    /// screen; unlike `has_video`, this depends on the decoder, not on the
+    /// declared file merely existing. One BGA frame (16 ms) of lag at most.
+    pub fn video_playback_failed(&self) -> bool {
+        self.shared.video_failed.load(Ordering::Relaxed)
     }
 }
 

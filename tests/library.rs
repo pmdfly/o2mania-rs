@@ -3,7 +3,7 @@
 //! the library kind (a no-chart song library must survive a restart).
 //! Libraries now share settings.ini with the `[设置]` section.
 
-use o2mania_rs::library::{exe_dir, folder_name, is_abs_path, parse, resolve, serialize, Library, LibraryKind};
+use o2mania_rs::library::{exe_dir, folder_name, is_abs_path, parse, resolve, serialize, strip_verbatim_prefix, Library, LibraryKind};
 use o2mania_rs::settings::{parse as parse_settings, serialize as serialize_settings, Settings};
 use std::path::PathBuf;
 
@@ -97,6 +97,21 @@ fn song_library_kind_survives_config_roundtrip() {
     assert!(text.contains("kind = 1"));
     assert_eq!(parse(&text), libs);
     assert_eq!(parse(&text)[0].display_name(), "我的音乐[无谱面歌曲]");
+}
+
+#[test]
+fn verbatim_prefix_is_stripped_for_media_foundation() {
+    // canonicalize() produces \\?\D:\... on Windows; bms.rs has already
+    // normalised it to //?/D:/... before the video reader sees it. MF's
+    // source resolver rejects both forms.
+    let p = std::path::Path::new(r"\\?\D:\Music\明日方舟\RADIANT.mp4");
+    assert_eq!(strip_verbatim_prefix(p), PathBuf::from(r"D:\Music\明日方舟\RADIANT.mp4"));
+    let p = std::path::Path::new("//?/D:/Music/RADIANT.mp4");
+    assert_eq!(strip_verbatim_prefix(p), PathBuf::from(r"D:\Music\RADIANT.mp4"));
+    assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\server\share\v.mp4")),
+               PathBuf::from(r"\\server\share\v.mp4"));
+    let plain = std::path::Path::new("D:/Music/RADIANT.mp4");
+    assert_eq!(strip_verbatim_prefix(plain), plain);
 }
 
 #[test]

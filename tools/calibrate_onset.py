@@ -4,9 +4,11 @@
 HISTORICAL ONLY. The three O2Jam*.zip bundles contain 63 OJN files with three
 difficulty sections each; this script reads only their 300-byte headers (no
 Rust toolchain / audio device needed), reports `note_counts / duration` per
-level, and compares it with the old linear fit. Run it from anywhere:
+level, and compares it with the old linear fit. With no arguments it uses the
+supplied pack paths, like verify_chartgen.py / analyze_style.py; paths can also
+be given explicitly:
 
-    python3 tools/calibrate_onset.py /data/inputs/O2Jam.zip /data/inputs/'O2Jam (2).zip' ...
+    python3 tools/calibrate_onset.py [O2Jam.zip ...]
 
 The header's `note_counts` field is much smaller than the notes actually
 played by `chart::build` in these packs (e.g. 377 vs 545 for one level-6
@@ -19,6 +21,7 @@ segment, not the target density. This script is kept to show where the old
 curve came from.
 """
 
+import os
 import struct
 import sys
 import zipfile
@@ -26,6 +29,8 @@ from collections import defaultdict
 
 MS_PER_MEASURE_NUM = 240000.0
 DIFF_NAMES = ("EX", "NX", "HD")
+
+PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
 
 
 def read_ojn(b):
@@ -51,7 +56,8 @@ def old_curve(level):
 def main(paths):
     by_level = defaultdict(list)
     charts = 0
-    for z in paths:
+    zips = [p for p in paths if os.path.isfile(p)] or [p for p in PACKS if os.path.isfile(p)]
+    for z in zips:
         with zipfile.ZipFile(z) as f:
             for name in f.namelist():
                 if not name.lower().endswith(".ojn"):

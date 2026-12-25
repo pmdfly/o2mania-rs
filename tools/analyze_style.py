@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Measure the note style of the supplied real OJN packs.
+"""Measure the playable-note style of the supplied real OJN packs.
 
-This script reads the 63 OJN headers + note packages -- no Rust toolchain or
-audio device needed -- and reports the numbers the generator in chartgen.rs
-aims at (see LEVEL_STATS and tools/verify_chartgen.py):
+Only OJN channels 2..=8 are counted -- what chart::build turns into Notes.
+Channels >= 9 are auto-played samples, and OJM audio containers, .sr files
+and every non-O2JAM example pack are excluded. No Rust toolchain or audio
+device is needed. The generator's numbers live in LEVEL_STATS; this script
+reports the surrounding style for comparison with verify_chartgen.py:
 
-  * 8-second segment coverage (real charts fill essentially every segment)
+  * 8-second segment coverage
   * chord ratios (notes sharing a 15 ms bucket)
   * long-note share and length (note_type 2/3 pairs)
   * per-lane usage
@@ -66,7 +68,7 @@ def main(paths):
     zips = [p for p in zips if os.path.isfile(p)]
     chord = Counter()
     types = Counter()
-    lanes = [0] * 9
+    lanes = [0] * 7
     hold_lens = []
     coverages = []
     by_level = defaultdict(list)
@@ -89,7 +91,7 @@ def main(paths):
                     opens = {}
                     seg = Counter()
                     for measure, channel, ev in packages(b, offsets[i], offsets[i + 1]):
-                        if channel < 2:
+                        if not 2 <= channel <= 8:
                             continue
                         for j, v in enumerate(ev):
                             val, _, nt = v
@@ -100,7 +102,7 @@ def main(paths):
                             buckets[int(t // 15)] += 1
                             seg[int(t // SEG_MS)] += 1
                             lane = channel - 2
-                            if 0 <= lane < 9:
+                            if 0 <= lane < 7:
                                 lanes[lane] += 1
                             if nt == 2:
                                 opens.setdefault(lane, t)

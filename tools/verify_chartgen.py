@@ -26,6 +26,7 @@ MS_PER_MEASURE_NUM = 240000.0
 SEG_MS = 8000.0
 M64 = (1 << 64) - 1
 SLOTS = 192
+GRID_SLOTS = 12  # 1/16 measure = 1/4 beat at 1/192 resolution
 
 PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
 
@@ -75,7 +76,10 @@ def reference(paths):
                     lens = []
                     tp = Counter()
                     for m, ch, ev in packages(b, offs[i], offs[i + 1]):
-                        if ch < 2:
+                        # chart::build sends channel >= 9 to auto samples,
+                        # not to playable lanes. Counting those as notes made
+                        # generated charts ~40% denser than the same level.
+                        if not 2 <= ch <= 8:
                             continue
                         for j, v in enumerate(ev):
                             value, _, nt = v
@@ -124,10 +128,14 @@ def expected_table(pts):
         vs = by[lv]
         m = [statistics.median([v[c] for v in vs]) for c in range(5)]
         v = [0.7 * m[c] + 0.3 * (coef[c][0] + coef[c][1] * lv) for c in range(5)]
-        v[0] = max(4.0, min(13.2, v[0]))
-        v[1] = max(0.20, min(0.70, v[1]))
-        v[2] = max(0.02, min(0.30, v[2]))
-        v[3] = max(0.005, min(0.12, v[3]))
+        # Playable-only charts have genuinely sparse low levels: density ~1.4
+        # notes/s, no chords, no long notes. Old floors (4.0 / 0.20 / 0.02 /
+        # 0.005) were calibrated with auto samples included and forced every
+        # easy chart to be harder than its reference.
+        v[0] = max(1.0, min(13.2, v[0]))
+        v[1] = max(0.0, min(0.70, v[1]))
+        v[2] = max(0.0, min(0.30, v[2]))
+        v[3] = max(0.0, min(0.12, v[3]))
         v[4] = max(150.0, min(900.0, v[4]))
         rows.append((lv, [round(x, 4) for x in v[:4]] + [round(v[4])]))
     return rows, by
@@ -167,26 +175,54 @@ def stats_for(rows, difficulty):
 
 
 def plan_times(onsets, st, bpm, end_ms, scale):
+    """Replay of chartgen::plan_times: 1/4-beat grid, per-segment energy."""
     avg = 1.0 + st[1] + st[2]
     budget = max(8, int(st[0] * end_ms / 1000.0 / avg * scale))
     segs = max(1, math.ceil(end_ms / SEG_MS))
+    grid = 15000.0 / bpm  # 1/4 beat = GRID_SLOTS of the 192-slot measure
+    bounds = [(seg * SEG_MS, min((seg + 1) * SEG_MS, end_ms)) for seg in range(segs)]
+    energy = []
+    for a0, a1 in bounds:
+        energy.append(sum(max(0.0, s) for t, s in onsets if a0 <= t < a1))
+    mean_e = sum(energy) / max(1, segs)
+    wants = []
+    for (a0, a1), e in zip(bounds, energy):
+        g0, g1 = math.ceil(a0 / grid), math.ceil(a1 / grid)
+        cap = max(1, g1 - g0)
+        r = e / mean_e if mean_e > 0 else 1.0
+        w = max(1, round(budget * (a1 - a0) / end_ms * (0.6 + 0.8 * r)))
+        wants.append(min(cap, w))
+    total = sum(wants)
+    if total:
+        norm = []
+        for (a0, a1), w in zip(bounds, wants):
+            cap = max(1, math.ceil(a1 / grid) - math.ceil(a0 / grid))
+            norm.append(max(1, min(cap, round(w * budget / total))))
+        wants = norm
     out = []
-    for seg in range(segs):
-        a0 = seg * SEG_MS
-        a1 = min((seg + 1) * SEG_MS, end_ms)
+    for (a0, a1), want in zip(bounds, wants):
         if a1 <= a0:
             continue
-        want = max(1, round(budget * (a1 - a0) / end_ms))
-        cand = [(t, s) for t, s in onsets if a0 <= t < a1 and s >= 0.08]
-        cand.sort(key=lambda x: -x[1])
-        cand = cand[:want]
-        if len(cand) < want:
-            beat = 60000.0 / max(1.0, bpm) / 2.0
-            step = max((a1 - a0) / want, min(beat, 100.0))
-            t = a0 + step * 0.5
-            while len(cand) < want and t < a1:
-                cand.append((t, 0.25))
-                t += step
+        g0, g1 = math.ceil(a0 / grid), math.ceil(a1 / grid)
+        score = {}
+        for t, s in onsets:
+            if a0 <= t < a1 and s >= 0.08:
+                g = round(t / grid)
+                if g0 <= g < g1:
+                    v = s * (1.35 if g % 2 == 0 else 1.0)
+                    if v > score.get(g, 0.0):
+                        score[g] = v
+        picked = sorted(score, key=lambda g: (-score[g], g))[:want]
+        if len(picked) < want:
+            have = set(picked)
+            order = [g for g in range(g0, g1) if g % 2 == 0] + [g for g in range(g0, g1) if g % 2]
+            for g in order:
+                if len(picked) >= want:
+                    break
+                if g not in have:
+                    picked.append(g)
+                    have.add(g)
+        cand = [(g * grid, score.get(g, 0.25)) for g in picked]
         cand.sort(key=lambda x: x[0])
         out.extend(cand)
     return out
@@ -200,21 +236,26 @@ def plan_notes_once(onsets, st, bpm, end_ms, slot_ms, scale):
     busy = [-1] * 7
     out = []
     last = -1
+    last_base = -1
     singles = 0
     for k, (t, s) in enumerate(times):
         slot = max(0, round(t / slot_ms))
         if slot == last:
             continue
         last = slot
-        h = hash32(k, s) % 1000
-        count = 3 if h < st[2] * 1000 else 2 if h < st[1] * 1000 else 1
-        base = (k * 3 + k // 7) % 7
+        hh = hash32(k, s)
+        count = 3 if hh % 1000 < st[2] * 1000 else 2 if hh % 1000 < st[1] * 1000 else 1
+        base = ((hh >> 3) + k) % 7
+        if base == last_base and hh % 5:
+            base = (base + 1 + (hh >> 7) % 6) % 7
+        last_base = base
+        stride = 1 + hh % 6
         single = count == 1
         hold_time = single and singles % hold_every == hold_every // 3
         if single:
             singles += 1
         for j in range(count):
-            lane = (base + j * 3) % 7
+            lane = (base + j * stride) % 7
             if busy[lane] >= slot:
                 continue
             hold = hold_time and j == 0
@@ -284,12 +325,94 @@ def synthetic_onsets(seed, end_ms):
     return out
 
 
+def real_style(paths):
+    """Rhythm / segment / lane style of the OJN note tables only.
+
+    OJM audio containers, .sr files and every non-O2JAM example pack are
+    excluded: this is the reference the generator's grid, energy modulation
+    and lane spread are tuned against.
+    """
+    gaps, phases, lanes = Counter(), Counter(), Counter()
+    cvs = []
+    charts = 0
+    for z in paths:
+        with zipfile.ZipFile(z) as f:
+            for name in f.namelist():
+                if not name.lower().endswith(".ojn"):
+                    continue
+                b = f.read(name)
+                h = header(b)
+                if not h:
+                    continue
+                bpm, levels, durs, offs = h
+                beat = 60000.0 / max(bpm, 1.0)
+                mm = MS_PER_MEASURE_NUM / max(bpm, 1.0)
+                for i in range(3):
+                    if levels[i] <= 0:
+                        continue
+                    times = set()
+                    for m, ch, ev in packages(b, offs[i], offs[i + 1]):
+                        if not 2 <= ch <= 8:
+                            continue
+                        for j, v in enumerate(ev):
+                            value, _, nt = v
+                            if value == 0 or nt not in (0, 2):
+                                continue
+                            t = m * mm + j * mm / max(len(ev), 1)
+                            times.add(round(t, 3))
+                            lanes[ch - 2] += 1
+                            phases[round((t % (beat * 4)) / (beat * 4) * 16) % 16] += 1
+                    ts = sorted(times)
+                    if not ts:
+                        continue
+                    charts += 1
+                    for a, b2 in zip(ts, ts[1:]):
+                        gaps[round((b2 - a) / beat * 16)] += 1
+                    seg = Counter(int(t // SEG_MS) for t in ts)
+                    vals = [seg[k] for k in range(max(seg, default=0) + 1)]
+                    if len(vals) > 2 and statistics.mean(vals) > 0:
+                        cvs.append(statistics.pstdev(vals) / statistics.mean(vals))
+    tot = sum(gaps.values())
+    pt = sum(phases.values())
+    lt = sum(lanes.values())
+    return {
+        "charts": charts,
+        "beat": (gaps[4] + gaps[8]) / max(1, tot),
+        "odd": sum(c for p, c in phases.items() if p % 2) / max(1, pt),
+        "cv": statistics.median(cvs) if cvs else 0.0,
+        "lanes": [lanes[i] / max(1, lt) for i in range(7)],
+    }
+
+
+def generated_style(notes, slot_ms, bpm, end_ms):
+    beat = 60000.0 / bpm
+    slots = sorted({n[0] for n in notes})
+    gaps = Counter(round((b - a) * slot_ms / beat * 16) for a, b in zip(slots, slots[1:]))
+    phases = Counter((s // GRID_SLOTS) % 16 for s in slots)
+    seg = Counter(int(n[0] * slot_ms // SEG_MS) for n in notes)
+    vals = [seg[k] for k in range(math.ceil(end_ms / SEG_MS))]
+    lanes = Counter(n[1] for n in notes)
+    tot = max(1, len(notes))
+    return {
+        "grid": sum(1 for n in notes if n[0] % GRID_SLOTS == 0) / tot,
+        "beat": (gaps[4] + gaps[8]) / max(1, sum(gaps.values())),
+        "odd": sum(c for p, c in phases.items() if p % 2) / max(1, len(slots)),
+        "cv": statistics.pstdev(vals) / max(1e-6, statistics.mean(vals)),
+        "lanes": [lanes[i] / tot for i in range(7)],
+    }
+
+
 def main(paths):
     packs = [p for p in paths if os.path.isfile(p)] or [p for p in PACKS if os.path.isfile(p)]
     pts = [(lv, v) for lv, *v in reference(packs)]
     ref_rows, by = expected_table(pts)
     rust = rust_table(os.path.join(os.path.dirname(__file__), "..", "src", "chartgen.rs"))
     print("reference charts:", len(pts), "levels:", len(by))
+    rs = real_style(packs)
+    print("OJN-only style (%d charts; OJM audio, .sr and non-O2JAM packs excluded):" % rs["charts"])
+    print("  1/4+1/2-beat gaps %.1f%%   odd 1/4-beat phase %.1f%%   8s density CV %.3f   lanes %s"
+          % (rs["beat"] * 100, rs["odd"] * 100, rs["cv"],
+             [round(x * 100, 1) for x in rs["lanes"]]))
     ok = True
     if len(rust) != len(ref_rows):
         print("FAIL LEVEL_STATS row count", len(rust), "vs", len(ref_rows))
@@ -361,6 +484,19 @@ def main(paths):
             ok = False
         if cover < 0.98:
             print("  FAIL 8s segment coverage")
+            ok = False
+        gs = generated_style(notes, slot_ms, bpm, end_ms)
+        print("        style: grid %.2f  1/4+1/2-beat %.0f%%  odd %.0f%%  8sCV %.2f  lanes %s"
+              % (gs["grid"], gs["beat"] * 100, gs["odd"] * 100, gs["cv"],
+                 [round(x * 100) for x in gs["lanes"]]))
+        # Structural invariants only: rhythm/lane statistics of uniformly
+        # synthetic onsets are not the reference -- real audio onsets carry
+        # the beat structure, and the corpus numbers above are the target.
+        if gs["grid"] < 0.999:
+            print("  FAIL notes off the 1/4-beat grid")
+            ok = False
+        if any(not 0.05 <= x <= 0.25 for x in gs["lanes"]):
+            print("  FAIL lane distribution collapsed")
             ok = False
     print("\nworst density deviation: %.3f" % worst_dev)
     print("ALL CHECKS PASS" if ok else "FAILED")

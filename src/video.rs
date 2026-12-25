@@ -183,8 +183,13 @@ impl VideoReader {
     pub fn open(path: &Path) -> Option<Self> {
         init_media_foundation();
         unsafe {
-            let wide: Vec<u16> = path
-                .to_string_lossy()
+            // Generated charts used to declare `\\?\...` (canonicalize's
+            // verbatim form, with `/` from bms.rs's resolver). MF's source
+            // resolver wants an ordinary local path, not a Win32 device
+            // namespace prefix; old charts still on disk are fixed here too.
+            let dos = crate::library::strip_verbatim_prefix(path)
+                .to_string_lossy().replace('/', "\\");
+            let wide: Vec<u16> = dos
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();

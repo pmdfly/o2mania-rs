@@ -13,11 +13,13 @@
 //! Difficulty style is calibrated against the real OJN packs supplied with
 //! the project (63 OJN / 189 difficulty charts): `LEVEL_STATS` holds the
 //! per-level note density, chord ratios and long-note share/length measured
-//! from the notes actually played, and `tools/verify_chartgen.py` recomputes
-//! the table and checks generated charts against it (including the retry
-//! that keeps the real density within 3% of the level's reference). The
-//! onset envelope decides *which* peaks win inside each 8-second segment;
-//! the per-level budget decides how many. Generated files start with a UTF-8
+//! from the playable lanes (OJN channels 2..=8), and `tools/verify_chartgen.py`
+//! recomputes the table, reports the corpus rhythm/lane style and checks
+//! generated charts against it (including the retry that keeps the real
+//! density within 3% of the level's reference). Onsets are snapped to a
+//! 1/4-beat grid; the onset envelope decides *which* grid points win inside
+//! each 8-second segment, whose energy decides how many. Generated files
+//! start with a UTF-8
 //! BOM so the BMS text decoder never guesses a legacy encoding and mangles
 //! the absolute `#WAV01` declaration.
 
@@ -193,41 +195,44 @@ pub fn analyze(path: &Path) -> Analysis {
 }
 
 /// Per-level style measured from the playable notes of the supplied real OJN
-/// packs (63 OJN / 189 difficulty charts). Fields are
+/// packs (63 OJN / 189 difficulty charts, OJM audio, `.sr` and every other
+/// example pack excluded). Fields are
 /// (level, notes/s, chord>=2 ratio, chord>=3 ratio, hold share, hold ms):
-/// note *starts* only (note_type 0/2), divided by the header duration, and
-/// chord ratios over 15 ms buckets. Values are 0.7 * level median +
-/// 0.3 * per-chart linear fit, clamped to sane ranges; see
-/// `tools/verify_chartgen.py`, which recomputes and checks this table.
+/// note *starts* only (note_type 0/2) on OJN channels 2..=8 -- what
+/// `chart::build` turns into `Note`s. Channels >= 9 are auto-played samples,
+/// not playable lanes; counting them made every generated chart roughly 40%
+/// denser than its reference. Values are 0.7 * level median + 0.3 * per-chart
+/// linear fit, clamped to sane ranges; `tools/verify_chartgen.py` recomputes
+/// and checks this table and reports the corpus rhythm/lane statistics.
 ///
-/// This replaces the earlier `1.017 + 0.4824 * level` curve: that one was
-/// fitted to the OJN header's `note_counts`, which in these packs is much
-/// smaller than the notes actually played (e.g. 377 vs 545 for level 6), so
-/// low-level generated charts were ~3x too easy and high-level ones too hard.
+/// This replaces both the retired `1.017 + 0.4824 * level` curve (fitted to
+/// the OJN header's `note_counts`, which undercounts played notes) and the
+/// previous `LEVEL_STATS` (fitted with auto samples included). Low levels are
+/// now genuinely sparse: ~1.4 notes/s, no chords, no long notes.
 const LEVEL_STATS: &[(u32, f64, f64, f64, f64, f64)] = &[
-    (1, 4.96, 0.415, 0.182, 0.0050, 398.0),
-    (2, 5.62, 0.362, 0.064, 0.0050, 395.0),
-    (3, 5.02, 0.371, 0.099, 0.0050, 392.0),
-    (4, 5.86, 0.286, 0.081, 0.0050, 390.0),
-    (5, 6.34, 0.340, 0.056, 0.0050, 387.0),
-    (6, 6.27, 0.408, 0.079, 0.0050, 384.0),
-    (7, 7.02, 0.375, 0.069, 0.0050, 382.0),
-    (8, 6.23, 0.306, 0.054, 0.0050, 379.0),
-    (9, 6.91, 0.406, 0.102, 0.0050, 376.0),
-    (10, 7.29, 0.373, 0.069, 0.0050, 374.0),
-    (11, 6.89, 0.326, 0.052, 0.0056, 371.0),
-    (12, 8.23, 0.462, 0.154, 0.0064, 368.0),
-    (13, 8.47, 0.417, 0.111, 0.0072, 366.0),
-    (14, 9.63, 0.603, 0.212, 0.0501, 415.0),
-    (15, 11.11, 0.564, 0.195, 0.0088, 360.0),
-    (16, 9.56, 0.554, 0.170, 0.0237, 389.0),
-    (17, 10.46, 0.495, 0.199, 0.0534, 230.0),
-    (18, 10.61, 0.508, 0.181, 0.0557, 359.0),
-    (20, 10.18, 0.534, 0.186, 0.0684, 275.0),
-    (21, 10.64, 0.641, 0.228, 0.0421, 273.0),
-    (23, 10.94, 0.495, 0.214, 0.0970, 203.0),
-    (25, 11.49, 0.509, 0.149, 0.0759, 250.0),
-    (26, 12.12, 0.555, 0.228, 0.0673, 217.0),
+    (1, 1.3879, 0.0746, 0.0, 0.0, 403.0),
+    (2, 2.0228, 0.0456, 0.0, 0.0, 400.0),
+    (3, 2.3959, 0.0822, 0.0001, 0.0001, 397.0),
+    (4, 2.8153, 0.0630, 0.0046, 0.0010, 394.0),
+    (5, 3.1712, 0.0727, 0.0061, 0.0018, 391.0),
+    (6, 3.8717, 0.1473, 0.0140, 0.0026, 388.0),
+    (7, 4.3217, 0.1938, 0.0186, 0.0035, 384.0),
+    (8, 4.8245, 0.2172, 0.0200, 0.0043, 381.0),
+    (9, 4.9371, 0.2671, 0.0350, 0.0052, 378.0),
+    (10, 5.9836, 0.3110, 0.0288, 0.0060, 375.0),
+    (11, 6.2260, 0.2842, 0.0270, 0.0069, 372.0),
+    (12, 6.7613, 0.3199, 0.0484, 0.0077, 369.0),
+    (13, 7.6945, 0.3574, 0.0809, 0.0086, 366.0),
+    (14, 6.9842, 0.5177, 0.1302, 0.0678, 414.0),
+    (15, 8.5768, 0.4615, 0.0671, 0.0103, 360.0),
+    (16, 8.6735, 0.5015, 0.1233, 0.0251, 331.0),
+    (17, 7.8674, 0.3485, 0.0613, 0.0690, 229.0),
+    (18, 9.3040, 0.4992, 0.1024, 0.0626, 357.0),
+    (20, 8.5380, 0.4587, 0.0692, 0.0844, 273.0),
+    (21, 10.1060, 0.6456, 0.2013, 0.0454, 270.0),
+    (23, 10.3328, 0.5040, 0.1619, 0.1051, 199.0),
+    (25, 10.5686, 0.4928, 0.0772, 0.0860, 245.0),
+    (26, 11.0372, 0.5361, 0.1709, 0.0774, 212.0),
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -273,8 +278,9 @@ struct Planned {
     hold_end: Option<u32>,
 }
 
-/// 8-second segments: real packs fill essentially 100% of them, so each gets
-/// its own note budget and onset strength only chooses *which* peaks win.
+/// 8-second segments: real playable charts fill 97% of them, so each gets its
+/// own (energy-modulated) note budget and onset strength only chooses *which*
+/// grid points win.
 const SEG_MS: f64 = 8000.0;
 
 fn hash32(k: usize, s: f32) -> u32 {
@@ -283,42 +289,79 @@ fn hash32(k: usize, s: f32) -> u32 {
     (h & 0xffff) as u32
 }
 
-/// Split the song into 8-second segments and give each its own note budget,
-/// so a loud chorus cannot consume the whole difficulty budget. Onsets are
-/// ranked by strength inside a segment; missing peaks are filled with a
-/// coarse grid so a quiet segment is still playable (real packs have 100%
-/// 8-second segment coverage).
+/// Real OJN charts put ~71% of adjacent note times 1/4 or 1/2 beat apart
+/// (playable lanes of the 189 supplied difficulty charts); only ~22% of notes
+/// sit on the odd 1/4-beat positions. Snap candidates to that grid instead
+/// of quantising raw onset times onto the 1/192-measure slots, which used to
+/// scatter notes across off-grid 1/48-beat positions. The grid is 12 slots
+/// of the 192-slot measure, i.e. `15000 / bpm` ms.
+///
+/// Each 8-second segment gets its own budget, modulated by its onset energy
+/// (real packs cover 97% of segments with a ~0.34 density CV), so a loud
+/// chorus is denser without consuming the whole difficulty budget. Onset
+/// strength still decides *which* grid points win inside a segment; sparse
+/// segments are filled on the same grid, half-beat positions first.
 fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
               scale: f64) -> Vec<(f64, f32)> {
-    // Note starts per time = 1 + P(>=2) + P(>=3). The wanted *note* density
-    // is st.density, so divide by that average to get the number of times.
     let avg = 1.0 + st.p2 + st.p3;
     let budget = (st.density * end_ms / 1000.0 / avg * scale).max(8.0) as usize;
     let segs = ((end_ms / SEG_MS).ceil() as usize).max(1);
-    let mut out = Vec::with_capacity(budget);
-    for seg in 0..segs {
+    let grid = 15_000.0 / bpm.max(1.0) as f64;
+    let bounds: Vec<(f64, f64, i64, i64)> = (0..segs).map(|seg| {
         let a0 = seg as f64 * SEG_MS;
         let a1 = ((seg + 1) as f64 * SEG_MS).min(end_ms);
+        (a0, a1, (a0 / grid).ceil() as i64, (a1 / grid).ceil() as i64)
+    }).collect();
+    let energies: Vec<f64> = bounds.iter().map(|&(a0, a1, _, _)| {
+        a.onsets.iter()
+            .filter(|&&(t, _)| t >= a0 && t < a1)
+            .map(|&(_, s)| (s as f64).max(0.0)).sum()
+    }).collect();
+    let mean_e = energies.iter().sum::<f64>() / segs as f64;
+    let mut wants: Vec<usize> = bounds.iter().zip(&energies).map(|(&(a0, a1, g0, g1), &e)| {
+        let cap = (g1 - g0).max(1) as usize;
+        let r = if mean_e > 0.0 { e / mean_e } else { 1.0 };
+        let w = (budget as f64 * (a1 - a0) / end_ms * (0.6 + 0.8 * r)).round().max(1.0) as usize;
+        w.min(cap)
+    }).collect();
+    let total: usize = wants.iter().sum();
+    if total > 0 {
+        for (w, &(_, _, g0, g1)) in wants.iter_mut().zip(&bounds) {
+            let cap = (g1 - g0).max(1) as usize;
+            *w = ((*w as f64 * budget as f64 / total as f64).round() as usize).clamp(1, cap);
+        }
+    }
+    let mut out = Vec::with_capacity(budget);
+    for (&(a0, a1, g0, g1), &want) in bounds.iter().zip(&wants) {
         if a1 <= a0 { continue }
-        let want = ((budget as f64 * (a1 - a0) / end_ms).round() as usize).max(1);
-        let mut cand: Vec<(f64, f32)> = a.onsets.iter().copied()
-            .filter(|&(t, s)| t >= a0 && t < a1 && s >= 0.08)
-            .collect();
-        cand.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
-        cand.truncate(want);
-        if cand.len() < want {
-            // Fill with an even grid, offset from detected peaks so a sparse
-            // segment never turns into an empty stretch of the chart.
-            let beat = 60_000.0 / bpm.max(1.0) as f64 / 2.0;
-            let step = ((a1 - a0) / (want as f64)).max(beat.min(100.0));
-            let mut t = a0 + step * 0.5;
-            while cand.len() < want && t < a1 {
-                cand.push((t, 0.25));
-                t += step;
+        let mut score: std::collections::BTreeMap<i64, f32> = std::collections::BTreeMap::new();
+        for &(t, s) in &a.onsets {
+            if t >= a0 && t < a1 && s >= 0.08 {
+                let g = (t / grid).round() as i64;
+                if g >= g0 && g < g1 {
+                    let v = s * if g % 2 == 0 { 1.35 } else { 1.0 };
+                    let e = score.entry(g).or_insert(0.0);
+                    if v > *e { *e = v; }
+                }
             }
         }
-        cand.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-        out.extend(cand);
+        let mut cand: Vec<(i64, f32)> = score.into_iter().collect();
+        cand.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
+        cand.truncate(want);
+        if cand.len() < want {
+            let mut have: std::collections::HashSet<i64> =
+                cand.iter().map(|&(g, _)| g).collect();
+            let half_beat = (g0..g1).filter(|g| g % 2 == 0);
+            let off_beat = (g0..g1).filter(|g| g % 2 != 0);
+            for g in half_beat.chain(off_beat) {
+                if cand.len() >= want { break }
+                if have.insert(g) { cand.push((g, 0.25)); }
+            }
+        }
+        let mut times: Vec<(f64, f32)> = cand.iter()
+            .map(|&(g, s)| (g as f64 * grid, s)).collect();
+        times.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        out.extend(times);
     }
     out
 }
@@ -336,21 +379,31 @@ fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
     let mut lane_busy: [i64; 7] = [-1; 7];
     let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
     let mut last_slot = -1i64;
+    let mut last_base = -1i64;
     let mut singles = 0usize;
     for (k, &(t, s)) in times.iter().enumerate() {
         let slot = (t / slot_ms).round().max(0.0) as i64;
         if slot == last_slot { continue }
         last_slot = slot;
-        let h = hash32(k, s) % 1000;
-        let count = if h < (st.p3 * 1000.0) as u32 { 3 }
-                    else if h < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
-        // Coprime stride: every seven first-notes visit all seven lanes.
-        let base = (k * 3 + k / 7) % 7;
+        let hh = hash32(k, s);
+        let d = hh % 1000;
+        let count = if d < (st.p3 * 1000.0) as u32 { 3 }
+                    else if d < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
+        // Hash-driven lanes: a fixed stride made the seven lanes cycle
+        // mechanically. Stride 1..6 is coprime with 7, so a chord's notes
+        // always land on distinct lanes while the pairings vary like the
+        // real packs'. Same-lane repeats are allowed but rare (~6% there).
+        let mut base = ((hh >> 3) as usize + k) % 7;
+        if base as i64 == last_base && hh % 5 != 0 {
+            base = (base + 1 + (hh >> 7) as usize % 6) % 7;
+        }
+        last_base = base as i64;
+        let stride = (1 + hh % 6) as usize;
         let single = count == 1;
         let hold_time = single && singles % hold_every == hold_every / 3;
         if single { singles += 1; }
         for j in 0..count {
-            let lane = (base + j * 3) % 7;
+            let lane = (base + j * stride) % 7;
             // `>=` also blocks the hold's end slot: a tap or a new hold there
             // would collide with the LN tail object on the same lane.
             if lane_busy[lane] >= slot { continue }
@@ -398,8 +451,11 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     // Declaring absolute names lets bms.rs's resolve()/resolve_video() find
     // them without a folder glob or a copy of the (often large) video.
     // canonicalize keeps UNC / relative library roots from producing a
-    // declaration that resolves against assets/chart by accident.
-    let audio = fs::canonicalize(&song.path).unwrap_or_else(|_| song.path.clone())
+    // declaration that resolves against assets/chart by accident. Its
+    // Windows `\\?\` verbatim prefix is stripped: Media Foundation's source
+    // resolver is given a URL and rejects that form.
+    let audio = fs::canonicalize(&song.path).unwrap_or_else(|_| song.path.clone());
+    let audio = crate::library::strip_verbatim_prefix(&audio)
         .to_string_lossy().into_owned();
     let video = Path::new(&audio).with_extension("mp4").to_string_lossy().into_owned();
 
@@ -565,9 +621,3 @@ pub fn relative_declarations(text: &str) -> String {
     out
 }
 
-/// True when the generated chart's declared video BGA resolves to a file.
-/// The lyrics path is only taken when this is false.
-pub fn video_exists(chart_path: &Path) -> bool {
-    let Ok(f) = crate::bms::BmsFile::load_fixed(chart_path) else { return false };
-    f.video_path().is_some()
-}

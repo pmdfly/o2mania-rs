@@ -95,6 +95,24 @@ pub fn is_abs_path(p: &Path) -> bool {
         && (b[2] == b'/' || b[2] == b'\\')
 }
 
+/// `fs::canonicalize` on Windows returns a verbatim path (`\\?\D:\...`).
+/// Rust's file APIs understand it, but Media Foundation's source resolver
+/// takes a URL / ordinary DOS path and rejects that prefix. Strip it for
+/// anything handed to MF, keeping UNC roots as `\\server\share`. The BMS
+/// resolver normalises separators to `/` first, so that form is handled too.
+pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix("//?/")) else {
+        return p.to_path_buf();
+    };
+    let rest = rest.replace('/', "\\");
+    if let Some(unc) = rest.strip_prefix("UNC\\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else {
+        PathBuf::from(rest)
+    }
+}
+
 /// 相对路径按 settings.ini 所在目录（= exe 目录）解析，与 `load()` 拿到的
 /// 默认目录统一成同一种形态再比较。`default_songs_dir()` 在 cwd 恰好是 exe
 /// 目录时返回相对 `assets/songs`，而 parse 会把写回的相对路径读成绝对路径；

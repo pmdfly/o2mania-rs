@@ -2189,6 +2189,22 @@ impl BgaTrack {
         false
     }
 
+    /// True when no video will ever reach the screen: either no video is in
+    /// display anywhere on the timeline, or every declared reader failed to
+    /// open. This, not "a video file exists", is what releases the LRC
+    /// fallback: a declared HEVC file the system cannot decode -- or a chart
+    /// whose `<stem>.mp4` is simply absent -- must not leave the play screen
+    /// with neither video nor lyrics. `all()` is true for an empty `videos`
+    /// map, so the no-video case needs no separate branch. Off Windows no
+    /// Media Foundation reader exists, so the fallback is always allowed.
+    pub fn video_playback_failed(&self) -> bool {
+        #[cfg(windows)]
+        let failed = !self.has_video() || self.videos.values().all(|s| s.open_failed);
+        #[cfg(not(windows))]
+        let failed = true;
+        failed
+    }
+
     /// Video definition id in display on each BGA layer (BASE..LAYER2).
     pub fn video_layers(&self) -> [Option<u32>; 4] {
         self.active_video
@@ -4446,9 +4462,12 @@ pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
     out
 }
 
-fn maybe_lyrics(song: &SongEntry, chart: &std::path::Path) -> Vec<(f64, String)> {
-    // Priority: play the video BGA whenever it exists; lyrics are the fallback.
-    if crate::chartgen::video_exists(chart) { return Vec::new() }
+fn maybe_lyrics(song: &SongEntry) -> Vec<(f64, String)> {
+    // Priority is decided at draw time by BgaWorker::video_playback_failed()
+    // (the worker publishes BgaTrack's failure state): parse the LRC now, but
+    // show it only once no video can reach the screen.
+    // Checking file existence here would suppress lyrics for a declared video
+    // that Media Foundation cannot decode (e.g. HEVC without its extension).
     let p = song.path.with_extension("lrc");
     std::fs::read_to_string(&p).ok().map(|s| parse_lrc(&s)).unwrap_or_default()
 }
@@ -4475,7 +4494,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
             r.song = i;
             let mut screen = start_song(app, r, autoplay);
             if let Some(Screen::Playing(p)) = &mut screen {
-                p.lyrics = maybe_lyrics(&source, &charts[0]);
+                p.lyrics = maybe_lyrics(&source);
             }
             return screen;
         }

@@ -2063,12 +2063,16 @@ fn combo_bar(
     bar_strips(out, x, y, w, h, 1.0, fy, y + h, |_| fill, scale);
 }
 
-/// LRC fallback: shown when the declared video BGA is missing. Centered /
+/// LRC fallback: shown once every declared video BGA has failed to open (or
+/// none was declared) -- not merely when the file is missing. Centered /
 /// right-positioned play fields get lyrics on the left, a left-positioned
 /// field gets them on the right.
 fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
                skin: &Skin, vp: Viewport) {
     if play.lyrics.is_empty() { return }
+    // Video BGA has priority; lyrics only appear once its readers have
+    // actually failed, not merely when a declared file is missing from disk.
+    if !play.bga_track.as_ref().map_or(true, |t| t.video_playback_failed()) { return }
     // LRC timestamps are relative to the audio start; the chart clock starts
     // at LEAD_IN_MS and the whole-song BGM is triggered there, so subtract it
     // or every line appears 1.5 s early.
