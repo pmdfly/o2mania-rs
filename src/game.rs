@@ -4794,7 +4794,20 @@ fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String 
         for src in crate::tags::song_files(song) {
             let Some(n) = src.file_name() else { continue };
             if !src.is_file() { continue }
-            if std::fs::copy(&src, dir.join(n)).is_ok() { copied += 1; }
+            if std::fs::copy(&src, dir.join(n)).is_ok() {
+                copied += 1;
+                // Exported generated charts are flattened into `dir` next to
+                // their audio/video, so their absolute `#WAV01` / `#BMP01`
+                // declarations must become relative to the copy. The original
+                // in assets/chart is never touched.
+                if crate::chartgen::is_generated_chart_path(&src) {
+                    let dst = dir.join(n);
+                    if let Ok(text) = fs::read_to_string(&dst) {
+                        let rewritten = crate::chartgen::relative_declarations(&text);
+                        if rewritten != text { let _ = fs::write(&dst, rewritten); }
+                    }
+                }
+            }
         }
     }
     format!("已导出 {} 首 / {} 个文件", dirs, copied)

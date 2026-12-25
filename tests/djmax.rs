@@ -271,7 +271,8 @@ fn scan_adds_djmax_entry_and_filter() {
     assert_eq!(s.format, SongFormat::Djmax);
     assert_eq!(s.format.index(), 2);
     assert_eq!(FORMAT_NAMES[2], "DJMAX");
-    assert_eq!(FORMAT_IMPLEMENTED, 4);
+    assert_eq!(FORMAT_IMPLEMENTED, 5);
+    assert_eq!(FORMAT_NAMES[4], "歌曲");
     assert_eq!(s.title, "♪ 바람에게 부탁해");
     assert_eq!(s.artist, "Forte_Escape");
     assert_eq!(s.genre_display, "R&B_Fantasy");

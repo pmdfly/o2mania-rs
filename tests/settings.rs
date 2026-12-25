@@ -22,7 +22,7 @@ fn defaults_and_roundtrip() {
     assert_eq!(s.judge_mode, JudgeMode::O2Jam);
     assert_eq!(s.judge_difficulty, JudgeDifficulty::Normal);
     assert_eq!(s.fps_limit, 60);
-    assert_eq!(s.cover_size, 2); // 选曲页默认大封面
+    assert_eq!(s.cover_size, 1); // 选曲页默认中封面
     assert!(!s.vsync);
     assert!(!s.show_fps);
     assert!(s.play_bga);

@@ -68,7 +68,7 @@ pub struct Settings {
     pub key_volume: f32,
     /// `BGSnd` channel group volume (auto-play / BGM samples).
     pub bg_volume: f32,
-    /// 选曲列表封面尺寸档位：0 = 40x40 / 1 = 80x80 / 2 = 160x120（默认大）。
+    /// 选曲列表封面尺寸档位：0 = 40x40 / 1 = 80x80 / 2 = 160x120（默认中）。
     pub cover_size: u8,
     /// 播放界面目标帧率，60..300，步幅 30。垂直同步开启时不生效。
     pub fps_limit: u32,

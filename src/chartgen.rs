@@ -362,12 +362,57 @@ pub fn generated_source(chart: &SongEntry) -> Option<String> {
 }
 
 pub fn is_generated_chart(chart: &SongEntry) -> bool {
-    chart.path.parent().is_some_and(|p| p == chart_dir())
-        && chart.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bms"))
-        && chart.path.file_stem().is_some_and(|s| {
+    is_generated_chart_path(&chart.path)
+}
+
+/// Same test by path, for the exporter which holds `PathBuf`s rather than
+/// `SongEntry`s. Charts in `assets/chart` keep absolute declarations so they
+/// can find the audio/video in the song library; only exported copies need
+/// the relative form.
+pub fn is_generated_chart_path(p: &Path) -> bool {
+    p.parent().is_some_and(|d| d == chart_dir())
+        && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bms"))
+        && p.file_stem().is_some_and(|s| {
             let s = s.to_string_lossy();
             s.rsplit_once('_').is_some_and(|(_, d)| d.parse::<u32>().is_ok())
         })
+}
+
+/// Rewrite a generated chart's absolute `#WAVxx` / `#BMPxx` declarations to
+/// bare file names, so an exported copy resolves them beside itself. The
+/// exporter flattens every file into one subdirectory, and `bms.rs::resolve`
+/// joins declarations onto the chart's own directory, so a bare name is the
+/// correct relative path there. Relative declarations in ordinary BMS charts
+/// are left alone.
+pub fn relative_declarations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, eol) = match line.strip_suffix('\n') {
+            Some(b) => (b.strip_suffix('\r').unwrap_or(b), "\n"),
+            None => (line, ""),
+        };
+        let t = body.trim_start();
+        let upper = t.to_ascii_uppercase();
+        if (upper.starts_with("#WAV") || upper.starts_with("#BMP")) && t.len() > 5 {
+            if let Some((head, name)) = body.split_once(' ') {
+                // Declared names are absolute paths on the generating
+                // platform; normalise separators before inspecting them.
+                let norm = name.trim().replace('\\', "/");
+                if crate::library::is_abs_path(Path::new(&norm)) {
+                    if let Some(f) = Path::new(&norm).file_name() {
+                        out.push_str(head);
+                        out.push(' ');
+                        out.push_str(&f.to_string_lossy().into_owned());
+                        out.push_str(eol);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(body);
+        out.push_str(eol);
+    }
+    out
 }
 
 /// True when the generated chart's declared video BGA resolves to a file.

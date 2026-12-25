@@ -212,7 +212,7 @@ fn scan_finds_every_generation_as_vos() {
     std::fs::copy(fixture("example_vos022.vos"), dir.join("creator.vow")).unwrap();
     let songs = scan(&dir, "VOS", false);
     assert_eq!(songs.len(), names.len() + 1);
-    assert_eq!(FORMAT_IMPLEMENTED, 4);
+    assert_eq!(FORMAT_IMPLEMENTED, 5);
     assert_eq!(FORMAT_NAMES[3], "VOS");
     for s in &songs {
         assert_eq!(s.format, SongFormat::Vos);
