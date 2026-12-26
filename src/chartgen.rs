@@ -11,26 +11,29 @@
 //! the video BGA the user asked to be recorded in the chart.
 //!
 //! Difficulty style is calibrated against the real OJN packs supplied with
-//! the project (63 OJN / 189 difficulty charts, minus the outlier charts
-//! rejected by `tools/verify_chartgen.py`): `LEVEL_STATS` holds the per-level
-//! note density, chord ratios and long-note share/length measured from the
-//! playable lanes (OJN channels 2..=8), with density made monotone in level.
-//! `tools/verify_chartgen.py` recomputes the table, reports the corpus
-//! rhythm/lane style and checks generated charts against it (including the
+//! the project (63 OJN / 189 difficulty charts; 10 density + 21 style
+//! outliers rejected by `tools/analyze_levels.py`, 158 kept): `LEVEL_STATS`
+//! holds the per-level note density, chord ratios and long-note share/length,
+//! while `LEVEL_GAP_W` / `LEVEL_HOLD_MAX` hold the phrase-spacing and
+//! concurrent-hold patterns, all measured from the playable lanes (OJN
+//! channels 2..=8), with density made monotone in level.
+//! `tools/verify_chartgen.py` recomputes the tables, reports the corpus
+//! rhythm/lane style and checks generated charts against them (including the
 //! retry that keeps the real density within 3% of the level's reference).
 //! Onsets come from the non-vocal accompaniment (`tags::accompaniment_pcm`:
 //! centre cancellation plus a kick/bass low-pass), so notes follow the
 //! instruments rather than the lead vocal. They are snapped to a 1/4-beat
 //! grid whose phase is fitted to the music's downbeats / backbeats; the
 //! tiered `beat_weight` puts bar downbeats and beats 2/4 well above the
-//! sixteenth positions. The onset envelope decides *which* grid points win
-//! inside each 8-second segment, whose energy decides how many, and
-//! contiguous constant-spacing phrases build the equal-gap runs real charts
-//! are made of. Lanes
-//! follow the real charts' hand-transition, chord-interval, stair, mirror
-//! and equal-gap statistics (measured by `tools/analyze_patterns.py`), and
-//! long notes go to intro / verse / outro windows of low onset strength but
-//! sustained energy. Generated files start with a UTF-8
+//! sixteenth positions. Each 16-step bar cell gets its own budget from its
+//! onset energy (bounded by the corpus's empty-window rate and longest
+//! silent run), and inside a cell one contiguous constant-spacing phrase
+//! sits on the strongest onset window: that builds the equal-gap runs real
+//! charts are made of without clumping notes into a few distant blocks.
+//! Lanes follow the real charts' hand-transition, chord-interval, stair,
+//! mirror and equal-gap statistics (measured by `tools/analyze_patterns.py`,
+//! used at `PATTERN_EMPHASIS` times the corpus rates), and long notes go to
+//! intro / verse / outro windows of low onset strength but sustained energy. Generated files start with a UTF-8
 //! BOM so the BMS text decoder never guesses a legacy encoding and mangles
 //! the absolute `#WAV01` declaration.
 
@@ -177,9 +180,9 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
     bpm as f32
 }
 
-/// 8-second segments: real playable charts fill 97% of them, so each gets its
-/// own (energy-modulated) note budget and onset strength only chooses *which*
-/// grid points win.
+/// 8-second energy segments: real playable charts fill 97% of them (~0.35
+/// density CV). These drive the section classification and long-note
+/// placement; note budgets now live on 16-step bar cells (see `CELL_STEPS`).
 const SEG_MS: f64 = 8000.0;
 
 /// Weight of one 1/4-beat grid step inside a 4/4 bar (16 steps per bar).
@@ -296,7 +299,8 @@ pub fn analyze(path: &Path) -> Analysis {
 
 /// Per-level style measured from the playable notes of the supplied real OJN
 /// packs (63 OJN / 189 difficulty charts, OJM audio, `.sr` and every other
-/// example pack excluded; 10 outlier charts removed by the verifier). Fields
+/// example pack excluded; 10 density outliers plus 21 multi-dimension style
+/// outliers removed by `tools/analyze_levels.py`, 158 charts kept). Fields
 /// are (level, notes/s, chord>=2 ratio, chord>=3 ratio, hold share, hold ms):
 /// note *starts* only (note_type 0/2) on OJN channels 2..=8 -- what
 /// `chart::build` turns into `Note`s. Channels >= 9 are auto-played samples,
@@ -312,33 +316,109 @@ pub fn analyze(path: &Path) -> Analysis {
 /// previous `LEVEL_STATS` (fitted with auto samples and outliers included).
 /// Low levels are now genuinely sparse: ~1.4 notes/s, no chords, no long notes.
 const LEVEL_STATS: &[(u32, f64, f64, f64, f64, f64)] = &[
-    (1, 1.4110, 0.0081, 0.0, 0.0, 394.0),
-    (2, 2.0554, 0.0515, 0.0, 0.0, 392.0),
-    (3, 2.4941, 0.0963, 0.0, 0.0, 389.0),
-    (4, 2.8591, 0.0628, 0.0045, 0.0005, 387.0),
-    (5, 3.1832, 0.0725, 0.0061, 0.0014, 385.0),
-    (6, 3.8809, 0.1471, 0.0141, 0.0023, 383.0),
-    (7, 4.3521, 0.1972, 0.0177, 0.0032, 381.0),
-    (8, 4.8280, 0.2170, 0.0203, 0.0041, 378.0),
-    (9, 5.1936, 0.2822, 0.0372, 0.0051, 376.0),
-    (10, 5.9815, 0.3107, 0.0291, 0.0060, 374.0),
-    (11, 6.0864, 0.2458, 0.0307, 0.0069, 372.0),
-    (12, 6.7536, 0.3196, 0.0489, 0.0078, 370.0),
-    (13, 7.5594, 0.3426, 0.0816, 0.0087, 367.0),
-    (14, 7.5594, 0.5174, 0.1308, 0.0680, 417.0),
-    (15, 8.5607, 0.4612, 0.0678, 0.0106, 363.0),
-    (16, 8.6546, 0.5011, 0.1240, 0.0255, 335.0),
-    (17, 8.6546, 0.3481, 0.0621, 0.0695, 234.0),
-    (18, 9.2795, 0.4988, 0.1033, 0.0631, 363.0),
-    (20, 9.2795, 0.4583, 0.0702, 0.0851, 280.0),
-    (21, 10.0730, 0.6451, 0.2024, 0.0462, 278.0),
-    (23, 10.2942, 0.5035, 0.1631, 0.1060, 210.0),
-    (25, 10.5244, 0.4922, 0.0785, 0.0871, 257.0),
-    (26, 10.9902, 0.5356, 0.1723, 0.0785, 225.0),
+    (1, 1.4180, 0.0097, 0.0000, 0.0000, 396.0),
+    (2, 2.0471, 0.0544, 0.0000, 0.0000, 394.0),
+    (3, 2.4949, 0.0980, 0.0000, 0.0000, 392.0),
+    (4, 2.8279, 0.0618, 0.0043, 0.0006, 389.0),
+    (5, 3.1341, 0.0789, 0.0060, 0.0015, 387.0),
+    (6, 3.8346, 0.1548, 0.0149, 0.0025, 385.0),
+    (7, 4.3167, 0.2005, 0.0208, 0.0034, 383.0),
+    (8, 4.7931, 0.2299, 0.0210, 0.0044, 381.0),
+    (9, 5.0263, 0.2903, 0.0384, 0.0053, 378.0),
+    (10, 5.9609, 0.3127, 0.0298, 0.0063, 376.0),
+    (11, 6.0628, 0.2478, 0.0315, 0.0072, 374.0),
+    (12, 6.7269, 0.3216, 0.0498, 0.0082, 372.0),
+    (13, 7.5296, 0.3446, 0.0827, 0.0091, 370.0),
+    (14, 7.5296, 0.5195, 0.1320, 0.0684, 419.0),
+    (15, 8.5248, 0.4633, 0.0692, 0.0110, 365.0),
+    (16, 8.5248, 0.4767, 0.0930, 0.0400, 311.0),
+    (17, 8.5248, 0.3504, 0.0638, 0.0699, 236.0),
+    (18, 8.5248, 0.5501, 0.1440, 0.0673, 406.0),
+    (20, 8.5248, 0.4606, 0.0723, 0.0856, 283.0),
+    (21, 10.0188, 0.6475, 0.2046, 0.0468, 281.0),
+    (23, 10.2339, 0.5060, 0.1657, 0.1067, 212.0),
+    (25, 10.4579, 0.4948, 0.0813, 0.0878, 260.0),
+    (26, 10.9206, 0.5382, 0.1753, 0.0792, 228.0),
+];
+const LEVEL_GAP_W: &[(u32, [u32; 3])] = &[
+    (1, [1545, 5426, 3029]),
+    (2, [1844, 5351, 2805]),
+    (3, [2132, 5279, 2589]),
+    (4, [2410, 5210, 2380]),
+    (5, [2679, 5143, 2179]),
+    (6, [2938, 5078, 1984]),
+    (7, [3189, 5015, 1796]),
+    (8, [3432, 4954, 1614]),
+    (9, [3667, 4896, 1438]),
+    (10, [3894, 4839, 1267]),
+    (11, [4114, 4784, 1102]),
+    (12, [4328, 4731, 942]),
+    (13, [4535, 4679, 786]),
+    (14, [4736, 4629, 636]),
+    (15, [4931, 4580, 489]),
+    (16, [5120, 4533, 347]),
+    (17, [5304, 4487, 209]),
+    (18, [5468, 4430, 102]),
+    (20, [5666, 4237, 96]),
+    (21, [5758, 4148, 94]),
+    (23, [5928, 3983, 89]),
+    (25, [6083, 3832, 85]),
+    (26, [6155, 3762, 83]),
 ];
 
+/// Maximum simultaneous long notes, smoothed from the same corpus
+/// (single-chart high levels are noisy: 15 -> 0, 26 -> 5). Below 14
+/// real charts have no holds at all; above it 2..5 can overlap.
+const LEVEL_HOLD_MAX: &[(u32, usize)] = &[
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 0),
+    (6, 0),
+    (7, 0),
+    (8, 0),
+    (9, 0),
+    (10, 0),
+    (11, 0),
+    (12, 0),
+    (13, 0),
+    (14, 2),
+    (15, 2),
+    (16, 2),
+    (17, 2),
+    (18, 3),
+    (20, 3),
+    (21, 3),
+    (23, 4),
+    (25, 4),
+    (26, 5),
+];
+
+/// Level-independent coverage targets: the kept real charts leave ~8% of
+/// their 1-second windows empty and their longest silent run averages ~4-5 s
+/// (means across the 158 kept charts; single-chart high levels reach 24 s
+/// and are the "clearly above/below" cases rejected by
+/// `tools/analyze_levels.py`). Level 1 is deliberately sparser, matching its
+/// 0.31 observed empty rate.
+const EMPTY_1S: f64 = 0.08;
+const L1_EMPTY_1S: f64 = 0.30;
+const MAX_EMPTY_S: f64 = 5.0;
+/// The user asked for a more *active* use of 对称 / 等距 / 阶梯: the corpus
+/// rates measured by `tools/analyze_patterns.py` are multiplied by this when
+/// deciding whether an equal-gap run becomes a stair / symmetric run / mirror
+/// chord. Density and note counts stay exactly at the level's reference.
+const PATTERN_EMPHASIS: f64 = 1.5;
+
 #[derive(Debug, Clone, Copy)]
-struct LevelStats { density: f64, p2: f64, p3: f64, hold: f64, hold_ms: f64 }
+struct LevelStats {
+    density: f64, p2: f64, p3: f64, hold: f64, hold_ms: f64,
+    /// Phrase-spacing weights for 1 / 2 / 4 grid steps (see LEVEL_GAP_W).
+    gap_w: [u32; 3],
+    empty_1s: f64,
+    max_empty_s: f64,
+    hold_max: usize,
+}
 
 /// Style for a requested difficulty. Levels absent from the reference packs
 /// interpolate between neighbours; beyond 26 the last measured style is held
@@ -347,7 +427,13 @@ fn stats_for(difficulty: u32) -> LevelStats {
     let lv = difficulty.max(1).min(99);
     let row = |i: usize| -> (f64, LevelStats) {
         let &(l, d, p2, p3, h, hm) = &LEVEL_STATS[i];
-        (l as f64, LevelStats { density: d, p2, p3, hold: h, hold_ms: hm })
+        (l as f64, LevelStats {
+            density: d, p2, p3, hold: h, hold_ms: hm,
+            gap_w: LEVEL_GAP_W[i].1,
+            empty_1s: if l == 1 { L1_EMPTY_1S } else { EMPTY_1S },
+            max_empty_s: MAX_EMPTY_S,
+            hold_max: LEVEL_HOLD_MAX[i].1,
+        })
     };
     let (l0, a) = row(0);
     if lv as f64 <= l0 { return a }
@@ -359,12 +445,20 @@ fn stats_for(difficulty: u32) -> LevelStats {
         if lv as f64 <= li {
             let (lp, p) = row(i - 1);
             let f = (lv as f64 - lp) / (li - lp);
+            let mix = |x: f64, y: f64| x + (y - x) * f;
             return LevelStats {
-                density: p.density + (s.density - p.density) * f,
-                p2: p.p2 + (s.p2 - p.p2) * f,
-                p3: p.p3 + (s.p3 - p.p3) * f,
-                hold: p.hold + (s.hold - p.hold) * f,
-                hold_ms: p.hold_ms + (s.hold_ms - p.hold_ms) * f,
+                density: mix(p.density, s.density),
+                p2: mix(p.p2, s.p2),
+                p3: mix(p.p3, s.p3),
+                hold: mix(p.hold, s.hold),
+                hold_ms: mix(p.hold_ms, s.hold_ms),
+                gap_w: [0, 1, 2].map(|j| {
+                    (p.gap_w[j] as f64 + (s.gap_w[j] as f64 - p.gap_w[j] as f64) * f)
+                        .round().max(1.0) as u32
+                }),
+                empty_1s: mix(p.empty_1s, s.empty_1s),
+                max_empty_s: mix(p.max_empty_s, s.max_empty_s),
+                hold_max: if f < 0.5 { p.hold_max } else { s.hold_max },
             };
         }
     }
@@ -387,33 +481,33 @@ fn hash32(k: usize, s: f32) -> u32 {
 }
 
 /// 1st-order hand-transition weights: delta 0..6 between the base lanes of
-/// consecutive note times in the outlier-filtered OJN playable lanes (101337
-/// pairs). Delta 1 (right) and 6 (left) are the mild favourites -- the
+/// consecutive note times in the 158 kept OJN charts (69389 pairs,
+/// normalised to 1000). Delta 1 (right) and 6 (left) are the mild favourites -- the
 /// "hand-off" feel -- while a uniform stride cycled the seven lanes
 /// mechanically.
-const LANE_DELTA_W: [u32; 7] = [125, 162, 146, 129, 135, 139, 165];
-/// Interval 1..6 between the two lowest lanes of real 2+-note chords (19827
-/// chords in the filtered corpus): adjacent / near-adjacent hand shapes
+const LANE_DELTA_W: [u32; 7] = [148, 172, 143, 118, 121, 131, 165];
+/// Interval 1..6 between the two lowest lanes of real 2+-note chords (18249
+/// chords in the 158 kept charts, normalised to 1000): adjacent / near-adjacent hand shapes
 /// dominate. Any 1..6 is coprime with 7, so a chord's notes always land on
 /// distinct lanes.
-const CHORD_STEP_W: [u32; 6] = [149, 283, 208, 188, 92, 81];
+const CHORD_STEP_W: [u32; 6] = [146, 287, 213, 187, 90, 76];
 
-/// Pattern statistics of the same 179 kept OJN charts (playable lanes only),
+/// Pattern statistics of the same 158 kept OJN charts (playable lanes only),
 /// measured by `tools/analyze_patterns.py` and checked by `verify_chartgen.py`:
-/// 48.09% of consecutive note gaps repeat the previous gap (等距), 10.70% of
-/// equal-gap runs are constant-step stairs (阶梯), 3.88% are mirror-symmetric
-/// runs, and 25.94% of chords are left/right mirror-symmetric (对称). The stair
-/// step histogram below is over deltas 1..6 on the 7 lanes.
-const STAIR_RATE: f64 = 0.1070;
-const SYM_RUN_RATE: f64 = 0.0388;
-const SYM_CHORD_RATE: f64 = 0.2594;
-const STAIR_STEP_W: [u32; 6] = [280, 57, 40, 45, 33, 190];
+/// 46.01% of consecutive note gaps repeat the previous gap (等距), 10.63% of
+/// equal-gap runs are constant-step stairs (阶梯), 3.89% are mirror-symmetric
+/// runs, and 25.66% of chords are left/right mirror-symmetric (对称). The stair
+/// step histogram below is over deltas 1..6 on the 7 lanes. These are the
+/// corpus baselines; `PATTERN_EMPHASIS` lifts their actual use in generated
+/// charts so the shapes are used more actively than in the average chart.
+const STAIR_RATE: f64 = 0.1063;
+const SYM_RUN_RATE: f64 = 0.0389;
+const SYM_CHORD_RATE: f64 = 0.2566;
+const STAIR_STEP_W: [u32; 6] = [262, 55, 33, 32, 30, 181];
 /// Equal-gap phrase spacing in 1/4-beat grid steps: 1 (1/16), 2 (1/8) and
-/// 4 (1/4). The weights are the real corpus's most common consecutive
-/// gaps (15842 / 18185 / 8539 occurrences), measured by
-/// `tools/analyze_patterns.py`. A phrase fills one contiguous run around a
-/// strong-beat seed, which is how real charts get 48% equal gaps.
-const PHRASE_GAP_W: [u32; 3] = [15842, 18185, 8539];
+/// 4 (1/4). Per-level weights live in `LEVEL_GAP_W` (measured by
+/// `tools/analyze_levels.py`); every cell fills one contiguous run on this
+/// lattice, which is how real charts get 46% equal gaps.
 const PHRASE_GAPS: [i64; 3] = [1, 2, 4];
 
 fn mirror_lane(l: usize) -> usize { 6 - l }
@@ -428,125 +522,173 @@ fn weighted_pick(h: u32, w: &[u32]) -> usize {
     w.len() - 1
 }
 
-/// Real OJN charts put ~71% of adjacent note times 1/4 or 1/2 beat apart;
-/// only ~22% of notes sit on the odd 1/4-beat positions. Candidates are
+/// Real OJN charts put ~75% of adjacent note times 1/4 or 1/2 beat apart;
+/// only ~21% of notes sit on the odd 1/4-beat positions. Candidates are
 /// snapped to a 1/4-beat grid (`15000 / bpm` ms = 12 of the 192 slots per
 /// measure) whose origin is `phase`, fitted to the music's downbeat /
 /// backbeat in `beat_phase`. `beat_weight` makes bar downbeats and beats
-/// 2/4 dominate the weak sixteenth positions by nearly an order of
-/// magnitude (the "大幅提升" weighting).
+/// 2/4 dominate the weak sixteenth positions.
 ///
-/// Each 8-second segment gets its own budget, modulated by its onset energy
-/// (real packs cover 97% of segments with a ~0.34 density CV), so a loud
-/// chorus is denser without consuming the whole difficulty budget. Points
-/// are filled as contiguous constant-spacing phrases (`PHRASE_GAPS`,
-/// weighted by the corpus's gap histogram) seeded at the strongest
-/// remaining onsets: that grows the equal-gap runs measured in the reference
-/// charts (48% of consecutive gaps repeat the previous gap) instead of
-/// scattering isolated notes. Grid points without an onset still carry
-/// `0.25 * beat_weight / 3.2`, so strong-beat onsets always lead.
+/// Every 16-step cell (one 4/4 bar) gets its own budget from the level's
+/// density and the cell's onset energy; the corpus's 1-second-window empty
+/// rate is used as the bar-cell empty rate (at most `st.empty_1s` of cells),
+/// and no silent run exceeds `st.max_empty_s`. This is the fix for
+/// notes clumping into a few phrases with seconds of blank screen in
+/// between: the old segment-wide phrases could put a whole 8-second budget
+/// into one contiguous run.
+///
+/// Inside a cell the notes form *one* contiguous constant-spacing phrase
+/// (`PHRASE_GAPS`, chosen with the level's `gap_w`): the lattice offset and
+/// the phrase window are both chosen by onset strength, so the phrase sits
+/// on the music while staying visually even. Cells share the same grid
+/// origin, so neighbouring bars often continue the same spacing -- the
+/// 等距 runs that stairs / symmetric runs are built from. Grid points
+/// without an onset carry `0.25 * beat_weight / 3.2` as a small floor.
+const CELL_STEPS: i64 = 16;
+
 fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
               scale: f64) -> Vec<(f64, f32)> {
     let avg = 1.0 + st.p2 + st.p3;
     let budget = (st.density * end_ms / 1000.0 / avg * scale).max(8.0) as usize;
-    let segs = ((end_ms / SEG_MS).ceil() as usize).max(1);
     let grid = 15_000.0 / bpm.max(1.0) as f64;
-    let bounds: Vec<(f64, f64, i64, i64)> = (0..segs).map(|seg| {
-        let a0 = seg as f64 * SEG_MS;
-        let a1 = ((seg + 1) as f64 * SEG_MS).min(end_ms);
-        (a0, a1, ((a0 - phase) / grid).ceil() as i64, ((a1 - phase) / grid).ceil() as i64)
+    let g_end = ((end_ms - phase) / grid).ceil().max(0.0) as i64;
+    let n_cells = ((g_end + CELL_STEPS - 1) / CELL_STEPS).max(1) as usize;
+    let mut score: std::collections::BTreeMap<i64, f32> = std::collections::BTreeMap::new();
+    let mut energy = vec![0f64; n_cells];
+    for &(t, s) in &a.onsets {
+        if t < phase || t >= end_ms || s < 0.08 { continue }
+        let g = ((t - phase) / grid).round() as i64;
+        if g < 0 || g >= g_end { continue }
+        energy[(g / CELL_STEPS) as usize] += s as f64;
+        let v = s * beat_weight(g);
+        let e = score.entry(g).or_insert(0.0);
+        if v > *e { *e = v; }
+    }
+    let mean_e = energy.iter().sum::<f64>() / n_cells.max(1) as f64;
+    // Empty cells go to the quietest bars, but never more than
+    // max_empty_s / cell length in a row, so no multi-second blank stays.
+    let cell_ms = CELL_STEPS as f64 * grid;
+    let max_empty_cells = (st.max_empty_s * 1000.0 / cell_ms).floor().max(1.0) as usize;
+    let allow_empty = ((n_cells as f64 * st.empty_1s).round() as usize)
+        .min(n_cells.saturating_sub(1));
+    let mut order: Vec<usize> = (0..n_cells).collect();
+    order.sort_by(|&x, &y| energy[x].partial_cmp(&energy[y]).unwrap().then(x.cmp(&y)));
+    let mut empty = vec![false; n_cells];
+    // Segment coverage is measured on the audio's 8-second windows, which
+    // do not necessarily align with the bar cells (the last one is partial).
+    let n_segs = ((end_ms / SEG_MS).ceil() as usize).max(1);
+    let mut seg_alive = vec![0usize; n_segs];
+    for c in 0..n_cells {
+        let s = ((c as f64 * CELL_STEPS as f64 * grid + phase) / SEG_MS).max(0.0) as usize;
+        if s < n_segs { seg_alive[s] += 1; }
+    }
+    let mut placed_empty = 0usize;
+    for &c in &order {
+        if placed_empty >= allow_empty { break }
+        let before = (0..c).rev().take_while(|&q| empty[q]).count();
+        let after = (c + 1..n_cells).take_while(|&q| empty[q]).count();
+        if before + 1 + after > max_empty_cells { continue }
+        let s = ((c as f64 * CELL_STEPS as f64 * grid + phase) / SEG_MS).max(0.0) as usize;
+        if s < n_segs && seg_alive[s] <= 1 { continue }
+        empty[c] = true;
+        if s < n_segs { seg_alive[s] -= 1; }
+        placed_empty += 1;
+    }
+    let weights: Vec<f64> = (0..n_cells).map(|c| {
+        if empty[c] { 0.0 } else {
+            let r = if mean_e > 0.0 { energy[c] / mean_e } else { 1.0 };
+            0.35 + 0.65 * r
+        }
     }).collect();
-    let energies: Vec<f64> = bounds.iter().map(|&(a0, a1, _, _)| {
-        a.onsets.iter()
-            .filter(|&&(t, _)| t >= a0 && t < a1)
-            .map(|&(_, s)| (s as f64).max(0.0)).sum()
-    }).collect();
-    let mean_e = energies.iter().sum::<f64>() / segs as f64;
-    let mut wants: Vec<usize> = bounds.iter().zip(&energies).map(|(&(a0, a1, g0, g1), &e)| {
-        let cap = (g1 - g0).max(1) as usize;
-        let r = if mean_e > 0.0 { e / mean_e } else { 1.0 };
-        let w = (budget as f64 * (a1 - a0) / end_ms * (0.6 + 0.8 * r)).round().max(1.0) as usize;
-        w.min(cap)
-    }).collect();
-    let total: usize = wants.iter().sum();
-    if total > 0 {
-        for (w, &(_, _, g0, g1)) in wants.iter_mut().zip(&bounds) {
-            let cap = (g1 - g0).max(1) as usize;
-            *w = ((*w as f64 * budget as f64 / total as f64).round() as usize).clamp(1, cap);
+    let wsum: f64 = weights.iter().sum();
+    let cap = CELL_STEPS as usize;
+    let mut wants = vec![0usize; n_cells];
+    if wsum > 0.0 {
+        for c in 0..n_cells {
+            if weights[c] > 0.0 {
+                wants[c] = ((budget as f64 * weights[c] / wsum).round() as usize).clamp(1, cap);
+            }
         }
     }
+    // Clamping changes the total: move single notes between cells by their
+    // marginal energy until the level's density is met exactly.
+    let mut total: usize = wants.iter().sum();
+    let mut guard = 0usize;
+    while total != budget && guard < budget + n_cells {
+        let mut best: Option<(usize, bool, f64)> = None;
+        for c in 0..n_cells {
+            if weights[c] <= 0.0 { continue }
+            if total < budget && wants[c] < cap {
+                let p = weights[c] / (1 + wants[c]) as f64;
+                if best.map_or(true, |(_, _, q)| p > q) { best = Some((c, true, p)); }
+            } else if total > budget && wants[c] > 1 {
+                let p = -(weights[c] / wants[c] as f64);
+                if best.map_or(true, |(_, _, q)| p > q) { best = Some((c, false, p)); }
+            }
+        }
+        let Some((c, add, _)) = best else { break };
+        if add { wants[c] += 1; total += 1; } else { wants[c] -= 1; total -= 1; }
+        guard += 1;
+    }
+    let val = |g: i64| -> f32 {
+        score.get(&g).copied().unwrap_or(0.25 * beat_weight(g) / 3.2)
+    };
     let mut out = Vec::with_capacity(budget);
-    for (&(a0, a1, g0, g1), &want) in bounds.iter().zip(&wants) {
-        if a1 <= a0 { continue }
-        let mut score: std::collections::BTreeMap<i64, f32> = std::collections::BTreeMap::new();
-        for &(t, s) in &a.onsets {
-            if t >= a0 && t < a1 && s >= 0.08 {
-                let g = ((t - phase) / grid).round() as i64;
-                if g >= g0 && g < g1 {
-                    let v = s * beat_weight(g);
-                    let e = score.entry(g).or_insert(0.0);
-                    if v > *e { *e = v; }
-                }
+    for c in 0..n_cells {
+        let want = wants[c];
+        if want == 0 { continue }
+        let g0 = c as i64 * CELL_STEPS;
+        let g1 = g0 + CELL_STEPS;
+        let h = hash32(c, energy[c] as f32);
+        let d = PHRASE_GAPS[weighted_pick(h, &st.gap_w)];
+        // Cell starts are multiples of CELL_STEPS and d divides it, so the
+        // lattice offset is relative to the cell start and shared by all
+        // cells with the same d.
+        let mut best_off = 0i64;
+        let mut best_sum = -1.0f64;
+        for off in 0..d {
+            let mut sum = 0.0f64;
+            let mut g = g0 + off;
+            while g < g1 { sum += val(g) as f64; g += d; }
+            if sum > best_sum { best_sum = sum; best_off = off; }
+        }
+        let mut lat: Vec<i64> = Vec::new();
+        let mut g = g0 + best_off;
+        while g < g1 { lat.push(g); g += d; }
+        let take = want.min(lat.len());
+        let mut bw = 0usize;
+        let mut bs = -1.0f64;
+        for start in 0..=(lat.len() - take) {
+            let sum: f64 = (0..take).map(|i| val(lat[start + i]) as f64).sum();
+            if sum > bs { bs = sum; bw = start; }
+        }
+        let mut chosen: Vec<i64> = lat[bw..bw + take].to_vec();
+        if chosen.len() < want {
+            let mut extra: Vec<(i64, f32)> = (g0..g1)
+                .filter(|g| !chosen.contains(g)).map(|g| (g, val(g))).collect();
+            extra.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
+            for (g, _) in extra {
+                if chosen.len() >= want { break }
+                chosen.push(g);
             }
         }
-        // Every grid point is a candidate: onset strength times its beat
-        // weight where there is one, otherwise a small beat-weighted floor.
-        // Genuine downbeat onsets outrank every fill-in point.
-        let vals: Vec<(i64, f32)> = (g0..g1).map(|g| {
-            (g, score.get(&g).copied().unwrap_or(0.25 * beat_weight(g) / 3.2))
-        }).collect();
-        let mut pool = vals.clone();
-        pool.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
-        let mut have: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let mut cand: Vec<(i64, f32)> = Vec::with_capacity(want);
-        let mut pi = 0usize;
-        let mut phrase = 0usize;
-        while cand.len() < want {
-            while pi < pool.len() && have.contains(&pool[pi].0) { pi += 1 }
-            if pi >= pool.len() { break }
-            let seed = pool[pi].0;
-            let h = hash32(phrase, seed as f32);
-            phrase += 1;
-            let d = PHRASE_GAPS[weighted_pick(h, &PHRASE_GAP_W)];
-            // One phrase = a *contiguous* constant-spacing run around the
-            // seed (never a strongest-first lattice, whose interleaved
-            // phrases would break the equal gaps). Strong-beat onsets still
-            // choose the seeds and the phrase spacing follows the corpus.
-            let mut seq: Vec<i64> = Vec::new();
-            for k in 0..16 {
-                let g = seed + k as i64 * d;
-                if g >= g1 || have.contains(&g) { break }
-                seq.push(g);
-            }
-            for k in 1..16 {
-                let g = seed - k as i64 * d;
-                if g < g0 || have.contains(&g) { break }
-                seq.push(g);
-            }
-            seq.sort_unstable();
-            let valmap = |g: i64| vals[(g - g0) as usize].1;
-            for g in seq {
-                if cand.len() >= want { break }
-                if have.insert(g) { cand.push((g, valmap(g))); }
-            }
-        }
-        let mut times: Vec<(f64, f32)> = cand.iter()
-            .map(|&(g, s)| (phase + g as f64 * grid, s)).collect();
-        times.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-        out.extend(times);
+        chosen.sort_unstable();
+        for g in chosen { out.push((phase + g as f64 * grid, val(g))); }
     }
     out
 }
+
 
 /// Choose long notes after the taps/chords are laid down. The share is exactly
 /// `st.hold * notes`, but the *positions* follow the song's sections: intro /
 /// verse / outro and low-onset-strength, sustained-energy passages are
 /// preferred over a dense chorus. A hold is only kept when no note (including
-/// the LN tail slot) on its lane falls inside its span.
+/// the LN tail slot) on its lane falls inside its span, and no more than
+/// `st.hold_max` holds overlap at once (the corpus's 同时出现的长音符数量).
 fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
              st: LevelStats, slots: u32, hold_slots: u32, slot_ms: f64) {
     let want = (st.hold * out.len() as f64).round() as usize;
-    if want == 0 { return }
+    if want == 0 || st.hold_max == 0 { return }
     let n = a.section_energy.len().max(1);
     let mut scored: Vec<(f64, usize)> = cands.iter().map(|&(idx, s)| {
         let t = out[idx].slot as f64 * slot_ms;
@@ -557,16 +699,36 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
         (score, idx)
     }).collect();
     scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+    let score_order: Vec<usize> = scored.iter().map(|&(_, i)| i).collect();
+    let mut time_order: Vec<usize> = score_order.clone();
+    time_order.sort_by_key(|&i| out[i].slot);
+    // First best-scoring windows, then a chronological pass to fill the
+    // remaining share without letting one loud passage consume the whole
+    // concurrent-hold budget.
+    let mut spans: Vec<(u32, u32)> = Vec::new();
     let mut placed = 0usize;
-    for (_, idx) in scored {
-        if placed >= want { break }
-        let slot = out[idx].slot;
-        let lane = out[idx].lane;
-        let end = (slot + hold_slots).min((slot / slots + 1) * slots - 1);
-        if end <= slot + 1 { continue }
-        if out.iter().any(|q| q.lane == lane && q.slot > slot && q.slot <= end) { continue }
-        out[idx].hold_end = Some(end);
-        placed += 1;
+    for order in [&score_order, &time_order] {
+        for &idx in order {
+            if placed >= want { break }
+            if out[idx].hold_end.is_some() { continue }
+            let slot = out[idx].slot;
+            let lane = out[idx].lane;
+            let end = (slot + hold_slots).min((slot / slots + 1) * slots - 1);
+            if end <= slot + 1 { continue }
+            if out.iter().any(|q| q.lane == lane && q.slot > slot && q.slot <= end) { continue }
+            // `spans` is in placement order, not time order (the scoring pass
+            // comes first), so simply counting holds active at `slot` misses
+            // holds that start later but still overlap this span. Probe every
+            // point where the active count can rise inside [slot, end).
+            let mut probe = vec![slot];
+            for &(s, _) in &spans { if s > slot && s < end { probe.push(s); } }
+            if probe.iter().any(|&p| {
+                1 + spans.iter().filter(|&&(s, e)| s <= p && e > p).count() > st.hold_max
+            }) { continue }
+            out[idx].hold_end = Some(end);
+            spans.push((slot, end));
+            placed += 1;
+        }
     }
 }
 
@@ -574,9 +736,9 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
 /// and chord-interval distribution; on top of that the reference charts'
 /// 对称 / 等距 / 阶梯 patterns are reproduced. Chords come in four-note
 /// phrases so single-note stretches stay long enough for equal gaps,
-/// 25.94% of chords become left/right mirror sets about lane 3, and
-/// equal-gap single-note runs get a constant-step stair or a
-/// mirror-symmetric run at the corpus rates.
+/// mirror-symmetric chords about lane 3 and constant-step stairs /
+/// mirror-symmetric runs are placed at `PATTERN_EMPHASIS` times their
+/// corpus rates (更积极的使用对称/等距/阶梯).
 /// Runs that are not patterned have an accidental constant-delta stair
 /// broken, so the final rates match the reference instead of doubling it.
 fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>> {
@@ -603,7 +765,7 @@ fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>
         } else {
             let stride = 1 + weighted_pick(hh.rotate_right(7) ^ k as u32, &CHORD_STEP_W);
             let h = hh.wrapping_mul(7_189_936) ^ (k as u32).wrapping_mul(3_812_015_801);
-            if (h % 10000) as f64 / 10000.0 < SYM_CHORD_RATE {
+            if (h % 10000) as f64 / 10000.0 < (SYM_CHORD_RATE * PATTERN_EMPHASIS).min(0.6) {
                 // Mirror-symmetric simultaneous press: (l, 6-l), with the
                 // centre lane added for a 3-note chord.
                 let mut l = ((h >> 8) % 7) as usize;
@@ -616,7 +778,8 @@ fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>
                 let mut set = Vec::with_capacity(count);
                 for j in 0..count { set.push((base + j * stride) % 7); }
                 // The plain interval stride also produces mirror chords by
-                // chance; break those so the total stays at the corpus rate.
+                // chance; break those so the total stays at the emphasised
+                // target instead of overshooting it.
                 let mirrored: std::collections::HashSet<usize> =
                     set.iter().map(|&l| mirror_lane(l)).collect();
                 if set.iter().copied().collect::<std::collections::HashSet<usize>>() == mirrored {
@@ -648,7 +811,9 @@ fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>
             let h = hash32(run_id, gap as f32).wrapping_mul(2_654_435_761);
             run_id += 1;
             let r = (h % 10000) as f64 / 10000.0;
-            if r < STAIR_RATE {
+            let stair_rate = (STAIR_RATE * PATTERN_EMPHASIS).min(0.35);
+            let sym_rate = (SYM_RUN_RATE * PATTERN_EMPHASIS).min(0.15);
+            if r < stair_rate {
                 let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
                 let key = (len, step as u32);
                 // Reuse a motif for a repeated phrase (写谱入门: 复制整组
@@ -661,7 +826,7 @@ fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>
                     }).collect()
                 }).clone();
                 for (i, &l) in seq.iter().enumerate() { lanes[k + i] = vec![l]; }
-            } else if r < STAIR_RATE + SYM_RUN_RATE {
+            } else if r < stair_rate + sym_rate {
                 // Symmetric run: the tail mirrors the head about lane 3.
                 let start = ((h >> 6) % 7) as i64;
                 let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);

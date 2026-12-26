@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Check generated-chart difficulty against the same-level real OJN charts.
 
-Recomputes the per-level reference table from the supplied OJN packs,
-rejects the outlier charts (clearly above/below the same-level average or
-the global trend), compares the cleaned monotone table with `LEVEL_STATS`
-in src/chartgen.rs, then replays chartgen's beat-phase fit, tiered downbeat
-/ backbeat weights, equal-gap phrases, hand-transition / mirror / stair /
-symmetric lanes, section-aware long notes and the per-measure BMS channel lines in
-Python. The real corpus's 等距 / 阶梯 / 对称 pattern rates are recomputed
-and compared with the generator's aggregate (tools/analyze_patterns.py
-keeps the same measurement standalone).
+Recomputes the per-level reference tables from the supplied OJN packs,
+rejects the density and multi-dimension style outlier charts, compares the
+cleaned reference tables (density made monotone in level) with `LEVEL_STATS` /
+`LEVEL_GAP_W` / `LEVEL_HOLD_MAX` in src/chartgen.rs, then replays chartgen's
+beat-phase fit,
+tiered downbeat / backbeat weights, bar-cell phrase spacing, hand-transition
+/ mirror / stair / symmetric lanes, section-aware long notes, empty-window
+coverage and the per-measure BMS channel lines in Python. The real corpus's
+等距 / 阶梯 / 对称 pattern rates are recomputed and compared with the
+generator's aggregate (tools/analyze_patterns.py keeps the same measurement
+standalone).
 
     python3 tools/verify_chartgen.py [O2Jam.zip ...]
 
@@ -34,16 +36,20 @@ SLOTS = 192
 GRID_SLOTS = 12  # 1/16 measure = 1/4 beat at 1/192 resolution
 
 # Measured from the playable lanes (OJN channels 2..=8) of the same packs.
-LANE_DELTA_W = [125, 162, 146, 129, 135, 139, 165]
-CHORD_STEP_W = [149, 283, 208, 188, 92, 81]
+LANE_DELTA_W = [148, 172, 143, 118, 121, 131, 165]
+CHORD_STEP_W = [146, 287, 213, 187, 90, 76]
 # Pattern statistics of the same kept charts (tools/analyze_patterns.py).
-EQ_GAP_RATE = 0.4809
-STAIR_RATE = 0.1070
-SYM_RUN_RATE = 0.0388
-SYM_CHORD_RATE = 0.2594
-STAIR_STEP_W = [280, 57, 40, 45, 33, 190]
-PHRASE_GAP_W = [15842, 18185, 8539]
+EQ_GAP_RATE = 0.4601
+STAIR_RATE = 0.1063
+SYM_RUN_RATE = 0.0389
+SYM_CHORD_RATE = 0.2566
+STAIR_STEP_W = [262, 55, 33, 32, 30, 181]
 PHRASE_GAPS = [1, 2, 4]
+CELL_STEPS = 16            # 4/4 bar of 1/4-beat grid steps
+PATTERN_EMPHASIS = 1.5     # 更积极的使用对称/等距/阶梯
+EMPTY_1S = 0.08
+L1_EMPTY_1S = 0.30
+MAX_EMPTY_S = 5.0
 
 PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
 
@@ -190,6 +196,61 @@ def rust_table(path):
     return rows
 
 
+def rust_gap_table(path):
+    text = open(path, encoding="utf-8").read()
+    block = text[text.index("const LEVEL_GAP_W"):]
+    block = block[:block.index("];")]
+    return [(int(a), [int(b), int(c), int(d)])
+            for a, b, c, d in re.findall(r"\((\d+),\s*\[(\d+),\s*(\d+),\s*(\d+)\]\)", block)]
+
+
+def rust_hold_max_table(path):
+    text = open(path, encoding="utf-8").read()
+    block = text[text.index("const LEVEL_HOLD_MAX"):]
+    block = block[:block.index("];")]
+    return [(int(a), int(b)) for a, b in re.findall(r"\((\d+),\s*(\d+)\)", block)]
+
+
+def style_hold_max(tab):
+    """Smoothed concurrent-hold ceiling: none below 14, then 2 rising by
+    one every four levels to at most 5 (raw single-chart high levels are
+    far noisier: 15 -> 0 while 26 -> 5)."""
+    return [(lv, 0 if lv < 14 else min(5, 2 + (lv - 14) // 4))
+            for lv in sorted(tab)]
+
+
+def style_ex(main_rows, gap_rows, hold_rows, difficulty):
+    """Full LevelStats replay: the 5 reference values plus the coverage,
+    phrase-spacing and concurrent-hold fields used by plan_times/add_holds."""
+    lv = max(1, min(99, difficulty))
+    def interp():
+        rows = main_rows
+        if lv <= rows[0][0]: return rows[0][1]
+        if lv >= rows[-1][0]: return rows[-1][1]
+        for i in range(1, len(rows)):
+            if lv <= rows[i][0]:
+                a, b = rows[i-1], rows[i]
+                f = (lv - a[0]) / (b[0] - a[0])
+                return [a[1][c] + (b[1][c] - a[1][c]) * f for c in range(5)]
+    v = interp()
+    # gap / hold tables have the same levels as the main table
+    def table_interp(rows, is_int=False):
+        if lv <= rows[0][0]: return rows[0][1]
+        if lv >= rows[-1][0]: return rows[-1][1]
+        for i in range(1, len(rows)):
+            if lv <= rows[i][0]:
+                a, b = rows[i-1], rows[i]
+                f = (lv - a[0]) / (b[0] - a[0])
+                if is_int: return a[1] if f < 0.5 else b[1]
+                return [round(a[1][c] + (b[1][c] - a[1][c]) * f) for c in range(3)]
+        return rows[-1][1]
+    return dict(d=v[0], p2=v[1], p3=v[2], hold=v[3], hold_ms=v[4],
+                gap_w=table_interp(gap_rows),
+                empty_1s=L1_EMPTY_1S if lv == 1 else EMPTY_1S,
+                max_empty_s=MAX_EMPTY_S,
+                hold_max=table_interp(hold_rows, True))
+
+
 # ---------- chartgen replay ----------
 
 def hash32(k, s):
@@ -263,101 +324,129 @@ def hold_section_weight(k):
     return 1.25 if k in ("intro", "outro") else 0.65 if k == "chorus" else 1.0
 
 
-def stats_for(rows, difficulty):
-    lv = max(1, min(99, difficulty))
-    if lv <= rows[0][0]:
-        return rows[0][1]
-    if lv >= rows[-1][0]:
-        return rows[-1][1]
-    for i in range(1, len(rows)):
-        if lv <= rows[i][0]:
-            a, b = rows[i - 1], rows[i]
-            f = (lv - a[0]) / (b[0] - a[0])
-            return [a[1][c] + (b[1][c] - a[1][c]) * f for c in range(5)]
-    return rows[-1][1]
-
-
 def plan_times(onsets, st, bpm, phase, end_ms, scale):
-    """Replay of chartgen::plan_times: phase-fitted grid, beat weights and
-    adjacency-grown equal-gap runs, per-segment energy."""
-    avg = 1.0 + st[1] + st[2]
-    budget = max(8, int(st[0] * end_ms / 1000.0 / avg * scale))
-    segs = max(1, math.ceil(end_ms / SEG_MS))
+    """Replay of chartgen::plan_times: bar cells, level phrase spacing and
+    onset-strength phrase windows, with corpus-shaped empty-cell limits."""
+    avg = 1.0 + st["p2"] + st["p3"]
+    budget = max(8, int(st["d"] * end_ms / 1000.0 / avg * scale))
     grid = 15000.0 / bpm
-    bounds = [(seg * SEG_MS, min((seg + 1) * SEG_MS, end_ms)) for seg in range(segs)]
-    energy = []
-    for a0, a1 in bounds:
-        energy.append(sum(max(0.0, s) for t, s in onsets if a0 <= t < a1))
-    mean_e = sum(energy) / max(1, segs)
-    wants = []
-    for (a0, a1), e in zip(bounds, energy):
-        g0, g1 = math.ceil((a0 - phase) / grid), math.ceil((a1 - phase) / grid)
-        cap = max(1, g1 - g0)
-        r = e / mean_e if mean_e > 0 else 1.0
-        w = max(1, round(budget * (a1 - a0) / end_ms * (0.6 + 0.8 * r)))
-        wants.append(min(cap, w))
-    total = sum(wants)
-    if total:
-        norm = []
-        for (a0, a1), w in zip(bounds, wants):
-            cap = max(1, math.ceil((a1 - phase) / grid) - math.ceil((a0 - phase) / grid))
-            norm.append(max(1, min(cap, round(w * budget / total))))
-        wants = norm
-    out = []
-    for (a0, a1), want in zip(bounds, wants):
-        if a1 <= a0:
+    g_end = max(0, math.ceil((end_ms - phase) / grid))
+    n_cells = max(1, (g_end + CELL_STEPS - 1) // CELL_STEPS)
+    score = {}
+    energy = [0.0] * n_cells
+    for t, s in onsets:
+        if t < phase or t >= end_ms or s < 0.08:
             continue
-        g0, g1 = math.ceil((a0 - phase) / grid), math.ceil((a1 - phase) / grid)
-        score = {}
-        for t, s in onsets:
-            if a0 <= t < a1 and s >= 0.08:
-                g = round((t - phase) / grid)
-                if g0 <= g < g1:
-                    v = s * beat_weight(g)
-                    if v > score.get(g, 0.0):
-                        score[g] = v
-        vals = [(g, score.get(g, 0.25 * beat_weight(g) / 3.2)) for g in range(g0, g1)]
-        pool = sorted(vals, key=lambda x: (-x[1], x[0]))
-        have = set()
-        picked = []
-        pi = 0
-        phrase = 0
-        while len(picked) < want:
-            while pi < len(pool) and pool[pi][0] in have:
-                pi += 1
-            if pi >= len(pool):
-                break
-            seed = pool[pi][0]
-            h = hash32(phrase, float(seed))
-            phrase += 1
-            d = PHRASE_GAPS[weighted_pick(h, PHRASE_GAP_W)]
-            seq = []
-            for k in range(16):
-                g = seed + k * d
-                if g >= g1 or g in have:
+        g = round((t - phase) / grid)
+        if g < 0 or g >= g_end:
+            continue
+        energy[g // CELL_STEPS] += s
+        v = s * beat_weight(g)
+        if v > score.get(g, 0.0):
+            score[g] = v
+    mean_e = sum(energy) / max(1, n_cells)
+    cell_ms = CELL_STEPS * grid
+    max_empty_cells = max(1, int(st["max_empty_s"] * 1000.0 // cell_ms))
+    allow_empty = min(n_cells - 1, round(n_cells * st["empty_1s"]))
+    order = sorted(range(n_cells), key=lambda c: (energy[c], c))
+    empty = [False] * n_cells
+    n_segs = max(1, math.ceil(end_ms / SEG_MS))
+    seg_of = lambda c: max(0, int((c * CELL_STEPS * grid + phase) // SEG_MS))
+    seg_alive = [0] * n_segs
+    for c in range(n_cells):
+        s = seg_of(c)
+        if s < n_segs:
+            seg_alive[s] += 1
+    placed_empty = 0
+    for c in order:
+        if placed_empty >= allow_empty:
+            break
+        before = 0
+        while c - 1 - before >= 0 and empty[c - 1 - before]:
+            before += 1
+        after = 0
+        while c + 1 + after < n_cells and empty[c + 1 + after]:
+            after += 1
+        if before + 1 + after > max_empty_cells:
+            continue
+        seg = seg_of(c)
+        if seg < n_segs and seg_alive[seg] <= 1:
+            continue
+        empty[c] = True
+        if seg < n_segs:
+            seg_alive[seg] -= 1
+        placed_empty += 1
+    weights = [0.0 if empty[c] else
+               0.35 + 0.65 * (energy[c] / mean_e if mean_e > 0 else 1.0)
+               for c in range(n_cells)]
+    wsum = sum(weights)
+    cap = CELL_STEPS
+    wants = [0] * n_cells
+    if wsum > 0:
+        for c in range(n_cells):
+            if weights[c] > 0:
+                wants[c] = max(1, min(cap, round(budget * weights[c] / wsum)))
+    total = sum(wants)
+    guard = 0
+    while total != budget and guard < budget + n_cells:
+        best = None
+        for c in range(n_cells):
+            if weights[c] <= 0:
+                continue
+            if total < budget and wants[c] < cap:
+                q = weights[c] / (1 + wants[c])
+                if best is None or q > best[2]:
+                    best = (c, True, q)
+            elif total > budget and wants[c] > 1:
+                q = -(weights[c] / wants[c])
+                if best is None or q > best[2]:
+                    best = (c, False, q)
+        if best is None:
+            break
+        c, add, _ = best
+        wants[c] += 1 if add else -1
+        total += 1 if add else -1
+        guard += 1
+    val = lambda g: score.get(g, 0.25 * beat_weight(g) / 3.2)
+    out = []
+    for c in range(n_cells):
+        want = wants[c]
+        if want == 0:
+            continue
+        g0, g1 = c * CELL_STEPS, (c + 1) * CELL_STEPS
+        h = hash32(c, float(energy[c]))
+        d = PHRASE_GAPS[weighted_pick(h, st["gap_w"])]
+        best_off, best_sum = 0, -1.0
+        for off in range(d):
+            total_s = sum(val(g) for g in range(g0 + off, g1, d))
+            if total_s > best_sum:
+                best_sum, best_off = total_s, off
+        lat = list(range(g0 + best_off, g1, d))
+        take = min(want, len(lat))
+        bw, bs = 0, -1.0
+        for start in range(len(lat) - take + 1):
+            q = sum(val(lat[start + i]) for i in range(take))
+            if q > bs:
+                bs, bw = q, start
+        chosen = lat[bw:bw + take][:]
+        if len(chosen) < want:
+            extra = sorted([(g, val(g)) for g in range(g0, g1) if g not in chosen],
+                           key=lambda x: (-x[1], x[0]))
+            for g, _ in extra:
+                if len(chosen) >= want:
                     break
-                seq.append(g)
-            for k in range(1, 16):
-                g = seed - k * d
-                if g < g0 or g in have:
-                    break
-                seq.append(g)
-            for g in sorted(seq):
-                if len(picked) >= want:
-                    break
-                if g not in have:
-                    have.add(g)
-                    picked.append(g)
-        valmap = dict(vals)
-        cand = [(phase + g * grid, valmap[g]) for g in picked]
-        cand.sort(key=lambda x: x[0])
-        out.extend(cand)
+                chosen.append(g)
+        for g in sorted(chosen):
+            out.append((phase + g * grid, val(g)))
     return out
 
 
 def add_holds(out, cands, energy, st, slot_ms, hold_slots):
-    """Replay of chartgen::add_holds (section-aware, low-strength windows)."""
-    want = round(st[3] * len(out))
+    """Replay of chartgen::add_holds (section-aware, low-strength windows,
+    bounded concurrent holds)."""
+    want = round(st["hold"] * len(out))
+    if want == 0 or st["hold_max"] == 0:
+        return
     n = max(1, len(energy))
     scored = []
     for idx, s in cands:
@@ -366,18 +455,29 @@ def add_holds(out, cands, energy, st, slot_ms, hold_slots):
         score = hold_section_weight(kind) * (0.35 + 0.65 * energy[seg]) * (1.0 - 0.6 * min(1.0, s))
         scored.append((score, idx))
     scored.sort(key=lambda x: (-x[0], x[1]))
+    score_order = [i for _, i in scored]
+    time_order = sorted(score_order, key=lambda i: out[i][0])
+    spans = []
     placed = 0
-    for _, idx in scored:
-        if placed >= want:
-            break
-        slot, lane, _ = out[idx]
-        end = min(slot + hold_slots, (slot // SLOTS + 1) * SLOTS - 1)
-        if end <= slot + 1:
-            continue
-        if any(q[1] == lane and slot < q[0] <= end for q in out):
-            continue
-        out[idx] = (slot, lane, end)
-        placed += 1
+    for order in (score_order, time_order):
+        for idx in order:
+            if placed >= want:
+                break
+            slot, lane, he = out[idx]
+            if he is not None:
+                continue
+            end = min(slot + hold_slots, (slot // SLOTS + 1) * SLOTS - 1)
+            if end <= slot + 1:
+                continue
+            if any(q[1] == lane and slot < q[0] <= end for q in out):
+                continue
+            probe = [slot] + [s0 for s0, _ in spans if slot < s0 < end]
+            if any(1 + sum(1 for s0, e0 in spans if s0 <= p < e0) > st["hold_max"]
+                   for p in probe):
+                continue
+            out[idx] = (slot, lane, end)
+            spans.append((slot, end))
+            placed += 1
 
 
 def plan_lanes(times, st, grid):
@@ -389,8 +489,8 @@ def plan_lanes(times, st, grid):
         hh = hash32(k, s)
         phrase_h = ((hash32(k // 4, 1.0) * 2654435761) & 0xFFFFFFFF) \
                    ^ (((k // 4) * 3812015801) & 0xFFFFFFFF)
-        count = (3 if phrase_h % 1000 < st[2] * 1000
-                 else 2 if phrase_h % 1000 < st[1] * 1000 else 1)
+        count = (3 if phrase_h % 1000 < st["p3"] * 1000
+                 else 2 if phrase_h % 1000 < st["p2"] * 1000 else 1)
         delta = weighted_pick((hh * 2654435761) & 0xFFFFFFFF, LANE_DELTA_W)
         base = (prev_base + delta) % 7
         prev_base = base
@@ -400,7 +500,7 @@ def plan_lanes(times, st, grid):
         rot = ((hh >> 7) | ((hh << 25) & 0xFFFFFFFF)) & 0xFFFFFFFF
         stride = 1 + weighted_pick(rot ^ k, CHORD_STEP_W)
         h = ((hh * 7189936) & 0xFFFFFFFF) ^ ((k * 3812015801) & 0xFFFFFFFF)
-        if (h % 10000) / 10000.0 < SYM_CHORD_RATE:
+        if (h % 10000) / 10000.0 < min(0.6, SYM_CHORD_RATE * PATTERN_EMPHASIS):
             l = (h >> 8) % 7
             if l == 3:
                 l = 0
@@ -439,7 +539,9 @@ def plan_lanes(times, st, grid):
             run_id += 1
             r = (h % 10000) / 10000.0
             rot = ((h >> 5) | ((h << 27) & 0xFFFFFFFF)) & 0xFFFFFFFF
-            if r < STAIR_RATE:
+            stair_rate = min(0.35, STAIR_RATE * PATTERN_EMPHASIS)
+            sym_rate = min(0.15, SYM_RUN_RATE * PATTERN_EMPHASIS)
+            if r < stair_rate:
                 step = 1 + weighted_pick(rot, STAIR_STEP_W)
                 key = (length, step)
                 if key in motifs:
@@ -451,7 +553,7 @@ def plan_lanes(times, st, grid):
                     motifs[key] = seq
                 for i, l in enumerate(seq):
                     lanes[k + i] = [l]
-            elif r < STAIR_RATE + SYM_RUN_RATE:
+            elif r < stair_rate + sym_rate:
                 start = (h >> 6) % 7
                 step = 1 + weighted_pick(rot, STAIR_STEP_W)
                 half = (length + 1) // 2
@@ -475,7 +577,7 @@ def plan_notes_once(onsets, st, bpm, phase, energy, end_ms, slot_ms, scale):
     times = plan_times(onsets, st, bpm, phase, end_ms, scale)
     grid = 15000.0 / bpm
     lanes = plan_lanes(times, st, grid)
-    hold_slots = max(2, round(st[4] / max(0.1, slot_ms)))
+    hold_slots = max(2, round(st["hold_ms"] / max(0.1, slot_ms)))
     out = []
     cands = []
     last = -1
@@ -494,7 +596,7 @@ def plan_notes_once(onsets, st, bpm, phase, energy, end_ms, slot_ms, scale):
 
 
 def plan_notes(onsets, st, bpm, phase, energy, end_ms, slot_ms):
-    target = max(8.0, st[0] * end_ms / 1000.0)
+    target = max(8.0, st["d"] * end_ms / 1000.0)
     scale = 1.0
     result = []
     for _ in range(4):
@@ -665,6 +767,22 @@ def real_style(paths, keep):
     }
 
 
+def empty_windows(notes, slot_ms, end_ms):
+    """Fraction of empty 1-second windows and longest silent run (seconds)."""
+    w = Counter(int(n[0] * slot_ms // 1000) for n in notes)
+    n = max(1, int(end_ms // 1000))
+    empty = sum(1 for i in range(n) if w[i] == 0)
+    run = 0
+    longest = 0
+    for i in range(n):
+        if w[i] == 0:
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 0
+    return empty / n, longest
+
+
 def generated_style(notes, slot_ms, bpm, end_ms, phase):
     beat = 60000.0 / bpm
     grid = 15000.0 / bpm
@@ -694,21 +812,34 @@ def generated_style(notes, slot_ms, bpm, end_ms, phase):
 
 
 def main(paths):
+    import analyze_levels as L
     packs = [p for p in paths if os.path.isfile(p)] or [p for p in PACKS if os.path.isfile(p)]
-    charts = reference(packs)
-    kept, keep = filter_outliers(charts)
-    pts = [(lv, v) for _, lv, v in kept]
+    charts, keep, rows = L.collect(packs)
+    kept, dropped = L.reject_style_outliers(rows)
+    keep_final = {ident for ident, _, _ in kept}
+    pts = [(lv, [ft["density"], ft["p2"], ft["p3"], ft["hold_share"],
+                 ft["hold_ms"] if ft["hold_ms"] > 0 else 350.0])
+           for _, lv, ft in kept]
     ref_rows, by = expected_table(pts)
-    rust = rust_table(os.path.join(os.path.dirname(__file__), "..", "src", "chartgen.rs"))
-    print("reference charts: %d kept / %d total (%d outliers removed), levels: %d"
-          % (len(pts), len(charts), len(charts) - len(pts), len(by)))
-    rs = real_style(packs, keep)
+    tab, by_ft = L.level_table(kept)
+    gap_rows = L.smoothed_gap_weights(tab, by_ft)
+    hold_rows = style_hold_max(tab)
+    path = os.path.join(os.path.dirname(__file__), "..", "src", "chartgen.rs")
+    rust = rust_table(path)
+    rust_gap = rust_gap_table(path)
+    rust_hold = rust_hold_max_table(path)
+    print("reference charts: %d kept / %d total (%d density + %d style outliers removed), levels: %d"
+          % (len(pts), len(charts), len(charts) - len(keep), len(dropped), len(by)))
+    rs = real_style(packs, keep_final)
     print("OJN-only style (%d charts; OJM audio, .sr and non-O2JAM packs excluded):" % rs["charts"])
     print("  1/4+1/2-beat gaps %.1f%%   odd 1/4-beat phase %.1f%%   8s density CV %.3f   lanes %s"
           % (rs["beat"] * 100, rs["odd"] * 100, rs["cv"],
              [round(x * 100, 1) for x in rs["lanes"]]))
     print("  equal-gap %.3f  stair %.3f  symmetric run %.3f  symmetric chord %.3f"
           % (rs["eq"], rs["stair"], rs["symrun"], rs["symchord"]))
+    print("  empty 1s windows %.3f  longest silent run %.1fs"
+          % (statistics.median([x["empty_1s"] for _, _, x in kept]),
+             statistics.median([x["max_empty_s"] for _, _, x in kept])))
     ok = True
     if len(rust) != len(ref_rows):
         print("FAIL LEVEL_STATS row count", len(rust), "vs", len(ref_rows))
@@ -727,13 +858,30 @@ def main(paths):
         if worst > 0.01:
             print("FAIL table drift")
             ok = False
+    for label, got, want, tol in [("LEVEL_GAP_W", rust_gap, gap_rows, 2),
+                                  ("LEVEL_HOLD_MAX", rust_hold, hold_rows, 1)]:
+        if len(got) != len(want) or [x[0] for x in got] != [x[0] for x in want]:
+            print("FAIL %s level rows" % label)
+            ok = False
+            continue
+        worst = 0.0
+        for (_, a), (_, b) in zip(got, want):
+            aa, bb = (a, b) if isinstance(a, int) else (a, b)
+            if isinstance(a, list):
+                worst = max(worst, max(abs(x - y) for x, y in zip(a, b)))
+            else:
+                worst = max(worst, abs(a - b))
+        print("%s vs recomputed: worst dev %.1f" % (label, worst))
+        if worst > tol:
+            print("FAIL %s drift" % label)
+            ok = False
 
     print("\nlevel  target  actual  dev   p2(t/a)      p3(t/a)     hold(t/a)   cover  ln  overlaps")
     levels = [1, 3, 5, 8, 10, 13, 15, 18, 21, 26]
     worst_dev = 0.0
     gen_patterns = Counter()
     for lv in levels:
-        st = stats_for(ref_rows, lv)
+        st = style_ex(ref_rows, rust_gap, rust_hold, lv)
         bpm = 148.026
         end_ms = 210000.0
         slot_ms = (MS_PER_MEASURE_NUM / bpm) / SLOTS
@@ -769,9 +917,9 @@ def main(paths):
             for t, l, _ in notes:
                 if l == lane and slot < t <= he:
                     overlaps += 1
-        dev = abs(dens - st[0]) / st[0]
+        dev = abs(dens - st["d"]) / st["d"]
         worst_dev = max(worst_dev, dev)
-        print(f"{lv:5d}  {st[0]:6.2f}  {dens:6.2f} {dev:5.3f}  {st[1]:.3f}/{p2:.3f}  {st[2]:.3f}/{p3:.3f}  {st[3]:.3f}/{hold:.3f}  {cover:.2f}  {ln_lines:3d}({planned_ln:3d})  {overlaps}")
+        print(f"{lv:5d}  {st['d']:6.2f}  {dens:6.2f} {dev:5.3f}  {st['p2']:.3f}/{p2:.3f}  {st['p3']:.3f}/{p3:.3f}  {st['hold']:.3f}/{hold:.3f}  {cover:.2f}  {ln_lines:3d}({planned_ln:3d})  {overlaps}")
         if dev > 0.10:
             print("  FAIL density deviates >10% from same-level reference")
             ok = False
@@ -781,8 +929,23 @@ def main(paths):
         if ln_lines != planned_ln:
             print("  FAIL LN channels dropped by writer")
             ok = False
+        max_concurrent = max((sum(1 for s0, _, e0 in holds if s0 <= s < e0)
+                             for s, _, _ in holds), default=0)
+        if max_concurrent > st["hold_max"]:
+            print("  FAIL %d concurrent holds exceed the level cap %d"
+                  % (max_concurrent, st["hold_max"]))
+            ok = False
         if cover < 0.98:
             print("  FAIL 8s segment coverage")
+            ok = False
+        ew = empty_windows(notes, slot_ms, end_ms)
+        print("        empty 1s windows %.3f / %.3f, longest silent run %ds / %ds"
+              % (ew[0], st["empty_1s"], ew[1], st["max_empty_s"]))
+        if ew[0] > st["empty_1s"] + 0.12:
+            print("  FAIL too many empty 1s windows")
+            ok = False
+        if ew[1] > st["max_empty_s"] + 1:
+            print("  FAIL silent run too long")
             ok = False
         gs = generated_style(notes, slot_ms, bpm, end_ms, phase)
         print("        style: grid %.2f  1/4+1/2-beat %.0f%%  odd %.0f%%  8sCV %.2f  lanes %s"
@@ -809,12 +972,13 @@ def main(paths):
            gp["symrun"] / max(1, gp["runs"]), gp["symchord"] / max(1, gp["chords"]))
     print("\naggregate generated pattern: eq %.3f / %.3f  stair %.3f / %.3f  "
           "symrun %.3f / %.3f  symchord %.3f / %.3f"
-          % (agg[0], EQ_GAP_RATE, agg[1], STAIR_RATE, agg[2], SYM_RUN_RATE,
-             agg[3], SYM_CHORD_RATE))
+          % (agg[0], EQ_GAP_RATE, agg[1], min(0.35, STAIR_RATE * PATTERN_EMPHASIS),
+             agg[2], min(0.15, SYM_RUN_RATE * PATTERN_EMPHASIS),
+             agg[3], min(0.6, SYM_CHORD_RATE * PATTERN_EMPHASIS)))
     for name, got, want, tol in [("equal-gap", agg[0], EQ_GAP_RATE, 0.12),
-                                 ("stair", agg[1], STAIR_RATE, 0.06),
-                                 ("symmetric run", agg[2], SYM_RUN_RATE, 0.05),
-                                 ("symmetric chord", agg[3], SYM_CHORD_RATE, 0.06)]:
+                                 ("stair", agg[1], min(0.35, STAIR_RATE * PATTERN_EMPHASIS), 0.08),
+                                 ("symmetric run", agg[2], min(0.15, SYM_RUN_RATE * PATTERN_EMPHASIS), 0.06),
+                                 ("symmetric chord", agg[3], min(0.6, SYM_CHORD_RATE * PATTERN_EMPHASIS), 0.08)]:
         if abs(got - want) > tol:
             print("  FAIL %s share too far from the OJN reference" % name)
             ok = False

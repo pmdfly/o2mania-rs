@@ -2067,6 +2067,14 @@ fn combo_bar(
     bar_strips(out, x, y, w, h, 1.0, fy, y + h, |_| fill, scale);
 }
 
+/// Scrolling LRC window: the current line sits at the centre, the ±3
+/// neighbouring lines above/below fade out, and the whole column slides
+/// smoothly towards the next line. Only the visible window produces
+/// `BoxText` commands (the alpha is in the quad colour, so no extra draw
+/// calls, textures or passes are needed).
+const LYRIC_RADIUS: usize = 3;
+const LYRIC_LINE_H: f32 = 36.0;
+
 /// LRC fallback: shown once every declared video BGA has failed to open (or
 /// none was declared) -- not merely when the file is missing. Centered /
 /// right-positioned play fields get lyrics on the left, a left-positioned
@@ -2081,14 +2089,30 @@ fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
     // at LEAD_IN_MS and the whole-song BGM is triggered there, so subtract it
     // or every line appears 1.5 s early.
     let now = play.now_ms - LEAD_IN_MS;
-    let line = play.lyrics.iter().rev().find(|&(t, _)| *t <= now).map(|(_, s)| s.as_str());
-    let Some(line) = line else { return };
+    let Some(cur) = play.lyrics.iter().rposition(|&(t, _)| t <= now) else { return };
+    let frac = match play.lyrics.get(cur + 1) {
+        Some(&(t, _)) if t > play.lyrics[cur].0 =>
+            ((now - play.lyrics[cur].0) / (t - play.lyrics[cur].0)).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
     let (x, w) = match pos {
         FieldPosition::Left => (l.x0 + l.field_w + 24.0, (vp.w - l.x0 - l.field_w - 48.0).max(80.0)),
         _ => (24.0, (l.x0 - 48.0).max(80.0)),
     };
-    let y = vp.h * 0.55;
-    box_text(out, line, [x, y - 18.0, w, 36.0], TXT_LARGE, skin.text, true);
+    let cy = vp.h * 0.55;
+    let fade_dist = (LYRIC_RADIUS as f32 + 0.6) * LYRIC_LINE_H;
+    let lo = cur.saturating_sub(LYRIC_RADIUS);
+    let hi = (cur + LYRIC_RADIUS).min(play.lyrics.len() - 1);
+    for i in lo..=hi {
+        let dy = (i as f64 - cur as f64 - frac) * LYRIC_LINE_H as f64;
+        let fade = (1.0f32 - (dy.abs() as f32 / fade_dist).powf(1.5)).clamp(0.0, 1.0);
+        if fade <= 0.01 { continue }
+        let size = if i == cur { TXT_LARGE } else { TXT_LARGE * 0.82 };
+        let alpha = fade * if i == cur { 1.0 } else { 0.85 };
+        box_text(out, &play.lyrics[i].1,
+                 [x, cy + dy as f32 - LYRIC_LINE_H * 0.5, w, LYRIC_LINE_H],
+                 size, skin.text.with_alpha(alpha), true);
+    }
 }
 
 fn draw_play(
