@@ -674,10 +674,31 @@ fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<G
     keys
 }
 
-/// 生成聚合行；只在「按歌曲名排序」且同一分组根下至少两张谱面属于同一首歌
-/// 时生效。组放在该键第一次出现的位置，组内保持原有排序。
+/// 文件夹名排序的分组键：同名文件夹下的行折成一组（用文件夹名而非路径，
+/// 与表头显示的名称一致）。已置顶的「已选」段不参与聚合。
+fn folder_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey>> {
+    let mut keys = vec![None; rows.len()];
+    for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
+        let name: String = app.song_folders.get(r.song).map(|c| c.iter().collect()).unwrap_or_default();
+        keys[i] = Some((PathBuf::new(), format!("folder:{name}")));
+    }
+    keys
+}
+
+/// 歌曲名排序按「同一首歌」聚合（DJMAX tag / BMS keysound 重叠 / 生成谱面
+/// 的源音频）；文件夹名排序按所在文件夹聚合；其它排序不聚合。
+fn group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey>> {
+    match app.sort {
+        SortKey::Title => assign_group_keys(app, rows, pinned_len),
+        SortKey::Folder => folder_group_keys(app, rows, pinned_len),
+        _ => vec![None; rows.len()],
+    }
+}
+
+/// 生成聚合行；只在按歌曲名 / 文件夹名排序且同一分组键下至少两行时生效。
+/// 组放在该键第一次出现的位置，组内保持原有排序。
 fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16>) -> Vec<DisplayRow> {
-    let keys = assign_group_keys(app, rows, pinned_len);
+    let keys = group_keys(app, rows, pinned_len);
     let mut dirs: BTreeMap<GroupKey, Vec<Row>> = BTreeMap::new();
     for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
         if let Some(key) = keys[i].clone() {
@@ -691,7 +712,14 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
             continue;
         }
         let songs: Vec<usize> = song_rows.iter().map(|r| r.song).collect();
+        // A folder group is named after the folder itself; a same-song group
+        // keeps the longest title shared by its difficulties.
         let names: Vec<String> = songs.iter().map(|&i| app.songs[i].title.clone()).collect();
+        let name = if app.sort == SortKey::Folder {
+            key.1.strip_prefix("folder:").unwrap_or(&key.1).to_string()
+        } else {
+            common_name(&names)
+        };
         let artist = same_or(songs.iter().map(|&i| app.songs[i].artist.clone()), "多位");
         let genre = same_or(songs.iter().map(|&i| app.songs[i].genre_display.clone()), "多种");
         let levels: Vec<u16> = song_rows.iter().map(|r| app.songs[r.song].level(r.difficulty)).collect();
@@ -708,7 +736,7 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
             first: song_rows[0],
             covers: songs.iter().take(3).copied().collect(),
             songs,
-            name: common_name(&names),
+            name,
             artist,
             genre,
             level,
@@ -750,7 +778,7 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
 /// 列表显示行序列（含聚合 / 展开）。导航、渲染、跳转锚点共用。
 pub fn display_rows(app: &App) -> Vec<DisplayRow> {
     let (rows, pinned_len) = list_rows(app);
-    if app.sort == SortKey::Title {
+    if app.sort.grouped() {
         build_groups(app, &rows, pinned_len, app.expanded_group)
     } else {
         rows.iter().map(|&r| DisplayRow::Song(r)).collect()
@@ -784,6 +812,15 @@ pub enum SortKey {
 }
 
 impl SortKey {
+    /// Name-based sorts use the two-level quick-jump bar (script class then
+    /// anchor); the numeric sorts keep a single anchor list.
+    pub fn two_level(self) -> bool {
+        matches!(self, SortKey::Title | SortKey::File | SortKey::Folder)
+    }
+    /// Sorts whose rows are folded into per-song / per-folder group rows.
+    pub fn grouped(self) -> bool {
+        matches!(self, SortKey::Title | SortKey::Folder)
+    }
     pub fn from_index(i: u8) -> Self {
         match i {
             0 => SortKey::Title,
@@ -999,7 +1036,7 @@ pub struct SelectState {
     /// 左侧快速跳转锚点栏自己的滚动位置（鼠标移入后滚轮改变），索引进
     /// `jump_items` 的可见条目。
     pub jump_scroll: usize,
-    /// 歌曲名排序时当前展开的第一层分类；一次只展开一个。
+    /// 名称排序时当前展开的第一层分类；一次只展开一个。
     pub jump_open: Option<u8>,
     /// 新扫描到的歌曲默认使用的谱面难度。
     pub difficulty: Difficulty,
@@ -3495,20 +3532,12 @@ fn pick_difficulty(song: &SongEntry, wanted: Difficulty) -> Option<Difficulty> {
 
 pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
     // Each library is an independent directory walk + pak read; the old
-    // sequential loop stalled startup on one core for big packs.
+    // sequential loop stalled startup on one core for big packs. A shared
+    // queue lets a fast library finish and pick up more work instead of being
+    // pinned to a static chunk with the slowest one.
     let enabled: Vec<&Library> = libraries.iter().filter(|l| l.enabled).collect();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get()).unwrap_or(1).min(8).min(enabled.len().max(1));
-    let chunk = ((enabled.len() + workers - 1) / workers).max(1);
-    let mut parts: Vec<Vec<SongEntry>> = (0..enabled.len()).map(|_| Vec::new()).collect();
-    std::thread::scope(|scope| {
-        for (libs, out) in enabled.chunks(chunk).zip(parts.chunks_mut(chunk)) {
-            scope.spawn(move || {
-                for (i, l) in libs.iter().enumerate() {
-                    out[i] = scan(&l.path, &l.name, l.kind == LibraryKind::Song);
-                }
-            });
-        }
+    let parts = crate::songdb::parallel_jobs(enabled, |l| {
+        scan(&l.path, &l.name, l.kind == LibraryKind::Song)
     });
     let mut songs: Vec<SongEntry> = parts.into_iter().flatten().collect();
     // Implicit scan source: charts generated by `chartgen` are always in the
@@ -4092,12 +4121,12 @@ pub struct JumpGroup {
     pub label: String,
     /// 该组首行在 list_rows 中的位置。
     pub pos: usize,
-    /// 歌曲名排序时归属的第一层分类；其它排序恒为 0（单层栏）。
+    /// 名称排序时归属的第一层分类；其它排序恒为 0（单层栏）。
     pub section: u8,
 }
 
-/// 列表内快速跳转的分组。歌曲名按两层：第一层是首字脚本分类，第二层是
-/// 该分类下的锚点；文件名与文件夹名按各自首字给单层锚点；等级每 5 级、
+/// 列表内快速跳转的分组。三种名称排序（歌曲名 / 文件名 / 文件夹名）都是
+/// 两层：第一层是首字脚本分类，第二层是该分类下的锚点；等级每 5 级、
 /// BPM 每 10 一档；收藏按收藏/未收藏；时长排序不设快速跳转。
 /// 相同键只取第一次出现的位置。
 pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
@@ -4143,8 +4172,7 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
                         .unwrap_or_default(),
                 };
                 match text.chars().next() {
-                    Some(c) if app.sort == SortKey::Title => jump_key(c),
-                    Some(c) => (jump_key(c).0, 0),
+                    Some(c) => jump_key(c),
                     None => ("#".to_string(), 0),
                 }
             }
@@ -4161,7 +4189,7 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
     out
 }
 
-/// 快速跳转栏的一个可见条目。歌曲名排序是两层栏：6 个第一层分类，加上
+/// 快速跳转栏的一个可见条目。名称排序是两层栏：6 个第一层分类，加上
 /// 当前展开分类下的第二层锚点；其它排序仍是单层锚点列表。
 #[derive(Debug, Clone)]
 pub struct JumpItem {
@@ -4186,7 +4214,7 @@ pub fn jump_items(app: &App, groups: &[JumpGroup]) -> Vec<JumpItem> {
         .rposition(|g| g.pos <= app.select.scroll)
         .unwrap_or(0);
     let mut items = Vec::new();
-    if app.sort == SortKey::Title {
+    if app.sort.two_level() {
         for (s, name) in JUMP_SECTIONS.iter().enumerate() {
             let expanded = app.select.jump_open == Some(s as u8);
             items.push(JumpItem {
@@ -4268,7 +4296,7 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     }
     diag::LAYOUT_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (rows, pinned_len) = list_rows(app);
-    let grouping = app.sort == SortKey::Title;
+    let grouping = app.sort.grouped();
     let collapsed = if grouping {
         build_groups(app, &rows, pinned_len, None)
     } else {
@@ -4312,7 +4340,7 @@ fn collapse_offscreen(app: &mut App) {
         return;
     }
     let Some(gid) = app.expanded_group else { return };
-    if app.sort != SortKey::Title {
+    if !app.sort.grouped() {
         app.expanded_group = None;
         return;
     }
@@ -4395,7 +4423,7 @@ fn jump_capacity(hits: &[Hit]) -> usize {
         .count()
 }
 
-/// 列表滚动后，两层栏自动展开到当前所属锚点，并把锚点栏滚到该锚点，
+/// 列表滚动后，两层栏自动展开到当前所属分类，并把锚点栏滚到该锚点，
 /// 使 `jump_items` 标出的高亮落在可见范围内。
 fn sync_jump(app: &mut App, hits: &[Hit]) {
     if !matches!(&app.screen, Screen::Select) {
@@ -4412,7 +4440,7 @@ fn sync_jump(app: &mut App, hits: &[Hit]) {
         .iter()
         .rposition(|g| g.pos <= app.select.scroll)
         .unwrap_or(0);
-    app.select.jump_open = if app.sort == SortKey::Title {
+    app.select.jump_open = if app.sort.two_level() {
         Some(groups[gi].section)
     } else {
         None

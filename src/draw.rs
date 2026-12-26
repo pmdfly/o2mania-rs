@@ -158,7 +158,7 @@ pub enum Action {
     ClearSelection,
     /// 左侧快速跳转栏：u16 是 jump_groups 的组索引。
     QuickJump(u16),
-    /// 歌曲名排序的两层栏：展开 / 收起某个第一层分类（序号见 JUMP_SECTIONS）。
+    /// 名称排序的两层栏：展开 / 收起某个第一层分类（序号见 JUMP_SECTIONS）。
     JumpSection(u8),
     /// 右侧滚动条轨道的等分段（0..19），点击/拖动按指针 y 换算位置。
     ScrollBar(u8),

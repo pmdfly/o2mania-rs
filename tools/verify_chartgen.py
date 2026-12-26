@@ -47,6 +47,13 @@ STAIR_STEP_W = [262, 55, 33, 32, 30, 181]
 PHRASE_GAPS = [1, 2, 4]
 CELL_STEPS = 16            # 4/4 bar of 1/4-beat grid steps
 PATTERN_EMPHASIS = 1.5     # 更积极的使用对称/等距/阶梯
+# Odd 1/4-beat step (eighth offbeat) share vs level, fitted from 114 OJN
+# difficulty charts paired with their whole-song OJM Ogg by
+# tools/analyze_beat_alignment.py (0.10 at lv2 -> ~0.40 at lv18).
+def expected_odd(lv):
+    return min(0.42, max(0.08, 0.09 + 0.0125 * lv))
+
+
 EMPTY_1S = 0.08
 L1_EMPTY_1S = 0.30
 MAX_EMPTY_S = 5.0
@@ -268,15 +275,14 @@ def weighted_pick(h, w):
     return len(w) - 1
 
 
+# Measured 16-step accents, see src/chartgen.rs::BEAT_STEP_W.
+BEAT_STEP_W = [3.20, 0.55, 1.91, 0.72, 2.77, 0.59, 2.21, 0.83,
+               2.61, 0.93, 2.11, 0.78, 2.68, 0.80, 2.16, 0.76]
+BEAT_W_MAX = 3.2
+
+
 def beat_weight(g):
-    r = g % 16
-    if r == 0:
-        return 3.2       # bar downbeat
-    if r in (4, 12):
-        return 2.6       # backbeat: beats 2 and 4
-    if r == 8:
-        return 2.0       # beat 3
-    return 0.85 if r % 2 == 0 else 0.35
+    return BEAT_STEP_W[g % 16]
 
 
 def beat_phase(onsets, bpm):
@@ -284,8 +290,8 @@ def beat_phase(onsets, bpm):
     if not onsets:
         return 0.0
     best = (0.0, -math.inf)
-    for k in range(24):
-        p = grid * k / 24.0
+    for k in range(48):
+        p = grid * k / 48.0
         score = 0.0
         for t, s in onsets:
             g = round((t - p) / grid)
@@ -341,7 +347,7 @@ def plan_times(onsets, st, bpm, phase, end_ms, scale):
         if g < 0 or g >= g_end:
             continue
         energy[g // CELL_STEPS] += s
-        v = s * beat_weight(g)
+        v = (0.30 + 0.70 * s) * beat_weight(g)
         if v > score.get(g, 0.0):
             score[g] = v
     mean_e = sum(energy) / max(1, n_cells)
@@ -407,7 +413,7 @@ def plan_times(onsets, st, bpm, phase, end_ms, scale):
         wants[c] += 1 if add else -1
         total += 1 if add else -1
         guard += 1
-    val = lambda g: score.get(g, 0.25 * beat_weight(g) / 3.2)
+    val = lambda g: score.get(g, 0.30 * beat_weight(g) / BEAT_W_MAX)
     out = []
     for c in range(n_cells):
         want = wants[c]
@@ -788,7 +794,10 @@ def generated_style(notes, slot_ms, bpm, end_ms, phase):
     grid = 15000.0 / bpm
     slots = sorted({n[0] for n in notes})
     gaps = Counter(round((b - a) * slot_ms / beat * 16) for a, b in zip(slots, slots[1:]))
-    phases = Counter((round((s * slot_ms - phase) / grid) // 4) % 16 for s in slots)
+    # Same 16-step-per-bar frame as corpus_style: grid is a 1/4 beat, so
+    # odd steps are the eighth-note offbeats. Dividing by 4 here used to
+    # count odd *beats* in a 16-beat loop, which is not comparable.
+    phases = Counter(round((s * slot_ms - phase) / grid) % 16 for s in slots)
     seg = Counter(int(n[0] * slot_ms // SEG_MS) for n in notes)
     vals = [seg[k] for k in range(math.ceil(end_ms / SEG_MS))]
     lanes = Counter(n[1] for n in notes)
@@ -948,8 +957,9 @@ def main(paths):
             print("  FAIL silent run too long")
             ok = False
         gs = generated_style(notes, slot_ms, bpm, end_ms, phase)
-        print("        style: grid %.2f  1/4+1/2-beat %.0f%%  odd %.0f%%  8sCV %.2f  lanes %s"
-              % (gs["grid"], gs["beat"] * 100, gs["odd"] * 100, gs["cv"],
+        print("        style: grid %.2f  1/4+1/2-beat %.0f%%  odd %.0f%% (ref %.0f%%)  8sCV %.2f  lanes %s"
+              % (gs["grid"], gs["beat"] * 100, gs["odd"] * 100,
+                 expected_odd(lv) * 100, gs["cv"],
                  [round(x * 100) for x in gs["lanes"]]))
         print("        pattern: eq %.3f / %.3f  stair %.3f / %.3f  symrun %.3f / %.3f  symchord %.3f / %.3f"
               % (gs["eq"], EQ_GAP_RATE, gs["stair"], STAIR_RATE,
@@ -966,6 +976,11 @@ def main(paths):
             ok = False
         if any(not 0.05 <= x <= 0.25 for x in gs["lanes"]):
             print("  FAIL lane distribution collapsed")
+            ok = False
+        eo = expected_odd(lv)
+        if abs(gs["odd"] - eo) > 0.13:
+            print("  FAIL odd-step share %.3f too far from the measured %.3f"
+                  % (gs["odd"], eo))
             ok = False
     gp = gen_patterns
     agg = (gp["eq"] / max(1, gp["gaps"]), gp["stair"] / max(1, gp["runs"]),

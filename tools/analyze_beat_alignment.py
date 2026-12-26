@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Measure how the real OJN reference charts lock to their song's beat.
+
+Pairs each OJN with the whole-song Ogg carried by its OJM (M30 codec 0),
+decodes it with ffmpeg, replays `chartgen::analyze`'s envelope / peak-pick /
+autocorrelation / beat-phase fit, then compares the *playable* note times of
+the kept reference charts against that grid and onset list:
+
+  * 16-step (4/4 bar, 1/4-beat steps) phase histogram of real notes
+  * onset hit rate within a fraction of a grid step, versus a flat baseline
+  * onset strength on note-bearing vs empty grid points
+  * chart-fitted grid phase vs the audio-fitted phase
+  * correlation between 8-second onset energy and note count
+
+The measured phase weights drive `beat_weight` in src/chartgen.rs and are
+re-checked by verify_chartgen.py.
+
+    python3 tools/analyze_beat_alignment.py [O2Jam.zip ...]
+
+Needs ffmpeg on PATH; no Rust toolchain or audio device.
+"""
+
+import math
+import os
+import statistics
+import struct
+import subprocess
+import sys
+import zipfile
+from collections import Counter, defaultdict
+
+import numpy as np
+import verify_chartgen as V
+
+ENV_HOP = 512
+MS_PER_MEASURE_NUM = 240000.0
+SEG_MS = 8000.0
+PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
+
+
+def xor4(d, key):
+    for i in range(len(d)):
+        d[i] ^= key[i & 3]
+
+
+def ojm_ogg(raw):
+    """The one whole-song Ogg in an M30 package (codec 0, largest payload)."""
+    if raw[:4] != b"M30\x00" or len(raw) < 28:
+        return None
+    _, flag, count, soff, _, _ = struct.unpack_from("<6i", raw, 4)
+    pos = soff if 28 <= soff < len(raw) else 28
+    best = None
+    for _ in range(count):
+        if pos + 52 > len(raw):
+            break
+        size, codec, _, _, ref, _, _ = struct.unpack_from("<ihhihhi", raw, pos + 32)
+        pos += 52
+        if pos + size > len(raw):
+            break
+        d = bytearray(raw[pos:pos + size])
+        pos += size
+        if flag == 16:
+            xor4(d, b"nami")
+        elif flag == 32:
+            xor4(d, b"0412")
+        if codec == 0 and d[:4] == b"OggS" and (best is None or size > len(best)):
+            best = bytes(d)
+    return best if best is not None and len(best) > 500_000 else None
+
+
+def decode_ogg(data):
+    """Mono f32 PCM at the file's own rate, like `audio::decode`."""
+    p = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "pipe:1"],
+        input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if p.returncode != 0:
+        return None, 0
+    pcm = np.frombuffer(p.stdout, dtype="<f4")
+    rate = 44100
+    # Vorbis identification header: rate at bytes 12..16 after "\x01vorbis".
+    i = data.find(b"\x01vorbis")
+    if i >= 0 and i + 16 <= len(data):
+        rate = struct.unpack_from("<I", data, i + 12)[0] or rate
+    return pcm, rate
+
+
+def envelope(pcm, hop=ENV_HOP):
+    n = len(pcm) // hop
+    x = pcm[:n * hop].reshape(n, hop)
+    rms = np.sqrt((x * x).mean(axis=1))
+    hp = np.diff(rms, prepend=0.0)
+    return np.maximum(hp, 0.0)
+
+
+def peak_pick(env, rate):
+    if env.size < 3:
+        return []
+    mx = float(env.max())
+    if mx <= 1e-9:
+        return []
+    hop_ms = ENV_HOP * 1000.0 / max(rate, 1)
+    gap = max(1, int(55.0 / max(hop_ms, 0.1)))
+    win = 32
+    # Cumulative sum for the local adaptive mean (window +/- win).
+    cs = np.concatenate(([0.0], np.cumsum(env, dtype=np.float64)))
+    out = []
+    for i in range(1, env.size - 1):
+        v = float(env[i])
+        if v < env[i - 1] or v < env[i + 1]:
+            continue
+        a, b = max(0, i - win), min(env.size, i + win)
+        mean = (cs[b] - cs[a]) / max(1, b - a)
+        if v <= mean * 1.35 or v < mx * 0.06:
+            continue
+        if out and i - out[-1][0] < gap:
+            if out[-1][1] >= v:
+                continue
+            out.pop()
+        out.append((i, v / mx))
+    return [(i * hop_ms, s) for i, s in out]
+
+
+def best_bpm(env, rate):
+    hop_ms = ENV_HOP * 1000.0 / max(rate, 1)
+    if hop_ms <= 0 or env.size < 8:
+        return 0.0
+    lo = max(2, int(60000.0 / 200.0 / hop_ms))
+    hi = min(int(env.size / 2), int(60000.0 / 60.0 / hop_ms))
+    if hi <= lo:
+        return 0.0
+    x = env - env.mean()
+    # FFT autocorrelation: same argmax as the Rust dot-product loop.
+    n = 1 << (2 * env.size - 1).bit_length()
+    f = np.fft.rfft(x, n)
+    ac = np.fft.irfft(f * np.conj(f), n)[:env.size]
+    lag = int(np.argmax(ac[lo:hi + 1])) + lo
+    if lag <= 0:
+        return 0.0
+    bpm = 60000.0 / (lag * hop_ms)
+    while bpm < 80:
+        bpm *= 2
+    while bpm > 180:
+        bpm /= 2
+    return bpm
+
+
+def fit_phase(times, bpm, weights, tol=0.4):
+    """Phase of the 1/4-beat grid that best explains a set of note times."""
+    grid = 15000.0 / bpm
+    best = (0.0, -math.inf)
+    for k in range(48):
+        p = grid * k / 48.0
+        score = 0.0
+        for t in times:
+            g = round((t - p) / grid)
+            r = abs(t - (p + g * grid))
+            if r <= tol * grid:
+                score += weights[g % 16] * (1 - r / (tol * grid))
+        if score > best[1]:
+            best = (p, score)
+    return best[0]
+
+
+def chart_notes(b, i):
+    h = V.header(b)
+    if not h:
+        return []
+    bpm, levels, durs, offs = h
+    bpm = max(bpm, 1.0)
+    mm = MS_PER_MEASURE_NUM / bpm
+    times = set()
+    for m, ch, ev in V.packages(b, offs[i], offs[i + 1]):
+        if not 2 <= ch <= 8:
+            continue
+        for j, v in enumerate(ev):
+            value, _, nt = v
+            if value and nt in (0, 2):
+                times.add(round(m * mm + j * mm / max(len(ev), 1), 3))
+    return sorted(times), bpm, (durs[i] or 0)
+
+
+def main(paths):
+    packs = {}
+    for z in paths:
+        with zipfile.ZipFile(z) as f:
+            for name in f.namelist():
+                packs[name.lower()] = f.read(name)
+    pairs = []
+    for name, ojn in packs.items():
+        if not name.endswith(".ojn"):
+            continue
+        stem = name[:-4]
+        ogg = ojm_ogg(packs.get(stem + ".ojm", b""))
+        if ogg:
+            pairs.append((name, ojn, ogg))
+    print(f"paired OJN + whole-song Ogg: {len(pairs)}")
+
+    phase_hist = Counter()
+    onset_hits = Counter()
+    note_strength, empty_strength = [], []
+    phase_errs, seg_pairs, bpm_errs = [], [], []
+    used = 0
+    for name, ojn, ogg in pairs:
+        pcm, rate = decode_ogg(ogg)
+        if pcm is None or len(pcm) < 44100:
+            continue
+        env = envelope(pcm)
+        onsets = peak_pick(env, rate)
+        abpm = best_bpm(env, rate)
+        if not onsets or abpm <= 0:
+            continue
+        for i in range(3):
+            times, cbpm, dur = chart_notes(ojn, i)
+            if len(times) < 30:
+                continue
+            used += 1
+            bpm_errs.append(abpm / cbpm)
+            # Use the chart's own BPM: the audio-detected tempo is off by
+            # more than 2% for a third of the corpus, and over a whole song
+            # that drift would smear the 16-step phase histogram.
+            grid = 15000.0 / cbpm
+            audio_phase = V.beat_phase(onsets, cbpm)
+            # Onset strength per grid point (max when several onsets share one).
+            gs = defaultdict(float)
+            for t, s in onsets:
+                g = round((t - audio_phase) / grid)
+                if abs(t - (audio_phase + g * grid)) <= 0.4 * grid:
+                    gs[g] = max(gs[g], s)
+            near_t = sorted(t for t, _ in onsets)
+            # Phase histogram relative to the chart's own measure origin,
+            # the same frame verify_chartgen.corpus_style uses.
+            for t in times:
+                g = round(t / grid)
+                phase_hist[g % 16] += 1
+            cphase = fit_phase(times, cbpm, [1.0] * 16)
+            # Circular phase difference in grid steps.
+            d = abs(cphase - audio_phase) % grid
+            phase_errs.append(min(d, grid - d) / grid)
+            for t in times:
+                g = round((t - audio_phase) / grid)
+                j = _bisect(near_t, t)
+                r = min(abs(t - near_t[k]) for k in (j - 1, j, j + 1) if 0 <= k < len(near_t)) \
+                    if near_t else math.inf
+                if r <= 0.2 * grid:
+                    onset_hits["0.2"] += 1
+                if r <= 0.4 * grid:
+                    onset_hits["0.4"] += 1
+                onset_hits["total"] += 1
+                note_strength.append(gs.get(g, 0.0))
+            # Empty grid points in the chart's span for the same measure.
+            span = range(int((times[0] - audio_phase) / grid), int((times[-1] - audio_phase) / grid) + 1)
+            occupied = {round((t - audio_phase) / grid) for t in times}
+            for g in span:
+                if g not in occupied:
+                    empty_strength.append(gs.get(g, 0.0))
+            # 8-second segment energy vs note count.
+            e = Counter()
+            for t, s in onsets:
+                e[int(t // SEG_MS)] += s
+            n = Counter(int(t // SEG_MS) for t in times)
+            for k in set(e) | set(n):
+                seg_pairs.append((e[k], n[k]))
+
+    print(f"usable chart/difficulty pairs: {used}")
+    tot = sum(phase_hist.values())
+    print("\n16-step phase weight (notes per step / uniform expectation):")
+    for k in range(16):
+        w = phase_hist[k] / max(1, tot / 16)
+        print(f"  {k:2d} {phase_hist[k]:7d}  x{w:.3f}")
+    print(f"  odd steps share: {sum(phase_hist[k] for k in range(16) if k % 2) / max(1, tot):.3f}")
+    print("\nonset alignment (fraction of note times):")
+    for k in ("0.2", "0.4"):
+        print(f"  within {k} grid step: {onset_hits[k] / max(1, onset_hits['total']):.3f}")
+    ns, es = statistics.mean(note_strength), statistics.mean(empty_strength)
+    print(f"  onset strength at note grid points {ns:.3f}, empty {es:.3f}, ratio {ns / max(es, 1e-6):.3f}")
+    print(f"  chart-fitted vs audio-fitted phase: median {statistics.median(phase_errs):.3f} grid steps")
+    print(f"  audio BPM / chart BPM median {statistics.median(bpm_errs):.3f}, "
+          f"within 2%: {sum(1 for x in bpm_errs if 0.98 <= x <= 1.02) / len(bpm_errs):.3f}")
+    if len(seg_pairs) > 2:
+        a = np.array([x for x, _ in seg_pairs]); b = np.array([y for _, y in seg_pairs])
+        print(f"  8s onset energy vs note count: r = {np.corrcoef(a, b)[0, 1]:.3f}")
+    return phase_hist, tot
+
+
+def _bisect(a, x):
+    import bisect
+    return bisect.bisect_left(a, x)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:] or PACKS)

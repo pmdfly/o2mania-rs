@@ -1062,7 +1062,7 @@ fn draw_select(
     // 一屏放不下时，鼠标移入锚点后滚轮滚动锚点栏（不滚动歌曲列表）。
     let bg_y = bar_top;
     let jump_max_h = total_h;
-    // 歌曲名排序是两层栏（6 个分类 + 展开分类下的锚点），其它排序单层。
+    // 名称排序是两层栏（6 个分类 + 展开分类下的锚点），其它排序单层。
     // 无条目时连栏背景一起隐藏（时长排序、空曲库、筛选无结果等）。
     let items = jump_items(app, groups);
     if !items.is_empty() {
@@ -2153,8 +2153,9 @@ fn draw_play(
                 out.push(Draw::BgaGpu { alpha: 1.0 });
             }
             let layers = track.layers();
-            // The composed target carries the cover and every video that is
-            // currently in display. Skip the BASE atlas layer only when the
+            // The composed target carries the pre-clip cover backdrop and
+            // every video currently in display. Skip the BASE atlas layer
+            // only when the
             // GPU target is sampled at all and a video (or the DJMAX player)
             // actually owns that layer; Angolmois lets a channel event replace
             // a base video with an image, and that image must then be drawn

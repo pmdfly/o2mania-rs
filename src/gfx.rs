@@ -2129,9 +2129,14 @@ impl Gfx {
             (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
             _ => false,
         };
+        // A DJMAX VCQ frame with draw records owns the whole 800x600 canvas:
+        // the Eyecatch is only the backdrop before the first clip / between
+        // clip-less frames. Compositing it underneath every clip made the
+        // cover show through (and tint) the BGA for the whole song.
+        let backdrop = if gpu_bga.is_some_and(|f| !f.quads.is_empty()) { None } else { bga };
         let bga_plan = if snapshot_changed {
             self.perf.compose_passes += 1;
-            self.prepare_bga_gpu(gpu_bga.map(|a| a.as_ref()), bga)
+            self.prepare_bga_gpu(gpu_bga.map(|a| a.as_ref()), backdrop)
         } else {
             BgaPassPlan::default()
         };
@@ -2182,11 +2187,12 @@ impl Gfx {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        // Fill the BGA target on the GPU: Eyecatch cover as the bottom layer,
-        // one full-target quad per video in display (BGA layer order, planes
-        // converted by fs_yuv), then DJMAX records in record order with their
-        // original SRCBLEND / DESTBLEND factor pairs. Only on a new worker
-        // snapshot; the main pass samples the same target every render frame.
+        // Fill the BGA target on the GPU: the Eyecatch cover as the bottom
+        // layer only while no DJMAX records are in display (see `backdrop`
+        // above), one full-target quad per video in display (BGA layer order,
+        // planes converted by fs_yuv), then DJMAX records in record order
+        // with their original SRCBLEND / DESTBLEND factor pairs. Only on a
+        // new worker snapshot; the main pass samples it every render frame.
         if snapshot_changed {
             self.last_bga_snapshot = gpu_bga.cloned();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

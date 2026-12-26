@@ -124,39 +124,107 @@ pub(crate) fn flac_start(data: &[u8]) -> Option<usize> {
     probe.windows(4).position(|w| w == b"fLaC").map(|i| end + i)
 }
 
+/// Bounded view of an audio file for metadata. Every container here puts its
+/// tags in size-prefixed structures, so reading the whole audio payload is
+/// pure allocation and memcpy: a 169 MB FLAC with a 77 kB JPEG costs the same
+/// as a 1 kB tag file did. Only a head window, a tail window and the exact
+/// ranges declared by those structures are touched.
+const HEAD_CAP: usize = 1 << 20;
+const TAIL_CAP: usize = 1 << 16;
+/// A corrupt declared length must not pull the whole file back in.
+const DIRECTED_CAP: usize = 16 << 20;
+
+struct Bounded {
+    file: std::cell::RefCell<fs::File>,
+    len: usize,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl Bounded {
+    fn open(path: &Path) -> Option<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        let mut head = vec![0u8; len.min(HEAD_CAP)];
+        f.read_exact(&mut head).ok()?;
+        let tlen = len.min(TAIL_CAP);
+        let mut tail = vec![0u8; tlen];
+        if tlen > 0 {
+            f.seek(SeekFrom::End(-(tlen as i64))).ok()?;
+            f.read_exact(&mut tail).ok()?;
+        }
+        Some(Self { file: std::cell::RefCell::new(f), len, head, tail })
+    }
+
+    /// Directed read of exactly `n` bytes at `off`; short reads return the
+    /// bytes that exist so parsers can keep using plain slices.
+    fn at(&self, off: usize, n: usize) -> Vec<u8> {
+        use std::io::{Read, Seek, SeekFrom};
+        let n = n.min(DIRECTED_CAP).min(self.len.saturating_sub(off));
+        let mut out = vec![0u8; n];
+        if n == 0 { return out }
+        let mut f = self.file.borrow_mut();
+        if f.seek(SeekFrom::Start(off as u64)).is_err() { return Vec::new() }
+        let _ = f.read_exact(&mut out);
+        out
+    }
+
+    /// Byte 10 is where an ID3v2 tag body ends; `None` for other containers.
+    fn id3_end(&self) -> Option<usize> {
+        if self.head.len() >= 10 && self.head.starts_with(b"ID3") {
+            Some((10 + synchsafe(&self.head[6..10])).min(self.len))
+        } else {
+            None
+        }
+    }
+
+    /// `fLaC` marker, including the ID3v2-wrapped FLAC whose probe window
+    /// may lie beyond the head window.
+    fn flac_marker(&self) -> Option<usize> {
+        if let Some(off) = flac_start(&self.head) { return Some(off) }
+        let end = self.id3_end()?;
+        let probe = self.at(end, 64);
+        probe.windows(4).position(|w| w == b"fLaC").map(|i| end + i)
+    }
+}
+
 /// ID3v2 (`TIT2` / `TPE1` / `TALB` / `TCON` / `TBPM` / `APIC`), Vorbis
 /// comments (`TITLE` / `ARTIST` / `ALBUM` / `GENRE` / `BPM` and
 /// `METADATA_BLOCK_PICTURE`), FLAC `PICTURE` blocks, RIFF `LIST/INFO`, and
 /// ASF Content Description. An ID3v2 tag in front of `fLaC` is peeled by
-/// `flac_start`, so the FLAC blocks are read from the marker rather than
+/// `flac_marker`, so the FLAC blocks are read from the marker rather than
 /// from byte 0. Unrecognised containers just return defaults: the filename
 /// is always a usable title fallback.
 pub fn read_tags(path: &Path) -> AudioTags {
-    let Ok(data) = fs::read(path) else { return AudioTags::default() };
+    let Some(b) = Bounded::open(path) else { return AudioTags::default() };
     let mut t = AudioTags::default();
-    if data.starts_with(b"ID3") && data.len() >= 10 {
-        let size = synchsafe(&data[6..10]);
-        let end = (10 + size).min(data.len());
-        parse_id3(&data[10..end], &mut t);
+    let head = &b.head;
+    if let Some(end) = b.id3_end() {
+        let tag = if end > head.len() { b.at(10, end - 10) } else { head[10..end].to_vec() };
+        parse_id3(&tag, &mut t);
     }
-    if let Some(off) = flac_start(&data) {
-        parse_flac(&data[off..], &mut t);
+    let flac = b.flac_marker();
+    if let Some(off) = flac { parse_flac_blocks(&b, off, &mut t); }
+    if head.starts_with(b"OggS") || head.starts_with(b"RIFF") {
+        parse_comments(head, &mut t);
+        // Ogg keeps its comment header at the front; RIFF LIST/INFO is often
+        // written after the data chunk, so scan the tail window as well.
+        if head.starts_with(b"RIFF") { parse_comments(&b.tail, &mut t); }
     }
-    if data.starts_with(b"OggS") || data.starts_with(b"RIFF") {
-        parse_comments(&data, &mut t);
-    }
-    if crate::audio::is_asf(&data) {
-        parse_asf(&data, &mut t);
-    }
+    if crate::audio::is_asf(head) { parse_asf(head, &mut t); }
     // ID3v1 at the tail is still common in old packs.
-    if t.title.is_empty() && data.len() >= 128 && data[data.len() - 128..].starts_with(b"TAG") {
-        let v = &data[data.len() - 125..];
-        t.title = text_of(&v[..30]);
-        t.artist = text_of(&v[30..60]);
-        t.album = text_of(&v[60..90]);
+    if t.title.is_empty() && b.tail.len() >= 128 {
+        let v = &b.tail[b.tail.len() - 128..];
+        if v.starts_with(b"TAG") {
+            let v = &v[3..];
+            t.title = text_of(&v[..30]);
+            t.artist = text_of(&v[30..60]);
+            t.album = text_of(&v[60..90]);
+        }
     }
     // Metadata-only duration for the song list: no whole-song decode.
-    parse_duration(&data, &mut t);
+    parse_duration(&b, flac, &mut t);
     t
 }
 
@@ -168,25 +236,24 @@ fn set_duration(t: &mut AudioTags, sec: f64) {
     if sec.is_finite() && sec > 0.0 { t.duration_s = sec.ceil() as u32; }
 }
 
-fn parse_duration(data: &[u8], t: &mut AudioTags) {
+fn parse_duration(b: &Bounded, flac: Option<usize>, t: &mut AudioTags) {
     if t.duration_s > 0 { return }
-    let flac = flac_start(data);
+    let head = &b.head;
+    let id3_end = b.id3_end();
     // An ID3-wrapped FLAC is not MP3: skip the MPEG frame scan, whose own
     // sync pattern can also match a FLAC audio frame.
-    if flac.is_none() && data.starts_with(b"ID3") && data.len() >= 10 {
-        let start = (10 + synchsafe(&data[6..10])).min(data.len());
-        if let Some(rate) = mp3_sample_rate(data, start) {
-            // MPEG1 Layer III: 1152 samples per frame. `Info` / `Xing` may
-            // carry the exact frame count on CBR/VBR files without TLEN.
-            let spf = 1152u32;
-            for tag in [b"Info".as_slice(), b"Xing".as_slice()] {
-                if let Some(i) = data.get(start..(start + 200).min(data.len()))
-                    .and_then(|w| w.windows(4).position(|x| x == tag)) {
-                    let q = start + i;
-                    let flags = u32::from_be_bytes(data.get(q + 4..q + 8).unwrap_or(&[0; 4]).try_into().unwrap());
-                    if flags & 1 != 0 {
-                        let frames = u32::from_be_bytes(data.get(q + 8..q + 12).unwrap_or(&[0; 4]).try_into().unwrap());
-                        if frames > 0 { set_duration(t, frames as f64 * spf as f64 / rate as f64); return }
+    if flac.is_none() {
+        if let Some(start) = id3_end {
+            let probe = b.at(start, 20_000);
+            if let Some(rate) = mp3_sample_rate(&probe, 0) {
+                // MPEG1 Layer III: 1152 samples per frame. `Info` / `Xing`
+                // may carry the exact frame count on CBR/VBR files without TLEN.
+                let win = b.at(start, 200);
+                for tag in [b"Info".as_slice(), b"Xing".as_slice()] {
+                    if let Some(i) = win.windows(4).position(|x| x == tag) {
+                        let frames = u32::from_be_bytes(
+                            b.at(start + i + 8, 4).try_into().unwrap_or([0; 4]));
+                        if frames > 0 { set_duration(t, frames as f64 * 1152.0 / rate as f64); return }
                     }
                 }
             }
@@ -195,36 +262,37 @@ fn parse_duration(data: &[u8], t: &mut AudioTags) {
     if let Some(off) = flac {
         // First metadata block is STREAMINFO: total samples (36 bits) and
         // sample rate (20 bits) sit in body[10..18].
-        if let Some(body) = data.get(off + 8..off + 42) {
+        let body = b.at(off + 8, 34);
+        if body.len() >= 18 {
             let x = u64::from_be_bytes(body[10..18].try_into().unwrap());
             let rate = (x >> 44) & 0xfffff;
             if rate > 0 { set_duration(t, (x & ((1u64 << 36) - 1)) as f64 / rate as f64); return }
         }
     }
-    if data.starts_with(b"OggS") {
-        let mut off = 0usize;
-        let mut granule = 0u64;
+    if head.starts_with(b"OggS") {
         let mut rate = 0u32;
         let mut pre_skip = 0u64;
-        while off + 27 <= data.len() && &data[off..off + 4] == b"OggS" {
-            let g = u64::from_le_bytes(data[off + 6..off + 14].try_into().unwrap());
-            if g != u64::MAX { granule = granule.max(g); }
-            let nseg = data[off + 26] as usize;
-            let body_start = off + 27 + nseg;
-            let page_len: usize = data.get(off + 27..body_start).unwrap_or(&[]).iter().map(|&x| x as usize).sum();
-            let body_end = (body_start + page_len).min(data.len());
-            if rate == 0 {
-                let body = &data[body_start.min(data.len())..body_end];
-                if let Some(i) = body.windows(7).position(|w| w == b"\x01vorbis") {
-                    rate = u32::from_le_bytes(body.get(i + 12..i + 16).unwrap_or(&[0; 4]).try_into().unwrap());
-                }
-                if let Some(i) = body.windows(8).position(|w| w == b"OpusHead") {
-                    rate = 48000;
-                    pre_skip = u16::from_le_bytes(body.get(i + 10..i + 12).unwrap_or(&[0; 2]).try_into().unwrap()) as u64;
-                }
+        // Identification header is in the first page, i.e. inside the head.
+        if head.len() >= 27 {
+            let nseg = head[26] as usize;
+            let bs = 27 + nseg;
+            let body = &head[bs.min(head.len())..];
+            if let Some(i) = body.windows(7).position(|w| w == b"\x01vorbis") {
+                rate = u32::from_le_bytes(body.get(i + 12..i + 16).unwrap_or(&[0; 4]).try_into().unwrap());
             }
-            if body_end <= off { break }
-            off = body_end;
+            if let Some(i) = body.windows(8).position(|w| w == b"OpusHead") {
+                rate = 48000;
+                pre_skip = u16::from_le_bytes(body.get(i + 10..i + 12).unwrap_or(&[0; 2]).try_into().unwrap()) as u64;
+            }
+        }
+        // Granule position of the last page is in the tail window; -1 means
+        // "no packet ends here" and must not be taken as a duration.
+        let mut granule = 0u64;
+        for i in 0..b.tail.len().saturating_sub(27) {
+            if &b.tail[i..i + 4] == b"OggS" {
+                let g = u64::from_le_bytes(b.tail[i + 6..i + 14].try_into().unwrap());
+                if g != u64::MAX { granule = granule.max(g); }
+            }
         }
         if rate > 0 && granule > pre_skip { set_duration(t, (granule - pre_skip) as f64 / rate as f64); return }
     }
@@ -232,25 +300,33 @@ fn parse_duration(data: &[u8], t: &mut AudioTags) {
     // offsets 64 and 80 from the object start (GUID + size included).
     const ASF_FILE_PROPS: &[u8] = &[0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11,
                                     0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65];
-    if crate::audio::is_asf(data) {
-        if let Some(i) = data.windows(16).position(|w| w == ASF_FILE_PROPS) {
+    if crate::audio::is_asf(head) {
+        if let Some(i) = head.windows(16).position(|w| w == ASF_FILE_PROPS) {
             let u = |o: usize| -> u64 {
-                u64::from_le_bytes(data.get(i + o..i + o + 8).unwrap_or(&[0; 8]).try_into().unwrap())
+                u64::from_le_bytes(head.get(i + o..i + o + 8)
+                    .unwrap_or(&[0; 8]).try_into().unwrap())
             };
             set_duration(t, u(64).saturating_sub(u(80)) as f64 / 10_000_000.0);
             if t.duration_s > 0 { return }
         }
     }
-    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WAVE" {
+    if head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WAVE" {
         let mut off = 12usize;
         let mut byte_rate = 0u32;
         let mut data_size = 0u32;
-        while off + 8 <= data.len() {
-            let sz = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
-            let body = &data[(off + 8).min(data.len())..(off + 8 + sz as usize).min(data.len())];
-            if &data[off..off + 4] == b"fmt " && body.len() >= 12 {
-                byte_rate = u32::from_le_bytes(body[8..12].try_into().unwrap());
-            } else if &data[off..off + 4] == b"data" {
+        // Only chunk headers (8 bytes) are needed; the audio payload stays
+        // on disk. Chunk sizes can reach the 4 GiB RIFF limit.
+        for _ in 0..4096 {
+            if off + 8 > b.len { break }
+            let h = b.at(off, 8);
+            if h.len() < 8 { break }
+            let sz = u32::from_le_bytes(h[4..8].try_into().unwrap());
+            if &h[..4] == b"fmt " {
+                let body = b.at(off + 8, 12);
+                if body.len() >= 12 {
+                    byte_rate = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                }
+            } else if &h[..4] == b"data" {
                 data_size = sz;
             }
             off += 8 + sz as usize + (sz as usize % 2);
@@ -321,20 +397,25 @@ fn parse_id3(body: &[u8], t: &mut AudioTags) {
     }
 }
 
-fn parse_flac(data: &[u8], t: &mut AudioTags) {
-    let mut off = 4usize;
-    while off + 4 <= data.len() {
-        let h = data[off];
-        let sz = u32::from_be_bytes([0, data[off + 1], data[off + 2], data[off + 3]]) as usize;
-        let body = &data[(off + 4).min(data.len())..(off + 4 + sz).min(data.len())];
-        if h & 0x7f == 4 && body.len() > 4 {
-            parse_vorbis_comment(body, t);
+/// Traverse the FLAC metadata block chain with directed reads: each 4-byte
+/// header declares the exact body length, so a PICTURE block is read at its
+/// own size without pulling in the audio frames behind it. Shared by native
+/// FLAC and ID3-wrapped FLAC (`flac_marker` supplies the marker offset).
+fn parse_flac_blocks(b: &Bounded, marker: usize, t: &mut AudioTags) {
+    let mut off = marker + 4;
+    for _ in 0..64 {
+        let h = b.at(off, 4);
+        if h.len() < 4 { break }
+        let sz = ((h[1] as usize) << 16) | ((h[2] as usize) << 8) | h[3] as usize;
+        let body = b.at(off + 4, sz);
+        if h[0] & 0x7f == 4 && body.len() > 4 {
+            parse_vorbis_comment(&body, t);
         }
-        if h & 0x7f == 6 && body.len() > 32 { // PICTURE
-            if let Some(p) = flac_picture_data(body) { t.picture = Some(p); }
+        if h[0] & 0x7f == 6 && body.len() > 32 { // PICTURE
+            if let Some(p) = flac_picture_data(&body) { t.picture = Some(p); }
         }
         off += 4 + sz;
-        if h & 0x80 != 0 { break; }
+        if h[0] & 0x80 != 0 { break }
     }
 }
 

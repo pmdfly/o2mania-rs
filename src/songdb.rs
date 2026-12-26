@@ -10,7 +10,10 @@ use crate::pak::{PakArchive, PakEntry};
 use crate::ojn::{Difficulty, OjnFile, OjnHeader, GENRE_COUNT};
 use crate::vos::VosFile;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// BMS 的 `#GENRE` 是自由文本，流派复选却按 `OjnHeader::GENRES` 精确匹配。
 /// 这张表与 `GENRES` 同序（定长由 `GENRE_COUNT` 在编译期钉死），给出每类
@@ -671,36 +674,20 @@ fn song_from_path(
     }
 }
 
-fn walk(
-    dir: &Path,
+struct WalkJob {
+    /// Discovery order, so the result is independent of worker completion.
+    seq: usize,
+    path: PathBuf,
     depth: usize,
-    library: &str,
-    db: &DjmaxDb,
-    paks: &[(PathBuf, PakArchive)],
-    song_lib: bool,
-    out: &mut Vec<SongEntry>,
-) {
-    // Song libraries recurse 32 levels deep (deep music folders are real);
-    // chart libraries keep the old bound of 4.
-    let depth_cap = if song_lib { 32 } else { 4 };
-    if depth > depth_cap {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            walk(&p, depth + 1, library, db, paks, song_lib, out);
-        } else if let Some(song) = song_from_path(&p, library, db, paks, song_lib) {
-            out.push(song);
-        }
-    }
 }
 
-/// Top-level walk: every entry is an independent job (a subdirectory still
-/// recurses serially inside `walk`), so a flat song folder no longer leaves
-/// the whole scan on one core. Results are flattened in read_dir order to
-/// keep the input order stable before `collect_songs` sorts by title.
+/// Every directory entry is an independent job on a shared queue, so nested
+/// subdirectories are discovered *while* other workers are busy instead of
+/// being recursed into serially by the worker that found them. `active` +
+/// `Condvar` keep a worker alive while another one may still push children:
+/// with only one top-level folder the initial queue would otherwise look
+/// empty to the other workers and the whole tree would stay single-threaded.
+/// Results carry their discovery sequence; `collect_songs` sorts by title.
 fn walk_parallel(
     dir: &Path,
     library: &str,
@@ -711,28 +698,101 @@ fn walk_parallel(
 ) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    if items.is_empty() { return }
+    // Song libraries recurse 32 levels deep (deep music folders are real);
+    // chart libraries keep the old bound of 4.
+    let depth_cap = if song_lib { 32 } else { 4 };
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get()).unwrap_or(1).min(8).min(items.len().max(1));
-    let chunk = ((items.len() + workers - 1) / workers).max(1);
-    let mut found: Vec<Vec<SongEntry>> = (0..items.len()).map(|_| Vec::new()).collect();
+        .map(|n| n.get()).unwrap_or(1);
+    let shared = Mutex::new((VecDeque::from(
+        items.into_iter().enumerate().map(|(seq, path)| WalkJob { seq, path, depth: 1 })
+            .collect::<Vec<_>>()), 0usize));
+    let cv = Condvar::new();
+    let next_seq = AtomicUsize::new(shared.lock().unwrap().0.len());
+    let found: Mutex<Vec<(usize, Vec<SongEntry>)>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for (jobs, part) in items.chunks(chunk).zip(found.chunks_mut(chunk)) {
-            let db = db;
-            let paks = paks;
-            scope.spawn(move || {
-                for (i, p) in jobs.iter().enumerate() {
-                    if p.is_dir() {
-                        walk(p, 1, library, db, paks, song_lib, &mut part[i]);
-                    } else if let Some(song) = song_from_path(p, library, db, paks, song_lib) {
-                        part[i].push(song);
+        for _ in 0..workers {
+            let shared = &shared;
+            let cv = &cv;
+            let next_seq = &next_seq;
+            let found = &found;
+            scope.spawn(move || loop {
+                let job = {
+                    let mut g = shared.lock().unwrap();
+                    loop {
+                        if let Some(j) = g.0.pop_front() {
+                            g.1 += 1;
+                            break Some(j);
+                        }
+                        if g.1 == 0 { break None }
+                        // Another worker may yet push children; sleep until
+                        // it notifies instead of quitting on an empty queue.
+                        g = cv.wait(g).unwrap();
+                    }
+                };
+                let Some(job) = job else { return };
+                let mut local = Vec::new();
+                if job.depth <= depth_cap && job.path.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&job.path) {
+                        let children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                        let mut g = shared.lock().unwrap();
+                        for path in children {
+                            g.0.push_back(WalkJob {
+                                seq: next_seq.fetch_add(1, Ordering::Relaxed),
+                                path,
+                                depth: job.depth + 1,
+                            });
+                        }
+                        drop(g);
+                        cv.notify_all();
+                    }
+                } else if job.depth <= depth_cap {
+                    if let Some(song) = song_from_path(&job.path, library, db, paks, song_lib) {
+                        local.push(song);
                     }
                 }
+                if !local.is_empty() {
+                    found.lock().unwrap().push((job.seq, local));
+                }
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.1 -= 1;
+                }
+                cv.notify_all();
             });
         }
     });
-    for part in found {
-        out.extend(part);
-    }
+    let mut found = found.into_inner().unwrap_or_default();
+    found.sort_by_key(|x| x.0);
+    for (_, part) in found { out.extend(part); }
+}
+
+/// Run `f` over independent jobs with a shared queue instead of static
+/// chunks: a worker claims one job at a time, so a few slow entries cannot
+/// leave the other cores idle. Results come back in input order.
+pub fn parallel_jobs<T: Send, R: Send, F: Fn(&T) -> R + Sync>(jobs: Vec<T>, f: F) -> Vec<R> {
+    let n = jobs.len();
+    if n == 0 { return Vec::new() }
+    let workers = std::thread::available_parallelism()
+        .map(|x| x.get()).unwrap_or(1).min(n);
+    let queue = Mutex::new(VecDeque::from(
+        jobs.into_iter().enumerate().collect::<Vec<(usize, T)>>()));
+    let slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = &queue;
+            let slots = &slots;
+            let f = &f;
+            scope.spawn(move || loop {
+                let Some((i, job)) = queue.lock().unwrap().pop_front() else { return };
+                let r = f(&job);
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    slots.into_iter()
+        .map(|m| m.into_inner().unwrap_or_default().expect("job result"))
+        .collect()
 }
 
 pub fn scan(dir: &Path, library: &str, song_lib: bool) -> Vec<SongEntry> {
@@ -751,20 +811,8 @@ pub fn scan(dir: &Path, library: &str, song_lib: bool) -> Vec<SongEntry> {
                 .filter(|e| e.name.to_ascii_lowercase().ends_with(".pt"))
                 .map(move |e| (path, pak, e)))
             .collect();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get()).unwrap_or(1).min(8).min(pt_jobs.len().max(1));
-    let chunk = ((pt_jobs.len() + workers - 1) / workers).max(1);
-    let mut found: Vec<Option<SongEntry>> = (0..pt_jobs.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        for (jobs, out) in pt_jobs.chunks(chunk).zip(found.chunks_mut(chunk)) {
-            let db = &db;
-            let paks = &paks;
-            scope.spawn(move || {
-                for (i, (path, pak, e)) in jobs.iter().enumerate() {
-                    out[i] = from_pak_pt(path.as_path(), pak, e, library, db, paks);
-                }
-            });
-        }
+    let found = parallel_jobs(pt_jobs, |&(path, pak, e)| {
+        from_pak_pt(path.as_path(), pak, e, library, &db, &paks)
     });
     songs.extend(found.into_iter().flatten());
     songs

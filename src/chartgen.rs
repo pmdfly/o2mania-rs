@@ -185,21 +185,21 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
 /// placement; note budgets now live on 16-step bar cells (see `CELL_STEPS`).
 const SEG_MS: f64 = 8000.0;
 
-/// Weight of one 1/4-beat grid step inside a 4/4 bar (16 steps per bar).
-/// Charting practice (and the music-theory references collected for this
-/// generator) treats the bar's downbeat as the strongest accent and beats
-/// 2/4 as the backbeat (snare / clap); the remaining quarter beats come
-/// next, then eighth offbeats, then the weak sixteenth positions. The old
-/// 1.4 / 1.2 / 0.9 tiers barely separated them, so downbeats and backbeats
-/// now dominate both phase fitting and note selection.
+/// Weight of one 1/4-beat grid step inside a 4/4 bar (16 steps per bar),
+/// measured from 114 kept OJN difficulty charts paired with their whole-song
+/// OJM Ogg (tools/analyze_beat_alignment.py): note count per step divided by
+/// the uniform expectation, scaled so the downbeat is 3.2. The corpus's
+/// downbeat / backbeat / beat-3 accents and its ~23% odd-step share are now
+/// reproduced by note selection instead of the hand-set 3.2/2.6/2.0/0.85/0.35
+/// tiers, which put ~47% of generated notes on odd steps.
+const BEAT_STEP_W: [f32; 16] = [
+    3.20, 0.55, 1.91, 0.72, 2.77, 0.59, 2.21, 0.83,
+    2.61, 0.93, 2.11, 0.78, 2.68, 0.80, 2.16, 0.76,
+];
+const BEAT_W_MAX: f32 = 3.2;
+
 fn beat_weight(g: i64) -> f32 {
-    match g.rem_euclid(16) {
-        0 => 3.2,       // bar downbeat
-        4 | 12 => 2.6,  // backbeat: beats 2 and 4
-        8 => 2.0,       // beat 3
-        x if x % 2 == 0 => 0.85, // eighth-note offbeats
-        _ => 0.35,      // weak sixteenth positions
-    }
+    BEAT_STEP_W[g.rem_euclid(16) as usize]
 }
 
 /// Fit the 1/4-beat grid's phase to the music instead of assuming a downbeat
@@ -211,8 +211,11 @@ fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
     let grid = 15_000.0 / bpm.max(1.0) as f64; // 1/4 beat
     if onsets.is_empty() || grid <= 0.0 { return 0.0 }
     let mut best = (0.0f64, f64::NEG_INFINITY);
-    for k in 0..24 {
-        let p = grid * k as f64 / 24.0;
+    // 48 candidates resolve the grid origin to 1/48 of a step. The chart's
+    // own measure origin and the audio-fitted phase differ by ~0.25 step
+    // (median), so finer candidates are cheap and directly measurable.
+    for k in 0..48 {
+        let p = grid * k as f64 / 48.0;
         let mut score = 0.0f64;
         for &(t, s) in onsets {
             let g = ((t - p) / grid).round() as i64;
@@ -526,8 +529,8 @@ fn weighted_pick(h: u32, w: &[u32]) -> usize {
 /// only ~21% of notes sit on the odd 1/4-beat positions. Candidates are
 /// snapped to a 1/4-beat grid (`15000 / bpm` ms = 12 of the 192 slots per
 /// measure) whose origin is `phase`, fitted to the music's downbeat /
-/// backbeat in `beat_phase`. `beat_weight` makes bar downbeats and beats
-/// 2/4 dominate the weak sixteenth positions.
+/// backbeat in `beat_phase`. `BEAT_STEP_W` carries the measured 16-step
+/// accents, so downbeats and backbeats dominate the weak positions.
 ///
 /// Every 16-step cell (one 4/4 bar) gets its own budget from the level's
 /// density and the cell's onset energy; the corpus's 1-second-window empty
@@ -560,7 +563,9 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
         let g = ((t - phase) / grid).round() as i64;
         if g < 0 || g >= g_end { continue }
         energy[(g / CELL_STEPS) as usize] += s as f64;
-        let v = s * beat_weight(g);
+        // Real note-bearing grid points carry only ~1.14x the onset strength
+        // of empty ones, so strength must not dominate the step weight.
+        let v = (0.30 + 0.70 * s) * beat_weight(g);
         let e = score.entry(g).or_insert(0.0);
         if v > *e { *e = v; }
     }
@@ -631,7 +636,7 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
         guard += 1;
     }
     let val = |g: i64| -> f32 {
-        score.get(&g).copied().unwrap_or(0.25 * beat_weight(g) / 3.2)
+        score.get(&g).copied().unwrap_or(0.30 * beat_weight(g) / BEAT_W_MAX)
     };
     let mut out = Vec::with_capacity(budget);
     for c in 0..n_cells {
