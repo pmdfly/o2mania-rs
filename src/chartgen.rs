@@ -11,15 +11,19 @@
 //! the video BGA the user asked to be recorded in the chart.
 //!
 //! Difficulty style is calibrated against the real OJN packs supplied with
-//! the project (63 OJN / 189 difficulty charts): `LEVEL_STATS` holds the
-//! per-level note density, chord ratios and long-note share/length measured
-//! from the playable lanes (OJN channels 2..=8), and `tools/verify_chartgen.py`
-//! recomputes the table, reports the corpus rhythm/lane style and checks
-//! generated charts against it (including the retry that keeps the real
-//! density within 3% of the level's reference). Onsets are snapped to a
-//! 1/4-beat grid; the onset envelope decides *which* grid points win inside
-//! each 8-second segment, whose energy decides how many. Generated files
-//! start with a UTF-8
+//! the project (63 OJN / 189 difficulty charts, minus the outlier charts
+//! rejected by `tools/verify_chartgen.py`): `LEVEL_STATS` holds the per-level
+//! note density, chord ratios and long-note share/length measured from the
+//! playable lanes (OJN channels 2..=8), with density made monotone in level.
+//! `tools/verify_chartgen.py` recomputes the table, reports the corpus
+//! rhythm/lane style and checks generated charts against it (including the
+//! retry that keeps the real density within 3% of the level's reference).
+//! Onsets are snapped to a 1/4-beat grid whose phase is fitted to the music's
+//! downbeats / offbeats; the onset envelope decides *which* grid points win
+//! inside each 8-second segment, whose energy decides how many. Lanes follow
+//! the real charts' hand-transition and chord-interval distributions, and
+//! long notes go to intro / verse / outro windows of low onset strength but
+//! sustained energy. Generated files start with a UTF-8
 //! BOM so the BMS text decoder never guesses a legacy encoding and mangles
 //! the absolute `#WAV01` declaration.
 
@@ -89,6 +93,12 @@ pub struct Analysis {
     /// Onset times (ms) and normalised strength in 0..1.
     pub onsets: Vec<(f64, f32)>,
     pub duration_ms: f64,
+    /// Offset (ms, within one 1/4-beat grid step) that puts the grid on the
+    /// music's downbeats and half-beat offbeats instead of the file's t=0.
+    pub beat_phase_ms: f64,
+    /// Onset energy of each 8-second segment, normalised to 0..1. Used as
+    /// the "sustained energy" term when choosing long-note windows.
+    pub section_energy: Vec<f32>,
 }
 
 /// Hop size of the onset envelope, in decoded samples (the file's own rate;
@@ -160,6 +170,69 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
     bpm as f32
 }
 
+/// 8-second segments: real playable charts fill 97% of them, so each gets its
+/// own (energy-modulated) note budget and onset strength only chooses *which*
+/// grid points win.
+const SEG_MS: f64 = 8000.0;
+
+/// Fit the 1/4-beat grid's phase to the music instead of assuming a downbeat
+/// at t=0 (silence, fade-ins and detection drift all shift the first beat).
+/// For each candidate offset, onsets near a grid point vote with downbeat
+/// (every 4th step) and half-beat offbeat (every 2nd) weights; the winning
+/// offset is what `plan_times` uses as the grid origin.
+fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
+    let grid = 15_000.0 / bpm.max(1.0) as f64; // 1/4 beat
+    if onsets.is_empty() || grid <= 0.0 { return 0.0 }
+    let mut best = (0.0f64, f64::NEG_INFINITY);
+    for k in 0..24 {
+        let p = grid * k as f64 / 24.0;
+        let mut score = 0.0f64;
+        for &(t, s) in onsets {
+            let g = ((t - p) / grid).round() as i64;
+            let r = (t - (p + g as f64 * grid)).abs();
+            if r > grid * 0.4 { continue }
+            let w = match g.rem_euclid(4) { 0 => 1.4, 2 => 1.2, _ => 0.9 };
+            score += s as f64 * w * (1.0 - r / (grid * 0.4));
+        }
+        if score > best.1 { best = (p, score); }
+    }
+    best.0
+}
+
+/// Per-segment onset energy (0..1), the "sustained energy" of a passage:
+/// derived from the same onset list `plan_times` replays, so the verifier can
+/// reproduce it without decoding audio.
+fn section_energy(onsets: &[(f64, f32)], duration_ms: f64) -> Vec<f32> {
+    let n = ((duration_ms / SEG_MS).ceil() as usize).max(1);
+    let mut e = vec![0f32; n];
+    for &(t, s) in onsets {
+        let i = (t / SEG_MS) as usize;
+        if i < n { e[i] += s.max(0.0); }
+    }
+    let max = e.iter().copied().fold(0f32, f32::max);
+    if max > 0.0 { for x in &mut e { *x /= max; } }
+    e
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Section { Intro, Verse, Chorus, Outro }
+
+/// intro / verse / chorus / outro from position and relative energy: the
+/// outer eighth of the song is intro/outro, the loudest segments are the
+/// chorus, everything else is a verse.
+fn section_kind(i: usize, n: usize, e: &[f32]) -> Section {
+    let edge = (n / 8).max(1);
+    if i < edge { return Section::Intro }
+    if i + edge >= n { return Section::Outro }
+    if e.get(i).copied().unwrap_or(0.0) >= 0.75 { return Section::Chorus }
+    Section::Verse
+}
+
+/// Long notes belong to sparse, sustained passages; a dense chorus has fewer.
+fn hold_section_weight(k: Section) -> f64 {
+    match k { Section::Intro | Section::Outro => 1.25, Section::Verse => 1.0, Section::Chorus => 0.65 }
+}
+
 /// Detected BPM of a no-chart song, read from its first generated chart.
 /// `None` (shown as no BPM) until generation has happened; `analyze` is only
 /// ever called by the generator, never by a library scan or rescan.
@@ -191,48 +264,53 @@ pub fn analyze(path: &Path) -> Analysis {
     for part in env.chunks(seg_len) {
         if part.len() >= 16 { bpm_max = bpm_max.max(best_bpm(part, rate)); }
     }
-    Analysis { bpm_max, onsets, duration_ms }
+    let bpm = bpm_max.max(60.0).min(300.0); // same clamp as generate()
+    let beat_phase_ms = beat_phase(&onsets, bpm);
+    let section_energy = section_energy(&onsets, duration_ms);
+    Analysis { bpm_max, onsets, duration_ms, beat_phase_ms, section_energy }
 }
 
 /// Per-level style measured from the playable notes of the supplied real OJN
 /// packs (63 OJN / 189 difficulty charts, OJM audio, `.sr` and every other
-/// example pack excluded). Fields are
-/// (level, notes/s, chord>=2 ratio, chord>=3 ratio, hold share, hold ms):
+/// example pack excluded; 10 outlier charts removed by the verifier). Fields
+/// are (level, notes/s, chord>=2 ratio, chord>=3 ratio, hold share, hold ms):
 /// note *starts* only (note_type 0/2) on OJN channels 2..=8 -- what
 /// `chart::build` turns into `Note`s. Channels >= 9 are auto-played samples,
 /// not playable lanes; counting them made every generated chart roughly 40%
 /// denser than its reference. Values are 0.7 * level median + 0.3 * per-chart
-/// linear fit, clamped to sane ranges; `tools/verify_chartgen.py` recomputes
-/// and checks this table and reports the corpus rhythm/lane statistics.
+/// linear fit, clamped to sane ranges, with density made monotone in level so
+/// a thin high-level sample cannot make a harder difficulty easier than its
+/// neighbour. `tools/verify_chartgen.py` recomputes and checks this table and
+/// reports the corpus rhythm/lane statistics.
 ///
 /// This replaces both the retired `1.017 + 0.4824 * level` curve (fitted to
 /// the OJN header's `note_counts`, which undercounts played notes) and the
-/// previous `LEVEL_STATS` (fitted with auto samples included). Low levels are
-/// now genuinely sparse: ~1.4 notes/s, no chords, no long notes.
+/// previous `LEVEL_STATS` (fitted with auto samples and outliers included).
+/// Low levels are now genuinely sparse: ~1.4 notes/s, no chords, no long notes.
 const LEVEL_STATS: &[(u32, f64, f64, f64, f64, f64)] = &[
-    (1, 1.3879, 0.0746, 0.0, 0.0, 403.0),
-    (2, 2.0228, 0.0456, 0.0, 0.0, 400.0),
-    (3, 2.3959, 0.0822, 0.0001, 0.0001, 397.0),
-    (4, 2.8153, 0.0630, 0.0046, 0.0010, 394.0),
-    (5, 3.1712, 0.0727, 0.0061, 0.0018, 391.0),
-    (6, 3.8717, 0.1473, 0.0140, 0.0026, 388.0),
-    (7, 4.3217, 0.1938, 0.0186, 0.0035, 384.0),
-    (8, 4.8245, 0.2172, 0.0200, 0.0043, 381.0),
-    (9, 4.9371, 0.2671, 0.0350, 0.0052, 378.0),
-    (10, 5.9836, 0.3110, 0.0288, 0.0060, 375.0),
-    (11, 6.2260, 0.2842, 0.0270, 0.0069, 372.0),
-    (12, 6.7613, 0.3199, 0.0484, 0.0077, 369.0),
-    (13, 7.6945, 0.3574, 0.0809, 0.0086, 366.0),
-    (14, 6.9842, 0.5177, 0.1302, 0.0678, 414.0),
-    (15, 8.5768, 0.4615, 0.0671, 0.0103, 360.0),
-    (16, 8.6735, 0.5015, 0.1233, 0.0251, 331.0),
-    (17, 7.8674, 0.3485, 0.0613, 0.0690, 229.0),
-    (18, 9.3040, 0.4992, 0.1024, 0.0626, 357.0),
-    (20, 8.5380, 0.4587, 0.0692, 0.0844, 273.0),
-    (21, 10.1060, 0.6456, 0.2013, 0.0454, 270.0),
-    (23, 10.3328, 0.5040, 0.1619, 0.1051, 199.0),
-    (25, 10.5686, 0.4928, 0.0772, 0.0860, 245.0),
-    (26, 11.0372, 0.5361, 0.1709, 0.0774, 212.0),
+    (1, 1.4110, 0.0081, 0.0, 0.0, 394.0),
+    (2, 2.0554, 0.0515, 0.0, 0.0, 392.0),
+    (3, 2.4941, 0.0963, 0.0, 0.0, 389.0),
+    (4, 2.8591, 0.0628, 0.0045, 0.0005, 387.0),
+    (5, 3.1832, 0.0725, 0.0061, 0.0014, 385.0),
+    (6, 3.8809, 0.1471, 0.0141, 0.0023, 383.0),
+    (7, 4.3521, 0.1972, 0.0177, 0.0032, 381.0),
+    (8, 4.8280, 0.2170, 0.0203, 0.0041, 378.0),
+    (9, 5.1936, 0.2822, 0.0372, 0.0051, 376.0),
+    (10, 5.9815, 0.3107, 0.0291, 0.0060, 374.0),
+    (11, 6.0864, 0.2458, 0.0307, 0.0069, 372.0),
+    (12, 6.7536, 0.3196, 0.0489, 0.0078, 370.0),
+    (13, 7.5594, 0.3426, 0.0816, 0.0087, 367.0),
+    (14, 7.5594, 0.5174, 0.1308, 0.0680, 417.0),
+    (15, 8.5607, 0.4612, 0.0678, 0.0106, 363.0),
+    (16, 8.6546, 0.5011, 0.1240, 0.0255, 335.0),
+    (17, 8.6546, 0.3481, 0.0621, 0.0695, 234.0),
+    (18, 9.2795, 0.4988, 0.1033, 0.0631, 363.0),
+    (20, 9.2795, 0.4583, 0.0702, 0.0851, 280.0),
+    (21, 10.0730, 0.6451, 0.2024, 0.0462, 278.0),
+    (23, 10.2942, 0.5035, 0.1631, 0.1060, 210.0),
+    (25, 10.5244, 0.4922, 0.0785, 0.0871, 257.0),
+    (26, 10.9902, 0.5356, 0.1723, 0.0785, 225.0),
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -278,30 +356,46 @@ struct Planned {
     hold_end: Option<u32>,
 }
 
-/// 8-second segments: real playable charts fill 97% of them, so each gets its
-/// own (energy-modulated) note budget and onset strength only chooses *which*
-/// grid points win.
-const SEG_MS: f64 = 8000.0;
-
 fn hash32(k: usize, s: f32) -> u32 {
     let mut h = (k as u64).wrapping_mul(2_654_435_761) ^ ((s * 1000.0) as u64);
     h ^= h >> 16;
     (h & 0xffff) as u32
 }
 
-/// Real OJN charts put ~71% of adjacent note times 1/4 or 1/2 beat apart
-/// (playable lanes of the 189 supplied difficulty charts); only ~22% of notes
-/// sit on the odd 1/4-beat positions. Snap candidates to that grid instead
-/// of quantising raw onset times onto the 1/192-measure slots, which used to
-/// scatter notes across off-grid 1/48-beat positions. The grid is 12 slots
-/// of the 192-slot measure, i.e. `15000 / bpm` ms.
+/// 1st-order hand-transition weights: delta 0..6 between the base lanes of
+/// consecutive note times in the outlier-filtered OJN playable lanes (101337
+/// pairs). Delta 1 (right) and 6 (left) are the mild favourites -- the
+/// "hand-off" feel -- while a uniform stride cycled the seven lanes
+/// mechanically.
+const LANE_DELTA_W: [u32; 7] = [125, 162, 146, 129, 135, 139, 165];
+/// Interval 1..6 between the two lowest lanes of real 2+-note chords (19827
+/// chords in the filtered corpus): adjacent / near-adjacent hand shapes
+/// dominate. Any 1..6 is coprime with 7, so a chord's notes always land on
+/// distinct lanes.
+const CHORD_STEP_W: [u32; 6] = [149, 283, 208, 188, 92, 81];
+
+fn weighted_pick(h: u32, w: &[u32]) -> usize {
+    let total: u32 = w.iter().sum();
+    let mut r = h % total;
+    for (i, &x) in w.iter().enumerate() {
+        if r < x { return i }
+        r -= x;
+    }
+    w.len() - 1
+}
+
+/// Real OJN charts put ~71% of adjacent note times 1/4 or 1/2 beat apart;
+/// only ~22% of notes sit on the odd 1/4-beat positions. Candidates are
+/// snapped to a 1/4-beat grid (`15000 / bpm` ms = 12 of the 192 slots per
+/// measure) whose origin is `phase`, fitted to the music's downbeat / offbeat
+/// in `beat_phase`. Downbeats (g%4==0) and half-beat offbeats (g%4==2) win
+/// ties over the sixteenth positions.
 ///
 /// Each 8-second segment gets its own budget, modulated by its onset energy
 /// (real packs cover 97% of segments with a ~0.34 density CV), so a loud
-/// chorus is denser without consuming the whole difficulty budget. Onset
-/// strength still decides *which* grid points win inside a segment; sparse
+/// chorus is denser without consuming the whole difficulty budget. Sparse
 /// segments are filled on the same grid, half-beat positions first.
-fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
+fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
               scale: f64) -> Vec<(f64, f32)> {
     let avg = 1.0 + st.p2 + st.p3;
     let budget = (st.density * end_ms / 1000.0 / avg * scale).max(8.0) as usize;
@@ -310,7 +404,7 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
     let bounds: Vec<(f64, f64, i64, i64)> = (0..segs).map(|seg| {
         let a0 = seg as f64 * SEG_MS;
         let a1 = ((seg + 1) as f64 * SEG_MS).min(end_ms);
-        (a0, a1, (a0 / grid).ceil() as i64, (a1 / grid).ceil() as i64)
+        (a0, a1, ((a0 - phase) / grid).ceil() as i64, ((a1 - phase) / grid).ceil() as i64)
     }).collect();
     let energies: Vec<f64> = bounds.iter().map(|&(a0, a1, _, _)| {
         a.onsets.iter()
@@ -337,9 +431,10 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
         let mut score: std::collections::BTreeMap<i64, f32> = std::collections::BTreeMap::new();
         for &(t, s) in &a.onsets {
             if t >= a0 && t < a1 && s >= 0.08 {
-                let g = (t / grid).round() as i64;
+                let g = ((t - phase) / grid).round() as i64;
                 if g >= g0 && g < g1 {
-                    let v = s * if g % 2 == 0 { 1.35 } else { 1.0 };
+                    let w = match g.rem_euclid(4) { 0 => 1.4, 2 => 1.2, _ => 0.9 };
+                    let v = s * w;
                     let e = score.entry(g).or_insert(0.0);
                     if v > *e { *e = v; }
                 }
@@ -351,36 +446,61 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
         if cand.len() < want {
             let mut have: std::collections::HashSet<i64> =
                 cand.iter().map(|&(g, _)| g).collect();
-            let half_beat = (g0..g1).filter(|g| g % 2 == 0);
-            let off_beat = (g0..g1).filter(|g| g % 2 != 0);
+            let half_beat = (g0..g1).filter(|g| g.rem_euclid(2) == 0);
+            let off_beat = (g0..g1).filter(|g| g.rem_euclid(2) != 0);
             for g in half_beat.chain(off_beat) {
                 if cand.len() >= want { break }
                 if have.insert(g) { cand.push((g, 0.25)); }
             }
         }
         let mut times: Vec<(f64, f32)> = cand.iter()
-            .map(|&(g, s)| (g as f64 * grid, s)).collect();
+            .map(|&(g, s)| (phase + g as f64 * grid, s)).collect();
         times.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
         out.extend(times);
     }
     out
 }
 
+/// Choose long notes after the taps/chords are laid down. The share is exactly
+/// `st.hold * notes`, but the *positions* follow the song's sections: intro /
+/// verse / outro and low-onset-strength, sustained-energy passages are
+/// preferred over a dense chorus. A hold is only kept when no note (including
+/// the LN tail slot) on its lane falls inside its span.
+fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
+             st: LevelStats, slots: u32, hold_slots: u32, slot_ms: f64) {
+    let want = (st.hold * out.len() as f64).round() as usize;
+    if want == 0 { return }
+    let n = a.section_energy.len().max(1);
+    let mut scored: Vec<(f64, usize)> = cands.iter().map(|&(idx, s)| {
+        let t = out[idx].slot as f64 * slot_ms;
+        let seg = ((t / SEG_MS) as usize).min(n - 1);
+        let e = a.section_energy.get(seg).copied().unwrap_or(0.0) as f64;
+        let score = hold_section_weight(section_kind(seg, n, &a.section_energy))
+            * (0.35 + 0.65 * e) * (1.0 - 0.6 * (s as f64).min(1.0));
+        (score, idx)
+    }).collect();
+    scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+    let mut placed = 0usize;
+    for (_, idx) in scored {
+        if placed >= want { break }
+        let slot = out[idx].slot;
+        let lane = out[idx].lane;
+        let end = (slot + hold_slots).min((slot / slots + 1) * slots - 1);
+        if end <= slot + 1 { continue }
+        if out.iter().any(|q| q.lane == lane && q.slot > slot && q.slot <= end) { continue }
+        out[idx].hold_end = Some(end);
+        placed += 1;
+    }
+}
+
 fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
                    slots: u32, slot_ms: f64, scale: f64) -> Vec<Planned> {
-    let times = plan_times(a, st, bpm, end_ms, scale);
+    let times = plan_times(a, st, bpm, a.beat_phase_ms, end_ms, scale);
     let hold_slots = (st.hold_ms / slot_ms.max(0.1)).round().max(2.0) as u32;
-    // Hold share is measured over *notes*. Holds only start on single-note
-    // times (fraction 1 - p2) and each note time yields `avg` notes, so the
-    // stride over single times is (1 - p2) / (share * avg).
-    let avg = 1.0 + st.p2 + st.p3;
-    let single_share = (1.0 - st.p2).max(0.05);
-    let hold_every = (single_share / (st.hold.max(0.0001) * avg)).round().max(1.0) as usize;
-    let mut lane_busy: [i64; 7] = [-1; 7];
     let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
+    let mut cands: Vec<(usize, f32)> = Vec::new(); // single-note times, for holds
     let mut last_slot = -1i64;
-    let mut last_base = -1i64;
-    let mut singles = 0usize;
+    let mut prev_base = 0usize;
     for (k, &(t, s)) in times.iter().enumerate() {
         let slot = (t / slot_ms).round().max(0.0) as i64;
         if slot == last_slot { continue }
@@ -389,44 +509,28 @@ fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
         let d = hh % 1000;
         let count = if d < (st.p3 * 1000.0) as u32 { 3 }
                     else if d < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
-        // Hash-driven lanes: a fixed stride made the seven lanes cycle
-        // mechanically. Stride 1..6 is coprime with 7, so a chord's notes
-        // always land on distinct lanes while the pairings vary like the
-        // real packs'. Same-lane repeats are allowed but rare (~6% there).
-        let mut base = ((hh >> 3) as usize + k) % 7;
-        if base as i64 == last_base && hh % 5 != 0 {
-            base = (base + 1 + (hh >> 7) as usize % 6) % 7;
-        }
-        last_base = base as i64;
-        let stride = (1 + hh % 6) as usize;
-        let single = count == 1;
-        let hold_time = single && singles % hold_every == hold_every / 3;
-        if single { singles += 1; }
+        // Hand movement: the next base lane follows the measured 1st-order
+        // transition distribution rather than a hash-uniform jump; chord
+        // shapes follow the measured interval distribution.
+        let delta = weighted_pick(hh.wrapping_mul(2_654_435_761), &LANE_DELTA_W);
+        let base = (prev_base + delta) % 7;
+        prev_base = base;
+        let stride = 1 + weighted_pick(hh.rotate_right(7) ^ k as u32, &CHORD_STEP_W);
+        let before = out.len();
         for j in 0..count {
             let lane = (base + j * stride) % 7;
-            // `>=` also blocks the hold's end slot: a tap or a new hold there
-            // would collide with the LN tail object on the same lane.
-            if lane_busy[lane] >= slot { continue }
-            // Only single-note times, never a chord; a lane with a running
-            // hold was already excluded above.
-            let hold = hold_time && j == 0;
-            let hold_end = if hold {
-                let e = (slot as u32 + hold_slots).min((slot as u32 / slots + 1) * slots - 1);
-                if e > slot as u32 + 1 {
-                    lane_busy[lane] = e as i64;
-                    Some(e)
-                } else { None }
-            } else { None };
-            out.push(Planned { slot: slot as u32, lane, hold_end });
+            out.push(Planned { slot: slot as u32, lane, hold_end: None });
         }
+        if count == 1 && out.len() == before + 1 { cands.push((before, s)); }
     }
+    add_holds(&mut out, &cands, a, st, slots, hold_slots, slot_ms);
     out
 }
 
-/// Some planned times collapse onto the same 1/192 slot or onto a busy lane,
-/// so the note count can fall short of the reference density. Retry with a
-/// proportionally larger time budget until the actual count is within 3% of
-/// the level's observed notes/s (or four passes are spent).
+/// Some planned times collapse onto the same 1/192 slot, so the note count
+/// can fall short of the reference density. Retry with a proportionally
+/// larger time budget until the actual count is within 3% of the level's
+/// observed notes/s (or four passes are spent).
 fn plan_notes(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
               slots: u32, slot_ms: f64) -> Vec<Planned> {
     let target = (st.density * end_ms / 1000.0).max(8.0);
@@ -528,14 +632,10 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     Some(out)
 }
 
-/// Remove every generated chart for this song (right-click 重新生成 replaces
-/// the whole set, so a narrower difficulty list cannot leave stale charts).
-pub fn delete_charts(song: &SongEntry) {
-    for p in charts_for(song) { let _ = fs::remove_file(p); }
-}
-
 /// Generate every requested difficulty that does not already exist, and
-/// return all charts for the song (old + new).
+/// return all charts for the song (old + new). Used by the exporter's
+/// "generate first" step; an interactive generation overwrites the requested
+/// difficulties in place and never removes the others.
 pub fn generate_many(song: &SongEntry, difficulties: &[u32]) -> Vec<PathBuf> {
     let a = analyze(&song.path);
     for &d in difficulties {
@@ -559,12 +659,21 @@ pub fn generated_audio_path(chart: &Path) -> Option<PathBuf> {
     })
 }
 
-/// A generated chart carries `#WAV01 <audio filename>` naming its source.
-/// Returns that filename so the select list can fold it back onto the song.
+/// Filename of a generated chart's source audio. `collect_songs` uses it to
+/// hide the now-redundant virtual song entry once its charts are in the list;
+/// folding itself uses the full declaration path via `song_group_key`.
 pub fn generated_source(chart: &SongEntry) -> Option<String> {
     if !is_generated_chart(chart) { return None }
     generated_audio_path(&chart.path)?
         .file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Virtual song entry behind a generated chart. Once charts exist the virtual
+/// song is hidden from the list, so right-click 重新生成 rebuilds it from the
+/// chart's `#WAV01` declaration instead of looking it up in `app.songs`.
+pub fn generated_song_entry(chart: &SongEntry) -> Option<SongEntry> {
+    let audio = generated_audio_path(&chart.path)?;
+    tags::song_entry(&audio, &chart.library)
 }
 
 pub fn is_generated_chart(chart: &SongEntry) -> bool {

@@ -221,6 +221,14 @@ pub struct SongEntry {
     pub djmax: Option<DjmaxSong>,
 }
 
+/// Group key shared by a virtual song-library entry and every chart generated
+/// from it: the normalised source-audio path. `assign_group_keys` computes the
+/// same key from a generated chart's `#WAV01` declaration, so the charts still
+/// fold together when the virtual entry itself is hidden from the list.
+pub fn song_group_key(audio: &Path) -> String {
+    format!("song:{}", audio.to_string_lossy().to_ascii_lowercase().replace('\\', "/"))
+}
+
 impl SongEntry {
     pub fn level(&self, d: Difficulty) -> u16 {
         self.levels[d.index()]
@@ -266,12 +274,8 @@ impl SongEntry {
             // either would flatten the library into one entry.
             SongFormat::Ojn | SongFormat::Vos => None,
             // The virtual song and every chart generated from it must fold
-            // into one group; the generated .bms is matched back by
-            // `assign_group_keys` using this exact key.
-            SongFormat::Song => Some(format!(
-                "song:{}",
-                self.path.to_string_lossy().to_ascii_lowercase().replace('\\', "/")
-            )),
+            // into one group; `assign_group_keys` uses the same key helper.
+            SongFormat::Song => Some(song_group_key(&self.path)),
             SongFormat::Bms | SongFormat::Bmson => {
                 (!self.bgm_key.is_empty()).then(|| self.bgm_key.clone())
             }

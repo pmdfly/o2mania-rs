@@ -131,7 +131,7 @@ pub enum Action {
     PlayRow(usize, u8),
     /// 行内难度按钮：非等级排序下选择这首歌用哪个谱面难度。
     SetSongDifficulty(usize, u8),
-    /// 表头排序：0 歌曲名 / 1 文件名 / 2 等级 / 3 BPM / 4 时长 / 5 收藏。
+    /// 表头排序：0 歌曲名 / 1 文件名 / 2 文件夹 / 3 等级 / 4 BPM / 5 时长 / 6 收藏。
     SortBy(u8),
     /// 表头行切换封面尺寸（写入 settings.ini）。
     CycleCoverSize,
@@ -206,7 +206,8 @@ pub enum Action {
     BrowseAddSongLib,
     /// 右键菜单「导出歌曲」：打开文件夹选择，确认后复制到独立子目录。
     ContextExport,
-    /// 无谱面歌曲右键「重新生成」：弹难度输入框，按新难度重写整套谱面。
+    /// 无谱面歌曲（或其生成谱面）右键「重新生成」：弹难度输入框，
+    /// 按新难度覆盖同名谱面，未列到的难度谱面保留。
     ContextRegenerate,
     /// 导出模式下的文件夹选择确认 / 取消。
     ExportConfirm,

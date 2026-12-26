@@ -18,7 +18,7 @@ use crate::djmax::{djmax_paks, DjmaxSong, PtFile};
 use crate::djmax_bga;
 use crate::draw::{crop_bga, hit_at, Action, CoverState, Hit};
 use crate::error::{Error, Result};
-use crate::filter::{song_matches, SelectFilter};
+use crate::filter::{song_matches_as, SelectFilter};
 use crate::judge::{JudgeDifficulty, JudgeMode, JudgeRule, ScoreBoard, MISS};
 use crate::library::{browse, exe_dir, folder_name, is_abs_path, load as load_libraries, save as save_libraries, BrowseItem, Library, LibraryKind};
 use crate::midi::MidiPlayer;
@@ -628,9 +628,9 @@ fn cluster_audio(entries: &[(PathBuf, String)]) -> Vec<usize> {
 }
 
 /// 给每个显示行分配分组键；`None` 表示不参与聚合。DJMAX 用 tag 精确匹配，
-/// BMS / bmson 走 keysound 重叠聚类，OJN / VOS 不参与。无谱面歌曲库的虚拟
-/// 条目与它生成的 .bms 谱面共用「源音频路径」键，因此同一首歌的多难度
-/// 谱面折叠成一组。
+/// BMS / bmson 走 keysound 重叠聚类，OJN / VOS 不参与。生成谱面按 `#WAV01`
+/// 的源音频路径构造键（与虚拟歌曲同一个 helper），因此同一首歌的多难度
+/// 谱面折叠成一组，即使虚拟歌曲条目已被隐藏。
 fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey>> {
     let mut keys = vec![None; rows.len()];
     let mut bms: Vec<(usize, PathBuf, String)> = Vec::new();
@@ -644,17 +644,15 @@ fn assign_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<G
                 }
             }
             SongFormat::Bms | SongFormat::Bmson => {
-                // Charts generated for a song library fold onto the virtual
-                // song entry instead of clustering by keysound list.
+                // Generated charts fold by their #WAV01 source-audio path.
+                // The virtual song entry is hidden once its charts exist, so
+                // this cannot look it up in app.songs; the key helper keeps
+                // both sides identical.
                 if crate::chartgen::is_generated_chart(s) {
-                    if let Some(audio) = crate::chartgen::generated_source(s) {
-                        if let Some((j, src)) = app.songs.iter().enumerate()
-                            .find(|(_, q)| q.format.is_song()
-                                && q.path.file_name().is_some_and(|n| n.to_string_lossy() == audio))
-                        {
-                            keys[i] = Some((group_root(src), app.songs[j].group_key().unwrap()));
-                            continue;
-                        }
+                    if let Some(audio) = crate::chartgen::generated_audio_path(&s.path) {
+                        let root = audio.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+                        keys[i] = Some((root, crate::songdb::song_group_key(&audio)));
+                        continue;
                     }
                 }
                 if let Some(audio) = s.group_key() {
@@ -775,6 +773,8 @@ pub fn display_repr(app: &App) -> Vec<Row> {
 pub enum SortKey {
     Title,
     File,
+    /// 按歌曲所在文件夹名排序；快速跳转按文件夹名首字分组。
+    Folder,
     Level,
     /// 按谱面基准 BPM 排序；快速跳转按 BPM 每 10 一档分组。
     Bpm,
@@ -788,9 +788,10 @@ impl SortKey {
         match i {
             0 => SortKey::Title,
             1 => SortKey::File,
-            2 => SortKey::Level,
-            3 => SortKey::Bpm,
-            4 => SortKey::Duration,
+            2 => SortKey::Folder,
+            3 => SortKey::Level,
+            4 => SortKey::Bpm,
+            5 => SortKey::Duration,
             _ => SortKey::Favorite,
         }
     }
@@ -798,10 +799,11 @@ impl SortKey {
         match self {
             SortKey::Title => 0,
             SortKey::File => 1,
-            SortKey::Level => 2,
-            SortKey::Bpm => 3,
-            SortKey::Duration => 4,
-            SortKey::Favorite => 5,
+            SortKey::Folder => 2,
+            SortKey::Level => 3,
+            SortKey::Bpm => 4,
+            SortKey::Duration => 5,
+            SortKey::Favorite => 6,
         }
     }
     /// 所有列统一默认升序；点同一列表头才切换升 / 降序。
@@ -862,6 +864,23 @@ fn natural_cmp(ca: &[char], cb: &[char]) -> std::cmp::Ordering {
     (ca.len() - i).cmp(&(cb.len() - j))
 }
 
+/// 文件夹名排序键：无谱面歌曲库的歌曲（含它生成的谱面）用源音频所在
+/// 文件夹，其它类型用谱面文件所在文件夹。生成谱面存在 `assets/chart`，
+/// 但代表的是源歌曲，所以按 `#WAV01` 声明反查源目录，否则所有生成谱面
+/// 都会挤在同一个 "chart" 文件夹里。
+fn folder_sort_of(s: &SongEntry) -> Box<[char]> {
+    let path = if crate::chartgen::is_generated_chart(s) {
+        crate::chartgen::generated_audio_path(&s.path).unwrap_or_else(|| s.path.clone())
+    } else {
+        s.path.clone()
+    };
+    let name = path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.chars().collect::<Vec<char>>().into_boxed_slice()
+}
+
 /// 通过筛选的行，按当前表头排序。渲染与键盘导航共用这份顺序。
 pub fn visible(app: &App) -> Vec<Row> {
     // 难度复选只在按等级排序时出现，其它排序下不应留下隐藏的筛选状态。
@@ -875,7 +894,19 @@ pub fn visible(app: &App) -> Vec<Row> {
         .songs
         .iter()
         .enumerate()
-        .filter(|(_, s)| song_matches(s, f, &q))
+        .filter(|(_, s)| {
+            // Generated .bms charts are physically BMS files but represent a
+            // song in a no-chart library (whose virtual entry is hidden once
+            // its charts exist). Classify them as 「歌曲」 so the checkbox for
+            // that song type still shows them; otherwise selecting 「歌曲」
+            // produces an empty list for every generated song.
+            let idx = if crate::chartgen::is_generated_chart(s) {
+                crate::songdb::SongFormat::Song.index()
+            } else {
+                s.format.index()
+            };
+            song_matches_as(s, f, &q, idx)
+        })
         .map(|(i, _)| i)
         .collect();
 
@@ -922,6 +953,11 @@ pub fn visible(app: &App) -> Vec<Row> {
         SortKey::File => rows.sort_by(|&a, &b| {
             natural_cmp(&app.songs[a.song].file_sort, &app.songs[b.song].file_sort)
                 .then_with(|| tie(a, b))
+        }),
+        SortKey::Folder => rows.sort_by(|&a, &b| {
+            let fa: &[char] = app.song_folders.get(a.song).map(|c| &c[..]).unwrap_or_default();
+            let fb: &[char] = app.song_folders.get(b.song).map(|c| &c[..]).unwrap_or_default();
+            natural_cmp(fa, fb).then_with(|| tie(a, b))
         }),
         SortKey::Level => rows.sort_by(|&a, &b| {
             app.songs[a.song]
@@ -1030,7 +1066,7 @@ pub struct LibUi {
 #[derive(Debug, Clone)]
 pub struct ChartPrompt {
     pub row: Row,
-    /// 右键「重新生成」：确认后只重写谱面，同样不启动播放。
+    /// 右键「重新生成」：确认后覆盖同名谱面并保留其余难度，同样不启动播放。
     pub regenerate: bool,
     pub text: String,
 }
@@ -1154,6 +1190,9 @@ pub struct App {
     /// 非等级排序下每首歌代表行的谱面难度，按 `songs` 索引；
     /// 由设置里的谱面难度推出，遇到缺该段的歌自动挑一个存在的段。
     pub song_difficulty: Vec<Difficulty>,
+    /// 文件夹名排序键，按 `songs` 索引；`rescan` 时算一次，与 `file_sort`
+    /// 一样交给 `natural_cmp` 比较。
+    pub song_folders: Vec<Box<[char]>>,
     /// 勾选的行。筛选外的行仍留在集合里，由 `list_rows` 置顶显示。
     pub selected: HashSet<Row>,
     /// 收藏歌曲的 .ojn 路径（持久化到 favorites.cfg）。
@@ -1362,6 +1401,7 @@ impl App {
             .iter()
             .map(|s| pick_difficulty(s, difficulty).unwrap_or(Difficulty::Hard))
             .collect();
+        let song_folders = songs.iter().map(folder_sort_of).collect();
         let cover_size = CoverSize::from_u8(config.cover_size);
         let midi_devices = crate::midi::devices();
         let life_max = JudgeRule::new(config.judge_mode, config.judge_difficulty).life_max();
@@ -1369,6 +1409,7 @@ impl App {
             config,
             songs,
             song_difficulty,
+            song_folders,
             selected: HashSet::new(),
             favorites: load_favorites(),
             cover_size,
@@ -3478,8 +3519,16 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
         songs.extend(scan(&chart_root, "生成谱面", false));
     }
     // A hidden song is kept on disk; only its virtual entry is suppressed.
+    // Once charts exist, the virtual song is hidden too: the generated .bms
+    // entries (folded by source path) represent the song in the list, so the
+    // same track never appears twice.
     let hidden = crate::settings::load_hidden_songs();
-    songs.retain(|s| !s.format.is_song() || !hidden.iter().any(|p| p == &s.path));
+    let generated: std::collections::HashSet<String> = songs.iter()
+        .filter(|s| crate::chartgen::is_generated_chart(s))
+        .filter_map(|s| crate::chartgen::generated_source(s))
+        .collect();
+    songs.retain(|s| !s.format.is_song() || (!hidden.iter().any(|p| p == &s.path)
+        && !s.path.file_name().is_some_and(|n| generated.contains(&n.to_string_lossy().into_owned()))));
     // A no-chart song shows no BPM until its first chart has been generated:
     // the detected tempo is written as that chart's #BPM. Reading one text
     // line is O(1); decoding the whole audio here used to stall every rescan
@@ -3505,6 +3554,7 @@ pub fn rescan(app: &mut App) {
         .iter()
         .map(|s| pick_difficulty(s, app.select.difficulty).unwrap_or(Difficulty::Hard))
         .collect();
+    app.song_folders = app.songs.iter().map(folder_sort_of).collect();
     app.covers = (0..app.songs.len()).map(|_| CoverState::Pending).collect();
     app.cover_lru.clear();
     app.selected.clear();
@@ -4008,7 +4058,7 @@ fn pinyin_initial(c: char) -> Option<char> {
     None
 }
 
-/// 两种名称排序（歌曲名 / 文件名）的首字分组键：日文假名合并成「日」，
+/// 三种名称排序（歌曲名 / 文件名 / 文件夹名）的首字分组键：日文假名合并成「日」，
 /// 韩文音节合并成「韩」，GB2312 一级汉字按拼音声母（小写，与英文大写锚点
 /// 区分），英文与 ASCII 数字用大写；除此之外非中英日韩文字及非数字的
 /// 字符（标点、符号、其它语种字符）一律并入标点组「#」。
@@ -4047,8 +4097,9 @@ pub struct JumpGroup {
 }
 
 /// 列表内快速跳转的分组。歌曲名按两层：第一层是首字脚本分类，第二层是
-/// 该分类下的锚点；等级每 5 级、BPM 每 10 一档；收藏按收藏/未收藏；
-/// 时长排序不设快速跳转。相同键只取第一次出现的位置。
+/// 该分类下的锚点；文件名与文件夹名按各自首字给单层锚点；等级每 5 级、
+/// BPM 每 10 一档；收藏按收藏/未收藏；时长排序不设快速跳转。
+/// 相同键只取第一次出现的位置。
 pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
     if app.sort == SortKey::Duration {
         return Vec::new();
@@ -4077,14 +4128,19 @@ pub fn jump_groups(app: &App, rows: &[Row]) -> Vec<JumpGroup> {
                     .unwrap_or(false);
                 ((if fav { "★" } else { "○" }).to_string(), 0)
             }
-            SortKey::Duration | SortKey::Title | SortKey::File => {
-                let text: &str = match app.sort {
+            SortKey::Duration | SortKey::Title | SortKey::File | SortKey::Folder => {
+                let text: String = match app.sort {
                     // 与 title_sort 同一口径：忽略开头的 [...] 标签，锚点
                     // 分类才会落在列表顺序里那首歌实际的首字上。
                     SortKey::Title => app.songs.get(r.song)
-                        .map(|x| crate::songdb::title_sort_text(x.title.as_str()))
-                        .unwrap_or(""),
-                    _ => app.songs.get(r.song).map(|x| x.file_stem()).unwrap_or(""),
+                        .map(|x| crate::songdb::title_sort_text(x.title.as_str()).to_string())
+                        .unwrap_or_default(),
+                    SortKey::Folder => app.song_folders.get(r.song)
+                        .map(|c| c.iter().collect())
+                        .unwrap_or_default(),
+                    _ => app.songs.get(r.song)
+                        .map(|x| x.file_stem().to_string())
+                        .unwrap_or_default(),
                 };
                 match text.chars().next() {
                     Some(c) if app.sort == SortKey::Title => jump_key(c),
@@ -4462,13 +4518,13 @@ pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
     out
 }
 
-fn maybe_lyrics(song: &SongEntry) -> Vec<(f64, String)> {
+fn maybe_lyrics(audio: &std::path::Path) -> Vec<(f64, String)> {
     // Priority is decided at draw time by BgaWorker::video_playback_failed()
     // (the worker publishes BgaTrack's failure state): parse the LRC now, but
     // show it only once no video can reach the screen.
     // Checking file existence here would suppress lyrics for a declared video
     // that Media Foundation cannot decode (e.g. HEVC without its extension).
-    let p = song.path.with_extension("lrc");
+    let p = audio.with_extension("lrc");
     std::fs::read_to_string(&p).ok().map(|s| parse_lrc(&s)).unwrap_or_default()
 }
 
@@ -4494,7 +4550,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
             r.song = i;
             let mut screen = start_song(app, r, autoplay);
             if let Some(Screen::Playing(p)) = &mut screen {
-                p.lyrics = maybe_lyrics(&source);
+                p.lyrics = maybe_lyrics(&source.path);
             }
             return screen;
         }
@@ -4537,13 +4593,10 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
             // Lyrics are parsed for generated charts but only drawn once no
             // video can reach the screen (see draw_lyrics / BgaWorker).
             if crate::chartgen::is_generated_chart(&p.song) {
-                // Find the virtual song that owns this generated chart.
-                let src = crate::chartgen::generated_source(&p.song).and_then(|audio| {
-                    app.songs.iter().find(|q| q.format.is_song()
-                        && q.path.file_name().is_some_and(|n| n.to_string_lossy() == audio)).cloned()
-                });
-                if let Some(src) = src {
-                    p.lyrics = maybe_lyrics(&src);
+                // The source song may be hidden; its #WAV01 declaration is
+                // enough to find the sibling .lrc.
+                if let Some(audio) = crate::chartgen::generated_audio_path(&p.song.path) {
+                    p.lyrics = maybe_lyrics(&audio);
                 }
             }
             Some(Screen::Playing(p))
@@ -4901,8 +4954,8 @@ fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String 
     format!("已导出 {} 首 / {} 个文件", dirs, copied)
 }
 
-/// Confirm the difficulty prompt: generate charts, refresh the list, then
-/// resume the pending PLAY / AUTO action with the first generated chart.
+/// Confirm the difficulty prompt: generate the requested difficulties in
+/// place (never deleting the existing ones), then refresh the list.
 fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     let p = app.chart_prompt.clone()?;
     let diffs = crate::chartgen::parse_difficulties(&p.text);
@@ -4913,11 +4966,12 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     }
     app.chart_prompt = None;
     app.edit = None;
-    let Some(song) = app.songs.get(p.row.song).cloned() else { return None };
-    if p.regenerate {
-        crate::chartgen::delete_charts(&song);
-        rescan(app);
-    }
+    let Some(entry) = app.songs.get(p.row.song).cloned() else { return None };
+    // Right-click on a generated chart rebuilds its virtual song entry;
+    // right-click on a still-ungenerated virtual song uses it directly.
+    let song = if entry.format.is_song() { Some(entry) }
+               else { crate::chartgen::generated_song_entry(&entry) };
+    let Some(song) = song else { return None };
     // Generation runs one step per frame so the progress panel can be drawn;
     // pump_chart_job finishes with a rescan and focuses the new charts.
     app.chart_job = Some(ChartJob {
@@ -5004,7 +5058,9 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::ContextRegenerate => {
             let song = app.context.map(|m| m.song);
             app.context = None;
-            if let Some(i) = song.filter(|&i| app.songs.get(i).is_some_and(|s| s.format.is_song())) {
+            if let Some(i) = song.filter(|&i| app.songs.get(i).is_some_and(|s| {
+                s.format.is_song() || crate::chartgen::is_generated_chart(s)
+            })) {
                 app.chart_prompt = Some(ChartPrompt {
                     row: Row { song: i, difficulty: app.select.difficulty },
                     regenerate: true,

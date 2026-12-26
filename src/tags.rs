@@ -111,11 +111,26 @@ fn synchsafe(b: &[u8]) -> usize {
     b.iter().take(4).fold(0usize, |a, &x| (a << 7) | (x as usize & 0x7f))
 }
 
+/// Offset of the `fLaC` marker. FLAC files from some download services carry
+/// an ID3v2 tag in front of the `fLaC` marker, so every FLAC-rooted parser
+/// (metadata blocks, STREAMINFO duration, Symphonia decode) must start here
+/// instead of assuming byte 0. The short probe window covers an ID3v2.4
+/// footer and padding after the tag; a plain FLAC starts at 0.
+pub(crate) fn flac_start(data: &[u8]) -> Option<usize> {
+    if data.starts_with(b"fLaC") { return Some(0) }
+    if !data.starts_with(b"ID3") || data.len() < 10 { return None }
+    let end = (10 + synchsafe(&data[6..10])).min(data.len());
+    let probe = data.get(end..(end + 64).min(data.len()))?;
+    probe.windows(4).position(|w| w == b"fLaC").map(|i| end + i)
+}
+
 /// ID3v2 (`TIT2` / `TPE1` / `TALB` / `TCON` / `TBPM` / `APIC`), Vorbis
 /// comments (`TITLE` / `ARTIST` / `ALBUM` / `GENRE` / `BPM` and
 /// `METADATA_BLOCK_PICTURE`), FLAC `PICTURE` blocks, RIFF `LIST/INFO`, and
-/// ASF Content Description. Unrecognised containers just return defaults:
-/// the filename is always a usable title fallback.
+/// ASF Content Description. An ID3v2 tag in front of `fLaC` is peeled by
+/// `flac_start`, so the FLAC blocks are read from the marker rather than
+/// from byte 0. Unrecognised containers just return defaults: the filename
+/// is always a usable title fallback.
 pub fn read_tags(path: &Path) -> AudioTags {
     let Ok(data) = fs::read(path) else { return AudioTags::default() };
     let mut t = AudioTags::default();
@@ -124,8 +139,8 @@ pub fn read_tags(path: &Path) -> AudioTags {
         let end = (10 + size).min(data.len());
         parse_id3(&data[10..end], &mut t);
     }
-    if data.starts_with(b"fLaC") {
-        parse_flac(&data, &mut t);
+    if let Some(off) = flac_start(&data) {
+        parse_flac(&data[off..], &mut t);
     }
     if data.starts_with(b"OggS") || data.starts_with(b"RIFF") {
         parse_comments(&data, &mut t);
@@ -140,7 +155,125 @@ pub fn read_tags(path: &Path) -> AudioTags {
         t.artist = text_of(&v[30..60]);
         t.album = text_of(&v[60..90]);
     }
+    // Metadata-only duration for the song list: no whole-song decode.
+    parse_duration(&data, &mut t);
     t
+}
+
+/// Duration straight from container metadata, so an ungenerated song shows
+/// its real length instead of 00:00. Tries TLEN / Xing-Info frame count,
+/// FLAC STREAMINFO, Ogg granule position, ASF play duration and RIFF data
+/// size; `put` may already have set TLEN / LENGTH.
+fn set_duration(t: &mut AudioTags, sec: f64) {
+    if sec.is_finite() && sec > 0.0 { t.duration_s = sec.ceil() as u32; }
+}
+
+fn parse_duration(data: &[u8], t: &mut AudioTags) {
+    if t.duration_s > 0 { return }
+    let flac = flac_start(data);
+    // An ID3-wrapped FLAC is not MP3: skip the MPEG frame scan, whose own
+    // sync pattern can also match a FLAC audio frame.
+    if flac.is_none() && data.starts_with(b"ID3") && data.len() >= 10 {
+        let start = (10 + synchsafe(&data[6..10])).min(data.len());
+        if let Some(rate) = mp3_sample_rate(data, start) {
+            // MPEG1 Layer III: 1152 samples per frame. `Info` / `Xing` may
+            // carry the exact frame count on CBR/VBR files without TLEN.
+            let spf = 1152u32;
+            for tag in [b"Info".as_slice(), b"Xing".as_slice()] {
+                if let Some(i) = data.get(start..(start + 200).min(data.len()))
+                    .and_then(|w| w.windows(4).position(|x| x == tag)) {
+                    let q = start + i;
+                    let flags = u32::from_be_bytes(data.get(q + 4..q + 8).unwrap_or(&[0; 4]).try_into().unwrap());
+                    if flags & 1 != 0 {
+                        let frames = u32::from_be_bytes(data.get(q + 8..q + 12).unwrap_or(&[0; 4]).try_into().unwrap());
+                        if frames > 0 { set_duration(t, frames as f64 * spf as f64 / rate as f64); return }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(off) = flac {
+        // First metadata block is STREAMINFO: total samples (36 bits) and
+        // sample rate (20 bits) sit in body[10..18].
+        if let Some(body) = data.get(off + 8..off + 42) {
+            let x = u64::from_be_bytes(body[10..18].try_into().unwrap());
+            let rate = (x >> 44) & 0xfffff;
+            if rate > 0 { set_duration(t, (x & ((1u64 << 36) - 1)) as f64 / rate as f64); return }
+        }
+    }
+    if data.starts_with(b"OggS") {
+        let mut off = 0usize;
+        let mut granule = 0u64;
+        let mut rate = 0u32;
+        let mut pre_skip = 0u64;
+        while off + 27 <= data.len() && &data[off..off + 4] == b"OggS" {
+            let g = u64::from_le_bytes(data[off + 6..off + 14].try_into().unwrap());
+            if g != u64::MAX { granule = granule.max(g); }
+            let nseg = data[off + 26] as usize;
+            let body_start = off + 27 + nseg;
+            let page_len: usize = data.get(off + 27..body_start).unwrap_or(&[]).iter().map(|&x| x as usize).sum();
+            let body_end = (body_start + page_len).min(data.len());
+            if rate == 0 {
+                let body = &data[body_start.min(data.len())..body_end];
+                if let Some(i) = body.windows(7).position(|w| w == b"\x01vorbis") {
+                    rate = u32::from_le_bytes(body.get(i + 12..i + 16).unwrap_or(&[0; 4]).try_into().unwrap());
+                }
+                if let Some(i) = body.windows(8).position(|w| w == b"OpusHead") {
+                    rate = 48000;
+                    pre_skip = u16::from_le_bytes(body.get(i + 10..i + 12).unwrap_or(&[0; 2]).try_into().unwrap()) as u64;
+                }
+            }
+            if body_end <= off { break }
+            off = body_end;
+        }
+        if rate > 0 && granule > pre_skip { set_duration(t, (granule - pre_skip) as f64 / rate as f64); return }
+    }
+    // ASF File Properties: play duration and preroll are 100ns values at
+    // offsets 64 and 80 from the object start (GUID + size included).
+    const ASF_FILE_PROPS: &[u8] = &[0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11,
+                                    0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65];
+    if crate::audio::is_asf(data) {
+        if let Some(i) = data.windows(16).position(|w| w == ASF_FILE_PROPS) {
+            let u = |o: usize| -> u64 {
+                u64::from_le_bytes(data.get(i + o..i + o + 8).unwrap_or(&[0; 8]).try_into().unwrap())
+            };
+            set_duration(t, u(64).saturating_sub(u(80)) as f64 / 10_000_000.0);
+            if t.duration_s > 0 { return }
+        }
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WAVE" {
+        let mut off = 12usize;
+        let mut byte_rate = 0u32;
+        let mut data_size = 0u32;
+        while off + 8 <= data.len() {
+            let sz = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+            let body = &data[(off + 8).min(data.len())..(off + 8 + sz as usize).min(data.len())];
+            if &data[off..off + 4] == b"fmt " && body.len() >= 12 {
+                byte_rate = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            } else if &data[off..off + 4] == b"data" {
+                data_size = sz;
+            }
+            off += 8 + sz as usize + (sz as usize % 2);
+        }
+        if byte_rate > 0 && data_size > 0 { set_duration(t, data_size as f64 / byte_rate as f64); }
+    }
+}
+
+/// Sample rate from the first MPEG audio frame header after the ID3 tag.
+fn mp3_sample_rate(data: &[u8], start: usize) -> Option<u32> {
+    const RATES: [[u32; 3]; 3] = [[44100, 48000, 32000], [22050, 24000, 16000], [11025, 12000, 8000]];
+    for i in start..(start + 20000).min(data.len().saturating_sub(4)) {
+        if data[i] == 0xff && data[i + 1] & 0xe0 == 0xe0 {
+            let h = u32::from_be_bytes(data[i..i + 4].try_into().ok()?);
+            let ver = (h >> 19) & 3;
+            let sr = (h >> 10) & 3;
+            if ver != 1 && sr < 3 {
+                let v = if ver == 3 { 0 } else if ver == 2 { 1 } else { 2 };
+                return Some(RATES[v][sr as usize]);
+            }
+        }
+    }
+    None
 }
 
 fn put(t: &mut AudioTags, key: &str, val: String) {
@@ -151,6 +284,9 @@ fn put(t: &mut AudioTags, key: &str, val: String) {
         "TALB" | "ALBUM" | "IPRD" => t.album = val,
         "TCON" | "GENRE" | "IGNR" => t.genre = val,
         "TBPM" | "BPM" | "TBPM/" => t.bpm = val.parse::<f32>().unwrap_or(0.0),
+        // TLEN is milliseconds (ID3v2), LENGTH is seconds (Vorbis comment).
+        "TLEN" => if let Ok(ms) = val.parse::<f64>() { t.duration_s = (ms / 1000.0).ceil().max(0.0) as u32 },
+        "LENGTH" => if let Ok(s) = val.parse::<f64>() { t.duration_s = s.ceil().max(0.0) as u32 },
         _ => {}
     }
 }
@@ -346,9 +482,25 @@ pub fn cover_bytes_for(audio: &Path) -> Option<Vec<u8>> {
     None
 }
 
+/// Cover candidates, lyrics and every accepted video extension on the audio's
+/// own stem. Missing files are skipped by the exporter.
+fn sibling_files(audio: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(dir) = audio.parent() else { return out };
+    let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
+    out.push(dir.join("cover.jpg"));
+    out.push(dir.join("封面.jpg"));
+    out.push(dir.join(format!("{}.jpg", stem)));
+    out.push(dir.join(format!("{}.lrc", stem)));
+    for ext in crate::bmson::VIDEO_EXTS {
+        out.push(dir.join(format!("{}.{}", stem, ext)));
+    }
+    out
+}
+
 /// Every file one song uses, for the exporter. Missing candidates are skipped
 /// by the caller, so this list may be generous. No-chart songs need their
-/// audio, cover candidates, `.lrc`, declared video and generated charts;
+/// audio, cover candidates, `.lrc`, sibling videos and generated charts;
 /// chart formats additionally need their paired keysound container / WAVs /
 /// paks, otherwise an exported song would not play.
 pub fn song_files(song: &SongEntry) -> Vec<PathBuf> {
@@ -358,19 +510,18 @@ pub fn song_files(song: &SongEntry) -> Vec<PathBuf> {
     }
     match song.format {
         SongFormat::Song => {
-            if let Some(dir) = song.path.parent() {
-                let stem = song.path.file_stem().unwrap_or_default().to_string_lossy();
-                let same_stem = format!("{}.jpg", stem);
-                let lrc = format!("{}.lrc", stem);
-                let video = format!("{}.mp4", stem);
-                for name in ["cover.jpg", "封面.jpg", same_stem.as_str(),
-                             lrc.as_str(), video.as_str()] {
-                    out.push(dir.join(name));
-                }
-            }
+            out.extend(sibling_files(&song.path));
             out.extend(crate::chartgen::charts_for(song));
         }
         SongFormat::Bms => {
+            // A generated chart is the visible row once its virtual song is
+            // hidden: its export needs the same sibling cover / lyrics / video
+            // files, rooted at the declared source audio instead of assets/chart.
+            if crate::chartgen::is_generated_chart(song) {
+                if let Some(audio) = crate::chartgen::generated_audio_path(&song.path) {
+                    out.extend(sibling_files(&audio));
+                }
+            }
             if let Ok(f) = crate::bms::BmsFile::load_fixed(&song.path) {
                 if let Some(p) = f.stagefile_path() { out.push(p); }
                 if let Some(p) = f.video_path() { out.push(p); }

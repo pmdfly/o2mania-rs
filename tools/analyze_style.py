@@ -14,7 +14,9 @@ reports the surrounding style for comparison with verify_chartgen.py:
 
 The by-level density printed at the end counts all non-zero note events
 (including LN tails), so it is not the same as the played-note density used
-for difficulty calibration in verify_chartgen.py.
+for difficulty calibration in verify_chartgen.py. This reports the complete
+189-chart corpus; verify_chartgen.py removes the 10 outliers before fitting
+LEVEL_STATS and the hand-transition weights.
 
     python3 tools/analyze_style.py /data/inputs/O2Jam.zip /data/inputs/'O2Jam (2).zip' ...
 """

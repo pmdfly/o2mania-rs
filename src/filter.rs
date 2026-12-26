@@ -91,7 +91,17 @@ pub fn level_matches(v: u16, f: &SelectFilter) -> bool {
 /// `q` must already be trimmed and lower-cased by the caller. Disabled
 /// libraries are excluded earlier, when the song list is collected.
 pub fn song_matches(s: &SongEntry, f: &SelectFilter, q: &str) -> bool {
-    if f.formats.iter().any(|&b| b) && !f.formats[s.format.index()] {
+    song_matches_as(s, f, q, s.format.index())
+}
+
+/// Same as `song_matches`, but the format checkbox is chosen by `format_idx`.
+/// The select list uses this for generated charts: they are written as `.bms`
+/// into `assets/chart`, yet they stand for a song in a no-chart library, so
+/// they must answer the 「歌曲」 checkbox rather than 「BMS」. `filter` is part
+/// of the headless core and cannot name `chartgen`, so the caller does the
+/// classification and passes the index in.
+pub fn song_matches_as(s: &SongEntry, f: &SelectFilter, q: &str, format_idx: usize) -> bool {
+    if f.formats.iter().any(|&b| b) && !f.formats[format_idx] {
         return false;
     }
     if f.genres.iter().any(|&b| b) {

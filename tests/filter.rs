@@ -1,7 +1,7 @@
 //! The song-select filter rules are pure data logic, so they are checked in
 //! the headless test run: `cargo test --no-default-features`.
 
-use o2mania_rs::filter::{song_matches, SearchMode, SelectFilter};
+use o2mania_rs::filter::{song_matches, song_matches_as, SearchMode, SelectFilter};
 use o2mania_rs::ojn::Difficulty;
 use o2mania_rs::songdb::{audio_key, bms_genre, SongEntry, SongFormat};
 use std::path::PathBuf;
@@ -200,6 +200,29 @@ fn format_checkboxes_filter_by_parser() {
     f.formats[0] = true;
     f.clear();
     assert!(f.formats.iter().all(|&b| !b));
+}
+
+#[test]
+fn generated_chart_answers_the_song_format_checkbox() {
+    // A generated .bms is physically SongFormat::Bms but stands for a song
+    // in a no-chart library, whose virtual entry the list hides once charts
+    // exist. The select list passes Song's index for it.
+    let mut s = song("D:/app/assets/chart/RADIANT_5.bms", "RADIANT", [5, 0, 0], [true, false, false]);
+    s.format = SongFormat::Bms;
+    let as_song = SongFormat::Song.index();
+    let mut f = SelectFilter::default();
+    f.formats[as_song] = true; // 「歌曲」
+    assert!(song_matches_as(&s, &f, "", as_song));
+    // The parser-format classification is exactly what used to hide it.
+    assert!(!song_matches(&s, &f, ""));
+    // Classifying it as 歌曲 must not make it answer the BMS checkbox.
+    f.formats[as_song] = false;
+    f.formats[SongFormat::Bms.index()] = true;
+    assert!(!song_matches_as(&s, &f, "", as_song));
+    assert!(song_matches(&s, &f, ""));
+    // No format checked = no restriction, either classification passes.
+    f.clear();
+    assert!(song_matches_as(&s, &f, "", as_song));
 }
 
 #[test]

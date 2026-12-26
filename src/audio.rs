@@ -179,7 +179,11 @@ pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<Dec
     }
     let peeled = mp3_in_wav_payload(data);
     let bytes: &[u8] = peeled.as_deref().unwrap_or(data);
-    let cursor = Cursor::new(bytes.to_vec());
+    // ID3v2-wrapped FLAC: Symphonia's FLAC reader expects `fLaC` at byte 0,
+    // so hand it the slice from the marker on. Plain MP3/FLAC and the peeled
+    // RIFF/MP3 shell have no such wrapper and keep their original bytes.
+    let off = crate::tags::flac_start(bytes).unwrap_or(0);
+    let cursor = Cursor::new(bytes[off..].to_vec());
     let decoder = Decoder::new(cursor)
         .map_err(|e| Error::Audio(format!("{name}: decoder init failed: {e:?}")))?;
     let channels = decoder.channels().get();

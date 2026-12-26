@@ -718,15 +718,16 @@ fn draw_select(
     // ---------- 表头行：排序 + 封面尺寸 ----------
     let hy = fy + fh + 14.0;
     let hh = sz.hh;
-    let heads = ["歌曲名", "文件名", "等级", "BPM", "时长", "收藏"];
+    let heads = ["歌曲名", "文件名", "文件夹", "等级", "BPM", "时长", "收藏"];
     let cover_x = w - 28.0 - sz.cover_btn_w;
     // Header background ends before the cover-size button, so the two never
     // overlap (the button paints its own field/hover background).
     rect(out, 20.0, hy, cover_x - 8.0 - 20.0, hh, skin.field);
     let mut hx = 28.0;
     for (i, name) in heads.iter().enumerate() {
-        // 难度复选紧跟在「等级」排序按钮右侧，只在按等级排序时出现。
-        if i == 3 && app.sort == SortKey::Level {
+        // 难度复选紧跟在「等级」排序按钮左侧，只在按等级排序时出现。
+        // 文件夹排序插在文件名与等级之间，所以等级现在是第 4 个表头。
+        if i == 4 && app.sort == SortKey::Level {
             let (doff, dstep, dbw, dh) = (sw(36.0, vp), sw(48.0, vp), sw(44.0, vp), sh(24.0, vp));
             label(out, "难度", hx, hy + hh * 0.5 + 5.0, TXT_SMALL, skin.dim);
             for (j, d) in Difficulty::ALL.iter().enumerate() {
@@ -1305,9 +1306,12 @@ fn draw_context(
     hits.push(Hit { rect: [0.0, 0.0, vp.w, vp.h], action: Action::CloseContext });
     let bw = 180.0;
     let bulk = app.multi_select;
-    // 无谱面歌曲多一项「重新生成」；多选态不显示，避免与批量操作挤在一起。
+    // 无谱面歌曲（含已生成谱面的行）多一项「重新生成」；多选态不显示，
+    // 避免与批量操作挤在一起。
     let regen = !bulk && !m.confirm_delete && !m.confirm_bulk_delete
-        && app.songs.get(m.song).is_some_and(|s| s.format.is_song());
+        && app.songs.get(m.song).is_some_and(|s| {
+            s.format.is_song() || crate::chartgen::is_generated_chart(s)
+        });
     let bh = if m.confirm_delete || m.confirm_bulk_delete {
         132.0
     } else if bulk {
