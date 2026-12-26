@@ -18,10 +18,17 @@
 //! `tools/verify_chartgen.py` recomputes the table, reports the corpus
 //! rhythm/lane style and checks generated charts against it (including the
 //! retry that keeps the real density within 3% of the level's reference).
-//! Onsets are snapped to a 1/4-beat grid whose phase is fitted to the music's
-//! downbeats / offbeats; the onset envelope decides *which* grid points win
-//! inside each 8-second segment, whose energy decides how many. Lanes follow
-//! the real charts' hand-transition and chord-interval distributions, and
+//! Onsets come from the non-vocal accompaniment (`tags::accompaniment_pcm`:
+//! centre cancellation plus a kick/bass low-pass), so notes follow the
+//! instruments rather than the lead vocal. They are snapped to a 1/4-beat
+//! grid whose phase is fitted to the music's downbeats / backbeats; the
+//! tiered `beat_weight` puts bar downbeats and beats 2/4 well above the
+//! sixteenth positions. The onset envelope decides *which* grid points win
+//! inside each 8-second segment, whose energy decides how many, and
+//! contiguous constant-spacing phrases build the equal-gap runs real charts
+//! are made of. Lanes
+//! follow the real charts' hand-transition, chord-interval, stair, mirror
+//! and equal-gap statistics (measured by `tools/analyze_patterns.py`), and
 //! long notes go to intro / verse / outro windows of low onset strength but
 //! sustained energy. Generated files start with a UTF-8
 //! BOM so the BMS text decoder never guesses a legacy encoding and mangles
@@ -175,11 +182,28 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
 /// grid points win.
 const SEG_MS: f64 = 8000.0;
 
+/// Weight of one 1/4-beat grid step inside a 4/4 bar (16 steps per bar).
+/// Charting practice (and the music-theory references collected for this
+/// generator) treats the bar's downbeat as the strongest accent and beats
+/// 2/4 as the backbeat (snare / clap); the remaining quarter beats come
+/// next, then eighth offbeats, then the weak sixteenth positions. The old
+/// 1.4 / 1.2 / 0.9 tiers barely separated them, so downbeats and backbeats
+/// now dominate both phase fitting and note selection.
+fn beat_weight(g: i64) -> f32 {
+    match g.rem_euclid(16) {
+        0 => 3.2,       // bar downbeat
+        4 | 12 => 2.6,  // backbeat: beats 2 and 4
+        8 => 2.0,       // beat 3
+        x if x % 2 == 0 => 0.85, // eighth-note offbeats
+        _ => 0.35,      // weak sixteenth positions
+    }
+}
+
 /// Fit the 1/4-beat grid's phase to the music instead of assuming a downbeat
 /// at t=0 (silence, fade-ins and detection drift all shift the first beat).
-/// For each candidate offset, onsets near a grid point vote with downbeat
-/// (every 4th step) and half-beat offbeat (every 2nd) weights; the winning
-/// offset is what `plan_times` uses as the grid origin.
+/// For each candidate offset, onsets near a grid point vote with the same
+/// tiered `beat_weight` used by note selection; the winning offset is what
+/// `plan_times` uses as the grid origin.
 fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
     let grid = 15_000.0 / bpm.max(1.0) as f64; // 1/4 beat
     if onsets.is_empty() || grid <= 0.0 { return 0.0 }
@@ -191,7 +215,7 @@ fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
             let g = ((t - p) / grid).round() as i64;
             let r = (t - (p + g as f64 * grid)).abs();
             if r > grid * 0.4 { continue }
-            let w = match g.rem_euclid(4) { 0 => 1.4, 2 => 1.2, _ => 0.9 };
+            let w = beat_weight(g) as f64;
             score += s as f64 * w * (1.0 - r / (grid * 0.4));
         }
         if score > best.1 { best = (p, score); }
@@ -247,7 +271,7 @@ pub fn generated_bpm(song: &SongEntry) -> Option<f32> {
 }
 
 pub fn analyze(path: &Path) -> Analysis {
-    let Some((pcm, rate)) = tags::mono_pcm(path) else { return Analysis::default() };
+    let Some((pcm, rate)) = tags::accompaniment_pcm(path) else { return Analysis::default() };
     if pcm.is_empty() || rate == 0 { return Analysis::default() }
     let duration_ms = pcm.len() as f64 * 1000.0 / rate as f64;
     let env = envelope(&pcm, rate);
@@ -374,6 +398,26 @@ const LANE_DELTA_W: [u32; 7] = [125, 162, 146, 129, 135, 139, 165];
 /// distinct lanes.
 const CHORD_STEP_W: [u32; 6] = [149, 283, 208, 188, 92, 81];
 
+/// Pattern statistics of the same 179 kept OJN charts (playable lanes only),
+/// measured by `tools/analyze_patterns.py` and checked by `verify_chartgen.py`:
+/// 48.09% of consecutive note gaps repeat the previous gap (等距), 10.70% of
+/// equal-gap runs are constant-step stairs (阶梯), 3.88% are mirror-symmetric
+/// runs, and 25.94% of chords are left/right mirror-symmetric (对称). The stair
+/// step histogram below is over deltas 1..6 on the 7 lanes.
+const STAIR_RATE: f64 = 0.1070;
+const SYM_RUN_RATE: f64 = 0.0388;
+const SYM_CHORD_RATE: f64 = 0.2594;
+const STAIR_STEP_W: [u32; 6] = [280, 57, 40, 45, 33, 190];
+/// Equal-gap phrase spacing in 1/4-beat grid steps: 1 (1/16), 2 (1/8) and
+/// 4 (1/4). The weights are the real corpus's most common consecutive
+/// gaps (15842 / 18185 / 8539 occurrences), measured by
+/// `tools/analyze_patterns.py`. A phrase fills one contiguous run around a
+/// strong-beat seed, which is how real charts get 48% equal gaps.
+const PHRASE_GAP_W: [u32; 3] = [15842, 18185, 8539];
+const PHRASE_GAPS: [i64; 3] = [1, 2, 4];
+
+fn mirror_lane(l: usize) -> usize { 6 - l }
+
 fn weighted_pick(h: u32, w: &[u32]) -> usize {
     let total: u32 = w.iter().sum();
     let mut r = h % total;
@@ -387,14 +431,20 @@ fn weighted_pick(h: u32, w: &[u32]) -> usize {
 /// Real OJN charts put ~71% of adjacent note times 1/4 or 1/2 beat apart;
 /// only ~22% of notes sit on the odd 1/4-beat positions. Candidates are
 /// snapped to a 1/4-beat grid (`15000 / bpm` ms = 12 of the 192 slots per
-/// measure) whose origin is `phase`, fitted to the music's downbeat / offbeat
-/// in `beat_phase`. Downbeats (g%4==0) and half-beat offbeats (g%4==2) win
-/// ties over the sixteenth positions.
+/// measure) whose origin is `phase`, fitted to the music's downbeat /
+/// backbeat in `beat_phase`. `beat_weight` makes bar downbeats and beats
+/// 2/4 dominate the weak sixteenth positions by nearly an order of
+/// magnitude (the "大幅提升" weighting).
 ///
 /// Each 8-second segment gets its own budget, modulated by its onset energy
 /// (real packs cover 97% of segments with a ~0.34 density CV), so a loud
-/// chorus is denser without consuming the whole difficulty budget. Sparse
-/// segments are filled on the same grid, half-beat positions first.
+/// chorus is denser without consuming the whole difficulty budget. Points
+/// are filled as contiguous constant-spacing phrases (`PHRASE_GAPS`,
+/// weighted by the corpus's gap histogram) seeded at the strongest
+/// remaining onsets: that grows the equal-gap runs measured in the reference
+/// charts (48% of consecutive gaps repeat the previous gap) instead of
+/// scattering isolated notes. Grid points without an onset still carry
+/// `0.25 * beat_weight / 3.2`, so strong-beat onsets always lead.
 fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
               scale: f64) -> Vec<(f64, f32)> {
     let avg = 1.0 + st.p2 + st.p3;
@@ -433,24 +483,51 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
             if t >= a0 && t < a1 && s >= 0.08 {
                 let g = ((t - phase) / grid).round() as i64;
                 if g >= g0 && g < g1 {
-                    let w = match g.rem_euclid(4) { 0 => 1.4, 2 => 1.2, _ => 0.9 };
-                    let v = s * w;
+                    let v = s * beat_weight(g);
                     let e = score.entry(g).or_insert(0.0);
                     if v > *e { *e = v; }
                 }
             }
         }
-        let mut cand: Vec<(i64, f32)> = score.into_iter().collect();
-        cand.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
-        cand.truncate(want);
-        if cand.len() < want {
-            let mut have: std::collections::HashSet<i64> =
-                cand.iter().map(|&(g, _)| g).collect();
-            let half_beat = (g0..g1).filter(|g| g.rem_euclid(2) == 0);
-            let off_beat = (g0..g1).filter(|g| g.rem_euclid(2) != 0);
-            for g in half_beat.chain(off_beat) {
+        // Every grid point is a candidate: onset strength times its beat
+        // weight where there is one, otherwise a small beat-weighted floor.
+        // Genuine downbeat onsets outrank every fill-in point.
+        let vals: Vec<(i64, f32)> = (g0..g1).map(|g| {
+            (g, score.get(&g).copied().unwrap_or(0.25 * beat_weight(g) / 3.2))
+        }).collect();
+        let mut pool = vals.clone();
+        pool.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
+        let mut have: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut cand: Vec<(i64, f32)> = Vec::with_capacity(want);
+        let mut pi = 0usize;
+        let mut phrase = 0usize;
+        while cand.len() < want {
+            while pi < pool.len() && have.contains(&pool[pi].0) { pi += 1 }
+            if pi >= pool.len() { break }
+            let seed = pool[pi].0;
+            let h = hash32(phrase, seed as f32);
+            phrase += 1;
+            let d = PHRASE_GAPS[weighted_pick(h, &PHRASE_GAP_W)];
+            // One phrase = a *contiguous* constant-spacing run around the
+            // seed (never a strongest-first lattice, whose interleaved
+            // phrases would break the equal gaps). Strong-beat onsets still
+            // choose the seeds and the phrase spacing follows the corpus.
+            let mut seq: Vec<i64> = Vec::new();
+            for k in 0..16 {
+                let g = seed + k as i64 * d;
+                if g >= g1 || have.contains(&g) { break }
+                seq.push(g);
+            }
+            for k in 1..16 {
+                let g = seed - k as i64 * d;
+                if g < g0 || have.contains(&g) { break }
+                seq.push(g);
+            }
+            seq.sort_unstable();
+            let valmap = |g: i64| vals[(g - g0) as usize].1;
+            for g in seq {
                 if cand.len() >= want { break }
-                if have.insert(g) { cand.push((g, 0.25)); }
+                if have.insert(g) { cand.push((g, valmap(g))); }
             }
         }
         let mut times: Vec<(f64, f32)> = cand.iter()
@@ -493,35 +570,141 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
     }
 }
 
+/// Lane sets for every note time. Baseline is the measured hand-transition
+/// and chord-interval distribution; on top of that the reference charts'
+/// 对称 / 等距 / 阶梯 patterns are reproduced. Chords come in four-note
+/// phrases so single-note stretches stay long enough for equal gaps,
+/// 25.94% of chords become left/right mirror sets about lane 3, and
+/// equal-gap single-note runs get a constant-step stair or a
+/// mirror-symmetric run at the corpus rates.
+/// Runs that are not patterned have an accidental constant-delta stair
+/// broken, so the final rates match the reference instead of doubling it.
+fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>> {
+    let mut lanes: Vec<Vec<usize>> = Vec::with_capacity(times.len());
+    let mut prev_base = 0usize;
+    for (k, &(_, s)) in times.iter().enumerate() {
+        let hh = hash32(k, s);
+        // Chords arrive in short phrases of four consecutive note times,
+        // not scattered uniformly: leaving long single-note stretches is
+        // what makes the equal-gap runs (等距) of real charts possible.
+        // Mix the group index so short charts still hit the level's chord
+        // ratios (consecutive `hash32` values alone are badly distributed
+        // over the first few hundred groups).
+        let phrase_h = hash32(k / 4, 1.0).wrapping_mul(2_654_435_761)
+            ^ ((k / 4) as u32).wrapping_mul(3_812_015_801);
+        let d = phrase_h % 1000;
+        let count = if d < (st.p3 * 1000.0) as u32 { 3 }
+                    else if d < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
+        let delta = weighted_pick(hh.wrapping_mul(2_654_435_761), &LANE_DELTA_W);
+        let base = (prev_base + delta) % 7;
+        prev_base = base;
+        if count == 1 {
+            lanes.push(vec![base]);
+        } else {
+            let stride = 1 + weighted_pick(hh.rotate_right(7) ^ k as u32, &CHORD_STEP_W);
+            let h = hh.wrapping_mul(7_189_936) ^ (k as u32).wrapping_mul(3_812_015_801);
+            if (h % 10000) as f64 / 10000.0 < SYM_CHORD_RATE {
+                // Mirror-symmetric simultaneous press: (l, 6-l), with the
+                // centre lane added for a 3-note chord.
+                let mut l = ((h >> 8) % 7) as usize;
+                if l == 3 { l = 0; }
+                let mut set = vec![l];
+                if count == 3 { set.push(3); }
+                set.push(mirror_lane(l));
+                lanes.push(set);
+            } else {
+                let mut set = Vec::with_capacity(count);
+                for j in 0..count { set.push((base + j * stride) % 7); }
+                // The plain interval stride also produces mirror chords by
+                // chance; break those so the total stays at the corpus rate.
+                let mirrored: std::collections::HashSet<usize> =
+                    set.iter().map(|&l| mirror_lane(l)).collect();
+                if set.iter().copied().collect::<std::collections::HashSet<usize>>() == mirrored {
+                    let mut l = (base + (count - 1) * stride + 1) % 7;
+                    while set.contains(&l) { l = (l + 1) % 7; }
+                    if let Some(last) = set.last_mut() { *last = l; }
+                }
+                lanes.push(set);
+            }
+        }
+    }
+    let eps = grid * 0.05;
+    let mut motifs: std::collections::HashMap<(usize, u32), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut k = 0usize;
+    let mut run_id = 0usize;
+    while k < times.len() {
+        if lanes[k].len() != 1 || k + 1 >= times.len() || lanes[k + 1].len() != 1 {
+            k += 1;
+            continue;
+        }
+        let gap = times[k + 1].0 - times[k].0;
+        if gap <= 0.0 || gap > 2.0 * grid + eps { k += 1; continue }
+        let mut j = k;
+        while j + 1 < times.len() && lanes[j + 1].len() == 1
+            && (times[j + 1].0 - times[j].0 - gap).abs() <= eps { j += 1; }
+        let len = j - k + 1;
+        if len >= 3 {
+            let h = hash32(run_id, gap as f32).wrapping_mul(2_654_435_761);
+            run_id += 1;
+            let r = (h % 10000) as f64 / 10000.0;
+            if r < STAIR_RATE {
+                let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
+                let key = (len, step as u32);
+                // Reuse a motif for a repeated phrase (写谱入门: 复制整组
+                // 音符快速复用重复乐句), rather than re-rolling every run.
+                let seq = motifs.entry(key).or_insert_with(|| {
+                    let start = ((h >> 6) % 7) as i64;
+                    let dir = if h & 1 == 0 { 1i64 } else { -1i64 };
+                    (0..len).map(|i| {
+                        (start + dir * i as i64 * step as i64).rem_euclid(7) as usize
+                    }).collect()
+                }).clone();
+                for (i, &l) in seq.iter().enumerate() { lanes[k + i] = vec![l]; }
+            } else if r < STAIR_RATE + SYM_RUN_RATE {
+                // Symmetric run: the tail mirrors the head about lane 3.
+                let start = ((h >> 6) % 7) as i64;
+                let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
+                let half = (len + 1) / 2;
+                for i in 0..len {
+                    let q = if i < half { i } else { len - 1 - i };
+                    let l = (start + q as i64 * step as i64).rem_euclid(7) as usize;
+                    lanes[k + i] = vec![if i < half { l } else { mirror_lane(l) }];
+                }
+            } else {
+                let seq: Vec<usize> = (k..=j).map(|i| lanes[i][0]).collect();
+                let dl: Vec<usize> = (1..seq.len()).map(|i| (seq[i] + 7 - seq[i - 1]) % 7).collect();
+                if dl.iter().all(|&x| x == dl[0]) && dl[0] != 0 {
+                    let mid = len / 2;
+                    lanes[k + mid] = vec![(seq[mid] + 1) % 7];
+                }
+            }
+            k = j + 1;
+        } else {
+            k += 1;
+        }
+    }
+    lanes
+}
+
 fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
                    slots: u32, slot_ms: f64, scale: f64) -> Vec<Planned> {
     let times = plan_times(a, st, bpm, a.beat_phase_ms, end_ms, scale);
+    let grid = 15_000.0 / bpm.max(1.0) as f64;
+    let lanes = plan_lanes(&times, st, grid);
     let hold_slots = (st.hold_ms / slot_ms.max(0.1)).round().max(2.0) as u32;
     let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
     let mut cands: Vec<(usize, f32)> = Vec::new(); // single-note times, for holds
     let mut last_slot = -1i64;
-    let mut prev_base = 0usize;
     for (k, &(t, s)) in times.iter().enumerate() {
         let slot = (t / slot_ms).round().max(0.0) as i64;
         if slot == last_slot { continue }
         last_slot = slot;
-        let hh = hash32(k, s);
-        let d = hh % 1000;
-        let count = if d < (st.p3 * 1000.0) as u32 { 3 }
-                    else if d < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
-        // Hand movement: the next base lane follows the measured 1st-order
-        // transition distribution rather than a hash-uniform jump; chord
-        // shapes follow the measured interval distribution.
-        let delta = weighted_pick(hh.wrapping_mul(2_654_435_761), &LANE_DELTA_W);
-        let base = (prev_base + delta) % 7;
-        prev_base = base;
-        let stride = 1 + weighted_pick(hh.rotate_right(7) ^ k as u32, &CHORD_STEP_W);
         let before = out.len();
-        for j in 0..count {
-            let lane = (base + j * stride) % 7;
+        for &lane in &lanes[k] {
             out.push(Planned { slot: slot as u32, lane, hold_end: None });
         }
-        if count == 1 && out.len() == before + 1 { cands.push((before, s)); }
+        if lanes[k].len() == 1 && out.len() == before + 1 { cands.push((before, s)); }
     }
     add_holds(&mut out, &cands, a, st, slots, hold_slots, slot_ms);
     out

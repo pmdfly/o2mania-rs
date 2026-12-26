@@ -3,12 +3,12 @@
 //! These libraries are directories of plain audio files; every file is one
 //! song. Nothing here depends on a chart parser: tags drive the song-list
 //! text, the embedded picture (or a folder convention) drives the cover, and
-//! the decoded PCM drives BPM / onset analysis in `chartgen.rs`.
+//! the non-vocal accompaniment PCM drives BPM / onset analysis in
+//! `chartgen.rs` (so notes follow the instruments, not the lead vocal).
 //!
 //! Only the `game` feature needs this module: the headless parser core has no
 //! rodio decoder and does not scan song libraries.
 
-use rodio::Sample;
 use crate::songdb::{pinyin_sort_key, SongEntry, SongFormat};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -444,19 +444,38 @@ fn parse_asf(data: &[u8], t: &mut AudioTags) {
     }
 }
 
-/// Decoded mono PCM plus its sample rate, or None when the file cannot be
-/// decoded. Downmixing is on the analysis path only; playback uses the
-/// original samples via the normal audio engine.
-pub fn mono_pcm(path: &Path) -> Option<(Vec<f32>, u32)> {
+/// The non-vocal part of a song as mono PCM plus its sample rate, or None
+/// when the file cannot be decoded. `chartgen::analyze` uses this for onset
+/// / BPM detection so generated notes follow the instruments, not the lead
+/// vocal line.
+///
+/// Lead vocals are nearly always panned dead centre, so centre cancellation
+/// (the stereo side channel `L - R`) removes them. Kick and bass are also
+/// centre-panned and carry the downbeat, so a ~180 Hz one-pole low-pass of
+/// the mid channel is added back. No model or extra crate: two cheap filters
+/// on the decoded PCM. A mono file has no stereo image to cancel and falls
+/// back to the plain signal. Playback always uses the original samples via
+/// the normal audio engine, never this analysis signal.
+pub fn accompaniment_pcm(path: &Path) -> Option<(Vec<f32>, u32)> {
     let data = fs::read(path).ok()?;
     let name = path.to_string_lossy();
     let d = crate::audio::decode(&data, &name, Some(path)).ok()?;
     let ch = d.channels.max(1) as usize;
-    let mut mono: Vec<f32> = Vec::with_capacity(d.pcm.len() / ch);
-    for c in d.pcm.chunks_exact(ch) {
-        mono.push(c.iter().sum::<Sample>() as f32 / ch as f32);
+    if ch < 2 {
+        return Some((d.pcm.iter().map(|&x| x as f32).collect(), d.rate));
     }
-    Some((mono, d.rate))
+    let rate = d.rate.max(1);
+    let a = 1.0 - (-2.0 * std::f32::consts::PI * 180.0 / rate as f32).exp();
+    let mut lp = 0f32;
+    let mut out: Vec<f32> = Vec::with_capacity(d.pcm.len() / ch);
+    for c in d.pcm.chunks_exact(ch) {
+        let l = c[0] as f32;
+        let r = c[1] as f32;
+        let mid = (l + r) * 0.5;
+        lp += a * (mid - lp);
+        out.push((l - r) * 0.5 + lp * 0.8);
+    }
+    Some((out, rate))
 }
 
 /// Cover chain: embedded picture, then `cover.jpg`, `封面.jpg`,

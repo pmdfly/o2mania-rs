@@ -4,7 +4,8 @@
 Only OJN channels 2..=8 are counted -- what chart::build turns into Notes.
 Channels >= 9 are auto-played samples, and OJM audio containers, .sr files
 and every non-O2JAM example pack are excluded. No Rust toolchain or audio
-device is needed. The generator's numbers live in LEVEL_STATS; this script
+device is needed. The generator's difficulty numbers live in LEVEL_STATS (its 对称 / 等距 /
+阶梯 pattern constants are measured by analyze_patterns.py); this script
 reports the surrounding style for comparison with verify_chartgen.py:
 
   * 8-second segment coverage
