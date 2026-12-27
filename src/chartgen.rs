@@ -23,24 +23,31 @@
 //! Onsets come from the non-vocal accompaniment (`tags::accompaniment_pcm`:
 //! centre cancellation plus a kick/bass low-pass), so notes follow the
 //! instruments rather than the lead vocal. **Approximating the keysound feel
-//! is the generator's point**: real O2JAM fires one keysound per note with
-//! ~0.2 ms of leading silence (99% under 20 ms), so a note time is the
-//! sound's onset. These charts have no keysounds, hence each note is placed
-//! exactly on a detected onset (up to the BMS 1/192-measure slot, a few ms)
-//! instead of on the metrical grid point it was snapped to for planning.
-//! The grid phase is fitted to onsets alone, with no 4/4 accent template,
-//! so a halftime / 6-step pulse leads the chart when that is what the song
-//! plays. Bar-cell budgets are nearly flat (the corpus's energy-to-density
-//! correlation is only 0.248), and a cell with no onsets gets no notes:
-//! no fill notes in silent passages and no energy-driven density valleys.
-//! Inside a cell one contiguous constant-spacing phrase sits on the
-//! strongest onset window; simultaneous notes are kept to the level's
-//! chord budget, placed only on the strongest onsets and never more than
-//! two in a row, so a single press always has one identifiable sound.
-//! Lanes follow the real charts' hand-transition, chord-interval, stair,
-//! mirror and equal-gap statistics (measured by `tools/analyze_patterns.py`,
-//! used at `PATTERN_EMPHASIS` times the corpus rates), and long notes go to
-//! intro / verse / outro windows of low onset strength but sustained energy.
+//! is the generator's point**, and the mechanic is instrument streams, not
+//! "a note on any onset": a real O2JAM note refs one W-bank keysound, the
+//! same ref fires at every place that instrument plays (87% of notes belong
+//! to a ref used >= 2 times, 45% to >= 20), and 76.8% of refs live on one
+//! lane (modal share 0.890) -- `tools/analyze_keysound_lanes.py`.
+//! `stream_ids` clusters short-window timbre fingerprints into those
+//! instruments; `plan_streams` binds each chosen stream to one lane and puts
+//! a note at **every trigger** of it, at the onset's exact time (BMS
+//! 1/192-measure slots quantise by a few ms, inside the 20 ms keysound
+//! leading-silence tolerance). Chords are different streams sounding
+//! together (96.9% of real chord times use different refs), so a single
+//! press always has one identifiable instrument sound; density comes from
+//! *which* streams a difficulty uses, not from a bar-cell budget or a
+//! metrical accent template. 对称 means mirror lane pairs (1,7), (2,6),
+//! (3,5) -- `mirror_chord_lanes` emits one or several of them, plus axis
+//! lane 4 for an odd count, matching the corpus's `set(ls) == {6-x}`;
+//! `apply_patterns` does the same for mirrored single-lane runs. The grid phase is still fitted to onsets alone
+//! for pattern/rhythm checks, and `apply_patterns` adds the real charts'
+//! stair / mirror / equal-gap shapes (used at `PATTERN_EMPHASIS` times the
+//! corpus rates) on continuous single-lane runs. Long notes go to intro /
+//! verse / outro windows of low onset strength but sustained energy.
+//! Songs with a changing BPM keep the whole tempo map: `analyze` measures an
+//! 8-second-segment tempo list and `TempoMap` converts onset times to BMS
+//! 1/192-measure slots under the local tempo, emitting `#BPMxx` definitions
+//! and channel-08 tempo objects that `bms.rs` integrates back to the same ms.
 //! Generated files start with a UTF-8 BOM so the BMS text decoder never
 //! guesses a legacy encoding and mangles the absolute `#WAV01` declaration.
 
@@ -78,9 +85,10 @@ pub fn charts_for(song: &SongEntry) -> Vec<PathBuf> {
     out
 }
 
-/// Parse a difficulty input box: any run of ASCII digits is one difficulty,
-/// so Chinese or English separators (`1，2，3` / `1, 2, 3` / `1 2 3` /
-/// `1、2、3` / `1和2`) all work without locale-specific rules.
+/// Parse the chart-level input box: any run of ASCII digits is one level.
+/// The box itself only accepts digits and commas (`1,2,3` / `1，2，3`);
+/// this parser stays tolerant of other separators because pasted text and
+/// other callers can still hand it arbitrary strings.
 pub fn parse_difficulties(text: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -107,8 +115,22 @@ pub fn parse_difficulties(text: &str) -> Vec<u32> {
 pub struct Analysis {
     /// Highest BPM over the whole file; a changing BPM shows this maximum.
     pub bpm_max: f32,
+    /// Detected tempo of each 8-second segment, folded into the song's tempo
+    /// octave and with <4% neighbour jitter merged. `generate` turns this
+    /// into a `TempoMap` so a song whose BPM changes gets BMS tempo events
+    /// and a matching measure/slot time axis.
+    pub bpm_segments: Vec<f32>,
     /// Onset times (ms) and normalised strength in 0..1.
     pub onsets: Vec<(f64, f32)>,
+    /// Instrument streams per onset (parallel to `onsets`): the dominant
+    /// instrument plus up to two others sounding at the same instant
+    /// (-1 = none). Real O2JAM reuses one keysound ref at every place that
+    /// instrument plays and keeps it on one lane (modal-lane share 0.890,
+    /// H(lane|ref) 1.028 bits vs 2.796), while 96.9% of chord times fire
+    /// *different* refs -- `tools/analyze_keysound_lanes.py`. Clusters are
+    /// short-window timbre fingerprints, an audio-only analogue of "that
+    /// instrument" and "the other instruments playing with it".
+    pub onset_stream: Vec<(u32, i32, i32)>,
     pub duration_ms: f64,
     /// Offset (ms, within one 1/4-beat grid step) that puts the grid on the
     /// music's downbeats and half-beat offbeats instead of the file's t=0.
@@ -187,10 +209,231 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
     bpm as f32
 }
 
+/// Timbre fingerprint window and stream count. Real O2JAM charts use a
+/// median of 20 distinct keysound refs per (chart, lane), and 87% of notes
+/// belong to a ref triggered at least twice; the audio-only analogue is a
+/// small set of instrument streams found by clustering onset timbres.
+const STREAM_WIN: usize = 2048;
+const STREAM_K: usize = 18;
+const STREAM_JOIN: f32 = 0.16;
+
+/// Two timbre ratios per onset: low-band energy share and high-frequency
+/// (first-difference) share. Both are level-normalised, so a quiet and a loud
+/// hit of the same instrument land in the same stream. No FFT: one-pole
+/// low-pass + first difference over a ~46 ms window, matching the FFT-free
+/// spirit of `envelope`.
+fn timbre(pcm: &[f32], rate: u32, sample: usize) -> (f32, f32) {
+    let a = sample.saturating_sub(STREAM_WIN / 2);
+    let b = (sample + STREAM_WIN / 2).min(pcm.len());
+    if a >= b { return (0.0, 0.0) }
+    let w = &pcm[a..b];
+    // 200 Hz corner at the file's own rate.
+    let alpha = (2.0 * std::f32::consts::PI * 200.0 / rate.max(1) as f32)
+        .min(1.0).max(0.001);
+    let (mut e, mut elow, mut ediff) = (0f32, 0f32, 0f32);
+    let (mut lp, mut prev) = (0f32, 0f32);
+    for &x in w {
+        e += x * x;
+        lp += alpha * (x - lp);
+        elow += lp * lp;
+        let d = x - prev;
+        ediff += d * d;
+        prev = x;
+    }
+    if e <= 1e-12 { return (0.0, 0.0) }
+    ((elow / e).sqrt().min(1.0), (ediff / (4.0 * e)).sqrt().min(1.0))
+}
+
+/// Online nearest-centroid clustering of onset timbres, in time order.
+/// A new stream opens when no existing centroid is within `STREAM_JOIN` and
+/// a slot is free; centroids are running means, so a stream is "one
+/// instrument" rather than one exact waveform. The two nearest *other*
+/// centroids within `2 * STREAM_JOIN` are the other instruments sounding at
+/// that instant -- the different-keysound chords real O2JAM plays.
+fn stream_ids(pcm: &[f32], rate: u32, peaks: &[(usize, f32)]) -> Vec<(u32, i32, i32)> {
+    let mut centre: Vec<(f32, f32)> = Vec::with_capacity(STREAM_K);
+    let mut count: Vec<u32> = Vec::with_capacity(STREAM_K);
+    let mut out = Vec::with_capacity(peaks.len());
+    for &(i, _) in peaks {
+        let f = timbre(pcm, rate, i * ENV_HOP);
+        let mut near: Vec<(f32, usize)> = centre.iter().enumerate()
+            .map(|(k, &(a, b))| ((f.0 - a).powi(2) + (f.1 - b).powi(2), k))
+            .collect();
+        near.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        let best = near.first().copied().unwrap_or((f32::MAX, usize::MAX));
+        let k = if best.1 != usize::MAX && best.0 <= STREAM_JOIN * STREAM_JOIN {
+            best.1
+        } else if centre.len() < STREAM_K {
+            centre.push(f);
+            count.push(0);
+            centre.len() - 1
+        } else { best.1.max(0) };
+        count[k] += 1;
+        let n = count[k] as f32;
+        centre[k].0 += (f.0 - centre[k].0) / n;
+        centre[k].1 += (f.1 - centre[k].1) / n;
+        let others: Vec<i32> = near.iter()
+            .filter(|&&(d, j)| j != k && d <= (2.0 * STREAM_JOIN).powi(2))
+            .take(2).map(|&(_, j)| j as i32).collect();
+        out.push((k as u32, others.first().copied().unwrap_or(-1),
+                  others.get(1).copied().unwrap_or(-1)));
+    }
+    out
+}
+
 /// 8-second energy segments: real playable charts fill 97% of them (~0.35
 /// density CV). These drive the section classification and long-note
-/// placement; note budgets now live on 16-step bar cells (see `CELL_STEPS`).
+/// placement; note density now comes from which instrument streams a level
+/// uses (see `plan_streams`).
 const SEG_MS: f64 = 8000.0;
+
+/// BMS measure slots per 4/4 measure, and the ms-per-measure numerator that
+/// `bms.rs` uses (`240000 / bpm`).
+pub const BMS_SLOTS: u32 = 192;
+const MS_PER_MEASURE_NUM: f64 = 240_000.0;
+
+/// Time axis of a generated chart. BMS positions are 1/192-measure slots,
+/// whose real duration is `240000 / bpm / 192` ms; a tempo change is an
+/// object on channel 08 at a slot. `points` holds (absolute slot, time_ms at
+/// that slot, tempo from that slot on), so time <-> position is exact on both
+/// sides of a change (up to one slot of quantisation at the change itself).
+#[derive(Debug, Clone, Default)]
+pub struct TempoMap {
+    points: Vec<(u64, f64, f32)>,
+    pub base: f32,
+}
+
+/// Autocorrelation of an 8-second mixed-audio window often lands on 2/3 or
+/// half of the real pulse for a few windows (a fill, a break, a vocal line).
+/// Only a tempo that holds for >= 4 consecutive windows (32 s) and differs
+/// from the previous stable tempo by >= 12% is a real BPM change; shorter
+/// runs are absorbed into the previous tempo. `representative` is the song's
+/// displayed / planning BPM (max of the window estimates): with no
+/// significant change the whole song is that one flat tempo. RADIANT, for
+/// example, is one 175.781 BPM halftime song whose short-window estimates
+/// swing 88..176.
+pub fn stabilize_tempo(raw: &[f32], representative: f32) -> Vec<f32> {
+    if raw.is_empty() { return Vec::new() }
+    // Runs of near-equal (<4%) neighbour tempos.
+    let mut runs: Vec<(usize, usize, f32)> = Vec::new();
+    for (i, &b) in raw.iter().enumerate() {
+        if let Some(last) = runs.last_mut() {
+            if (b - last.2).abs() / last.2.max(1.0) < 0.04 {
+                last.1 = i + 1;
+                continue;
+            }
+        }
+        runs.push((i, i + 1, b));
+    }
+    // Keep only long, significant changes; everything else keeps the tempo
+    // already in force.
+    let mut stable: Vec<(usize, usize, f32)> = Vec::new();
+    for (start, end, b) in runs {
+        if let Some(last) = stable.last_mut() {
+            let long = end - start >= 4;
+            let big = (b - last.2).abs() / last.2.max(1.0) >= 0.12;
+            if !long || !big {
+                last.1 = end; // absorb
+                continue;
+            }
+        } else if end - start < 4 {
+            // The opening run is too short to establish a new initial tempo.
+            stable.push((start, end, representative));
+            continue;
+        }
+        stable.push((start, end, b));
+    }
+    // With no significant change at all, the song is one tempo: write the
+    // single flat BPM, so nothing about the old chart output changes.
+    if stable.len() == 1 { return vec![stable[0].2; raw.len()] }
+    let mut out = vec![stable[0].2; raw.len()];
+    for (start, end, b) in stable.iter().skip(1) {
+        for x in &mut out[*start..*end] { *x = *b; }
+    }
+    out
+}
+
+impl TempoMap {
+    /// Build from `analyze`'s per-segment tempos. `flat_bpm` is the single
+    /// tempo to use when the song has no changes (keeps the old behaviour and
+    /// the Python replay bit-identical).
+    pub fn from_segments(segments: &[f32], flat_bpm: f32) -> Self {
+        let first = segments.first().copied().unwrap_or(flat_bpm)
+            .max(60.0).min(300.0);
+        let base = if segments.is_empty() { flat_bpm } else { first };
+        let mut map = Self { points: vec![(0, 0.0, base)], base };
+        if segments.len() < 2 { return map }
+        let (mut q, mut t, mut cur) = (0u64, 0.0f64, base);
+        for (i, &b) in segments.iter().enumerate().skip(1) {
+            let b = b.max(60.0).min(300.0);
+            if (b - cur).abs() / cur.max(1.0) < 0.04 { continue }
+            let t_change = i as f64 * SEG_MS;
+            let dq = ((t_change - t) * BMS_SLOTS as f64 * cur as f64
+                      / MS_PER_MEASURE_NUM).round().max(0.0) as u64;
+            q += dq;
+            t += dq as f64 * MS_PER_MEASURE_NUM / cur as f64 / BMS_SLOTS as f64;
+            map.points.push((q, t, b));
+            cur = b;
+        }
+        map
+    }
+
+    /// Tempo change points to write as channel-08 objects (excluding the
+    /// initial tempo, which is `#BPM`).
+    pub fn changes(&self) -> &[(u64, f64, f32)] {
+        self.points.get(1..).unwrap_or(&[])
+    }
+
+    fn segment_at(&self, q: u64) -> (u64, f64, f32) {
+        let mut at = self.points[0];
+        for &p in &self.points {
+            if p.0 > q { break }
+            at = p;
+        }
+        at
+    }
+
+    /// Absolute 1/192-measure slot whose playback time is closest to `t_ms`
+    /// (relative to the song's start, not `LEAD_IN_MS`).
+    pub fn slot_of_time(&self, t_ms: f64) -> u32 {
+        let (q0, t0, b) = {
+            let mut at = self.points[0];
+            for &p in &self.points {
+                if p.1 > t_ms { break }
+                at = p;
+            }
+            at
+        };
+        let dq = ((t_ms - t0) * BMS_SLOTS as f64 * b as f64
+                  / MS_PER_MEASURE_NUM).round().max(0.0);
+        (q0 as f64 + dq).min(999.0 * BMS_SLOTS as f64) as u32
+    }
+
+    /// Playback time of an absolute slot, relative to the song's start.
+    pub fn time_of_slot(&self, q: u32) -> f64 {
+        let (q0, t0, b) = self.segment_at(q as u64);
+        t0 + (q as f64 - q0 as f64) * MS_PER_MEASURE_NUM
+            / b as f64 / BMS_SLOTS as f64
+    }
+
+    /// Duration of one slot at `q`, for long-note lengths.
+    pub fn slot_ms_at(&self, q: u32) -> f64 {
+        let (_, _, b) = self.segment_at(q as u64);
+        MS_PER_MEASURE_NUM / b as f64 / BMS_SLOTS as f64
+    }
+
+    /// Number of measures needed to cover `end_ms`.
+    pub fn measures(&self, end_ms: f64) -> u32 {
+        (self.slot_of_time(end_ms) / BMS_SLOTS + 1).max(1).min(999)
+    }
+}
+
+/// Two-character base-36 id for a `#BPMxx` definition, as `bms::base36`
+/// parses it (0..9, A..Z).
+pub fn bpm_def_id(v: u16) -> String {
+    const D: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    format!("{}{}", D[((v / 36) % 36) as usize] as char, D[(v % 36) as usize] as char)
+}
 
 /// Fit the 1/4-beat grid's phase to the *instrument onsets*, not to a 4/4
 /// accent template. Real O2JAM charts fire one keysound per note, and the
@@ -220,8 +463,8 @@ fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
 }
 
 /// Per-segment onset energy (0..1), the "sustained energy" of a passage:
-/// derived from the same onset list `plan_times` replays, so the verifier can
-/// reproduce it without decoding audio.
+/// derived from the same onset list `plan_streams` replays, so the verifier
+/// can reproduce it without decoding audio.
 fn section_energy(onsets: &[(f64, f32)], duration_ms: f64) -> Vec<f32> {
     let n = ((duration_ms / SEG_MS).ceil() as usize).max(1);
     let mut e = vec![0f32; n];
@@ -253,7 +496,8 @@ fn hold_section_weight(k: Section) -> f64 {
     match k { Section::Intro | Section::Outro => 1.25, Section::Verse => 1.0, Section::Chorus => 0.65 }
 }
 
-/// Detected BPM of a no-chart song, read from its first generated chart.
+/// Displayed BPM of a no-chart song, read from its first generated chart's
+/// `#BPM` line (the initial tempo when the song changes BPM).
 /// `None` (shown as no BPM) until generation has happened; `analyze` is only
 /// ever called by the generator, never by a library scan or rescan.
 pub fn generated_bpm(song: &SongEntry) -> Option<f32> {
@@ -276,18 +520,34 @@ pub fn analyze(path: &Path) -> Analysis {
     let onsets: Vec<(f64, f32)> = peaks.iter()
         .map(|&(i, s)| (i as f64 * hop_ms, s))
         .collect();
-    // A changing BPM is reported as the maximum: 8-second segments are
-    // autocorrelated and the largest local tempo wins. No per-segment list is
-    // kept because nothing consumes it (the generated chart uses one BPM).
+    // Per-8s-segment autocorrelation gives the song's tempo changes. The
+    // maximum is still reported as `bpm_max` (the display's single value and
+    // the planning scaffold), but the whole segment list now survives into
+    // `generate`, which writes BMS tempo events for the real time axis.
     let seg_len = (8_000.0 / hop_ms).max(8.0) as usize;
-    let mut bpm_max = best_bpm(&env, rate);
+    let base = best_bpm(&env, rate);
+    let mut bpm_max = base;
+    let mut bpm_segments: Vec<f32> = Vec::new();
+    let mut cur = base;
     for part in env.chunks(seg_len) {
-        if part.len() >= 16 { bpm_max = bpm_max.max(best_bpm(part, rate)); }
+        let mut b = if part.len() >= 16 { best_bpm(part, rate) } else { cur };
+        // A local autocorrelation can land on half/double the song's tempo;
+        // fold it back into the same octave as the global estimate.
+        while b < base * 0.75 { b *= 2.0 }
+        while b > base * 1.5 { b /= 2.0 }
+        bpm_max = bpm_max.max(b);
+        // <4% neighbour differences are jitter, not a tempo change.
+        if (b - cur).abs() / cur.max(1.0) < 0.04 { b = cur; }
+        bpm_segments.push(b);
+        cur = b;
     }
+    let bpm_segments = stabilize_tempo(&bpm_segments, bpm_max);
     let bpm = bpm_max.max(60.0).min(300.0); // same clamp as generate()
+    let onset_stream = stream_ids(&pcm, rate, &peaks);
     let beat_phase_ms = beat_phase(&onsets, bpm);
     let section_energy = section_energy(&onsets, duration_ms);
-    Analysis { bpm_max, onsets, duration_ms, beat_phase_ms, section_energy }
+    Analysis { bpm_max, bpm_segments, onsets, onset_stream, duration_ms,
+               beat_phase_ms, section_energy }
 }
 
 /// Per-level style measured from the playable notes of the supplied real OJN
@@ -473,20 +733,6 @@ fn hash32(k: usize, s: f32) -> u32 {
     (h & 0xffff) as u32
 }
 
-/// 1st-order hand-transition weights: delta 0..6 between the base lanes of
-/// consecutive note times in the 158 kept OJN charts (69389 pairs,
-/// normalised to 1000). Delta 1 (right) and 6 (left) are the mild favourites -- the
-/// "hand-off" feel -- while a uniform stride cycled the seven lanes
-/// mechanically.
-const LANE_DELTA_W: [u32; 7] = [148, 172, 143, 118, 121, 131, 165];
-/// Interval 1..6 between the two lowest lanes of real 2+-note chords (18249
-/// chords in the 158 kept charts, normalised to 1000): adjacent / near-adjacent hand shapes
-/// dominate. Any 1..6 is coprime with 7, so a chord's notes always land on
-/// distinct lanes.
-const CHORD_STEP_W: [u32; 6] = [146, 287, 213, 187, 90, 76];
-
-/// Pattern statistics of the same 158 kept OJN charts (playable lanes only),
-/// measured by `tools/analyze_patterns.py` and checked by `verify_chartgen.py`:
 /// 46.01% of consecutive note gaps repeat the previous gap (等距), 10.63% of
 /// equal-gap runs are constant-step stairs (阶梯), 3.89% are mirror-symmetric
 /// runs, and 25.66% of chords are left/right mirror-symmetric (对称). The stair
@@ -497,12 +743,6 @@ const STAIR_RATE: f64 = 0.1063;
 const SYM_RUN_RATE: f64 = 0.0389;
 const SYM_CHORD_RATE: f64 = 0.2566;
 const STAIR_STEP_W: [u32; 6] = [262, 55, 33, 32, 30, 181];
-/// Equal-gap phrase spacing in 1/4-beat grid steps: 1 (1/16), 2 (1/8) and
-/// 4 (1/4). Per-level weights live in `LEVEL_GAP_W` (measured by
-/// `tools/analyze_levels.py`); every cell fills one contiguous run on this
-/// lattice, which is how real charts get 46% equal gaps.
-const PHRASE_GAPS: [i64; 3] = [1, 2, 4];
-
 fn mirror_lane(l: usize) -> usize { 6 - l }
 
 fn weighted_pick(h: u32, w: &[u32]) -> usize {
@@ -515,190 +755,362 @@ fn weighted_pick(h: u32, w: &[u32]) -> usize {
     w.len() - 1
 }
 
-/// One note, one audible instrument onset. Real O2JAM charts fire a
-/// keysound for every note; the keysound's leading silence is ~0.2 ms (99%
-/// under 20 ms), so the note time *is* the sound's onset. A generated chart
-/// has no keysounds, so the closest approximation is to place each note on a
-/// detected onset from the song and emit that onset's time (BMS 1/192-measure
-/// slots quantise it by at most a few ms, inside the 20 ms tolerance).
-///
-/// Candidate points are the 1/4-beat grid cells that carry an onset; the
-/// grid phase comes from `beat_phase`, fitted to onsets without any metrical
-/// accent template. This is what lets a halftime / 6-step pulse or an odd
-/// offbeat lead the chart instead of a 4/4 downbeat template laid over it.
-/// Bar-cell budgets keep the level's density and the corpus's even spacing
-/// (PHRASE_GAPS / lattice phrases), but a cell with no onsets gets no notes:
-/// no "fill" notes in silent passages and no energy-driven density valleys.
-///
-/// Returns (grid time, onset strength, onset time). `plan_lanes` uses the
-/// clean grid times for equal-gap motif detection; the writer uses the onset
-/// time so the keypress coincides with the instrument.
-const CELL_STEPS: i64 = 16;
+/// Lane histogram of the kept OJN note tables (percent, 7 playable lanes),
+/// measured by `tools/verify_chartgen.py::real_style`.
+const LANE_HIST_W: [u32; 7] = [163, 126, 153, 116, 162, 147, 135];
 
-fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
-              scale: f64) -> Vec<(f64, f32, f64)> {
-    let avg = 1.0 + st.p2 + st.p3;
-    let budget = (st.density * end_ms / 1000.0 / avg * scale).max(8.0) as usize;
-    let grid = 15_000.0 / bpm.max(1.0) as f64;
-    let g_end = ((end_ms - phase) / grid).ceil().max(0.0) as i64;
-    let n_cells = ((g_end + CELL_STEPS - 1) / CELL_STEPS).max(1) as usize;
-    // Strongest onset snapped to each 1/4-beat grid point: (strength, time).
-    let mut node: std::collections::BTreeMap<i64, (f32, f64)> = std::collections::BTreeMap::new();
-    let mut energy = vec![0f64; n_cells];
-    let mut node_count = vec![0usize; n_cells];
-    for &(t, s) in &a.onsets {
-        if t < phase || t >= end_ms || s < 0.08 { continue }
-        let g = ((t - phase) / grid).round() as i64;
-        if g < 0 || g >= g_end { continue }
-        let d = (t - (phase + g as f64 * grid)).abs();
-        if d > grid * 0.4 { continue }
-        let c = (g / CELL_STEPS) as usize;
-        energy[c] += s as f64;
-        match node.get(&g) {
-            Some(&(old, _)) if old >= s => {}
-            _ => {
-                if !node.contains_key(&g) { node_count[c] += 1; }
-                node.insert(g, (s, t));
+/// Chord-size distribution for one note time: `st.p3` of the times carry 3+
+/// lanes and `st.p2` carry 2. The corpus's >=3 lane chords are 14% 4-6 lane
+/// (451 4-lane, 59 5-lane, 8 6/7-lane out of 3645), so a small slice of the
+/// 3+ budget becomes 4/5 lane *combinations of mirror pairs* instead of
+/// stopping at one pair.
+fn chord_size(h: u32, st: LevelStats) -> usize {
+    let r = (h % 10000) as f64 / 10000.0;
+    if r < st.p3 * 0.12 {
+        // 4 lanes = two mirror pairs, 5 = two pairs + centre lane; the
+        // corpus's 4:5 ratio is about 9:1.
+        if h % 10 < 9 { 4 } else { 5 }
+    } else if r < st.p3 { 3 }
+    else if r < st.p3 + st.p2 { 2 }
+    else { 1 }
+}
+
+/// Mirror pairs of the 7 playable lanes: (1,7), (2,6), (3,5), with lane 4
+/// as the axis. A symmetric chord is one or several of these pairs (plus the
+/// axis for an odd lane count) -- exactly the corpus's `set(ls) == {6-x}`.
+fn mirror_chord_lanes(h: u32, seed: usize, want: usize) -> Vec<usize> {
+    let first = (seed % 3).min(2);
+    let mut pairs = vec![first];
+    let mut x = h.rotate_right(11);
+    while pairs.len() * 2 + usize::from(want % 2 == 1) < want {
+        let p = (x as usize) % 3;
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        if !pairs.contains(&p) { pairs.push(p); }
+        if pairs.len() >= 3 { break }
+    }
+    let mut lanes: Vec<usize> = pairs.iter().flat_map(|&p| [p, 6 - p]).collect();
+    if want % 2 == 1 { lanes.push(3); }
+    lanes.sort_unstable();
+    lanes
+}
+
+fn note_count(v: &[(f64, f32, Vec<usize>)]) -> usize {
+    v.iter().map(|x| x.2.len()).sum()
+}
+
+/// Build the note times for a set of chosen streams. Kept separate so the
+/// stream-choice loop can stop at the level's exact note count without
+/// running the density-retry loop blind.
+fn notes_from(chosen: &[usize],
+              hits: &std::collections::HashMap<usize, Vec<(f64, f32)>>,
+              lane_of: &[usize], st: LevelStats,
+              co_hits: &[(f64, f32, usize)]) -> Vec<(f64, f32, Vec<usize>)> {
+    // Bucket simultaneous triggers: different streams at the same onset are
+    // one chord, exactly like several keysounds fired by one OJN event time.
+    let mut buckets: std::collections::BTreeMap<i64, Vec<(f64, f32, usize)>> =
+        std::collections::BTreeMap::new();
+    for &k in chosen {
+        if let Some(v) = hits.get(&k) {
+            for &(t, s) in v {
+                let key = (t / 20.0).round() as i64;
+                buckets.entry(key).or_default().push((t, s, lane_of[k]));
             }
         }
     }
-    let mean_e = energy.iter().sum::<f64>() / n_cells.max(1) as f64;
-    // The corpus's body is nearly flat (32-bin mean profile 1.05..1.12) with
-    // only the first and last eighth tapered; onset energy and note count
-    // correlate just 0.248 there. Let energy contribute only 15% instead of
-    // 65%, which used to cut visible 8-second valleys down to 0.23x.
-    let weights: Vec<f64> = (0..n_cells).map(|c| {
-        if node_count[c] == 0 { return 0.0 }
-        let r = if mean_e > 0.0 { (energy[c] / mean_e).min(2.0) } else { 1.0 };
-        0.85 + 0.15 * r
-    }).collect();
-    let wsum: f64 = weights.iter().sum();
-    let cap = CELL_STEPS as usize;
-    let mut wants = vec![0usize; n_cells];
-    if wsum > 0.0 {
-        for c in 0..n_cells {
-            if weights[c] > 0.0 {
-                wants[c] = ((budget as f64 * weights[c] / wsum).round() as usize)
-                    .min(cap.min(node_count[c]));
-            }
+    // Other instruments sounding with a chosen one join that same event as
+    // a chord. They never create a note time of their own, so an unchosen
+    // instrument cannot inflate the level's density.
+    for &(t, s, k) in co_hits {
+        let key = (t / 20.0).round() as i64;
+        if let Some(group) = buckets.get_mut(&key) {
+            group.push((t, s, lane_of[k]));
         }
     }
-    // Clamping changes the total: move single notes between cells by their
-    // marginal weight until the level's density is met, never past a cell's
-    // number of audible onsets.
-    let mut total: usize = wants.iter().sum();
-    let mut guard = 0usize;
-    while total != budget && guard < budget + n_cells {
-        let mut best: Option<(usize, bool, f64)> = None;
-        for c in 0..n_cells {
-            if weights[c] <= 0.0 { continue }
-            let hi = cap.min(node_count[c]);
-            if total < budget && wants[c] < hi {
-                let p = weights[c] / (1 + wants[c]) as f64;
-                if best.map_or(true, |(_, _, q)| p > q) { best = Some((c, true, p)); }
-            } else if total > budget && wants[c] > 0 {
-                let p = -(weights[c] / wants[c] as f64);
-                if best.map_or(true, |(_, _, q)| p > q) { best = Some((c, false, p)); }
+    let mut out: Vec<(f64, f32, Vec<usize>)> = Vec::with_capacity(buckets.len());
+    for (key, mut group) in buckets {
+        group.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
+        let t = group[0].0;
+        let s = group[0].1;
+        // Chords belong to the stronger instrument hits, so a weak single
+        // press keeps its own identifiable sound.
+        let h = hash32(key as usize, s);
+        let want_full = if s < 0.42 { 1 } else { chord_size(h, st) };
+        let want = want_full.min(group.len());
+        let mut lanes: Vec<usize> = Vec::with_capacity(want);
+        for &(_, _, l) in &group {
+            if !lanes.contains(&l) { lanes.push(l); }
+            if lanes.len() >= want { break }
+        }
+        if lanes.is_empty() { continue }
+        // Chords are several *different* instruments at one time; symmetric
+        // ones are one or several mirror pairs (1,7 / 2,6 / 3,5) plus the
+        // axis lane for an odd count, as measured by analyze_patterns.py.
+        // Non-mirror chords keep the streams' own lanes so the instrument <->
+        // lane binding stays legible.
+        if want >= 2 {
+            let h = hash32(key as usize, s).wrapping_mul(7_189_936);
+            // The corpus's symmetric share grows with chord size (0.26 for
+            // 2-lane, 0.55 for 4-lane, 0.81 for 5-lane); PATTERN_EMPHASIS
+            // keeps the overall rate near the measured target.
+            let rate = if want_full >= 4 { 0.6 }
+                       else { (SYM_CHORD_RATE * PATTERN_EMPHASIS).min(0.6) };
+            if (h % 10000) as f64 / 10000.0 < rate {
+                lanes = mirror_chord_lanes(h, lanes[0], want_full.min(5));
             }
         }
-        let Some((c, add, _)) = best else { break };
-        if add { wants[c] += 1; total += 1; } else { wants[c] -= 1; total -= 1; }
-        guard += 1;
-    }
-    // No metrical floor: a grid point with no onset is worth nothing.
-    let val = |g: i64| -> f32 { node.get(&g).map(|x| x.0).unwrap_or(0.0) };
-    let mut out = Vec::with_capacity(budget);
-    for c in 0..n_cells {
-        let want = wants[c];
-        if want == 0 { continue }
-        let g0 = c as i64 * CELL_STEPS;
-        let g1 = g0 + CELL_STEPS;
-        // A four-bar phrase shares one spacing, so neighbouring cells keep
-        // the same equal-gap run instead of breaking it at every bar line.
-        let h = hash32(c / 4, energy[c] as f32);
-        let d = PHRASE_GAPS[weighted_pick(h, &st.gap_w)];
-        // Cell starts are multiples of CELL_STEPS and d divides it, so the
-        // lattice offset is relative to the cell start. A four-cell group
-        // shares d, but each cell picks its own best offset and window from
-        // its onsets rather than a 16-step accent table.
-        let mut best_off = 0i64;
-        let mut best_sum = -1.0f64;
-        for off in 0..d {
-            let mut sum = 0.0f64;
-            let mut g = g0 + off;
-            while g < g1 { sum += val(g) as f64; g += d; }
-            if sum > best_sum { best_sum = sum; best_off = off; }
-        }
-        let mut lat: Vec<i64> = Vec::new();
-        let mut g = g0 + best_off;
-        while g < g1 { lat.push(g); g += d; }
-        // Prefer the longest unbroken run of sounded lattice steps: that is
-        // the equal-gap (等距) phrase the corpus measures. A gap in the
-        // lattice breaks the run even if its grid points are refilled later,
-        // and the phrase is grown only at that run's two ends.
-        let mut seg_start = 0usize;
-        let mut seg_len = 0usize;
-        let mut cur = 0usize;
-        for (i, &g) in lat.iter().enumerate() {
-            if node.contains_key(&g) { cur += 1; }
-            else { cur = 0; }
-            if cur > seg_len { seg_len = cur; seg_start = i + 1 - cur; }
-        }
-        let take = want.min(seg_len).min(lat.len());
-        let mut bw = seg_start;
-        let mut bs = -1.0f64;
-        for start in seg_start..=(seg_start + seg_len - take) {
-            let sum: f64 = (0..take).map(|i| val(lat[start + i]) as f64).sum();
-            if sum > bs { bs = sum; bw = start; }
-        }
-        let mut chosen: Vec<i64> = lat[bw..bw + take].to_vec();
-        if chosen.len() < want {
-            // Grow the phrase at its two ends first: an extended contiguous
-            // lattice window keeps the equal-gap run intact, whereas picking
-            // the loudest leftover grid points scatters the phrase.
-            let mut lo = bw;
-            let mut hi = bw + take;
-            while chosen.len() < want {
-                let left = lo.checked_sub(1).and_then(|i| {
-                    let g = lat[i]; node.contains_key(&g).then_some((g, val(g)))
-                });
-                let right = if hi < lat.len() {
-                    let g = lat[hi]; node.contains_key(&g).then_some((g, val(g)))
-                } else { None };
-                match (left, right) {
-                    (Some((_, a)), Some((h, b))) if b > a => { chosen.push(h); hi += 1; }
-                    (Some((g, _)), _) => { chosen.push(g); lo -= 1; }
-                    (None, Some((h, _))) => { chosen.push(h); hi += 1; }
-                    _ => break,
-                }
-            }
-            if chosen.len() < want {
-                let mut extra: Vec<(i64, f32)> = (g0..g1)
-                    .filter(|g| !chosen.contains(g) && node.contains_key(g))
-                    .map(|g| (g, val(g))).collect();
-                extra.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
-                for (g, _) in extra {
-                    if chosen.len() >= want { break }
-                    chosen.push(g);
-                }
-            }
-        }
-        // `extra` and the window above only ever pick sounded grid points,
-        // so every emitted note already has an instrument sound behind it.
-        chosen.sort_unstable();
-        for g in chosen {
-            let gt = phase + g as f64 * grid;
-            // Emit the instrument's onset time, not the grid time. The
-            // snapped onset is at most 0.4 grid away, so `plan_notes_once`
-            // can recover the planning grid from the note via `round`; the
-            // structural metrics use that grid, the keysound tolerance uses
-            // this time, and clamping the move to 20 ms would break the
-            // alignment on slow songs (grid grows as 15000/BPM).
-            let t = node.get(&g).map(|x| x.1).unwrap_or(gt);
-            out.push((gt, val(g), t));
-        }
+        out.push((t, s, lanes));
     }
     out
+}
+
+/// Group onsets into instrument streams, choose the streams that carry the
+/// level's note budget, and emit one keypress per trigger of those streams.
+///
+/// This is the keysound mechanic in audio-only form: a real O2JAM note is a
+/// ref to one W-bank keysound, the same ref fires at every place that
+/// instrument plays (87% of notes belong to a ref used >= 2 times, 45% to
+/// >= 20), and 76.8% of refs live on exactly one lane (modal share 0.890,
+/// mutual information 1.768 bits) -- `tools/analyze_keysound_lanes.py`.
+/// So a stream is bound to one lane for the whole song, every trigger of a
+/// chosen stream becomes a note at its exact onset time, and chords are
+/// different streams sounding together (96.9% of real chord times use
+/// different refs). No bar-cell budget and no "strongest onset per cell":
+/// density comes from *which instruments* the difficulty uses, spread over
+/// the seven lanes so each lane carries several instruments (corpus median
+/// 20 distinct refs per chart/lane).
+///
+/// Returns (sound time, strongest strength, lanes at that time).
+fn plan_streams(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
+                scale: f64) -> Vec<(f64, f32, Vec<usize>)> {
+    let grid = 15_000.0 / bpm.max(1.0) as f64;
+    // Hits per instrument stream, in time order; every onset's dominant
+    // instrument belongs to exactly one stream. `co_hits` are the *other*
+    // instruments sounding at the same instant: they only ever join a chosen
+    // instrument at that instant to form a chord (96.9% of real chord times
+    // use different keysounds), never create notes of their own.
+    let mut hits: Vec<Vec<(f64, f32)>> = vec![Vec::new(); STREAM_K];
+    let mut co_hits: Vec<(f64, f32, usize)> = Vec::new();
+    for (i, &(t, s)) in a.onsets.iter().enumerate() {
+        if t < 0.0 || t >= end_ms || s < 0.08 { continue }
+        let Some(&(main, o1, o2)) = a.onset_stream.get(i) else { continue };
+        if (main as usize) < STREAM_K { hits[main as usize].push((t, s)); }
+        if s >= 0.45 {
+            for o in [o1, o2] {
+                if o >= 0 && (o as usize) < STREAM_K {
+                    co_hits.push((t, s * 0.72, o as usize));
+                }
+            }
+        }
+    }
+    // A stream's claim to being "an instrument the chart follows": how often
+    // it fires, how strong it is, and how much of its rhythm sits on the
+    // level's measured phrase spacing (LEVEL_GAP_W) or the 1/4-beat lattice.
+    let mut quality = Vec::new();
+    let gap_w = st.gap_w.iter().sum::<u32>().max(1) as f64;
+    let shape = (st.gap_w[0] as f64 * 0.4 + st.gap_w[1] as f64
+                 + st.gap_w[2] as f64 * 0.7) / gap_w;
+    for (k, h) in hits.iter().enumerate() {
+        if h.is_empty() { continue }
+        let mean = h.iter().map(|x| x.1 as f64).sum::<f64>() / h.len() as f64;
+        let mut on_lattice = 0usize;
+        for w in h.windows(2) {
+            let g = (w[1].0 - w[0].0) / grid;
+            let n = g.round() as i64;
+            if n > 0 && (g - n as f64).abs() < 0.3 && n <= 8 { on_lattice += 1; }
+        }
+        let reg = on_lattice as f64 / (h.len() - 1).max(1) as f64;
+        quality.push((h.len() as f64 * (0.30 + mean) * (0.55 + 0.45 * reg)
+                      * (0.85 + 0.3 * shape), k));
+    }
+    quality.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+    let order: Vec<usize> = quality.iter().map(|&(_, k)| k).collect();
+    // Each stream owns one lane for the whole song. Spread the most used
+    // streams over the seven lanes first, then follow the corpus lane
+    // histogram, so chords rarely collapse onto one lane.
+    let mut lane_of = vec![0usize; STREAM_K];
+    let mut used = [0u32; 7];
+    for (rank, &k) in order.iter().enumerate() {
+        let h = hash32(k, rank as f32);
+        let mut l = if rank < 7 { (rank * 3) % 7 } else { weighted_pick(h, &LANE_HIST_W) };
+        let mut best = (usize::MAX, u32::MAX);
+        for j in 0..7 {
+            let q = used[j] * 1000 + LANE_HIST_W[j];
+            if q < best.1 { best = (j, q); }
+        }
+        if rank >= 7 && used[l] >= 2 { l = best.0; }
+        lane_of[k] = l;
+        used[l] += 1;
+    }
+    // Pick streams by *lane need*, stopping as soon as the notes they
+    // produce reach the level's target. One lane uses several instruments
+    // (corpus median 20 refs per chart/lane), so a busy stream is capped to
+    // part of that lane's share instead of swallowing the whole budget.
+    let target_notes = (st.density * end_ms / 1000.0 * scale).max(8.0) as usize;
+    let per_lane = (target_notes as f64 / 7.0).max(1.0);
+    let nseg = ((end_ms / SEG_MS).ceil() as usize).max(1);
+    // Cap each stream *per 8-second segment*, not over the whole song: a
+    // global strongest-N trim systematically deletes the quiet intro/outro,
+    // which is exactly the "notes bunched in a few passages" failure.
+    let cap_seg = ((per_lane * 1.5 / nseg as f64).ceil() as usize).max(2);
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut taken = vec![false; STREAM_K];
+    let mut usable: std::collections::HashMap<usize, Vec<(f64, f32)>> =
+        std::collections::HashMap::new();
+    loop {
+        let nf = notes_from(&chosen, &usable, &lane_of, st, &co_hits);
+        // Lane need measured from actual emitted notes, not stream hits:
+        // chord shapes can move a press to a different lane.
+        let mut lanes_cnt = [0f64; 7];
+        for x in &nf { for &l in &x.2 { lanes_cnt[l] += 1.0; } }
+        if note_count(&nf) >= target_notes {
+            // Reaching the level's density is not enough: keep adding
+            // instruments to lanes that are still thin, as a real chart
+            // uses several instruments on every lane.
+            if lanes_cnt.iter().all(|&c| c >= per_lane * 0.55)
+                || note_count(&nf) > (target_notes as f64 * 1.6) as usize { break }
+        }
+        let mut target = None;
+        for l in 0..7 {
+            if lanes_cnt[l] < per_lane && order.iter().any(|&k| !taken[k] && lane_of[k] == l) {
+                let need = per_lane - lanes_cnt[l];
+                if target.map_or(true, |(_, n)| need > n) { target = Some((l, need)); }
+            }
+        }
+        let Some((l, _)) = target else { break };
+        let k = *order.iter().find(|&&k| !taken[k] && lane_of[k] == l).unwrap();
+        taken[k] = true;
+        chosen.push(k);
+        // Strongest hits of each segment, then restore time order so phrase
+        // logic still sees a chronological instrument line.
+        let mut byseg: std::collections::BTreeMap<usize, Vec<(f64, f32)>> =
+            std::collections::BTreeMap::new();
+        for &x in &hits[k] {
+            byseg.entry((x.0 / SEG_MS) as usize).or_default().push(x);
+        }
+        let mut v = Vec::new();
+        for (_, mut g) in byseg {
+            if g.len() > cap_seg {
+                g.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
+                g.truncate(cap_seg);
+            }
+            v.extend(g);
+        }
+        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        usable.insert(k, v);
+        let _ = l;
+    }
+    if chosen.is_empty() { return Vec::new() }
+    // Trim from the *densest* 8-second segment and the *richest* lane in
+    // that segment. A whole-song weakest-first trim deleted the quiet
+    // intro/outro and collapsed the instrument <-> lane spread; real lv1
+    // charts still span 0.078..0.219 across the seven lanes.
+    while note_count(&notes_from(&chosen, &usable, &lane_of, st, &co_hits))
+          > (target_notes as f64 * 1.02) as usize {
+        let nf = notes_from(&chosen, &usable, &lane_of, st, &co_hits);
+        let mut seg = std::collections::BTreeMap::<usize, usize>::new();
+        for x in &nf { *seg.entry((x.0 / SEG_MS) as usize).or_default() += x.2.len(); }
+        let Some(&busy) = seg.values().max() else { break };
+        let sc = *seg.iter().find(|&(_, &v)| v == busy).map(|(k, _)| k).unwrap_or(&0);
+        let mut lane_seg = [0f64; 7];
+        for x in &nf {
+            if (x.0 / SEG_MS) as usize == sc {
+                for &l in &x.2 { lane_seg[l] += 1.0; }
+            }
+        }
+        let mut pick: Option<(usize, usize, f32, f64)> = None;
+        for &k in &chosen {
+            if let Some(v) = usable.get(&k) {
+                for (i, &(t, stv)) in v.iter().enumerate() {
+                    if (t / SEG_MS) as usize != sc { continue }
+                    let rich = lane_seg[lane_of[k]];
+                    let better = match pick {
+                        None => true,
+                        Some((_, _, q, r)) => rich > r || (rich == r && stv < q),
+                    };
+                    if better { pick = Some((k, i, stv, rich)); }
+                }
+            }
+        }
+        let Some((k, i, _, _)) = pick else { break };
+        usable.get_mut(&k).unwrap().remove(i);
+    }
+    let mut out = notes_from(&chosen, &usable, &lane_of, st, &co_hits);
+    // No more than two chords back to back: 70% of reference runs are
+    // length 1 and >=4 is under 9%, yet high levels still need their chord
+    // share to reach the reference density.
+    let mut run = 0usize;
+    for x in &mut out {
+        if x.2.len() >= 2 {
+            run += 1;
+            if run > 2 { x.2.truncate(1); run = 1; }
+        } else { run = 0; }
+    }
+    apply_patterns(&mut out, grid);
+    out
+}
+
+/// Overlay the real charts' 对称 / 等距 / 阶梯 shapes on the stream-bound
+/// lanes. Continuous single-lane runs are the only places a lane may move,
+/// matching the ~23% of real refs that are shared across lanes; stream
+/// ownership otherwise stays fixed for the whole song.
+fn apply_patterns(out: &mut Vec<(f64, f32, Vec<usize>)>, grid: f64) {
+    let eps = grid * 0.05;
+    // Motifs store *relative* lane offsets, so reusing a phrase keeps its
+    // shape but starts from whichever lane the instrument owns there.
+    let mut motifs: std::collections::HashMap<(usize, u32), Vec<i64>> =
+        std::collections::HashMap::new();
+    let mut k = 0usize;
+    let mut run_id = 0usize;
+    while k < out.len() {
+        if out[k].2.len() != 1 || k + 1 >= out.len() || out[k + 1].2.len() != 1 {
+            k += 1;
+            continue;
+        }
+        let gap = out[k + 1].0 - out[k].0;
+        if gap <= 0.0 || gap > 2.0 * grid + eps { k += 1; continue }
+        let mut j = k;
+        while j + 1 < out.len() && out[j + 1].2.len() == 1
+            && (out[j + 1].0 - out[j].0 - gap).abs() <= eps { j += 1; }
+        let len = j - k + 1;
+        if len >= 3 {
+            let h = hash32(run_id, gap as f32).wrapping_mul(2_654_435_761);
+            run_id += 1;
+            let r = (h % 10000) as f64 / 10000.0;
+            let stair_rate = (STAIR_RATE * PATTERN_EMPHASIS).min(0.35);
+            let sym_rate = (SYM_RUN_RATE * PATTERN_EMPHASIS).min(0.15);
+            if r < stair_rate {
+                let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
+                let key = (len, step as u32);
+                let rel = motifs.entry(key).or_insert_with(|| {
+                    let dir = if h & 1 == 0 { 1i64 } else { -1i64 };
+                    (0..len).map(|i| dir * i as i64 * step as i64).collect()
+                }).clone();
+                let base = out[k].2[0] as i64;
+                for (i, &d) in rel.iter().enumerate() {
+                    out[k + i].2 = vec![(base + d).rem_euclid(7) as usize];
+                }
+            } else if r < stair_rate + sym_rate {
+                let base = out[k].2[0] as i64;
+                let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
+                let half = (len + 1) / 2;
+                for i in 0..len {
+                    let q = if i < half { i } else { len - 1 - i };
+                    let l = (base + q as i64 * step as i64).rem_euclid(7) as usize;
+                    out[k + i].2 = vec![if i < half { l } else { mirror_lane(l) }];
+                }
+            } else {
+                let seq: Vec<usize> = (k..=j).map(|i| out[i].2[0]).collect();
+                let dl: Vec<usize> = (1..seq.len()).map(|i| (seq[i] + 7 - seq[i - 1]) % 7).collect();
+                if dl.iter().all(|&x| x == dl[0]) && dl[0] != 0 {
+                    let mid = len / 2;
+                    out[k + mid].2 = vec![(seq[mid] + 1) % 7];
+                }
+            }
+            k = j + 1;
+        } else {
+            k += 1;
+        }
+    }
 }
 
 
@@ -709,12 +1121,12 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
 /// the LN tail slot) on its lane falls inside its span, and no more than
 /// `st.hold_max` holds overlap at once (the corpus's 同时出现的长音符数量).
 fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
-             st: LevelStats, slots: u32, hold_slots: u32, slot_ms: f64) {
+             st: LevelStats, slots: u32, map: &TempoMap) {
     let want = (st.hold * out.len() as f64).round() as usize;
     if want == 0 || st.hold_max == 0 { return }
     let n = a.section_energy.len().max(1);
     let mut scored: Vec<(f64, usize)> = cands.iter().map(|&(idx, s)| {
-        let t = out[idx].slot as f64 * slot_ms;
+        let t = map.time_of_slot(out[idx].slot);
         let seg = ((t / SEG_MS) as usize).min(n - 1);
         let e = a.section_energy.get(seg).copied().unwrap_or(0.0) as f64;
         let score = hold_section_weight(section_kind(seg, n, &a.section_energy))
@@ -736,6 +1148,9 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
             if out[idx].hold_end.is_some() { continue }
             let slot = out[idx].slot;
             let lane = out[idx].lane;
+            // At a changing tempo one slot's ms is not constant: convert the
+            // level's hold length using the tempo at *this* position.
+            let hold_slots = (st.hold_ms / map.slot_ms_at(slot)).round().max(2.0) as u32;
             let end = (slot + hold_slots).min((slot / slots + 1) * slots - 1);
             if end <= slot + 1 { continue }
             if out.iter().any(|q| q.lane == lane && q.slot > slot && q.slot <= end) { continue }
@@ -755,160 +1170,48 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
     }
 }
 
-/// Lane sets for every note time. Baseline is the measured hand-transition
-/// and chord-interval distribution; on top of that the reference charts'
-/// 对称 / 等距 / 阶梯 patterns are reproduced. The level's chord budget is
-/// spent on the strongest onsets and broken up into runs of at most two,
-/// leaving stretches of single presses for the equal-gap runs. Mirror-
-/// symmetric chords about lane 3 and constant-step stairs / mirror-
-/// symmetric runs are placed at `PATTERN_EMPHASIS` times their corpus
-/// rates (更积极的使用对称/等距/阶梯).
-/// Runs that are not patterned have an accidental constant-delta stair
-/// broken, so the final rates match the reference instead of doubling it.
-fn plan_lanes(times: &[(f64, f32, f64)], st: LevelStats, grid: f64) -> Vec<Vec<usize>> {
-    // Simultaneous notes fire several keysounds at once (97% of reference
-    // chords use different samples), which is exactly when the player cannot
-    // tell which sound the keypress belongs to. Put the level's chord budget
-    // on the *strongest* instrument onsets only and keep runs short, so the
-    // single presses in between each carry one audible sound apiece.
-    let n = times.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| times[b].1.partial_cmp(&times[a].1).unwrap().then(a.cmp(&b)));
-    let n3 = (st.p3 * n as f64).round() as usize;
-    let n2 = (st.p2 * n as f64).round() as usize;
-    let mut counts = vec![1usize; n];
-    for (i, &k) in order.iter().enumerate() {
-        if i < n3 { counts[k] = 3; }
-        else if i < n2 { counts[k] = 2; }
-    }
-    // No more than two chords back to back: 70% of reference runs are
-    // length 1 and >=4 is under 9%, yet high levels still need their chord
-    // share to reach the reference density.
-    for k in 2..n {
-        if counts[k - 2] >= 2 && counts[k - 1] >= 2 && counts[k] >= 2 { counts[k] = 1; }
-    }
-    let mut lanes: Vec<Vec<usize>> = Vec::with_capacity(times.len());
-    let mut prev_base = 0usize;
-    for (k, &(_, s, _)) in times.iter().enumerate() {
-        let hh = hash32(k, s);
-        let count = counts[k];
-        let delta = weighted_pick(hh.wrapping_mul(2_654_435_761), &LANE_DELTA_W);
-        let base = (prev_base + delta) % 7;
-        prev_base = base;
-        if count == 1 {
-            lanes.push(vec![base]);
-        } else {
-            let stride = 1 + weighted_pick(hh.rotate_right(7) ^ k as u32, &CHORD_STEP_W);
-            let h = hh.wrapping_mul(7_189_936) ^ (k as u32).wrapping_mul(3_812_015_801);
-            if (h % 10000) as f64 / 10000.0 < (SYM_CHORD_RATE * PATTERN_EMPHASIS).min(0.6) {
-                // Mirror-symmetric simultaneous press: (l, 6-l), with the
-                // centre lane added for a 3-note chord.
-                let mut l = ((h >> 8) % 7) as usize;
-                if l == 3 { l = 0; }
-                let mut set = vec![l];
-                if count == 3 { set.push(3); }
-                set.push(mirror_lane(l));
-                lanes.push(set);
-            } else {
-                let mut set = Vec::with_capacity(count);
-                for j in 0..count { set.push((base + j * stride) % 7); }
-                // The plain interval stride also produces mirror chords by
-                // chance; break those so the total stays at the emphasised
-                // target instead of overshooting it.
-                let mirrored: std::collections::HashSet<usize> =
-                    set.iter().map(|&l| mirror_lane(l)).collect();
-                if set.iter().copied().collect::<std::collections::HashSet<usize>>() == mirrored {
-                    let mut l = (base + (count - 1) * stride + 1) % 7;
-                    while set.contains(&l) { l = (l + 1) % 7; }
-                    if let Some(last) = set.last_mut() { *last = l; }
-                }
-                lanes.push(set);
-            }
-        }
-    }
-    let eps = grid * 0.05;
-    let mut motifs: std::collections::HashMap<(usize, u32), Vec<usize>> =
-        std::collections::HashMap::new();
-    let mut k = 0usize;
-    let mut run_id = 0usize;
-    while k < times.len() {
-        if lanes[k].len() != 1 || k + 1 >= times.len() || lanes[k + 1].len() != 1 {
-            k += 1;
-            continue;
-        }
-        let gap = times[k + 1].0 - times[k].0;
-        if gap <= 0.0 || gap > 2.0 * grid + eps { k += 1; continue }
-        let mut j = k;
-        while j + 1 < times.len() && lanes[j + 1].len() == 1
-            && (times[j + 1].0 - times[j].0 - gap).abs() <= eps { j += 1; }
-        let len = j - k + 1;
-        if len >= 3 {
-            let h = hash32(run_id, gap as f32).wrapping_mul(2_654_435_761);
-            run_id += 1;
-            let r = (h % 10000) as f64 / 10000.0;
-            let stair_rate = (STAIR_RATE * PATTERN_EMPHASIS).min(0.35);
-            let sym_rate = (SYM_RUN_RATE * PATTERN_EMPHASIS).min(0.15);
-            if r < stair_rate {
-                let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
-                let key = (len, step as u32);
-                // Reuse a motif for a repeated phrase (写谱入门: 复制整组
-                // 音符快速复用重复乐句), rather than re-rolling every run.
-                let seq = motifs.entry(key).or_insert_with(|| {
-                    let start = ((h >> 6) % 7) as i64;
-                    let dir = if h & 1 == 0 { 1i64 } else { -1i64 };
-                    (0..len).map(|i| {
-                        (start + dir * i as i64 * step as i64).rem_euclid(7) as usize
-                    }).collect()
-                }).clone();
-                for (i, &l) in seq.iter().enumerate() { lanes[k + i] = vec![l]; }
-            } else if r < stair_rate + sym_rate {
-                // Symmetric run: the tail mirrors the head about lane 3.
-                let start = ((h >> 6) % 7) as i64;
-                let step = 1 + weighted_pick(h.rotate_right(5), &STAIR_STEP_W);
-                let half = (len + 1) / 2;
-                for i in 0..len {
-                    let q = if i < half { i } else { len - 1 - i };
-                    let l = (start + q as i64 * step as i64).rem_euclid(7) as usize;
-                    lanes[k + i] = vec![if i < half { l } else { mirror_lane(l) }];
-                }
-            } else {
-                let seq: Vec<usize> = (k..=j).map(|i| lanes[i][0]).collect();
-                let dl: Vec<usize> = (1..seq.len()).map(|i| (seq[i] + 7 - seq[i - 1]) % 7).collect();
-                if dl.iter().all(|&x| x == dl[0]) && dl[0] != 0 {
-                    let mid = len / 2;
-                    lanes[k + mid] = vec![(seq[mid] + 1) % 7];
-                }
-            }
-            k = j + 1;
-        } else {
-            k += 1;
-        }
-    }
-    lanes
-}
 
 fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
-                   slots: u32, slot_ms: f64, scale: f64) -> Vec<Planned> {
-    let times = plan_times(a, st, bpm, a.beat_phase_ms, end_ms, scale);
-    let grid = 15_000.0 / bpm.max(1.0) as f64;
-    let lanes = plan_lanes(&times, st, grid);
-    let hold_slots = (st.hold_ms / slot_ms.max(0.1)).round().max(2.0) as u32;
+                   slots: u32, map: &TempoMap, scale: f64) -> Vec<Planned> {
+    // Every keypress is one trigger of a chosen instrument stream, at that
+    // instrument's own onset time; `TempoMap` turns it into the BMS slot
+    // whose playback time matches, even across tempo changes.
+    let times = plan_streams(a, st, bpm, end_ms, scale);
     let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
     let mut cands: Vec<(usize, f32)> = Vec::new(); // single-note times, for holds
     let mut last_slot = -1i64;
-    for (k, &(_, s, sound_ms)) in times.iter().enumerate() {
-        // The keypress lands on the instrument's own onset, not on the
-        // metrical grid point it was snapped to for phrase planning.
-        let slot = (sound_ms / slot_ms).round().max(0.0) as i64;
+    for &(sound_ms, s, ref lanes) in &times {
+        let slot = map.slot_of_time(sound_ms) as i64;
         if slot == last_slot { continue }
         last_slot = slot;
         let before = out.len();
-        for &lane in &lanes[k] {
+        for &lane in lanes {
             out.push(Planned { slot: slot as u32, lane, hold_end: None });
         }
-        if lanes[k].len() == 1 && out.len() == before + 1 { cands.push((before, s)); }
+        if lanes.len() == 1 && out.len() == before + 1 { cands.push((before, s)); }
     }
-    add_holds(&mut out, &cands, a, st, slots, hold_slots, slot_ms);
+    add_holds(&mut out, &cands, a, st, slots, map);
+    // Two chords in a row at most, measured on the final 1/192 slots: a
+    // 20 ms bucket and a slot are not the same, so adjacent buckets can
+    // still land on consecutive chord slots. Runs of chords blur which
+    // instrument the keypress belongs to; long-note starts are left intact.
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < out.len() {
+        let slot = out[i].slot;
+        let mut j = i + 1;
+        while j < out.len() && out[j].slot == slot { j += 1; }
+        let chord = j - i >= 2 && out[i..j].iter().all(|q| q.hold_end.is_none());
+        if chord {
+            run += 1;
+            if run > 2 {
+                out.drain(i + 1..j);
+                j = i + 1;
+                run = 1;
+            }
+        } else { run = 0; }
+        i = j;
+    }
     out
 }
 
@@ -917,12 +1220,12 @@ fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
 /// larger time budget until the actual count is within 3% of the level's
 /// observed notes/s (or four passes are spent).
 fn plan_notes(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
-              slots: u32, slot_ms: f64) -> Vec<Planned> {
+              slots: u32, map: &TempoMap) -> Vec<Planned> {
     let target = (st.density * end_ms / 1000.0).max(8.0);
     let mut scale = 1.0;
     let mut result = Vec::new();
     for _ in 0..4 {
-        let notes = plan_notes_once(a, st, bpm, end_ms, slots, slot_ms, scale);
+        let notes = plan_notes_once(a, st, bpm, end_ms, slots, map, scale);
         let n = notes.len() as f64;
         result = notes;
         if n >= target * 0.97 || n >= target { break }
@@ -952,13 +1255,14 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     // `MS_PER_MEASURE_NUM = 240000` (see bms.rs). 192 slots per measure gives
     // 1/192 measure resolution, finer than 1/16 notes at any tempo.
     let bpm = a.bpm_max.max(60.0).min(300.0);
-    let measure_ms = 240_000.0 / bpm as f64;
-    let slots = 192u32;
-    let slot_ms = measure_ms / slots as f64;
+    let slots = BMS_SLOTS;
     let end_ms = if a.duration_ms > 0.0 { a.duration_ms } else { 120_000.0 };
-    let measures = ((end_ms / measure_ms).ceil() as u32).max(1).min(999);
+    // A song whose tempo changes gets a time axis with channel-08 tempo
+    // events; otherwise this is the old flat grid at `bpm`.
+    let map = TempoMap::from_segments(&a.bpm_segments, bpm);
+    let measures = map.measures(end_ms);
     let st = stats_for(difficulty);
-    let notes = plan_notes(a, st, bpm, end_ms, slots, slot_ms);
+    let notes = plan_notes(a, st, bpm, end_ms, slots, &map);
 
     // A UTF-8 BOM is an explicit encoding declaration: bms::decode_text
     // honours it instead of scoring the file as a legacy encoding, which
@@ -967,9 +1271,10 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     s.push_str("#PLAYER 1\n");
     s.push_str(&format!("#TITLE {} [{}]\n", song.title.replace('\n', " "), difficulty));
     if !song.artist.is_empty() { s.push_str(&format!("#ARTIST {}\n", song.artist.replace('\n', " "))); }
-    // A changing detected BPM is reported as the highest one; the chart
-    // stays on that single tempo so the measure grid is exact for every note.
-    s.push_str(&format!("#BPM {:.3}\n", bpm));
+    // `#BPM` is the tempo in force from measure 0; later tempos are declared
+    // as `#BPMxx` and placed on channel 08 (bms.rs applies them while it
+    // walks the events, so the note times stay exact across changes).
+    s.push_str(&format!("#BPM {:.3}\n", map.base));
     s.push_str("#PLAYLEVEL "); s.push_str(&difficulty.to_string()); s.push('\n');
     s.push_str(&format!("#WAV01 {}\n", audio));
     // The BGA is recorded as the song's absolute `<stem>.mp4` path, as
@@ -979,6 +1284,33 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     // Whole-song BGM on channel 01 and the video on channel 04, both from #000.
     s.push_str("#00001:01\n");
     s.push_str("#00004:01\n");
+    // Tempo changes: one `#BPMxx` definition per distinct new tempo and one
+    // channel-08 object stream per measure holding the change slots. The
+    // stream is 192 two-char base-36 cells, so its index/count is exactly the
+    // 1/192-measure position bms.rs integrates to milliseconds.
+    if !map.changes().is_empty() {
+        let mut defs: Vec<(u32, String)> = Vec::new();
+        let mut rows: std::collections::BTreeMap<u32, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for &(q, _, b) in map.changes() {
+            let bits = b.to_bits();
+            let id = if let Some((_, id)) = defs.iter().find(|(k, _)| *k == bits) {
+                id.clone()
+            } else {
+                let id = bpm_def_id(defs.len() as u16 + 1);
+                defs.push((bits, id.clone()));
+                s.push_str(&format!("#BPM{} {:.3}\n", id, b));
+                id
+            };
+            let m = (q / slots as u64) as u32;
+            let p = (q % slots as u64) as usize;
+            let row = rows.entry(m).or_insert_with(|| vec!["00".to_string(); slots as usize]);
+            row[p] = id;
+        }
+        for (m, row) in rows {
+            s.push_str(&format!("#{:03}08:{}\n", m, row.concat()));
+        }
+    }
     // Note channels 11..17 are the 7 lanes; "02" has no #WAV definition so
     // hits are silent. Long notes use the paired 51..57 channels (#LNTYPE 1
     // default), two objects on the same lane: start and end.
@@ -1044,17 +1376,8 @@ pub fn generated_audio_path(chart: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Filename of a generated chart's source audio. `collect_songs` uses it to
-/// hide the now-redundant virtual song entry once its charts are in the list;
-/// folding itself uses the full declaration path via `song_group_key`.
-pub fn generated_source(chart: &SongEntry) -> Option<String> {
-    if !is_generated_chart(chart) { return None }
-    generated_audio_path(&chart.path)?
-        .file_name().map(|n| n.to_string_lossy().into_owned())
-}
-
 /// Virtual song entry behind a generated chart. Once charts exist the virtual
-/// song is hidden from the list, so right-click 重新生成 rebuilds it from the
+/// song is hidden from the list, so right-click 生成谱面 rebuilds it from the
 /// chart's `#WAV01` declaration instead of looking it up in `app.songs`.
 pub fn generated_song_entry(chart: &SongEntry) -> Option<SongEntry> {
     let audio = generated_audio_path(&chart.path)?;

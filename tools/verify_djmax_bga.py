@@ -653,7 +653,6 @@ def check_pak(pak_path):
     import verify_real_pak as V
     data, ents, _, _ = V.open_pak(pak_path)
     names = {e["name"].replace("\\", "/").lower() for e in ents}
-    index = {os.path.basename(n): (e, n) for e, n in zip(ents, names)}
     vcq_name = next(n for n in names if n.endswith("_org.vcq"))
     vcq_ent = next(e for e in ents if e["name"].replace("\\", "/").lower() == vcq_name)
     v = parse_vcq(V.read_entry(data, vcq_ent))

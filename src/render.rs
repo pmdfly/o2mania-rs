@@ -215,21 +215,26 @@ fn edit_box(
     focused: bool,
     action: Action,
     skin: &Skin,
+    highlight: Option<(Color, Color)>,
 ) {
-    rect(
-        out,
-        r[0],
-        r[1],
-        r[2],
-        r[3],
-        if focused { skin.select_hi } else { skin.field },
-    );
+    // `highlight` carries the fill / text colours of an *enabled* toggle
+    // button: a filter whose value is non-default reads as "on" even though
+    // it is an input box. Focus still shows the caret on top of that fill.
+    let bg = match (highlight, focused) {
+        (Some((b, _)), _) => b,
+        (None, true) => skin.select_hi,
+        (None, false) => skin.field,
+    };
+    let fg = highlight.map(|(_, f)| f).unwrap_or_else(|| {
+        if text.is_empty() { skin.dim } else { skin.text }
+    });
+    rect(out, r[0], r[1], r[2], r[3], bg);
     let shown = if text.is_empty() {
         placeholder.to_string()
     } else {
         text.to_string()
     };
-    box_text(out, &format!("{}{}", shown, if focused { "_" } else { "" }), r, TXT_SMALL, if text.is_empty() { skin.dim } else { skin.text }, false);
+    box_text(out, &format!("{}{}", shown, if focused { "_" } else { "" }), r, TXT_SMALL, fg, false);
     hits.push(Hit { rect: r, action });
 }
 
@@ -311,8 +316,9 @@ fn fmt_duration(sec: u32) -> String {
 }
 
 /// OJN 显示三个难度段的等级；BMS 一个文件就是一张谱面，只有一个等级。
-fn level_text(s: &SongEntry, d: Difficulty) -> String {
-    if s.format.is_single_chart() {
+/// 按等级排序时一行已经是一个难度段，只显示该段自己的等级。
+fn level_text(s: &SongEntry, d: Difficulty, single_difficulty: bool) -> String {
+    if s.format.is_single_chart() || (single_difficulty && s.has(d)) {
         return format!("等级 {:02}", s.level(d));
     }
     Difficulty::ALL
@@ -506,9 +512,8 @@ fn select_layout(w: f32, left_w: f32, sz: &SelectSizes) -> (f32, f32) {
     (gap, search_w)
 }
 
-/// Modal difficulty prompt shown before a no-chart song is first played.
-/// The text box accepts Chinese or English separated integers; confirming
-/// generates one chart per difficulty and resumes PLAY / AUTO.
+/// Modal difficulty prompt before generating charts. The text box accepts
+/// comma-separated integers; confirming generates one chart per difficulty.
 fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport, mouse: Mouse) {
     let Some(pr) = &app.chart_prompt else { return };
     backdrop(hits, vp);
@@ -519,10 +524,9 @@ fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, v
     rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
     rect(out, x, y, w, h, skin.key_cap);
     let title = app.songs.get(pr.row.song).map(|s| s.title.as_str()).unwrap_or("");
-    label(out, &format!("{}「{}」", if pr.regenerate { "重新生成" } else { "为" },
-                        title.chars().take(20).collect::<String>()),
+    label(out, &format!("生成谱面「{}」", title.chars().take(20).collect::<String>()),
           x + 20.0, y + 36.0, TXT_SMALL, skin.text);
-    label(out, "难度：多个整数，中英文分隔均可", x + 20.0, y + 62.0, TXT_SMALL, skin.dim);
+    label(out, "输入要生成的等级，多个等级以逗号分隔", x + 20.0, y + 62.0, TXT_SMALL, skin.dim);
     let text = app.edit.as_ref()
         .filter(|(f, _)| *f == EditField::ChartDiff)
         .map(|(_, t)| t.as_str()).unwrap_or("");
@@ -618,9 +622,12 @@ fn draw_select(
         );
         fx += bw + gap;
     }
-    // 难度筛选仍在表头「等级」排序按钮右侧，只在按等级排序时出现。
+    // 筛选行的等级区间（下限~上限），无条件显示；表头「等级」排序按钮
+    // 右侧的「难度」复选才只在按等级排序时出现。
     label(out, "等级", fx, fy + fh * 0.5 + 6.0, FILTER_FS, skin.dim);
     fx += sz.level_label_w;
+    // 生效配色与 toggle_button 的 on 态一致，上下限两个输入框共用一份。
+    let level_hi = Some((skin.accent, skin.bg));
     let min_ph = f.level_min.to_string();
     edit_box(
         out, hits, [fx, fy, sz.level_box_w, fh],
@@ -628,6 +635,8 @@ fn draw_select(
         &min_ph,
         edit_text(app, EditField::LevelMin).is_some(),
         Action::FocusLevelMin, skin,
+        // 下限值生效（>0）时用与等级上限框相同的生效配色。
+        if f.level_min > 0 { level_hi } else { None },
     );
     fx += sz.level_box_w;
     label(out, "~", fx + 4.0, fy + fh * 0.5 + 6.0, FILTER_FS, skin.dim);
@@ -643,6 +652,8 @@ fn draw_select(
         &max_ph,
         edit_text(app, EditField::LevelMax).is_some(),
         Action::FocusLevelMax, skin,
+        // 「等级筛选生效」=区间已偏离默认 0..99；用生效按钮的填充色和文字色。
+        if f.level_min > 0 || f.level_max < 99 { level_hi } else { None },
     );
     fx += sz.level_box_w + gap;
     // 谱面格式复选统一宽度 fw；FORMAT_IMPLEMENTED 之后的格式画成置灰且
@@ -670,7 +681,7 @@ fn draw_select(
         out, hits, [search_x, fy, search_w, fh],
         search_text, placeholder,
         search_focused,
-        Action::FocusSearch, skin,
+        Action::FocusSearch, skin, None,
     );
     let count_x = w - 142.0;
     let search_btn_x = search_x + search_w + FILTER_PAD;
@@ -725,8 +736,9 @@ fn draw_select(
     rect(out, 20.0, hy, cover_x - 8.0 - 20.0, hh, skin.field);
     let mut hx = 28.0;
     for (i, name) in heads.iter().enumerate() {
-        // 难度复选紧跟在「等级」排序按钮左侧，只在按等级排序时出现。
-        // 文件夹排序插在文件名与等级之间，所以等级现在是第 4 个表头。
+        // 难度复选在「等级」按钮右侧、「BPM」按钮之前（i==4 循环开头），
+        // 只在按等级排序时出现。文件夹排序插在文件名与等级之间，所以
+        // 等级现在是第 4 个表头。
         if i == 4 && app.sort == SortKey::Level {
             let (doff, dstep, dbw, dh) = (sw(36.0, vp), sw(48.0, vp), sw(44.0, vp), sh(24.0, vp));
             label(out, "难度", hx, hy + hh * 0.5 + 5.0, TXT_SMALL, skin.dim);
@@ -820,7 +832,7 @@ fn draw_select(
             // 本身不缩进。文字区右端不动，tw 会随缩进自动收窄。
             let expanded = cache
                 .expanded_range
-                .map_or(false, |(s, n)| pos >= s && pos < s + n);
+                .map_or(false, |(s, n, _)| pos >= s && pos < s + n);
             let cx = jx + jw + 8.0 + if expanded { 26.0 } else { 0.0 };
             // 封面 + 收藏红心（左上角）。聚合行把前几张封面错开叠成一摞。
             let cy = y + 4.0;
@@ -911,7 +923,7 @@ fn draw_select(
             };
             let file = song.display_filename().into_owned();
             let dur = fmt_duration(song.duration_s(d));
-            let lv = level_text(song, d);
+            let lv = level_text(song, d, app.sort == SortKey::Level);
             // No-chart songs have no detected BPM until a chart is generated;
             // show a dash rather than a misleading "BPM 0.0".
             let bpm = if song.bpm > 0.0 {
@@ -978,12 +990,12 @@ fn draw_select(
                     action: Action::ViewCover(row.song),
                 });
             }
-            // 展开后的每一首成员行都带一个折叠按钮：放在封面左侧、整行
-            // 垂直居中。组行本身已被替换掉，不点这里就没有收起入口。
-            // 展开增量 26 + 基础缩进 8 = 34 = gap*2 + bh，故行左边缘到
-            // 按钮、按钮到封面各留 7px，两侧间隔相等。
-            if expanded && group.is_none() {
-                if let Some(gid) = app.expanded_group {
+            // 当前展开层的每一行（成员行或第二层组行）都带同一层的收起
+            // 按钮：放在封面左侧、整行垂直居中。歌曲层展开时这里只有歌曲
+            // 级按钮，不再画文件夹级的收起按钮。展开增量 26 + 基础缩进 8
+            // = 34 = gap*2 + bh，故行左边缘到按钮、按钮到封面各留 7px。
+            if expanded {
+                if let Some((_, _, gid)) = cache.expanded_range {
                     const BH: f32 = 20.0;
                     const GAP: f32 = 7.0;
                     let fr = [cx - GAP - BH, y + (row_h - BH) * 0.5, BH, BH];
@@ -1056,9 +1068,10 @@ fn draw_select(
     }
 
     // ---------- 列表内左侧快速跳转 ----------
-    // 背景与右侧滚动条共用 bar_top / total_h，上下与分隔线等距；锚点是
-    // 边长 jd 的正方形，水平居中于背景、左右各留 1px，垂直间距 2px。
-    // 锚点文字仍是 TXT_SMALL，不随尺寸缩小。
+    // 背景与右侧滚动条共用 bar_top / total_h，上下与分隔线等距；条目是
+    // 正方形，水平居中于背景、左右各留 1px，垂直间距 2px。
+    // 两层栏时锚点（level 1）比锚点分组（level 0）小一号，两者文字仍是
+    // TXT_SMALL，不随尺寸缩小。单层栏所有条目保持原尺寸。
     // 一屏放不下时，鼠标移入锚点后滚轮滚动锚点栏（不滚动歌曲列表）。
     let bg_y = bar_top;
     let jump_max_h = total_h;
@@ -1068,16 +1081,24 @@ fn draw_select(
     if !items.is_empty() {
         rect(out, jx, bg_y, jw, jump_max_h, skin.field);
     }
-    let jstep = jd + 2.0;       // 垂直间距 2px
-    let jax = jx + (jw - jd) * 0.5;
-    let n_show = ((jump_max_h + 2.0) / jstep).floor() as usize;
+    const JGAP: f32 = 2.0;     // 垂直间距 2px
+    let jump_two_level = app.sort.two_level();
+    let anchor_d = if jump_two_level { jd * 0.75 } else { jd };
+    let item_d = |it: &crate::game::JumpItem| {
+        if jump_two_level && it.level == 1 { anchor_d } else { jd }
+    };
+    // 容量按最小条目高度估算，jump_scroll 的钳制因此不会越过绘制窗口；
+    // 实际条数由 game::jump_capacity 从本帧 hits 反推，绘制与滚动同源。
+    let n_show = ((jump_max_h + JGAP) / (anchor_d + JGAP)).floor() as usize;
     let max_j = items.len().saturating_sub(n_show.min(items.len()));
     // 可视窗口完全由 jump_scroll 决定：列表滚动后的自动展开 / 高亮定位在
     // game::sync_jump 里做，绘制端不再强拉窗口，否则用户滚轮会被立刻拽回。
     let jstart = app.select.jump_scroll.min(max_j);
-    for k in 0..n_show.min(items.len().saturating_sub(jstart)) {
-        let it = &items[jstart + k];
-        let jr = [jax, bg_y + k as f32 * jstep, jd, jd];
+    let mut jy = bg_y;
+    for it in items.iter().skip(jstart).take(n_show) {
+        let d = item_d(it);
+        if jy + d > bg_y + jump_max_h + JGAP { break }
+        let jr = [jx + (jw - d) * 0.5, jy, d, d];
         let over = hovered(jr, mouse);
         let bg = if it.active {
             skin.accent
@@ -1098,6 +1119,7 @@ fn draw_select(
         rect(out, jr[0], jr[1], jr[2], jr[3], bg);
         center_in(out, &it.label, jr, TXT_SMALL, fg);
         hits.push(Hit { rect: jr, action: it.action });
+        jy += d + JGAP;
     }
 
     // ---------- 列表下方：两行工具区 + 右侧主按钮 ----------
@@ -1201,7 +1223,7 @@ fn draw_select(
         None => format!("{:.2}", app.config.scroll_speed),
     };
     let bx = adv(&mut lx, sz.speed_box_w);
-    edit_box(out, hits, [bx, row2_y, sz.speed_box_w, sz.bb_h], &speed_display, "", speed_focused, Action::FocusSpeed, skin);
+    edit_box(out, hits, [bx, row2_y, sz.speed_box_w, sz.bb_h], &speed_display, "", speed_focused, Action::FocusSpeed, skin, None);
     let b2 = adv(&mut lx, sz.speed_btn_w);
     let up_key = KeyBindings::display(app.config.keybinds.name_at((LANES + SH_FASTER) as u8));
     button(out, hits, &up_key, [b2, row2_y, sz.speed_btn_w, sz.bb_h], Action::SpeedUp, skin, mouse);
@@ -1306,7 +1328,7 @@ fn draw_context(
     hits.push(Hit { rect: [0.0, 0.0, vp.w, vp.h], action: Action::CloseContext });
     let bw = 180.0;
     let bulk = app.multi_select;
-    // 无谱面歌曲（含已生成谱面的行）多一项「重新生成」；多选态不显示，
+    // 无谱面歌曲（含已生成谱面的行）多一项「生成谱面」；多选态不显示，
     // 避免与批量操作挤在一起。
     let regen = !bulk && !m.confirm_delete && !m.confirm_bulk_delete
         && app.songs.get(m.song).is_some_and(|s| {
@@ -1361,9 +1383,9 @@ fn draw_context(
         );
         if regen {
             button(
-                out, hits, "重新生成",
+                out, hits, "生成谱面",
                 [x + 10.0, y + 158.0, bw - 20.0, 26.0],
-                Action::ContextRegenerate, skin, mouse,
+                Action::ContextGenerateCharts, skin, mouse,
             );
         }
         if bulk {
@@ -1430,7 +1452,7 @@ fn draw_libraries(
         if let Some(text) = &b.path_edit {
             edit_box(
                 out, hits, path_rect, text, "输入路径（支持相对路径），回车跳转",
-                true, Action::FocusBrowsePath, skin,
+                true, Action::FocusBrowsePath, skin, None,
             );
         } else {
             // 这一行就是可点击的输入命中区，直接把用途写在标签上；
@@ -1605,7 +1627,7 @@ fn draw_settings(
     label(out, "判定偏移", x, baseline(y_offset), TXT_SMALL, skin.text);
     edit_box(
         out, hits, [x + 160.0, y_offset, 160.0, SET_H], off_shown, "-500 ~ 500",
-        off_focused, Action::FocusOffset, skin,
+        off_focused, Action::FocusOffset, skin, None,
     );
     label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, baseline(y_offset), TXT_SMALL, skin.dim);
 
@@ -2100,12 +2122,19 @@ fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
         _ => (24.0, (l.x0 - 48.0).max(80.0)),
     };
     let cy = vp.h * 0.55;
-    let fade_dist = (LYRIC_RADIUS as f32 + 0.6) * LYRIC_LINE_H;
+    // Current line gets breathing room from its two neighbours; all other
+    // lines keep the regular line height. The extra spacing is spread over
+    // the row distance |j| <= 1 so scrolling through a line stays smooth.
+    const LYRIC_CUR_GAP: f32 = 18.0;
+    let fade_dist = LYRIC_RADIUS as f32 + 0.6;
     let lo = cur.saturating_sub(LYRIC_RADIUS);
     let hi = (cur + LYRIC_RADIUS).min(play.lyrics.len() - 1);
     for i in lo..=hi {
-        let dy = (i as f64 - cur as f64 - frac) * LYRIC_LINE_H as f64;
-        let fade = (1.0f32 - (dy.abs() as f32 / fade_dist).powf(1.5)).clamp(0.0, 1.0);
+        let j = i as f64 - cur as f64 - frac;
+        let dy = j * LYRIC_LINE_H as f64 + j.clamp(-1.0, 1.0) * LYRIC_CUR_GAP as f64;
+        // Fade by row distance, not by pixels: the enlarged gap must not make
+        // the outer lines fade faster than before.
+        let fade = (1.0f32 - ((j.abs() as f32 / fade_dist).powf(1.5))).clamp(0.0, 1.0);
         if fade <= 0.01 { continue }
         let size = if i == cur { TXT_LARGE } else { TXT_LARGE * 0.82 };
         let alpha = fade * if i == cur { 1.0 } else { 0.85 };

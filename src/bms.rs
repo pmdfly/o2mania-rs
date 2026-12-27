@@ -718,11 +718,29 @@ impl BmsFile {
     }
 
     /// Upper bound on the song length, for the song-list duration column.
-    /// Tempo changes and stops are not folded in here (the real `Chart` is).
+    /// Tempo changes (channel 03 hex / 08 #BPMxx) are integrated exactly as
+    /// `build` walks the events; stops and measure-length changes are still
+    /// not folded in here (the real `Chart` is).
     pub fn estimate_duration_s(&self) -> u32 {
         let last = self.events.iter().map(|e| e.measure).max().unwrap_or(0);
-        ((last as f64 + 1.0) * MS_PER_MEASURE_NUM / self.bpm.max(1.0) as f64 / 1000.0).ceil()
-            as u32
+        let mut changes: Vec<(u32, f64, f64)> = self.events.iter()
+            .filter(|e| e.measure <= last && (e.channel == 3 || e.channel == 8))
+            .filter_map(|e| {
+                let b = if e.channel == 3 { e.value as f64 }
+                        else { *self.bpm_defs.get(&e.value)? as f64 };
+                if b <= 0.0 { return None }
+                Some((e.measure, e.index as f64 / e.count.max(1) as f64, b))
+            })
+            .collect();
+        changes.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
+        let mut bpm = self.bpm.max(1.0) as f64;
+        let (mut m, mut pos, mut ms) = (0u32, 0.0f64, 0.0f64);
+        for (em, epos, b) in changes {
+            ms += (em as f64 - m as f64 + epos - pos) * MS_PER_MEASURE_NUM / bpm;
+            m = em; pos = epos; bpm = b;
+        }
+        ms += (last as f64 + 1.0 - m as f64 - pos) * MS_PER_MEASURE_NUM / bpm;
+        (ms / 1000.0).ceil().max(0.0) as u32
     }
 
     /// Resolve a resource path against the chart's directory. BMS files often

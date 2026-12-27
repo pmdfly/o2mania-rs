@@ -61,7 +61,6 @@ def features(notes, dur, grid):
     times = sorted(buck)
     gaps = [(b - a) * 15.0 for a, b in zip(times, times[1:])]
     gh = Counter(round(g / grid) if round(g / grid) in (1, 2, 3, 4) else 5 for g in gaps)
-    ch = Counter(len(v) for v in buck.values())
     nb = max(1, len(buck))
     gt = max(1, sum(gh.values()))
     # Holds: pair type 2 with the next type 3 on the same lane.

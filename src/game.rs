@@ -434,7 +434,8 @@ pub struct Row {
     pub difficulty: Difficulty,
 }
 
-/// 按歌曲名排序时，同一分组根下属于同一首歌的多张谱面合成的一行。
+/// 同一分组根下属于同一首歌的多张谱面合成的一行。歌曲名排序是单层；
+/// 文件夹排序是两层：先按文件夹折成组，展开后组内再按「同一首歌」折。
 /// BMS / bmson 按 keysound 清单的重叠度认歌（不要求清单完全相同），
 /// DJMAX 按 `di.dat` 的 tag 认歌；OJN 一个文件已经是「一首歌」，
 /// 不参与聚合，否则 O2Jam 曲库那个扁平 Music 目录会被整包并成一组。
@@ -446,6 +447,8 @@ pub struct GroupView {
     pub first: Row,
     /// 组内谱面索引，按当前列表顺序。
     pub songs: Vec<usize>,
+    /// 文件夹排序的第一层组行；第二层（歌曲）组行为 false。
+    pub is_folder: bool,
     pub name: String,
     pub artist: String,
     pub genre: String,
@@ -685,8 +688,9 @@ fn folder_group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<G
     keys
 }
 
-/// 歌曲名排序按「同一首歌」聚合（DJMAX tag / BMS keysound 重叠 / 生成谱面
-/// 的源音频）；文件夹名排序按所在文件夹聚合；其它排序不聚合。
+/// 第一层分组键：歌曲名排序按「同一首歌」（DJMAX tag / BMS keysound
+/// 重叠 / 生成谱面的源音频），文件夹名排序按所在文件夹，其它排序不聚合。
+/// 文件夹排序的第二层由 `build_groups` 用同一套 `assign_group_keys` 认歌。
 fn group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey>> {
     match app.sort {
         SortKey::Title => assign_group_keys(app, rows, pinned_len),
@@ -695,76 +699,165 @@ fn group_keys(app: &App, rows: &[Row], pinned_len: usize) -> Vec<Option<GroupKey
     }
 }
 
-/// 生成聚合行；只在按歌曲名 / 文件夹名排序且同一分组键下至少两行时生效。
-/// 组放在该键第一次出现的位置，组内保持原有排序。
-fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16>) -> Vec<DisplayRow> {
+/// 展开层的成员区间及收起按钮 action。文件夹排序分两层：先按文件夹
+/// 折叠，展开后该文件夹内再按「同一首歌」折叠；歌曲层展开时只显示歌曲
+/// 级收起按钮，不再显示文件夹级的（否则一次点击会把整个文件夹收掉）。
+type ExpandedRange = Option<(usize, usize, u16)>;
+
+/// 第二层（歌曲）组的稳定编号：高位 0x8000 与文件夹层区分，低位由
+/// (文件夹键, 歌曲键) 的 FNV-1a 哈希得出，跨帧不漂移。
+const SONG_GROUP_ID_BIT: u16 = 0x8000;
+
+fn song_group_id(folder: &GroupKey, song: &Option<GroupKey>) -> u16 {
+    let text = format!("{:?}|{:?}", folder, song);
+    let mut h = 2_166_136_261u32;
+    for b in text.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    SONG_GROUP_ID_BIT | (h & 0x7fff) as u16
+}
+
+/// 由一组行索引构造聚合行视图。`is_folder` 决定组名取文件夹名还是
+/// 组内谱面名的最长公共名。
+fn group_view(app: &App, rows: &[Row], idxs: &[usize], id: u16,
+              is_folder: bool, folder_name: &str) -> GroupView {
+    let songs: Vec<usize> = idxs.iter().map(|&i| rows[i].song).collect();
+    let names: Vec<String> = songs.iter().map(|&i| app.songs[i].title.clone()).collect();
+    let name = if is_folder { folder_name.to_string() } else { common_name(&names) };
+    let artist = same_or(songs.iter().map(|&i| app.songs[i].artist.clone()), "多位");
+    let genre = same_or(songs.iter().map(|&i| app.songs[i].genre_display.clone()), "多种");
+    let levels: Vec<u16> = idxs.iter().map(|&i| app.songs[rows[i].song].level(rows[i].difficulty)).collect();
+    let bpms: Vec<f32> = songs.iter().map(|&i| app.songs[i].bpm).collect();
+    let lo_l = levels.iter().copied().min().unwrap_or(0);
+    let hi_l = levels.iter().copied().max().unwrap_or(0);
+    let lo = bpms.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = bpms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    GroupView {
+        id,
+        first: rows[idxs[0]],
+        covers: songs.iter().take(3).copied().collect(),
+        songs,
+        is_folder,
+        name,
+        artist,
+        genre,
+        level: level_range_text(lo_l, hi_l),
+        bpm: bpm_range_text(lo, hi),
+    }
+}
+
+/// 生成聚合行；歌曲名排序是单层（同一首歌），文件夹排序是两层
+/// （文件夹 → 该文件夹内同一首歌）。只在同键至少两行时才折叠。
+/// 同时返回当前展开层的成员区间与收起按钮 id。
+fn build_groups(app: &App, rows: &[Row], pinned_len: usize,
+                expanded_folder: Option<u16>, expanded_song: Option<u16>)
+    -> (Vec<DisplayRow>, ExpandedRange) {
     let keys = group_keys(app, rows, pinned_len);
-    let mut dirs: BTreeMap<GroupKey, Vec<Row>> = BTreeMap::new();
-    for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
+    let two_level = app.sort == SortKey::Folder;
+    // 第二层键：与「歌曲名」排序同一套认歌逻辑（DJMAX tag / BMS keysound
+    // 重叠 / 生成谱面源音频），但只在所属文件夹内部生效。
+    let song_keys = if two_level {
+        assign_group_keys(app, rows, pinned_len)
+    } else {
+        vec![None; rows.len()]
+    };
+    let mut dirs: BTreeMap<GroupKey, Vec<usize>> = BTreeMap::new();
+    for (i, _) in rows.iter().enumerate().skip(pinned_len) {
         if let Some(key) = keys[i].clone() {
-            dirs.entry(key).or_default().push(r);
+            dirs.entry(key).or_default().push(i);
         }
     }
-    let mut group_of_key: HashMap<GroupKey, (u16, GroupView)> = HashMap::new();
+    // 第一层视图（按分组键排序的稳定编号）。
+    let mut first_of_key: HashMap<GroupKey, (u16, GroupView)> = HashMap::new();
     let mut next_id = 0u16;
-    for (key, song_rows) in &dirs {
-        if song_rows.len() < 2 {
-            continue;
-        }
-        let songs: Vec<usize> = song_rows.iter().map(|r| r.song).collect();
-        // A folder group is named after the folder itself; a same-song group
-        // keeps the longest title shared by its difficulties.
-        let names: Vec<String> = songs.iter().map(|&i| app.songs[i].title.clone()).collect();
-        let name = if app.sort == SortKey::Folder {
-            key.1.strip_prefix("folder:").unwrap_or(&key.1).to_string()
-        } else {
-            common_name(&names)
-        };
-        let artist = same_or(songs.iter().map(|&i| app.songs[i].artist.clone()), "多位");
-        let genre = same_or(songs.iter().map(|&i| app.songs[i].genre_display.clone()), "多种");
-        let levels: Vec<u16> = song_rows.iter().map(|r| app.songs[r.song].level(r.difficulty)).collect();
-        let bpms: Vec<f32> = songs.iter().map(|&i| app.songs[i].bpm).collect();
-        let lo_l = levels.iter().copied().min().unwrap_or(0);
-        let hi_l = levels.iter().copied().max().unwrap_or(0);
-        // A folded group whose levels (or BPMs) are all equal shows the plain
-        // number, not "11~11". DJMAX charts of one tag share both values.
-        let level = level_range_text(lo_l, hi_l);
-        let lo = bpms.iter().copied().fold(f32::INFINITY, f32::min);
-        let hi = bpms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let view = GroupView {
-            id: next_id,
-            first: song_rows[0],
-            covers: songs.iter().take(3).copied().collect(),
-            songs,
-            name,
-            artist,
-            genre,
-            level,
-            bpm: bpm_range_text(lo, hi),
-        };
-        group_of_key.insert(key.clone(), (next_id, view));
+    for (key, idxs) in &dirs {
+        if idxs.len() < 2 { continue }
+        let folder = key.1.strip_prefix("folder:").unwrap_or(&key.1);
+        let view = group_view(app, rows, idxs, next_id, two_level, folder);
+        first_of_key.insert(key.clone(), (next_id, view));
         next_id += 1;
     }
+    // 第二层视图：只为当前展开的文件夹构建。
+    let mut second: Vec<(Option<GroupKey>, u16, GroupView, Vec<Row>)> = Vec::new();
+    let mut folder_rows: Option<(GroupKey, Vec<usize>)> = None;
+    if two_level {
+        if let Some(fid) = expanded_folder {
+            if let Some((key, idxs)) = dirs.iter()
+                .find(|(k, _)| first_of_key.get(*k).is_some_and(|(id, _)| *id == fid)) {
+                let mut sub: Vec<(Option<GroupKey>, Vec<usize>)> = Vec::new();
+                let mut pos: HashMap<Option<GroupKey>, usize> = HashMap::new();
+                for &i in idxs {
+                    let sk = song_keys[i].clone();
+                    let at = *pos.entry(sk.clone()).or_insert_with(|| {
+                        sub.push((sk.clone(), Vec::new()));
+                        sub.len() - 1
+                    });
+                    sub[at].1.push(i);
+                }
+                for (sk, members) in sub {
+                    let v: Vec<Row> = members.iter().map(|&i| rows[i]).collect();
+                    let id = song_group_id(key, &sk);
+                    let view = if members.len() >= 2 {
+                        group_view(app, rows, &members, id, false, "")
+                    } else {
+                        GroupView {
+                            id, is_folder: false,
+                            first: rows[members[0]],
+                            songs: vec![rows[members[0]].song],
+                            covers: vec![rows[members[0]].song],
+                            name: String::new(), artist: String::new(),
+                            genre: String::new(), level: String::new(),
+                            bpm: String::new(),
+                        }
+                    };
+                    second.push((sk, id, view, v));
+                }
+                folder_rows = Some((key.clone(), idxs.clone()));
+            }
+        }
+    }
     let mut out: Vec<DisplayRow> = rows[..pinned_len]
-        .iter()
-        .map(|&r| DisplayRow::Song(r))
-        .collect();
+        .iter().map(|&r| DisplayRow::Song(r)).collect();
     let mut emitted: HashSet<GroupKey> = HashSet::new();
+    let mut range: ExpandedRange = None;
     for (i, &r) in rows.iter().enumerate().skip(pinned_len) {
         let Some(key) = &keys[i] else {
             out.push(DisplayRow::Song(r));
             continue;
         };
-        if let Some((id, view)) = group_of_key.get(key) {
+        if let Some((fid, view)) = first_of_key.get(key) {
             if emitted.insert(key.clone()) {
-                if expanded != Some(*id) {
+                if expanded_folder != Some(*fid) {
                     out.push(DisplayRow::Group((*view).clone()));
                     continue;
                 }
-                // 展开态：该组所有成员按原顺序逐行显示，组行本身不画。
-                if let Some(members) = dirs.get(&key) {
-                    for &m in members {
-                        out.push(DisplayRow::Song(m));
+                if two_level && folder_rows.as_ref().is_some_and(|(k, _)| k == key) {
+                    // 文件夹已展开：按第二层（歌曲）逐组显示。
+                    let start = out.len();
+                    for (_, sid, view2, members) in &second {
+                        if expanded_song == Some(*sid) {
+                            let at = out.len();
+                            for &m in members { out.push(DisplayRow::Song(m)); }
+                            range = Some((at, members.len(), *sid));
+                        } else if view2.songs.len() >= 2 {
+                            out.push(DisplayRow::Group(view2.clone()));
+                        } else {
+                            for &m in members { out.push(DisplayRow::Song(m)); }
+                        }
+                    }
+                    // 没有歌曲层展开时，整个第二层就是文件夹层的收起区。
+                    if range.is_none() {
+                        range = Some((start, out.len() - start, *fid));
+                    }
+                } else if let Some(members) = dirs.get(key) {
+                    // 单层（歌曲名排序）展开：成员逐行显示。
+                    if expanded_song == Some(*fid) {
+                        let at = out.len();
+                        for &m in members { out.push(DisplayRow::Song(rows[m])); }
+                        range = Some((at, members.len(), *fid));
+                    } else {
+                        out.push(DisplayRow::Group((*view).clone()));
                     }
                 }
             }
@@ -772,14 +865,14 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize, expanded: Option<u16
         }
         out.push(DisplayRow::Song(r));
     }
-    out
+    (out, range)
 }
 
 /// 列表显示行序列（含聚合 / 展开）。导航、渲染、跳转锚点共用。
 pub fn display_rows(app: &App) -> Vec<DisplayRow> {
     let (rows, pinned_len) = list_rows(app);
     if app.sort.grouped() {
-        build_groups(app, &rows, pinned_len, app.expanded_group)
+        build_groups(app, &rows, pinned_len, app.expanded_folder, app.expanded_group).0
     } else {
         rows.iter().map(|&r| DisplayRow::Song(r)).collect()
     }
@@ -858,8 +951,14 @@ pub enum EditField {
     LevelMax,
     Speed,
     Offset,
-    /// 生成谱面难度输入框：中文或英文分隔的多个整数。
+    /// 生成谱面难度输入框：逗号分隔的多个整数，只收数字与逗号。
     ChartDiff,
+}
+
+/// 难度输入框允许的字符：ASCII 数字，以及英文 / 中文逗号。中文输入法
+/// 提交的汉字、空格、字母、其它标点都进不来，粘贴的文本也走这条过滤。
+fn chart_diff_char_ok(ch: char) -> bool {
+    ch.is_ascii_digit() || ch == ',' || ch == '，'
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1097,26 +1196,22 @@ pub struct LibUi {
     pub export: Option<Vec<usize>>,
 }
 
-/// Prompt shown before the first play of a no-chart song: the difficulties
-/// typed here decide which charts are generated. Generation returns to the
-/// refocused song list; no playback is started.
+/// Prompt before generating charts for a song: the levels typed here
+/// decide which charts are written. Generation returns to the refocused song
+/// list; no playback is started. Existing charts at other levels are kept.
 #[derive(Debug, Clone)]
 pub struct ChartPrompt {
     pub row: Row,
-    /// 右键「重新生成」：确认后覆盖同名谱面并保留其余难度，同样不启动播放。
-    pub regenerate: bool,
     pub text: String,
 }
 
 /// One step of chart generation per frame, so the progress panel can be
 /// drawn while the (expensive) whole-song decode and each chart write run.
-/// `stage` 0 = analyze, 1..=diffs.len() = one difficulty each, then finish.
+/// `stage` 0 = analyze, 1..=diffs.len() = one level each, then finish.
 #[derive(Debug, Clone)]
 pub struct ChartJob {
     pub song: SongEntry,
     pub diffs: Vec<u32>,
-    /// 右键「重新生成」：与首次生成共用同一条完成路径，只影响提示文案。
-    pub regenerate: bool,
     pub stage: usize,
     pub analysis: Option<crate::chartgen::Analysis>,
 }
@@ -1132,7 +1227,7 @@ pub fn chart_progress_text(job: &ChartJob) -> String {
     if job.stage == 0 {
         format!("正在分析音频… 0 / {}", job.total())
     } else if job.stage <= job.diffs.len() {
-        format!("正在生成谱面 {} / {}（难度 {}）",
+        format!("正在生成谱面 {} / {}（等级 {}）",
                 job.stage, job.diffs.len(), job.diffs[job.stage - 1])
     } else {
         format!("正在刷新曲库… {} / {}", job.stage, job.total())
@@ -1312,7 +1407,10 @@ pub struct App {
     /// 布局输入版本号；`game::update` 发现筛选/排序等变化时递增，
     /// `ListCache` 据此决定是否需要重算列表，主循环据此决定是否需要
     /// 重建本帧的 Draw 列表。
-    /// 按歌曲名排序时当前展开的聚合组编号；滚出可见区会自动清掉。
+    /// 文件夹排序的第一层（文件夹）展开编号；`0..0x7fff`。
+    pub expanded_folder: Option<u16>,
+    /// 当前展开的歌曲层组编号；文件夹排序的第二层用 `0x8000 | hash`，
+    /// 其它排序（歌曲名）仍是单层组编号。滚出可见区会自动清掉。
     pub expanded_group: Option<u16>,
     /// 上一帧列表的可见窗口 (start, max_rows)，供「滚出后重新聚合」判定。
     pub list_visible: (usize, usize),
@@ -1487,6 +1585,7 @@ impl App {
             },
             sort: SortKey::Title,
             sort_desc: false,
+            expanded_folder: None,
             expanded_group: None,
             list_visible: (0, 0),
             layout_rev: 0,
@@ -3530,32 +3629,67 @@ fn pick_difficulty(song: &SongEntry, wanted: Difficulty) -> Option<Difficulty> {
     Difficulty::ALL.into_iter().find(|&d| song.has(d))
 }
 
+/// Is `p` inside (or equal to) `root`? Relative roots resolve against the
+/// settings.ini directory the way `library::load` resolves them, and both
+/// sides are canonicalised when they exist. The comparison checks a path
+/// boundary, so `Music2` is not "inside" `Music`; Windows paths compare
+/// case-insensitively.
+fn path_under(root: &Path, p: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let q = crate::library::resolve(p);
+        let q = std::fs::canonicalize(&q).unwrap_or(q);
+        let s = q.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
+        if cfg!(windows) { s.to_lowercase() } else { s.to_string() }
+    }
+    let a = norm(root);
+    let b = norm(p);
+    b == a || b.strip_prefix(&a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
     // Each library is an independent directory walk + pak read; the old
     // sequential loop stalled startup on one core for big packs. A shared
     // queue lets a fast library finish and pick up more work instead of being
     // pinned to a static chunk with the slowest one.
     let enabled: Vec<&Library> = libraries.iter().filter(|l| l.enabled).collect();
+    // `parallel_jobs` takes its job vector by value, so collect the roots
+    // before handing `enabled` over.
+    let song_lib_roots: Vec<&Path> = enabled.iter().copied()
+        .filter(|l| l.kind == LibraryKind::Song)
+        .map(|l| l.path.as_path())
+        .collect();
     let parts = crate::songdb::parallel_jobs(enabled, |l| {
         scan(&l.path, &l.name, l.kind == LibraryKind::Song)
     });
     let mut songs: Vec<SongEntry> = parts.into_iter().flatten().collect();
-    // Implicit scan source: charts generated by `chartgen` are always in the
-    // list alongside their source song, but this folder is deliberately NOT
-    // a library in the library manager (no enable/rename/remove entry).
+    // Generated charts live in assets/chart, an implicit scan source that is
+    // deliberately NOT an entry in the library manager. They belong to the
+    // no-chart song library that produced them: disabling that library must
+    // disable its charts too, or the song stays playable from a library the
+    // user switched off. `#WAV01` gives the source audio, so one read of the
+    // chart serves both the enable check and the virtual-song suppression below.
+    let mut generated: HashSet<String> = HashSet::new();
     let chart_root = crate::chartgen::chart_dir();
     if chart_root.is_dir() {
-        songs.extend(scan(&chart_root, "生成谱面", false));
+        for s in scan(&chart_root, "生成谱面", false) {
+            if !crate::chartgen::is_generated_chart(&s) {
+                songs.push(s);
+                continue;
+            }
+            let Some(audio) = crate::chartgen::generated_audio_path(&s.path) else { continue };
+            if !song_lib_roots.iter().any(|root| path_under(root, &audio)) { continue }
+            if let Some(n) = audio.file_name() {
+                generated.insert(n.to_string_lossy().into_owned());
+            }
+            songs.push(s);
+        }
     }
     // A hidden song is kept on disk; only its virtual entry is suppressed.
     // Once charts exist, the virtual song is hidden too: the generated .bms
     // entries (folded by source path) represent the song in the list, so the
     // same track never appears twice.
     let hidden = crate::settings::load_hidden_songs();
-    let generated: std::collections::HashSet<String> = songs.iter()
-        .filter(|s| crate::chartgen::is_generated_chart(s))
-        .filter_map(|s| crate::chartgen::generated_source(s))
-        .collect();
     songs.retain(|s| !s.format.is_song() || (!hidden.iter().any(|p| p == &s.path)
         && !s.path.file_name().is_some_and(|n| generated.contains(&n.to_string_lossy().into_owned()))));
     // A no-chart song shows no BPM until its first chart has been generated:
@@ -4269,9 +4403,9 @@ pub struct ListCache {
     pub display: Vec<DisplayRow>,
     /// 与 display 等长的代表行，供按下标工作的旧逻辑使用。
     pub repr: Vec<Row>,
-    /// 展开组成员在 display 中的区间 [start, start+count)，用于缩进与
-    /// 每首成员行各自的折叠按钮。
-    pub expanded_range: Option<(usize, usize)>,
+    /// 当前展开层的成员在 display 中的区间 [start, count) 与该层收起按钮
+    /// 的组 id，用于缩进和折叠按钮（文件夹层或歌曲层，二者不同时存在）。
+    pub expanded_range: Option<(usize, usize, u16)>,
     /// 顶端「已选但不在筛选结果里」那一段的长度；其后是筛选结果。
     pub pinned_len: usize,
     pub groups: Vec<JumpGroup>,
@@ -4297,25 +4431,10 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     diag::LAYOUT_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (rows, pinned_len) = list_rows(app);
     let grouping = app.sort.grouped();
-    let collapsed = if grouping {
-        build_groups(app, &rows, pinned_len, None)
+    let (display, expanded_range) = if grouping {
+        build_groups(app, &rows, pinned_len, app.expanded_folder, app.expanded_group)
     } else {
-        rows.iter().map(|&r| DisplayRow::Song(r)).collect()
-    };
-    let expanded_range = app.expanded_group.and_then(|gid| {
-        let pos = collapsed
-            .iter()
-            .position(|d| matches!(d, DisplayRow::Group(g) if g.id == gid))?;
-        let n = match &collapsed[pos] {
-            DisplayRow::Group(g) => g.songs.len(),
-            _ => 1,
-        };
-        Some((pos, n))
-    });
-    let display = if grouping && app.expanded_group.is_some() {
-        build_groups(app, &rows, pinned_len, app.expanded_group)
-    } else {
-        collapsed
+        (rows.iter().map(|&r| DisplayRow::Song(r)).collect(), None)
     };
     let repr: Vec<Row> = display.iter().map(|d| match d {
         DisplayRow::Song(r) => *r,
@@ -4331,38 +4450,34 @@ pub fn ensure_list_cache(app: &App, cache: &mut ListCache) {
     cache.rev = app.layout_rev;
 }
 
-/// 展开组的所有成员行都滚出当前显示区域时自动收起，恢复聚合显示。
-/// 组行在收起态位于 pos，展开后成员正好占据 [pos, pos + 成员数)。
+/// 展开层的成员行都滚出当前显示区域时自动收起：歌曲层展开回到文件夹
+/// 内的歌曲组列表，文件夹层展开回到文件夹组行。
 fn collapse_offscreen(app: &mut App) {
     // Called from Select-only bookkeeping; keep the guard here too so a future
     // caller cannot reintroduce an O(library) walk into the play frame.
     if !matches!(app.screen, Screen::Select) {
         return;
     }
-    let Some(gid) = app.expanded_group else { return };
     if !app.sort.grouped() {
+        app.expanded_folder = None;
         app.expanded_group = None;
         return;
     }
     let (rows, pinned_len) = list_rows(app);
-    let collapsed = build_groups(app, &rows, pinned_len, None);
-    let Some(pos) = collapsed
-        .iter()
-        .position(|d| matches!(d, DisplayRow::Group(g) if g.id == gid))
-    else {
-        return;
-    };
-    let n = match &collapsed[pos] {
-        DisplayRow::Group(g) => g.songs.len(),
-        _ => 1,
-    };
+    let (_, range) = build_groups(app, &rows, pinned_len,
+                                  app.expanded_folder, app.expanded_group);
+    let Some((pos, n, _)) = range else { return };
     let (start, rows) = app.list_visible;
-    if rows == 0 {
-        return;
-    }
+    if rows == 0 { return }
     let end = start.saturating_add(rows);
     if pos >= end || pos.saturating_add(n) <= start {
-        app.expanded_group = None;
+        // 收起当前层：歌曲层展开只收歌曲，文件夹层展开收整个文件夹。
+        if app.expanded_group.is_some() && app.sort == SortKey::Folder {
+            app.expanded_group = None;
+        } else {
+            app.expanded_folder = None;
+            app.expanded_group = None;
+        }
     }
 }
 
@@ -4378,7 +4493,8 @@ struct LayoutFingerprint {
     favorites_len: usize,
     /// 完整集合而非长度：单选换歌时长度仍是 1，但置顶段内容已变。
     selected: HashSet<Row>,
-    /// 聚合组展开会改变显示行数，缓存必须随之重算。
+    /// 两层聚合组展开会改变显示行数，缓存必须随之重算。
+    expanded_folder: Option<u16>,
     expanded_group: Option<u16>,
     select_difficulty: Difficulty,
 }
@@ -4392,6 +4508,7 @@ fn layout_fingerprint(app: &App) -> LayoutFingerprint {
         song_difficulty: app.song_difficulty.clone(),
         favorites_len: app.favorites.len(),
         selected: app.selected.clone(),
+        expanded_folder: app.expanded_folder,
         expanded_group: app.expanded_group,
         select_difficulty: app.select.difficulty,
     }
@@ -4454,14 +4571,26 @@ fn sync_jump(app: &mut App, hits: &[Hit]) {
 /// 切换排序 / 筛选后把列表滚到首个已选歌曲，不动已选集合。
 /// `top_when_unselected` 为真时，当前列表里没有已选歌曲就回到列表顶部。
 fn scroll_to_selection(app: &mut App, top_when_unselected: bool) {
+    // 从全收起态重新定位，避免旧的展开层把目标歌曲藏起来。
+    app.expanded_folder = None;
+    app.expanded_group = None;
     let v = display_repr(app);
     if let Some(pos) = v.iter().position(|r| app.selected.contains(r)) {
         app.select.scroll = pos;
         app.select.cursor = pos;
     } else {
-        // 选中的谱面可能被收在聚合行里：展开它，否则搜索/换筛选后看不到。
+        // 选中的谱面可能被收在聚合行里：先展开所在文件夹，再展开所在
+        // 歌曲组，否则搜索/换筛选后看不到。
         let target = app.selected.iter().next().copied();
         if let Some(r) = target {
+            let rows_now = display_rows(app);
+            if let Some(g) = rows_now.iter().find_map(|d| match d {
+                DisplayRow::Group(g) if g.is_folder && g.songs.contains(&r.song) => Some(g.id),
+                _ => None,
+            }) {
+                app.expanded_folder = Some(g);
+                app.expanded_group = None;
+            }
             let rows_now = display_rows(app);
             if let Some(g) = rows_now.iter().find_map(|d| match d {
                 DisplayRow::Group(g) if g.songs.contains(&r.song) => Some(g.id),
@@ -4560,13 +4689,13 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
     if row.song >= app.songs.len() {
         return None;
     }
-    // Virtual "song library" entry: first play asks for difficulties, then
+    // Virtual "song library" entry: first play asks for levels, then
     // generates them and returns to the list. Any later play reuses them.
     if app.songs[row.song].format.is_song() {
         let charts = crate::chartgen::charts_for(&app.songs[row.song]);
         if charts.is_empty() {
             app.chart_prompt = Some(ChartPrompt {
-                row, regenerate: false, text: String::new(),
+                row, text: String::new(),
             });
             app.edit = Some((EditField::ChartDiff, String::new()));
             return None;
@@ -4750,7 +4879,7 @@ fn row_from(song: usize, d: u8) -> Row {
     Row { song, difficulty: Difficulty::ALL[(d as usize).min(2)] }
 }
 
-/// 在系统文件管理器里定位谱面文件：Windows 用 `explorer /select,`，
+/// 在系统文件管理器里定位歌曲文件：Windows 用 `explorer /select,`，
 /// macOS 用 `open -R`，其余平台退化为打开所在目录。
 fn open_file_location(path: &Path) -> std::io::Result<()> {
     // spawn (not status) so a slow Explorer never stalls the render loop;
@@ -4989,7 +5118,7 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     let diffs = crate::chartgen::parse_difficulties(&p.text);
     if diffs.is_empty() {
         // Keep the prompt and the typed text so the user can fix it in place.
-        set_notice(app, "请输入至少一个难度整数".to_string());
+        set_notice(app, "请输入至少一个等级".to_string());
         return None;
     }
     app.chart_prompt = None;
@@ -5003,8 +5132,7 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     // Generation runs one step per frame so the progress panel can be drawn;
     // pump_chart_job finishes with a rescan and focuses the new charts.
     app.chart_job = Some(ChartJob {
-        song, diffs, regenerate: p.regenerate,
-        stage: 0, analysis: None,
+        song, diffs, stage: 0, analysis: None,
     });
     None
 }
@@ -5049,9 +5177,7 @@ fn pump_chart_job(app: &mut App) {
                     app.select.cursor = pos;
                 }
             }
-            if job.regenerate {
-                set_notice(app, "谱面已重新生成".to_string());
-            } else if new_idx.is_empty() {
+            if new_idx.is_empty() {
                 set_notice(app, "谱面已生成，请刷新曲库".to_string());
             } else {
                 set_notice(app, "谱面已生成，请选择难度播放".to_string());
@@ -5083,7 +5209,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             app.edit = None;
             None
         }
-        Action::ContextRegenerate => {
+        Action::ContextGenerateCharts => {
             let song = app.context.map(|m| m.song);
             app.context = None;
             if let Some(i) = song.filter(|&i| app.songs.get(i).is_some_and(|s| {
@@ -5091,7 +5217,6 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             })) {
                 app.chart_prompt = Some(ChartPrompt {
                     row: Row { song: i, difficulty: app.select.difficulty },
-                    regenerate: true,
                     text: String::new(),
                 });
                 app.edit = Some((EditField::ChartDiff, String::new()));
@@ -5163,19 +5288,40 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ToggleGroup(g) => {
-            // 一次只展开一组；组内每一行的折叠按钮都能收起。
-            if app.expanded_group == Some(g) {
+            // 0x8000 以上是文件夹排序的第二层（歌曲）组；以下是文件夹
+            // 层，或歌曲名排序的单层组。一次只展开同层的一组。
+            let song_layer = g & SONG_GROUP_ID_BIT != 0;
+            let folder_layer = app.sort == SortKey::Folder && !song_layer;
+            if folder_layer {
+                if app.expanded_folder == Some(g) {
+                    app.expanded_folder = None;
+                    app.expanded_group = None;
+                } else {
+                    let (rows, pinned_len) = list_rows(app);
+                    let (collapsed, _) = build_groups(app, &rows, pinned_len, None, None);
+                    if let Some(pos) = collapsed.iter()
+                        .position(|d| matches!(d, DisplayRow::Group(v) if v.id == g && v.is_folder)) {
+                        app.select.scroll = pos;
+                    }
+                    app.expanded_folder = Some(g);
+                    app.expanded_group = None;
+                }
+            } else if app.expanded_group == Some(g) {
                 app.expanded_group = None;
             } else {
-                // 在切换状态前按「全收起」定位组行；展开后组行被成员行取代，
-                // 且其它已展开组会收起，只有全收起态的位置对新列表仍然有效。
-                let (rows, pinned_len) = list_rows(app);
-                let collapsed = build_groups(app, &rows, pinned_len, None);
-                if let Some(pos) = collapsed
-                    .iter()
-                    .position(|d| matches!(d, DisplayRow::Group(v) if v.id == g))
-                {
+                // 歌曲层组行在当前显示里（文件夹已展开），直接定位它；
+                // 单层排序则按全收起态定位，与旧行为一致。
+                let disp = display_rows(app);
+                if let Some(pos) = disp.iter()
+                    .position(|d| matches!(d, DisplayRow::Group(v) if v.id == g)) {
                     app.select.scroll = pos;
+                } else if !song_layer {
+                    let (rows, pinned_len) = list_rows(app);
+                    let (collapsed, _) = build_groups(app, &rows, pinned_len, None, None);
+                    if let Some(pos) = collapsed.iter()
+                        .position(|d| matches!(d, DisplayRow::Group(v) if v.id == g)) {
+                        app.select.scroll = pos;
+                    }
                 }
                 app.expanded_group = Some(g);
             }
@@ -5407,7 +5553,15 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ContextOpenLocation => {
-            let path = app.context.and_then(|m| app.songs.get(m.song)).map(|s| s.path.clone());
+            // A generated chart sits in assets/chart; "the song's location"
+            // is its source audio, declared by `#WAV01`.
+            let path = app.context.and_then(|m| app.songs.get(m.song)).and_then(|s| {
+                if crate::chartgen::is_generated_chart(s) {
+                    crate::chartgen::generated_audio_path(&s.path).or_else(|| Some(s.path.clone()))
+                } else {
+                    Some(s.path.clone())
+                }
+            });
             if let Some(path) = path {
                 if let Err(e) = open_file_location(&path) {
                     set_notice(app, format!("无法打开文件所在位置：{e}"));
@@ -6028,6 +6182,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // KeyEvent::text / Ime::Commit 把输入法提交的中文、日文、
                 // 韩文字符原样送进来；编辑框激活时快捷键分派不生效。
                 for &ch in &input.typed {
+                    // 难度框按字段过滤：只让数字和逗号进入文本，其余字符
+                    // （含输入法提交的中文）直接丢弃，从源头保证内容合法。
+                    if field == EditField::ChartDiff && !chart_diff_char_ok(ch) {
+                        continue;
+                    }
                     text.push(ch);
                 }
                 if input.backspace {
@@ -6276,6 +6435,26 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         if layout_changed || app.select.scroll != scroll_before || app.sort != sort_before {
             sync_jump(app, hits);
         }
+    }
+}
+
+#[cfg(test)]
+mod chart_diff_input_tests {
+    use super::chart_diff_char_ok;
+
+    #[test]
+    fn only_digits_and_commas_are_accepted() {
+        for ch in "0123456789,,12,6".chars() {
+            assert!(chart_diff_char_ok(ch), "应允许 {ch:?}");
+        }
+        for ch in "abc 难度、;.-_/\n１２３".chars() {
+            assert!(!chart_diff_char_ok(ch), "应拒绝 {ch:?}");
+        }
+        // 实际打字 / 粘贴走的就是这条过滤。
+        let typed = "6, １２难度abc7，3\n";
+        let text: String = typed.chars().filter(|&c| chart_diff_char_ok(c)).collect();
+        assert_eq!(text, "6,7，3");
+        assert_eq!(crate::chartgen::parse_difficulties(&text), vec![6, 7, 3]);
     }
 }
 

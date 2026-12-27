@@ -125,7 +125,8 @@ pub enum Action {
     ViewCover(usize),
     /// 关闭封面大图（模态背板 / Esc）。
     CloseCover,
-    /// 聚合行：展开 / 收起同一曲包目录里的多张谱面。
+    /// 聚合行：展开 / 收起组。低编号是文件夹层（或歌曲名排序的单层），
+    /// 0x8000 以上是文件夹排序的第二层「同一首歌」组。
     ToggleGroup(u16),
     /// 双击某行直接播放该行对应的难度。
     PlayRow(usize, u8),
@@ -206,9 +207,9 @@ pub enum Action {
     BrowseAddSongLib,
     /// 右键菜单「导出歌曲」：打开文件夹选择，确认后复制到独立子目录。
     ContextExport,
-    /// 无谱面歌曲（或其生成谱面）右键「重新生成」：弹难度输入框，
+    /// 无谱面歌曲（或其生成谱面）右键「生成谱面」：弹难度输入框，
     /// 按新难度覆盖同名谱面，未列到的难度谱面保留。
-    ContextRegenerate,
+    ContextGenerateCharts,
     /// 导出模式下的文件夹选择确认 / 取消。
     ExportConfirm,
     ExportCancel,
