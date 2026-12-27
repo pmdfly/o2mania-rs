@@ -186,12 +186,14 @@ def report(label, notes, onsets, phase, bpm, end_ms, slot_ms):
     nm = V.node_metrics(notes, onsets, phase, bpm, end_ms, slot_ms)
     times = [n[0] * slot_ms for n in sorted({x[0]: x for x in notes}.values())]
     tail = sum(1 for t in times if t > 248000) if end_ms > 248000 else 0
+    lg1, lg2 = V.lane_gap_stats(notes, slot_ms, 15000.0 / bpm)
     print(f"  {label}: notes {len(notes)}  <=20ms hit {nm['hit']:.3f}  "
           f"pulse corr {nm['phase_corr']:.3f}  chords {nm['chord_rate']:.3f} "
           f"(run {nm['max_run']}, strength {nm['chord_strength']:.3f}/"
           f"{nm['single_strength']:.3f})  min 8s {nm['valley']:.2f}x  "
+          f"same-lane <1/<2 grid {lg1:.3f}/{lg2:.3f}  "
           f"silent-tail notes {tail}")
-    return nm, tail
+    return nm, tail, (lg1, lg2)
 
 
 def main(path):
@@ -210,7 +212,7 @@ def main(path):
     print(f"audio {os.path.basename(path)}: {len(onsets)} onsets, BPM {bpm:.3f}, "
           f"phase {phase:.1f}ms, {end_ms/1000:.1f}s, "
           f"tempo segments {[round(x, 1) for x in segments]}")
-    nm, tail = report("new generator", notes, onsets, phase, bpm, end_ms, slot_ms)
+    nm, tail, (lg1, lg2) = report("new generator", notes, onsets, phase, bpm, end_ms, slot_ms)
     modal, reuse = stream_lane_report(notes, onsets, streams, slot_ms, bpm)
     old = old_chart_notes(OLD_CHART, bpm)
     if old:
@@ -225,6 +227,9 @@ def main(path):
         ok = False
     if nm["chord_strength"] < nm["single_strength"] * 1.08:
         print("  FAIL chords are not confined to the strongest onsets")
+        ok = False
+    if lg1 > V.LANE_GAP_LT1 + 0.02 or lg2 > V.LANE_GAP_LT2 + 0.10:
+        print("  FAIL same-lane notes are denser than the reference charts")
         ok = False
     if modal < 0.65:
         print("  FAIL instruments are not bound to their lanes")

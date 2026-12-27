@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 /// stored. Producers are worker / render threads, consumers the event loop,
 /// so every counter is a relaxed atomic with a single `take()` drain.
 pub mod diag {
-    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     /// -1 = MFStartup never requested, 0 = success, other = HRESULT low 16 bits.
     pub static MF_CODE: AtomicI32 = AtomicI32::new(-1);
@@ -828,7 +828,10 @@ fn build_groups(app: &App, rows: &[Row], pinned_len: usize,
         };
         if let Some((fid, view)) = first_of_key.get(key) {
             if emitted.insert(key.clone()) {
-                if expanded_folder != Some(*fid) {
+                // 只有两层（文件夹排序）才由 expanded_folder 决定第一层
+                // 是否展开；歌曲名排序是单层，靠下面的 expanded_song 展开，
+                // 否则这一行会永远收起，点击聚合行没有任何效果。
+                if two_level && expanded_folder != Some(*fid) {
                     out.push(DisplayRow::Group((*view).clone()));
                     continue;
                 }
@@ -951,11 +954,11 @@ pub enum EditField {
     LevelMax,
     Speed,
     Offset,
-    /// 生成谱面难度输入框：逗号分隔的多个整数，只收数字与逗号。
+    /// 生成谱面等级输入框：逗号分隔的多个整数，只收数字与逗号。
     ChartDiff,
 }
 
-/// 难度输入框允许的字符：ASCII 数字，以及英文 / 中文逗号。中文输入法
+/// 等级输入框允许的字符：ASCII 数字，以及英文 / 中文逗号。中文输入法
 /// 提交的汉字、空格、字母、其它标点都进不来，粘贴的文本也走这条过滤。
 fn chart_diff_char_ok(ch: char) -> bool {
     ch.is_ascii_digit() || ch == ',' || ch == '，'
@@ -1196,41 +1199,68 @@ pub struct LibUi {
     pub export: Option<Vec<usize>>,
 }
 
+/// An export waiting for its ungenerated songs to get charts. The indices
+/// address `App::songs` *before* the final rescan, which drops the virtual
+/// song entries once their charts exist.
+#[derive(Debug, Clone)]
+pub struct ExportAfter {
+    pub dest: PathBuf,
+    pub indices: Vec<usize>,
+}
+
 /// Prompt before generating charts for a song: the levels typed here
 /// decide which charts are written. Generation returns to the refocused song
 /// list; no playback is started. Existing charts at other levels are kept.
+/// `export_after` is set when the exporter asked for levels first; generation
+/// then continues into the pending export instead of just refocusing.
 #[derive(Debug, Clone)]
 pub struct ChartPrompt {
     pub row: Row,
     pub text: String,
+    pub export_after: Option<ExportAfter>,
 }
 
-/// One step of chart generation per frame, so the progress panel can be
-/// drawn while the (expensive) whole-song decode and each chart write run.
-/// `stage` 0 = analyze, 1..=diffs.len() = one level each, then finish.
+/// Chart generation runs off the UI thread: the worker decodes each song
+/// once (serially), then every (song, level) write is distributed over a
+/// shared queue. `done` counts completed steps (one analyse + one step per
+/// level, for every song) and is the single source for the modal
+/// progress panel. `finishing` buys one frame at 100% before the final
+/// rescan, so the bar actually reaches the end.
 #[derive(Debug, Clone)]
 pub struct ChartJob {
-    pub song: SongEntry,
+    pub songs: Vec<SongEntry>,
     pub diffs: Vec<u32>,
-    pub stage: usize,
-    pub analysis: Option<crate::chartgen::Analysis>,
+    pub done: Arc<AtomicUsize>,
+    pub finishing: bool,
+    pub export_after: Option<ExportAfter>,
 }
 
 impl ChartJob {
-    pub fn total(&self) -> usize { self.diffs.len() + 2 }
+    /// One analyse + one step per level, per song. Text and bar share this
+    /// denominator; for a single song this is the old `diffs.len() + 1`.
+    pub fn total(&self) -> usize { self.songs.len() * (self.diffs.len() + 1) }
+    /// Completed steps and total, both read from the worker's counter.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.done.load(Relaxed).min(self.total()), self.total())
+    }
 }
 
-/// Text for the generation progress panel. `stage` is still the step about
-/// to run, so stage 0 means "analysing" and the last stage is the final
-/// rescan and song-list focus.
+/// Text for the generation progress panel. The stage counts *completed*
+/// worker steps, so every line and the bar share the same denominator.
 pub fn chart_progress_text(job: &ChartJob) -> String {
-    if job.stage == 0 {
-        format!("正在分析音频… 0 / {}", job.total())
-    } else if job.stage <= job.diffs.len() {
-        format!("正在生成谱面 {} / {}（等级 {}）",
-                job.stage, job.diffs.len(), job.diffs[job.stage - 1])
+    let (stage, total) = job.progress();
+    if stage == 0 {
+        format!("正在分析音频… 0 / {}", total)
+    } else if stage < total {
+        if job.songs.len() > 1 {
+            format!("正在生成谱面 {} / {}（{} 首 × {} 个等级）",
+                    stage, total, job.songs.len(), job.diffs.len())
+        } else {
+            format!("正在生成谱面 {} / {}（{} 个等级并行）",
+                    stage, total, job.diffs.len())
+        }
     } else {
-        format!("正在刷新曲库… {} / {}", job.stage, job.total())
+        format!("正在刷新曲库… {} / {}", total, total)
     }
 }
 
@@ -1374,12 +1404,13 @@ pub struct App {
     pub results_scroll: usize,
     pub libraries: Vec<Library>,
     pub lib_ui: LibUi,
-    /// 无谱面歌曲首次播放时的难度输入弹框。
+    /// 等级输入弹框：首次播放无谱面歌曲、右键「生成谱面」、或导出
+    /// 时遇到未生成谱面的歌曲都会打开它。
     pub chart_prompt: Option<ChartPrompt>,
-    /// 生成谱面的分帧任务；Some 时显示进度面板并吞掉输入。
+    /// 生成谱面的后台任务；Some 时显示进度面板并吞掉输入。
     pub chart_job: Option<ChartJob>,
     /// 当前获得键盘输入的文本框（搜索 / 等级上下限 / 下落速度 / 判定偏移 /
-    /// 无谱面歌曲的生成难度）。
+    /// 生成谱面的等级）。
     pub edit: Option<(EditField, String)>,
     /// 短状态 / 警告文字，在选曲页的「已选歌曲信息」处显示。
     pub notice: Option<String>,
@@ -4695,7 +4726,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         let charts = crate::chartgen::charts_for(&app.songs[row.song]);
         if charts.is_empty() {
             app.chart_prompt = Some(ChartPrompt {
-                row, text: String::new(),
+                row, text: String::new(), export_after: None,
             });
             app.edit = Some((EditField::ChartDiff, String::new()));
             return None;
@@ -4839,7 +4870,7 @@ fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
         if let Some(s) = start_song(app, row, autoplay) {
             return Some(s);
         }
-        // A no-chart song opened the difficulty prompt: hold the queue here
+        // A no-chart song opened the level prompt: hold the queue here
         // instead of stepping to the next song. The job clears the set when
         // it finishes, since generation no longer starts playback.
         if app.chart_prompt.is_some() || app.chart_job.is_some() {
@@ -5057,7 +5088,9 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
 }
 
 /// Copy every file a song uses into its own subdirectory of `dest`.
-/// Missing files are skipped; an ungenerated song gets its charts first.
+/// Missing files are skipped. Ungenerated no-chart songs are handled by the
+/// export flow's level prompt before this is called, so no chart is written
+/// here and no level is silently chosen on the user's behalf.
 fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String {
     let mut copied = 0usize;
     let mut dirs = 0usize;
@@ -5067,9 +5100,6 @@ fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String 
     let mut seen_songs = std::collections::HashSet::new();
     for &i in indices.iter().filter(|&&i| seen_songs.insert(i)) {
         let Some(song) = app.songs.get(i) else { continue };
-        if song.format.is_song() && crate::chartgen::charts_for(song).is_empty() {
-            crate::chartgen::generate_many(song, &[1]);
-        }
         let name = if song.title.trim().is_empty() {
             song.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
         } else {
@@ -5111,8 +5141,10 @@ fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String 
     format!("已导出 {} 首 / {} 个文件", dirs, copied)
 }
 
-/// Confirm the difficulty prompt: generate the requested difficulties in
-/// place (never deleting the existing ones), then refresh the list.
+/// Confirm the level prompt: generate the requested levels in place (never
+/// deleting the existing ones), then refresh the list. When the prompt came
+/// from the exporter, one job covers every ungenerated song it selected and
+/// the export resumes once the job finishes.
 fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     let p = app.chart_prompt.clone()?;
     let diffs = crate::chartgen::parse_difficulties(&p.text);
@@ -5123,67 +5155,125 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     }
     app.chart_prompt = None;
     app.edit = None;
-    let Some(entry) = app.songs.get(p.row.song).cloned() else { return None };
-    // Right-click on a generated chart rebuilds its virtual song entry;
-    // right-click on a still-ungenerated virtual song uses it directly.
-    let song = if entry.format.is_song() { Some(entry) }
-               else { crate::chartgen::generated_song_entry(&entry) };
-    let Some(song) = song else { return None };
-    // Generation runs one step per frame so the progress panel can be drawn;
-    // pump_chart_job finishes with a rescan and focuses the new charts.
+    // An export asked for levels: generate them for every ungenerated
+    // no-chart song it selected, then resume the export. Otherwise this is
+    // the single song from the right-click / play prompt.
+    let (songs, export_after) = if let Some(req) = p.export_after.clone() {
+        let songs: Vec<SongEntry> = req.indices.iter()
+            .filter_map(|&i| app.songs.get(i))
+            .filter(|s| s.format.is_song() && crate::chartgen::charts_for(s).is_empty())
+            .cloned()
+            .collect();
+        (songs, Some(req))
+    } else {
+        let Some(entry) = app.songs.get(p.row.song).cloned() else { return None };
+        // Right-click on a generated chart rebuilds its virtual song entry;
+        // right-click on a still-ungenerated virtual song uses it directly.
+        let song = if entry.format.is_song() { Some(entry) }
+                   else { crate::chartgen::generated_song_entry(&entry) };
+        (song.into_iter().collect(), None)
+    };
+    // If the exporter's songs changed underneath us, just finish the copy.
+    if let Some(req) = &export_after {
+        if songs.is_empty() {
+            let msg = export_songs(app, &req.dest, &req.indices);
+            set_notice(app, msg);
+            return None;
+        }
+    }
+    if songs.is_empty() { return None }
+    // Analyse each song once and write all its levels on worker threads;
+    // pump_chart_job only mirrors `done` into the panel, does the final
+    // rescan and (when set) resumes the pending export.
+    let done = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&done);
+    let bg_songs = songs.clone();
+    let bg_diffs = diffs.clone();
+    std::thread::spawn(move || {
+        let mut analyses = Vec::with_capacity(bg_songs.len());
+        let mut jobs: Vec<(usize, u32)> = Vec::new();
+        for (i, s) in bg_songs.iter().enumerate() {
+            analyses.push(crate::chartgen::analyze(&s.path));
+            counter.fetch_add(1, Relaxed);
+            for &d in &bg_diffs { jobs.push((i, d)); }
+        }
+        let _ = crate::songdb::parallel_jobs(jobs, |&(i, d)| {
+            let r = crate::chartgen::generate(&bg_songs[i], d, &analyses[i]);
+            counter.fetch_add(1, Relaxed);
+            r
+        });
+    });
     app.chart_job = Some(ChartJob {
-        song, diffs, stage: 0, analysis: None,
+        songs, diffs, done, finishing: false, export_after,
     });
     None
 }
 
-/// Advance the chart-generation job by exactly one stage this frame. The
-/// modal update branch swallows input while it is running, and the progress
-/// panel is drawn from `chart_progress_text` / `ChartJob::total`.
+/// Mirror the worker's completed-step counter into the panel every frame.
+/// The modal update branch swallows input while it is running; only the final
+/// rescan and list focus happen on this thread.
 fn pump_chart_job(app: &mut App) {
     let Some(mut job) = app.chart_job.take() else { return };
-    match job.stage {
-        0 => {
-            job.analysis = Some(crate::chartgen::analyze(&job.song.path));
-            job.stage = 1;
-            app.chart_job = Some(job);
-        }
-        s if s <= job.diffs.len() => {
-            let a = job.analysis.clone().unwrap_or_default();
-            let _ = crate::chartgen::generate(&job.song, job.diffs[s - 1], &a);
-            job.stage = s + 1;
-            app.chart_job = Some(job);
-        }
-        _ => {
-            rescan(app);
-            // Generation never starts playback: the set that was kept alive
-            // while the prompt was open is dropped, and the list is left on
-            // the new charts so the user picks a difficulty to play.
-            reset_set(app);
-            let charts = crate::chartgen::charts_for(&job.song);
-            let new_idx: Vec<usize> = charts
-                .iter()
-                .filter_map(|c| app.songs.iter().position(|q| &q.path == c))
-                .collect();
-            if !new_idx.is_empty() {
-                // A generated chart may be hidden inside a collapsed group;
-                // scroll to that group's row instead of leaving the cursor on
-                // row 0 where rescan put it.
-                if let Some(pos) = display_rows(app).iter().position(|d| match d {
-                    DisplayRow::Song(r) => new_idx.contains(&r.song),
-                    DisplayRow::Group(g) => g.songs.iter().any(|i| new_idx.contains(i)),
-                }) {
-                    app.select.scroll = pos;
-                    app.select.cursor = pos;
-                }
-            }
-            if new_idx.is_empty() {
-                set_notice(app, "谱面已生成，请刷新曲库".to_string());
-            } else {
-                set_notice(app, "谱面已生成，请选择难度播放".to_string());
-            }
+    let (done, total) = job.progress();
+    if done >= total && !job.finishing {
+        // One frame showing a full bar before the panel disappears.
+        job.finishing = true;
+        app.chart_job = Some(job);
+        return;
+    }
+    if done < total {
+        app.chart_job = Some(job);
+        return;
+    }
+    // Export indices address the pre-rescan list: the virtual song entries
+    // are hidden by `rescan` once their charts exist, so copy first.
+    let export_msg = job.export_after.as_ref()
+        .map(|req| export_songs(app, &req.dest, &req.indices));
+    rescan(app);
+    // Generation never starts playback: the set that was kept alive
+    // while the prompt was open is dropped, and the list is left on
+    // the new charts so the user picks a difficulty to play.
+    reset_set(app);
+    let charts: Vec<PathBuf> = job.songs.iter()
+        .flat_map(|s| crate::chartgen::charts_for(s))
+        .collect();
+    let new_idx: Vec<usize> = charts
+        .iter()
+        .filter_map(|c| app.songs.iter().position(|q| &q.path == c))
+        .collect();
+    if !new_idx.is_empty() {
+        // A generated chart may be hidden inside a collapsed group;
+        // scroll to that group's row instead of leaving the cursor on
+        // row 0 where rescan put it.
+        if let Some(pos) = display_rows(app).iter().position(|d| match d {
+            DisplayRow::Song(r) => new_idx.contains(&r.song),
+            DisplayRow::Group(g) => g.songs.iter().any(|i| new_idx.contains(i)),
+        }) {
+            app.select.scroll = pos;
+            app.select.cursor = pos;
         }
     }
+    if let Some(msg) = export_msg {
+        set_notice(app, msg);
+    } else if new_idx.is_empty() {
+        set_notice(app, "谱面已生成，请刷新曲库".to_string());
+    } else {
+        set_notice(app, "谱面已生成，请选择难度播放".to_string());
+    }
+}
+
+/// Open the folder picker with the songs to export queued up.
+fn open_export(app: &mut App, idx: Vec<usize>) -> Option<Screen> {
+    if idx.is_empty() {
+        set_notice(app, "没有可导出的歌曲".to_string());
+        return None;
+    }
+    app.lib_ui.export = Some(idx);
+    app.screen = Screen::Libraries;
+    open_browse(&mut LibCtx {
+        libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false,
+    });
+    None
 }
 
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
@@ -5205,6 +5295,8 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         Action::Noop => None,
         Action::ChartGenConfirm => confirm_chart_prompt(app),
         Action::ChartGenCancel => {
+            // Also drops a pending `export_after`: cancelling the level
+            // prompt means the export does not proceed.
             app.chart_prompt = None;
             app.edit = None;
             None
@@ -5217,7 +5309,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             })) {
                 app.chart_prompt = Some(ChartPrompt {
                     row: Row { song: i, difficulty: app.select.difficulty },
-                    text: String::new(),
+                    text: String::new(), export_after: None,
                 });
                 app.edit = Some((EditField::ChartDiff, String::new()));
             }
@@ -5230,16 +5322,12 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                     app.selected.iter().map(|r| r.song).collect::<Vec<usize>>()
                 });
             app.context = None;
-            if idx.is_empty() {
-                set_notice(app, "没有可导出的歌曲".to_string());
-                return None;
-            }
-            app.lib_ui.export = Some(idx);
-            app.screen = Screen::Libraries;
-            open_browse(&mut LibCtx {
-                libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false,
-            });
-            None
+            open_export(app, idx)
+        }
+        Action::ContextExportSelected => {
+            let idx: Vec<usize> = app.selected.iter().map(|r| r.song).collect();
+            app.context = None;
+            open_export(app, idx)
         }
         Action::ExportCancel => {
             app.lib_ui.export = None;
@@ -5253,8 +5341,24 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             app.lib_ui.browse = None;
             app.screen = Screen::Select;
             if let Some(d) = dest {
-                let msg = export_songs(app, &d, &idx);
-                set_notice(app, msg);
+                // An ungenerated no-chart song needs levels before its charts
+                // can be copied. Ask for them instead of silently writing lv1;
+                // the chosen levels generate in the background, then the
+                // pending export resumes in pump_chart_job.
+                let needs = idx.iter().any(|&i| app.songs.get(i).is_some_and(|s| {
+                    s.format.is_song() && crate::chartgen::charts_for(s).is_empty()
+                }));
+                if needs {
+                    app.chart_prompt = Some(ChartPrompt {
+                        row: Row { song: idx[0], difficulty: app.select.difficulty },
+                        text: String::new(),
+                        export_after: Some(ExportAfter { dest: d, indices: idx }),
+                    });
+                    app.edit = Some((EditField::ChartDiff, String::new()));
+                } else {
+                    let msg = export_songs(app, &d, &idx);
+                    set_notice(app, msg);
+                }
             }
             None
         }
@@ -5908,8 +6012,9 @@ fn apply_wheel(app: &mut App, wheel: i32) {
     }
 }
 
-/// 右键落在歌曲行上时，找出这首歌。行内小按钮也算，避免只有行主体能弹菜单。
-fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
+/// 右键落在歌曲行上时，找出这首歌。行内小按钮与聚合行也算；聚合行
+/// 用组内第一首歌作菜单目标，这样堆叠行右键不会毫无反应。
+fn context_song_at(app: &App, hits: &[Hit], x: f32, y: f32) -> Option<usize> {
     for h in hits.iter().rev() {
         if !h.contains(x, y) {
             continue;
@@ -5919,6 +6024,12 @@ fn context_song_at(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
             | Action::PlayRow(s, _)
             | Action::SetSongDifficulty(s, _)
             | Action::ViewCover(s) => return Some(s),
+            Action::ToggleGroup(g) => {
+                return display_rows(app).iter().find_map(|d| match d {
+                    DisplayRow::Group(v) if v.id == g => Some(v.first.song),
+                    _ => None,
+                });
+            }
             _ => {}
         }
     }
@@ -5939,8 +6050,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         return;
     }
-    // Generation progress is modal: one stage per frame, no input leaks
-    // through the backdrop while the whole-song decode is running.
+    // Generation progress is modal: workers do the whole-song decode and
+    // write the levels, no input leaks through the backdrop while they run.
     if app.chart_job.is_some() {
         pump_chart_job(app);
         return;
@@ -6007,17 +6118,21 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
 
     // 右键：选曲界面且落在歌曲行上 → 打开菜单；再点一次关掉。
-    if let Some((x, y)) = right {
-        if matches!(&app.screen, Screen::Select) {
-            if app.context.is_some() {
-                app.context = None;
-            } else if let Some(song) = context_song_at(hits, x, y) {
-                commit_edit(app);
-                app.context = Some(ContextMenu {
-                    x, y, song, confirm_delete: false, confirm_bulk_delete: false,
-                });
-            } else {
-                app.edit = None;
+    // 难度弹框是模态：它的背板只吞左键点击，右键若不在这里挡住会穿透
+    // 到下面的列表行，关掉输入框或弹出菜单，而弹框本身还挂在屏幕上。
+    if app.chart_prompt.is_none() {
+        if let Some((x, y)) = right {
+            if matches!(&app.screen, Screen::Select) {
+                if app.context.is_some() {
+                    app.context = None;
+                } else if let Some(song) = context_song_at(&*app, hits, x, y) {
+                    commit_edit(app);
+                    app.context = Some(ContextMenu {
+                        x, y, song, confirm_delete: false, confirm_bulk_delete: false,
+                    });
+                } else {
+                    app.edit = None;
+                }
             }
         }
     }

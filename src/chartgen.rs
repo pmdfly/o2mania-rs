@@ -1180,12 +1180,22 @@ fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
     let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
     let mut cands: Vec<(usize, f32)> = Vec::new(); // single-note times, for holds
     let mut last_slot = -1i64;
+    // One instrument owns one lane for the whole song, so a fast-firing
+    // stream (or a stair/mirror pattern moving another stream onto that lane)
+    // can stack notes on the same lane. The kept real charts almost never do
+    // that within a 1/4-beat step: only 0.9% of same-lane gaps are < 1 grid
+    // and 0.02% are < 0.5 grid (`tools/analyze_lane_density.py`). Drop the
+    // later note so every remaining keypress still sits on a real onset.
+    let min_lane_gap = 15_000.0 / bpm.max(1.0) as f64;
+    let mut last_lane = [-1.0f64; 7];
     for &(sound_ms, s, ref lanes) in &times {
         let slot = map.slot_of_time(sound_ms) as i64;
         if slot == last_slot { continue }
         last_slot = slot;
         let before = out.len();
         for &lane in lanes {
+            if last_lane[lane] >= 0.0 && sound_ms - last_lane[lane] < min_lane_gap { continue }
+            last_lane[lane] = sound_ms;
             out.push(Planned { slot: slot as u32, lane, hold_end: None });
         }
         if lanes.len() == 1 && out.len() == before + 1 { cands.push((before, s)); }
@@ -1347,19 +1357,6 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     }
     fs::write(&out, s.as_bytes()).ok()?;
     Some(out)
-}
-
-/// Generate every requested difficulty that does not already exist, and
-/// return all charts for the song (old + new). Used by the exporter's
-/// "generate first" step; an interactive generation overwrites the requested
-/// difficulties in place and never removes the others.
-pub fn generate_many(song: &SongEntry, difficulties: &[u32]) -> Vec<PathBuf> {
-    let a = analyze(&song.path);
-    for &d in difficulties {
-        let p = chart_path(song, d);
-        if !p.is_file() { let _ = generate(song, d, &a); }
-    }
-    charts_for(song)
 }
 
 /// The `#WAV01` declaration of a generated chart, as a path. Charts in

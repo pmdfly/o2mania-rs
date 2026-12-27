@@ -988,8 +988,8 @@ impl ApplicationHandler for State {
         // Play needs a steady clock; Select only needs frames while a clipped
         // line is scrolling. request_redraw belongs here: winit emits
         // RedrawRequested right after the event batch for a requested redraw.
-        // A chart-generation job needs one frame per stage so its progress
-        // panel advances; keep requesting redraws while it is active.
+        // A chart-generation job runs on workers; keep requesting redraws
+        // so the panel can mirror their completed steps.
         if self.app.chart_job.is_some() { self.dirty = true; }
         let playing = matches!(self.app.screen, Screen::Playing(_));
         let animate = playing || (self.animating && self.focused);

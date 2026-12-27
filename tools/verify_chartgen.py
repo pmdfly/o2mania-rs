@@ -46,6 +46,11 @@ PATTERN_EMPHASIS = 1.5     # 更积极的使用对称/等距/阶梯
 EMPTY_1S = 0.08
 L1_EMPTY_1S = 0.30
 MAX_EMPTY_S = 5.0
+# Same-lane spacing of the 158 kept charts (tools/analyze_lane_density.py):
+# only 0.9% of consecutive same-lane gaps are under one 1/4-beat grid step
+# and 8.8% under two. The generator must not stack a lane much tighter.
+LANE_GAP_LT1 = 0.0090
+LANE_GAP_LT2 = 0.0876
 
 PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
 
@@ -643,6 +648,9 @@ def plan_notes_once(onsets, streams, st, bpm, energy, end_ms, slot_ms, scale):
     out = []
     cands = []
     last = -1
+    # Replay chartgen.rs::plan_notes_once's same-lane minimum gap.
+    min_lane_gap = 15000.0 / max(bpm, 1.0)
+    last_lane = [-1.0] * 7
     for sound_ms, s, lanes in times:
         slot = max(0, round(sound_ms / slot_ms))
         if slot == last:
@@ -650,6 +658,9 @@ def plan_notes_once(onsets, streams, st, bpm, energy, end_ms, slot_ms, scale):
         last = slot
         before = len(out)
         for l in lanes:
+            if last_lane[l] >= 0.0 and sound_ms - last_lane[l] < min_lane_gap:
+                continue
+            last_lane[l] = sound_ms
             out.append((slot, l, None))
         if len(lanes) == 1 and len(out) == before + 1:
             cands.append((before, s))
@@ -954,6 +965,11 @@ def node_metrics(notes, onsets, phase, bpm, end_ms, slot_ms, phase_onsets=None):
     pn = [hn[k] / max(1, sum(hn.values())) for k in range(c)]
     po = [ho[k] / max(1, sum(ho.values())) for k in range(c)]
     corr = np.corrcoef(pn, po)[0, 1] if hasattr(np, "corrcoef") else 0.0
+    # A synthetic instrument stream fires on every phase equally, so `po`
+    # is nearly constant and a correlation coefficient becomes noise. Report
+    # the reference spread and the note distribution's max deviation instead.
+    phase_ref_spread = max(po) - min(po)
+    phase_dev = max(abs(a - b) for a, b in zip(pn, po))
     # Chords: rate, consecutive runs, and mean strength of chorded onsets.
     by_slot = defaultdict(list)
     for n in notes:
@@ -987,7 +1003,8 @@ def node_metrics(notes, onsets, phase, bpm, end_ms, slot_ms, phase_onsets=None):
     # The final 8s window is usually partial; judge valleys on complete ones.
     complete = vals[:-1] if nseg > 2 and end_ms % SEG_MS < SEG_MS * 0.75 else vals
     valley = min(complete) / max(1e-6, statistics.mean(vals))
-    return {"hit": hit, "phase_corr": corr, "chord_rate": rate,
+    return {"hit": hit, "phase_corr": corr, "phase_ref_spread": phase_ref_spread,
+            "phase_dev": phase_dev, "chord_rate": rate,
             "max_run": max(runs, default=0),
             "chord_strength": statistics.mean(cs) if cs else 0.0,
             "single_strength": statistics.mean(ss) if ss else 0.0,
@@ -1020,6 +1037,21 @@ def chord_stream_diversity(notes, onsets, streams, slot_ms):
         if len(ks) >= 2:
             multi += 1
     return multi / len(chord_slots), mean / len(chord_slots)
+
+
+def lane_gap_stats(notes, slot_ms, grid):
+    """Fractions of consecutive same-lane gaps below 1 / 2 grid steps."""
+    per_lane = defaultdict(list)
+    for slot, lane, _ in notes:
+        per_lane[lane].append(slot * slot_ms)
+    gaps = []
+    for ts in per_lane.values():
+        q = sorted(ts)
+        gaps.extend((b - a) / grid for a, b in zip(q, q[1:]))
+    if not gaps:
+        return 0.0, 0.0
+    return (sum(1 for g in gaps if g < 1) / len(gaps),
+            sum(1 for g in gaps if g < 2) / len(gaps))
 
 
 def generated_style(notes, slot_ms, bpm, end_ms, phase):
@@ -1235,9 +1267,17 @@ def main(paths):
             print("  FAIL only %.3f of notes land within 20ms of an instrument onset"
                   % nm["hit"])
             ok = False
-        if nm["phase_corr"] < 0.50:
-            print("  FAIL note phase does not follow the onset pulse (r=%.3f)"
-                  % nm["phase_corr"])
+        # Correlation is only meaningful when the chosen instruments have a
+        # non-uniform phase (real audio). Synthetic streams are uniform; there
+        # the note distribution must simply stay close to that flat pulse.
+        if nm["phase_ref_spread"] >= 0.05:
+            if nm["phase_corr"] < 0.50:
+                print("  FAIL note phase does not follow the onset pulse (r=%.3f)"
+                      % nm["phase_corr"])
+                ok = False
+        elif nm["phase_dev"] > 0.10:
+            print("  FAIL note phase drifts %.3f from the flat instrument pulse"
+                  % nm["phase_dev"])
             ok = False
         # Level 1 of the corpus has no chords at all; only an excess of
         # simultaneous notes is a failure at the lowest levels.
@@ -1258,6 +1298,17 @@ def main(paths):
         if nm["chord_rate"] > 0 and dv < 0.90:
             print("  FAIL chords do not fire different instruments (%.3f, "
                   "mean %.2f streams)" % (dv, mean_streams))
+            ok = False
+        lg1, lg2 = lane_gap_stats(notes, slot_ms, 15000.0 / bpm)
+        print("        same-lane gaps: <1 grid %.4f / %.4f   <2 grid %.4f / %.4f"
+              % (lg1, LANE_GAP_LT1, lg2, LANE_GAP_LT2))
+        if lg1 > LANE_GAP_LT1 + 0.02:
+            print("  FAIL too many same-lane notes within one grid step")
+            ok = False
+        # Low levels legitimately have almost no short same-lane gaps
+        # (corpus lv1: 0.000 under two steps), so only an excess is a defect.
+        if lg2 > LANE_GAP_LT2 + 0.10:
+            print("  FAIL too many same-lane notes within two grid steps")
             ok = False
         if nm["valley"] < 0.40:
             print("  FAIL 8s density valley down to %.2fx of the mean" % nm["valley"])

@@ -512,8 +512,10 @@ fn select_layout(w: f32, left_w: f32, sz: &SelectSizes) -> (f32, f32) {
     (gap, search_w)
 }
 
-/// Modal difficulty prompt before generating charts. The text box accepts
-/// comma-separated integers; confirming generates one chart per difficulty.
+/// Modal level prompt before generating charts. The text box accepts
+/// comma-separated integers; confirming generates one chart per level. Also
+/// used by the exporter, whose pending copy resumes after generation, so the
+/// title names the batch instead of a single song in that case.
 fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport, mouse: Mouse) {
     let Some(pr) = &app.chart_prompt else { return };
     backdrop(hits, vp);
@@ -523,9 +525,15 @@ fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, v
     let y = (vp.h - h) * 0.5;
     rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
     rect(out, x, y, w, h, skin.key_cap);
-    let title = app.songs.get(pr.row.song).map(|s| s.title.as_str()).unwrap_or("");
-    label(out, &format!("生成谱面「{}」", title.chars().take(20).collect::<String>()),
-          x + 20.0, y + 36.0, TXT_SMALL, skin.text);
+    let label_text = match &pr.export_after {
+        Some(req) if req.indices.len() > 1 =>
+            format!("导出前生成谱面（{} 首待导出）", req.indices.len()),
+        _ => {
+            let title = app.songs.get(pr.row.song).map(|s| s.title.as_str()).unwrap_or("");
+            format!("生成谱面「{}」", title.chars().take(20).collect::<String>())
+        }
+    };
+    label(out, &label_text, x + 20.0, y + 36.0, TXT_SMALL, skin.text);
     label(out, "输入要生成的等级，多个等级以逗号分隔", x + 20.0, y + 62.0, TXT_SMALL, skin.dim);
     let text = app.edit.as_ref()
         .filter(|(f, _)| *f == EditField::ChartDiff)
@@ -539,9 +547,10 @@ fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, v
     button(out, hits, "取消", [x + 220.0, y + 130.0, 180.0, 38.0], Action::ChartGenCancel, skin, mouse);
 }
 
-/// Modal progress panel for the per-frame chart-generation job. The backdrop
-/// swallows clicks; the bar is `stage / total`, and the text names the stage
-/// about to run (analyse / one difficulty each / final rescan).
+/// Modal progress panel for the worker-driven chart-generation job. The
+/// backdrop swallows clicks; the bar is completed steps / total (one analyse
+/// and one per level, for every song) and the text names the current phase,
+/// both from `progress`.
 fn draw_chart_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport) {
     let Some(job) = &app.chart_job else { return };
     backdrop(hits, vp);
@@ -553,7 +562,8 @@ fn draw_chart_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin,
     rect(out, x, y, w, h, skin.key_cap);
     center(out, "正在生成谱面", y + 40.0, TXT_LARGE, skin.text);
     label(out, &crate::game::chart_progress_text(job), x + 20.0, y + 78.0, TXT_SMALL, skin.dim);
-    let frac = (job.stage as f32 / job.total().max(1) as f32).clamp(0.0, 1.0);
+    let (done, total) = job.progress();
+    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
     rect(out, x + 20.0, y + 100.0, w - 40.0, 14.0, skin.field);
     rect(out, x + 20.0, y + 100.0, (w - 40.0) * frac, 14.0, skin.accent);
 }
@@ -1303,7 +1313,7 @@ fn draw_select(
         center(out, "点击任意处或按 Esc 关闭", h - 26.0, TXT_SMALL, skin.dim);
     }
 
-    // ---------- 无谱面歌曲难度输入（最上层模态） ----------
+    // ---------- 生成等级输入（最上层模态，含导出前的等级输入） ----------
     if app.chart_prompt.is_some() {
         draw_chart_prompt(out, hits, app, skin, vp, mouse);
     }
@@ -1337,7 +1347,7 @@ fn draw_context(
     let bh = if m.confirm_delete || m.confirm_bulk_delete {
         132.0
     } else if bulk {
-        246.0
+        276.0
     } else if regen {
         196.0
     } else {
@@ -1389,8 +1399,10 @@ fn draw_context(
             );
         }
         if bulk {
-            // 多选态额外给出已选数量与两个批量操作，与单选的收藏/删除分开。
-            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 160.0, TXT_SMALL, skin.dim);
+            // 多选态额外给出已选数量与三个批量操作，与单选的收藏/删除分开。
+            // 上方「导出歌曲」占 y+128..154；label 的 y 是文字基线，小字号
+            // 墨迹上沿按一个字号(12px)往上算，所以整块从 y+168 起排，留出空白。
+            label(out, &format!("已选 {} 首", app.selected.len()), x + 10.0, y + 168.0, TXT_SMALL, skin.dim);
             // 混合或全未收藏时是「收藏已选」（补齐未收藏的）；全部已收藏
             // 时改成「取消收藏已选」，判定与动作同源，不会各判各的。
             let fav_caption = if app.selected_all_favorited() {
@@ -1400,12 +1412,17 @@ fn draw_context(
             };
             button(
                 out, hits, fav_caption,
-                [x + 10.0, y + 168.0, bw - 20.0, 26.0],
+                [x + 10.0, y + 176.0, bw - 20.0, 26.0],
                 Action::ContextFavoriteSelected, skin, mouse,
             );
             button(
+                out, hits, "导出已选",
+                [x + 10.0, y + 206.0, bw - 20.0, 26.0],
+                Action::ContextExportSelected, skin, mouse,
+            );
+            button(
                 out, hits, "删除已选",
-                [x + 10.0, y + 198.0, bw - 20.0, 26.0],
+                [x + 10.0, y + 236.0, bw - 20.0, 26.0],
                 Action::ContextDeleteSelected, skin, mouse,
             );
         }
@@ -2096,11 +2113,14 @@ fn combo_bar(
 /// calls, textures or passes are needed).
 const LYRIC_RADIUS: usize = 3;
 const LYRIC_LINE_H: f32 = 36.0;
+/// Duration of the ease-in-out scroll just before the next lyric line.
+const LYRIC_SWITCH_MS: f64 = 220.0;
 
 /// LRC fallback: shown once every declared video BGA has failed to open (or
 /// none was declared) -- not merely when the file is missing. Centered /
 /// right-positioned play fields get lyrics on the left, a left-positioned
-/// field gets them on the right.
+/// field gets them on the right. The stack stays still and eases up by one
+/// row only in the short window before the next line's timestamp.
 fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
                skin: &Skin, vp: Viewport) {
     if play.lyrics.is_empty() { return }
@@ -2112,9 +2132,18 @@ fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
     // or every line appears 1.5 s early.
     let now = play.now_ms - LEAD_IN_MS;
     let Some(cur) = play.lyrics.iter().rposition(|&(t, _)| t <= now) else { return };
-    let frac = match play.lyrics.get(cur + 1) {
-        Some(&(t, _)) if t > play.lyrics[cur].0 =>
-            ((now - play.lyrics[cur].0) / (t - play.lyrics[cur].0)).clamp(0.0, 1.0),
+    // Scroll only while switching lines: hold the current line still, then
+    // ease the whole stack up by one row in the last LYRIC_SWITCH_MS before
+    // the next timestamp. At the switch `cur` advances and `shift` resets,
+    // so the position is continuous from the previous frame's end.
+    let shift = match play.lyrics.get(cur + 1) {
+        Some(&(next, _)) => {
+            let span = next - play.lyrics[cur].0;
+            let lead = LYRIC_SWITCH_MS.min(span * 0.5);
+            let x = ((now - play.lyrics[cur].0) - (span - lead)) / lead;
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        }
         _ => 0.0,
     };
     let (x, w) = match pos {
@@ -2124,13 +2153,13 @@ fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
     let cy = vp.h * 0.55;
     // Current line gets breathing room from its two neighbours; all other
     // lines keep the regular line height. The extra spacing is spread over
-    // the row distance |j| <= 1 so scrolling through a line stays smooth.
+    // the row distance |j| <= 1 so a line switch stays smooth.
     const LYRIC_CUR_GAP: f32 = 18.0;
     let fade_dist = LYRIC_RADIUS as f32 + 0.6;
     let lo = cur.saturating_sub(LYRIC_RADIUS);
     let hi = (cur + LYRIC_RADIUS).min(play.lyrics.len() - 1);
     for i in lo..=hi {
-        let j = i as f64 - cur as f64 - frac;
+        let j = i as f64 - cur as f64 - shift;
         let dy = j * LYRIC_LINE_H as f64 + j.clamp(-1.0, 1.0) * LYRIC_CUR_GAP as f64;
         // Fade by row distance, not by pixels: the enlarged gap must not make
         // the outer lines fade faster than before.

@@ -189,6 +189,7 @@ pub enum Action {
     ContextOpenLocation,
     /// 多选时批量操作已选歌曲。
     ContextFavoriteSelected,
+    ContextExportSelected,
     ContextDeleteSelected,
     ContextDeleteSelectedConfirm,
     /// 页面。
@@ -205,16 +206,17 @@ pub enum Action {
     BrowseAdd,
     /// 与 BrowseAdd 并列：把当前目录登记为「无谱面歌曲库」。
     BrowseAddSongLib,
-    /// 右键菜单「导出歌曲」：打开文件夹选择，确认后复制到独立子目录。
+    /// 右键菜单「导出歌曲」：打开文件夹选择，确认后复制到独立子目录；
+    /// 若所选里有未生成谱面的无谱面歌曲，先弹等级输入框。
     ContextExport,
-    /// 无谱面歌曲（或其生成谱面）右键「生成谱面」：弹难度输入框，
+    /// 无谱面歌曲（或其生成谱面）右键「生成谱面」：弹等级输入框，
     /// 按新难度覆盖同名谱面，未列到的难度谱面保留。
     ContextGenerateCharts,
     /// 导出模式下的文件夹选择确认 / 取消。
     ExportConfirm,
     ExportCancel,
-    /// 首次播放无谱面歌曲时的难度输入框：确认后批量生成谱面并刷新列表，
-    /// 不启动播放。
+    /// 等级输入框的确认：后台生成所选等级并刷新列表，不启动播放。也用于
+    /// 右键「生成谱面」与导出前的等级输入，后者完成后会续接导出。
     ChartGenConfirm,
     ChartGenCancel,
     /// 点击路径显示区，进入可直接输入 / 粘贴路径的编辑框。
