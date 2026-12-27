@@ -662,11 +662,11 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
                 let left = lo.checked_sub(1).and_then(|i| {
                     let g = lat[i]; node.contains_key(&g).then_some((g, val(g)))
                 });
-                let right = (hi < lat.len()).and_then(|_| {
+                let right = if hi < lat.len() {
                     let g = lat[hi]; node.contains_key(&g).then_some((g, val(g)))
-                });
+                } else { None };
                 match (left, right) {
-                    (Some((g, a)), Some((h, b))) if b > a => { chosen.push(h); hi += 1; }
+                    (Some((_, a)), Some((h, b))) if b > a => { chosen.push(h); hi += 1; }
                     (Some((g, _)), _) => { chosen.push(g); lo -= 1; }
                     (None, Some((h, _))) => { chosen.push(h); hi += 1; }
                     _ => break,
@@ -774,8 +774,8 @@ fn plan_lanes(times: &[(f64, f32, f64)], st: LevelStats, grid: f64) -> Vec<Vec<u
     let n = times.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| times[b].1.partial_cmp(&times[a].1).unwrap().then(a.cmp(&b)));
-    let n3 = (st.p3 * n as f32).round() as usize;
-    let n2 = (st.p2 * n as f32).round() as usize;
+    let n3 = (st.p3 * n as f64).round() as usize;
+    let n2 = (st.p2 * n as f64).round() as usize;
     let mut counts = vec![1usize; n];
     for (i, &k) in order.iter().enumerate() {
         if i < n3 { counts[k] = 3; }
