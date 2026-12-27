@@ -33,6 +33,7 @@ use crate::vos::{VosFile, VOS_KEY_REF};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 /// stored. Producers are worker / render threads, consumers the event loop,
 /// so every counter is a relaxed atomic with a single `take()` drain.
 pub mod diag {
-    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 
     /// -1 = MFStartup never requested, 0 = success, other = HRESULT low 16 bits.
     pub static MF_CODE: AtomicI32 = AtomicI32::new(-1);
