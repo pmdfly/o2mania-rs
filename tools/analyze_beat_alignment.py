@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Measure how the real OJN reference charts lock to their song's beat.
+"""Measure how the real OJN reference charts lock to their song's *instrument
+onsets* -- the keysound mechanic, not the metrical beat.
 
 Pairs each OJN with the whole-song Ogg carried by its OJM (M30 codec 0),
 decodes it with ffmpeg, replays `chartgen::analyze`'s envelope / peak-pick /
-autocorrelation / beat-phase fit, then compares the *playable* note times of
-the kept reference charts against that grid and onset list:
+autocorrelation / phase fit, then compares the *playable* note times of the
+reference charts against that grid and onset list. It also opens the other
+OJM samples (M30 codec 5 == W-bank keysounds) to measure the mechanic a
+generated chart has to imitate:
 
-  * 16-step (4/4 bar, 1/4-beat steps) phase histogram of real notes
+  * leading silence of the keysound behind a note (note time == sound onset)
+  * whether simultaneous notes share a keysound or fire different ones
+  * how often chords run consecutively
   * onset hit rate within a fraction of a grid step, versus a flat baseline
   * onset strength on note-bearing vs empty grid points
-  * chart-fitted grid phase vs the audio-fitted phase
   * correlation between 8-second onset energy and note count
 
-The measured phase weights drive `beat_weight` in src/chartgen.rs and are
-re-checked by verify_chartgen.py.
+A generated chart has no keysounds: the only way to approximate that
+feel is to put one note on each audible instrument onset. These numbers set
+the tolerance and chord rules used by src/chartgen.rs, re-checked by
+verify_chartgen.py.
 
     python3 tools/analyze_beat_alignment.py [O2Jam.zip ...]
 
@@ -287,5 +293,113 @@ def _bisect(a, x):
     return bisect.bisect_left(a, x)
 
 
+
+def keysound_analysis(paths):
+    """The reference charts' note -> OJM keysound relationship."""
+    import struct
+    cache = {}
+    for z in paths:
+        with zipfile.ZipFile(z) as f:
+            for n in f.namelist():
+                cache[n] = f.read(n)
+
+    def xor4(d, key):
+        a = bytearray(d)
+        for i in range(len(a)):
+            a[i] ^= key[i & 3]
+        return bytes(a)
+
+    def m30(raw):
+        if raw[:4] != b"M30\x00" or len(raw) < 28:
+            return {}
+        _, flag, cnt, soff, _, _ = struct.unpack_from("<6i", raw, 4)
+        pos = soff if 28 <= soff < len(raw) else 28
+        out = {}
+        for _ in range(cnt):
+            if pos + 52 > len(raw):
+                break
+            size, codec, _, _, ref, _, _ = struct.unpack_from("<ihhihhi", raw, pos + 32)
+            pos += 52
+            if pos + size > len(raw):
+                break
+            d = raw[pos:pos + size]
+            pos += size
+            if flag == 16:
+                d = xor4(d, b"nami")
+            elif flag == 32:
+                d = xor4(d, b"0412")
+            if d[:4] == b"OggS":
+                out[(1000 + ref) if codec == 0 else ref] = d
+        return out
+
+    def leading_silence(ogg):
+        p = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le",
+                            "-ac", "1", "pipe:1"], input=ogg, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        x = np.frombuffer(p.stdout, dtype="<f4")
+        if x.size == 0:
+            return None
+        pk = float(np.abs(x).max())
+        if pk <= 0:
+            return None
+        return int(np.argmax(np.abs(x) > pk * 0.05)) / 48000.0 * 1000.0
+
+    pairs = [(n[:-4] + ".ojm", n) for n in cache
+             if n.lower().endswith(".ojn") and n[:-4] + ".ojm" in cache]
+    lead, chord, diff_ref, same_ref, runs = [], 0, 0, 0, []
+    for ojm, ojn in pairs:
+        sm = m30(cache[ojm])
+        b = cache[ojn]
+        h = V.header(b)
+        if not h:
+            continue
+        bpm, levels, durs, offs = h
+        mm = MS_PER_MEASURE_NUM / bpm
+        for i in range(3):
+            if levels[i] <= 0:
+                continue
+            ev = defaultdict(list)
+            for m, ch, pkg in V.packages(b, offs[i], offs[i + 1]):
+                if not 2 <= ch <= 8:
+                    continue
+                for j, v in enumerate(pkg):
+                    if v[0] and v[2] in (0, 2):
+                        t = round(m * mm + j * mm / max(len(pkg), 1), 2)
+                        ev[t].append((ch - 2, v[0]))
+            run = 0
+            for t in sorted(ev):
+                a = ev[t]
+                if len(a) >= 2:
+                    chord += 1
+                    run += 1
+                    if len({r for _, r in a}) > 1:
+                        diff_ref += 1
+                    else:
+                        same_ref += 1
+                else:
+                    if run:
+                        runs.append(run)
+                    run = 0
+            if run:
+                runs.append(run)
+            # A handful of refs per chart is enough to date the sound onset.
+            for r in list({r for a in ev.values() for _, r in a})[:12]:
+                if r in sm:
+                    q = leading_silence(sm[r])
+                    if q is not None:
+                        lead.append(q)
+    print("\n== note -> keysound (the mechanic to approximate) ==")
+    print(f"  OJN/OJM pairs {len(pairs)}   chord times {chord}   "
+          f"different keysounds {diff_ref} ({diff_ref/max(1,chord):.3f}), same {same_ref}")
+    rc = Counter(runs)
+    print(f"  chord run lengths: 1={rc[1]}  2={rc[2]}  3={rc[3]}  >=4={sum(c for k,c in rc.items() if k>=4)}")
+    if lead:
+        print(f"  keysound leading silence: median {statistics.median(lead):.2f}ms  "
+              f"p90 {np.percentile(lead,90):.2f}ms  <=20ms {sum(1 for x in lead if x<=20)/len(lead):.3f}")
+        print("  => a note time IS the instrument's sound onset; tolerance ~20ms")
+    return lead
+
 if __name__ == "__main__":
-    main(sys.argv[1:] or PACKS)
+    args = sys.argv[1:] or PACKS
+    keysound_analysis(args)
+    main(args)

@@ -22,6 +22,7 @@ roughly shaped like `analyze` output (60..500 ms gaps, normalised strength).
 import math
 import os
 import random
+import numpy as np
 import re
 import statistics
 import struct
@@ -47,13 +48,6 @@ STAIR_STEP_W = [262, 55, 33, 32, 30, 181]
 PHRASE_GAPS = [1, 2, 4]
 CELL_STEPS = 16            # 4/4 bar of 1/4-beat grid steps
 PATTERN_EMPHASIS = 1.5     # 更积极的使用对称/等距/阶梯
-# Odd 1/4-beat step (eighth offbeat) share vs level, fitted from 114 OJN
-# difficulty charts paired with their whole-song OJM Ogg by
-# tools/analyze_beat_alignment.py (0.10 at lv2 -> ~0.40 at lv18).
-def expected_odd(lv):
-    return min(0.42, max(0.08, 0.09 + 0.0125 * lv))
-
-
 EMPTY_1S = 0.08
 L1_EMPTY_1S = 0.30
 MAX_EMPTY_S = 5.0
@@ -275,17 +269,8 @@ def weighted_pick(h, w):
     return len(w) - 1
 
 
-# Measured 16-step accents, see src/chartgen.rs::BEAT_STEP_W.
-BEAT_STEP_W = [3.20, 0.55, 1.91, 0.72, 2.77, 0.59, 2.21, 0.83,
-               2.61, 0.93, 2.11, 0.78, 2.68, 0.80, 2.16, 0.76]
-BEAT_W_MAX = 3.2
-
-
-def beat_weight(g):
-    return BEAT_STEP_W[g % 16]
-
-
 def beat_phase(onsets, bpm):
+    """Fit the grid phase to instrument onsets, with no metrical template."""
     grid = 15000.0 / bpm  # 1/4 beat
     if not onsets:
         return 0.0
@@ -298,7 +283,7 @@ def beat_phase(onsets, bpm):
             r = abs(t - (p + g * grid))
             if r > grid * 0.4:
                 continue
-            score += s * beat_weight(g) * (1.0 - r / (grid * 0.4))
+            score += s * (1.0 - r / (grid * 0.4))
         if score > best[1]:
             best = (p, score)
     return best[0]
@@ -331,59 +316,38 @@ def hold_section_weight(k):
 
 
 def plan_times(onsets, st, bpm, phase, end_ms, scale):
-    """Replay of chartgen::plan_times: bar cells, level phrase spacing and
-    onset-strength phrase windows, with corpus-shaped empty-cell limits."""
+    """Replay of chartgen::plan_times: one note per audible onset.
+
+    Returns (grid time, onset strength, onset time); the writer uses the
+    onset time so the keypress coincides with the instrument sound.
+    """
     avg = 1.0 + st["p2"] + st["p3"]
     budget = max(8, int(st["d"] * end_ms / 1000.0 / avg * scale))
     grid = 15000.0 / bpm
     g_end = max(0, math.ceil((end_ms - phase) / grid))
     n_cells = max(1, (g_end + CELL_STEPS - 1) // CELL_STEPS)
-    score = {}
+    node = {}
     energy = [0.0] * n_cells
+    node_count = [0] * n_cells
     for t, s in onsets:
         if t < phase or t >= end_ms or s < 0.08:
             continue
         g = round((t - phase) / grid)
         if g < 0 or g >= g_end:
             continue
-        energy[g // CELL_STEPS] += s
-        v = (0.30 + 0.70 * s) * beat_weight(g)
-        if v > score.get(g, 0.0):
-            score[g] = v
+        if abs(t - (phase + g * grid)) > grid * 0.4:
+            continue
+        c = g // CELL_STEPS
+        energy[c] += s
+        if g not in node:
+            node_count[c] += 1
+            node[g] = (s, t)
+        elif s > node[g][0]:
+            node[g] = (s, t)
     mean_e = sum(energy) / max(1, n_cells)
-    cell_ms = CELL_STEPS * grid
-    max_empty_cells = max(1, int(st["max_empty_s"] * 1000.0 // cell_ms))
-    allow_empty = min(n_cells - 1, round(n_cells * st["empty_1s"]))
-    order = sorted(range(n_cells), key=lambda c: (energy[c], c))
-    empty = [False] * n_cells
-    n_segs = max(1, math.ceil(end_ms / SEG_MS))
-    seg_of = lambda c: max(0, int((c * CELL_STEPS * grid + phase) // SEG_MS))
-    seg_alive = [0] * n_segs
-    for c in range(n_cells):
-        s = seg_of(c)
-        if s < n_segs:
-            seg_alive[s] += 1
-    placed_empty = 0
-    for c in order:
-        if placed_empty >= allow_empty:
-            break
-        before = 0
-        while c - 1 - before >= 0 and empty[c - 1 - before]:
-            before += 1
-        after = 0
-        while c + 1 + after < n_cells and empty[c + 1 + after]:
-            after += 1
-        if before + 1 + after > max_empty_cells:
-            continue
-        seg = seg_of(c)
-        if seg < n_segs and seg_alive[seg] <= 1:
-            continue
-        empty[c] = True
-        if seg < n_segs:
-            seg_alive[seg] -= 1
-        placed_empty += 1
-    weights = [0.0 if empty[c] else
-               0.35 + 0.65 * (energy[c] / mean_e if mean_e > 0 else 1.0)
+    # Corpus body is nearly flat; energy gets only 15% of the budget weight.
+    weights = [0.0 if node_count[c] == 0 else
+               0.85 + 0.15 * (min(2.0, energy[c] / mean_e) if mean_e > 0 else 1.0)
                for c in range(n_cells)]
     wsum = sum(weights)
     cap = CELL_STEPS
@@ -391,7 +355,8 @@ def plan_times(onsets, st, bpm, phase, end_ms, scale):
     if wsum > 0:
         for c in range(n_cells):
             if weights[c] > 0:
-                wants[c] = max(1, min(cap, round(budget * weights[c] / wsum)))
+                wants[c] = min(cap, node_count[c],
+                               round(budget * weights[c] / wsum))
     total = sum(wants)
     guard = 0
     while total != budget and guard < budget + n_cells:
@@ -399,11 +364,12 @@ def plan_times(onsets, st, bpm, phase, end_ms, scale):
         for c in range(n_cells):
             if weights[c] <= 0:
                 continue
-            if total < budget and wants[c] < cap:
+            hi = min(cap, node_count[c])
+            if total < budget and wants[c] < hi:
                 q = weights[c] / (1 + wants[c])
                 if best is None or q > best[2]:
                     best = (c, True, q)
-            elif total > budget and wants[c] > 1:
+            elif total > budget and wants[c] > 0:
                 q = -(weights[c] / wants[c])
                 if best is None or q > best[2]:
                     best = (c, False, q)
@@ -413,14 +379,14 @@ def plan_times(onsets, st, bpm, phase, end_ms, scale):
         wants[c] += 1 if add else -1
         total += 1 if add else -1
         guard += 1
-    val = lambda g: score.get(g, 0.30 * beat_weight(g) / BEAT_W_MAX)
+    val = lambda g: node.get(g, (0.0, 0.0))[0]
     out = []
     for c in range(n_cells):
         want = wants[c]
         if want == 0:
             continue
         g0, g1 = c * CELL_STEPS, (c + 1) * CELL_STEPS
-        h = hash32(c, float(energy[c]))
+        h = hash32(c // 4, float(energy[c]))
         d = PHRASE_GAPS[weighted_pick(h, st["gap_w"])]
         best_off, best_sum = 0, -1.0
         for off in range(d):
@@ -428,22 +394,44 @@ def plan_times(onsets, st, bpm, phase, end_ms, scale):
             if total_s > best_sum:
                 best_sum, best_off = total_s, off
         lat = list(range(g0 + best_off, g1, d))
-        take = min(want, len(lat))
-        bw, bs = 0, -1.0
-        for start in range(len(lat) - take + 1):
+        # Longest unbroken run of sounded lattice steps = the equal-gap phrase.
+        seg_start, seg_len, cur = 0, 0, 0
+        for i, g in enumerate(lat):
+            cur = cur + 1 if g in node else 0
+            if cur > seg_len:
+                seg_len, seg_start = cur, i + 1 - cur
+        take = min(want, seg_len, len(lat))
+        bw, bs = seg_start, -1.0
+        for start in range(seg_start, seg_start + seg_len - take + 1):
             q = sum(val(lat[start + i]) for i in range(take))
             if q > bs:
                 bs, bw = q, start
         chosen = lat[bw:bw + take][:]
         if len(chosen) < want:
-            extra = sorted([(g, val(g)) for g in range(g0, g1) if g not in chosen],
-                           key=lambda x: (-x[1], x[0]))
-            for g, _ in extra:
-                if len(chosen) >= want:
+            lo, hi = bw, bw + take
+            while len(chosen) < want:
+                left = (lat[lo - 1], val(lat[lo - 1])) if lo > 0 and lat[lo - 1] in node else None
+                right = (lat[hi], val(lat[hi])) if hi < len(lat) and lat[hi] in node else None
+                if right and left and right[1] > left[1]:
+                    chosen.append(right[0]); hi += 1
+                elif left:
+                    chosen.append(left[0]); lo -= 1
+                elif right:
+                    chosen.append(right[0]); hi += 1
+                else:
                     break
-                chosen.append(g)
+            if len(chosen) < want:
+                extra = sorted([(g, val(g)) for g in range(g0, g1)
+                                if g not in chosen and g in node],
+                               key=lambda x: (-x[1], x[0]))
+                for g, _ in extra:
+                    if len(chosen) >= want:
+                        break
+                    chosen.append(g)
         for g in sorted(chosen):
-            out.append((phase + g * grid, val(g)))
+            gt = phase + g * grid
+            t = node[g][1] if g in node else gt
+            out.append((gt, val(g), t))
     return out
 
 
@@ -489,14 +477,24 @@ def add_holds(out, cands, energy, st, slot_ms, hold_slots):
 def plan_lanes(times, st, grid):
     """Replay of chartgen::plan_lanes: hand transitions, mirror chords,
     equal-gap stairs / symmetric runs and phrase motif reuse."""
+    # Chords go on the strongest onsets only, never on adjacent note times.
+    n = len(times)
+    order = sorted(range(n), key=lambda k: (-times[k][1], k))
+    n3, n2 = round(st["p3"] * n), round(st["p2"] * n)
+    counts = [1] * n
+    for i, k in enumerate(order):
+        if i < n3:
+            counts[k] = 3
+        elif i < n2:
+            counts[k] = 2
+    for k in range(2, n):
+        if counts[k - 2] >= 2 and counts[k - 1] >= 2 and counts[k] >= 2:
+            counts[k] = 1
     lanes = []
     prev_base = 0
-    for k, (_, s) in enumerate(times):
+    for k, (_, s, _) in enumerate(times):
         hh = hash32(k, s)
-        phrase_h = ((hash32(k // 4, 1.0) * 2654435761) & 0xFFFFFFFF) \
-                   ^ (((k // 4) * 3812015801) & 0xFFFFFFFF)
-        count = (3 if phrase_h % 1000 < st["p3"] * 1000
-                 else 2 if phrase_h % 1000 < st["p2"] * 1000 else 1)
+        count = counts[k]
         delta = weighted_pick((hh * 2654435761) & 0xFFFFFFFF, LANE_DELTA_W)
         base = (prev_base + delta) % 7
         prev_base = base
@@ -587,8 +585,8 @@ def plan_notes_once(onsets, st, bpm, phase, energy, end_ms, slot_ms, scale):
     out = []
     cands = []
     last = -1
-    for k, (t, s) in enumerate(times):
-        slot = max(0, round(t / slot_ms))
+    for k, (_, s, sound_ms) in enumerate(times):
+        slot = max(0, round(sound_ms / slot_ms))
         if slot == last:
             continue
         last = slot
@@ -648,13 +646,27 @@ def written_ln_count(notes, measures):
 
 
 def synthetic_onsets(seed, end_ms):
+    """Instrument onsets, not uniform noise.
+
+    A strong sound on each pulse of a 6-step halftime cycle (the corpus's
+    dominant 512 ms / 6-grid lag), plus 5-7 weaker sounds between pulses
+    (~11 onsets/s, the rate measured on real OJM audio).
+    With these, the verifier can actually detect notes that miss the sound,
+    chords on weak sounds, and density valleys -- the old uniform random
+    onsets had no rhythmic structure at all and measured none of that.
+    """
     rnd = random.Random(seed)
+    cycle = 6 * 15000.0 / 148.026
     out = []
-    t = 0.0
+    t = rnd.uniform(0.0, 30.0)
     while t < end_ms:
-        t += rnd.uniform(60, 500)
-        out.append((t, rnd.uniform(0.1, 1.0)))
-    return out
+        out.append((max(0.0, t + rnd.uniform(-8, 8)), rnd.uniform(0.55, 1.0)))
+        for _ in range(rnd.choice([5, 6, 7])):
+            q = t + rnd.uniform(40.0, cycle * 0.9)
+            if q < end_ms:
+                out.append((q, rnd.uniform(0.10, 0.45)))
+        t += cycle
+    return sorted(out)
 
 
 def pattern_stats(notes, grid):
@@ -789,23 +801,127 @@ def empty_windows(notes, slot_ms, end_ms):
     return empty / n, longest
 
 
+def slow_tempo_alignment(tab, gap, hold):
+    """The keysound tolerance is absolute (20 ms), but grid = 15000/BPM.
+
+    On a slow song an onset can sit 0.4 grid step (100 ms at 60 BPM) away
+    from its planning grid point. Emitting the onset time keeps the keypress
+    on the instrument; clamping the move to 20 ms does not. The synthetic
+    suite runs at one BPM only, so this guards the case it cannot see.
+    """
+    import bisect
+    out = []
+    for bpm in (60.0, 90.0):
+        end_ms, grid = 60000.0, 15000.0 / bpm
+        slot_ms = (MS_PER_MEASURE_NUM / bpm) / SLOTS
+        rnd = random.Random(11)
+        onsets = []
+        g = 0
+        while g * grid < end_ms:
+            onsets.append((g * grid + rnd.uniform(-0.4, 0.4) * grid,
+                           rnd.uniform(0.15, 1.0)))
+            g += 1
+        phase = beat_phase(onsets, bpm)
+        st = style_ex(tab, gap, hold, 6)
+        times = plan_times(onsets, st, bpm, phase, end_ms, 1.0)
+        ot = sorted(t for t, _ in onsets)
+        d = []
+        for _, _, t in times:
+            q = round(t / slot_ms) * slot_ms
+            j = bisect.bisect_left(ot, q)
+            d.append(min(abs(q - ot[k]) for k in (j - 1, j, j + 1)
+                         if 0 <= k < len(ot)))
+        out.append((bpm, sum(1 for x in d if x <= 20.0) / max(1, len(d))))
+    return out
+
+
+def node_metrics(notes, onsets, phase, bpm, end_ms, slot_ms):
+    """Does the chart feel like keysounds, and are chords confined to accents?"""
+    grid = 15000.0 / bpm
+    slots = sorted({n[0] for n in notes})
+    times = [s * slot_ms for s in slots]
+    ot = sorted(t for t, _ in onsets)
+    import bisect
+    def nearest(v):
+        j = bisect.bisect_left(ot, v)
+        return min(abs(v - ot[k]) for k in (j - 1, j, j + 1) if 0 <= k < len(ot))
+    hit = sum(1 for t in times if nearest(t) <= 20.0) / max(1, len(times))
+    # Note phase vs onset phase on the 6-step pulse.
+    c = 6
+    hn = Counter(round((t - phase) / grid) % c for t in times)
+    # Accent sounds, not the uniform background of weak onsets: notes are
+    # expected to follow the instrument's loud pulses.
+    strong = [t for t, q in onsets if q >= 0.55]
+    ho = Counter(round((t - phase) / grid) % c for t in strong)
+    pn = [hn[k] / max(1, sum(hn.values())) for k in range(c)]
+    po = [ho[k] / max(1, sum(ho.values())) for k in range(c)]
+    corr = np.corrcoef(pn, po)[0, 1] if hasattr(np, "corrcoef") else 0.0
+    # Chords: rate, consecutive runs, and mean strength of chorded onsets.
+    by_slot = defaultdict(list)
+    for n in notes:
+        by_slot[n[0]].append(n)
+    chord_slots = [s for s, v in by_slot.items() if len(v) >= 2]
+    rate = len(chord_slots) / max(1, len(slots))
+    run, runs = 0, []
+    for s in slots:
+        if s in chord_slots:
+            run += 1
+        else:
+            if run:
+                runs.append(run)
+            run = 0
+    if run:
+        runs.append(run)
+    # Chords should sit on strong onsets: compare nearest-onset strength.
+    strength = {}
+    for t, q in onsets:
+        strength[t] = max(strength.get(t, 0.0), q)
+    def near_strength(v):
+        j = bisect.bisect_left(ot, v)
+        cand = [ot[k] for k in (j - 1, j, j + 1) if 0 <= k < len(ot)]
+        return strength[min(cand, key=lambda q: abs(q - v))] if cand else 0.0
+    cs = [near_strength(s * slot_ms) for s in chord_slots]
+    ss = [near_strength(s * slot_ms) for s in slots if s not in chord_slots]
+    # Density valleys over 8-second windows.
+    seg = Counter(int(t // SEG_MS) for t in times)
+    nseg = max(1, math.ceil(end_ms / SEG_MS))
+    vals = [seg[k] for k in range(nseg)]
+    # The final 8s window is usually partial; judge valleys on complete ones.
+    complete = vals[:-1] if nseg > 2 and end_ms % SEG_MS < SEG_MS * 0.75 else vals
+    valley = min(complete) / max(1e-6, statistics.mean(vals))
+    return {"hit": hit, "phase_corr": corr, "chord_rate": rate,
+            "max_run": max(runs, default=0),
+            "chord_strength": statistics.mean(cs) if cs else 0.0,
+            "single_strength": statistics.mean(ss) if ss else 0.0,
+            "valley": valley}
+
 def generated_style(notes, slot_ms, bpm, end_ms, phase):
     beat = 60000.0 / bpm
     grid = 15000.0 / bpm
     slots = sorted({n[0] for n in notes})
-    gaps = Counter(round((b - a) * slot_ms / beat * 16) for a, b in zip(slots, slots[1:]))
+    # Structural metrics use the phrase grid time, exactly like the corpus's
+    # measure-slot times: the sound-alignment offset (up to 0.4 grid step)
+    # is a humanised keypress, not a broken rhythm. The alignment itself is
+    # checked in node_metrics against the real note times.
+    q = [phase + round((x * slot_ms - phase) / grid) * grid for x in slots]
+    gaps = Counter(round((b - a) / beat * 16) for a, b in zip(q, q[1:]))
     # Same 16-step-per-bar frame as corpus_style: grid is a 1/4 beat, so
     # odd steps are the eighth-note offbeats. Dividing by 4 here used to
     # count odd *beats* in a 16-beat loop, which is not comparable.
-    phases = Counter(round((s * slot_ms - phase) / grid) % 16 for s in slots)
+    phases = Counter(round((t - phase) / grid) % 16 for t in q)
     seg = Counter(int(n[0] * slot_ms // SEG_MS) for n in notes)
     vals = [seg[k] for k in range(math.ceil(end_ms / SEG_MS))]
     lanes = Counter(n[1] for n in notes)
     tot = max(1, len(notes))
+    # "Grid" is now the share of notes whose planning grid point is
+    # recoverable: the onset may sit up to 0.4 grid step away, which still
+    # rounds back to the same point. A 20 ms bound would wrongly fail slow
+    # songs, where the grid step is much larger.
     on_grid = sum(1 for s in slots
                   if abs(s * slot_ms - (phase + round((s * slot_ms - phase) / grid) * grid))
-                  <= 0.6 * slot_ms)
-    pc = pattern_stats([(n[0] * slot_ms, [n[1]]) for n in notes], grid)
+                  <= 0.4 * grid + 0.6 * slot_ms)
+    pc = pattern_stats([(phase + round((n[0] * slot_ms - phase) / grid) * grid,
+                         [n[1]]) for n in notes], grid)
     return {
         "grid": on_grid / max(1, len(slots)),
         "beat": (gaps[4] + gaps[8]) / max(1, sum(gaps.values())),
@@ -889,6 +1005,7 @@ def main(paths):
     levels = [1, 3, 5, 8, 10, 13, 15, 18, 21, 26]
     worst_dev = 0.0
     gen_patterns = Counter()
+    beat_rates = []
     for lv in levels:
         st = style_ex(ref_rows, rust_gap, rust_hold, lv)
         bpm = 148.026
@@ -957,10 +1074,15 @@ def main(paths):
             print("  FAIL silent run too long")
             ok = False
         gs = generated_style(notes, slot_ms, bpm, end_ms, phase)
-        print("        style: grid %.2f  1/4+1/2-beat %.0f%%  odd %.0f%% (ref %.0f%%)  8sCV %.2f  lanes %s"
-              % (gs["grid"], gs["beat"] * 100, gs["odd"] * 100,
-                 expected_odd(lv) * 100, gs["cv"],
+        beat_rates.append(gs["beat"])
+        nm = node_metrics(notes, onsets, phase, bpm, end_ms, slot_ms)
+        print("        style: grid %.2f  1/4+1/2-beat %.0f%%  odd %.0f%%  8sCV %.2f  lanes %s"
+              % (gs["grid"], gs["beat"] * 100, gs["odd"] * 100, gs["cv"],
                  [round(x * 100) for x in gs["lanes"]]))
+        print("        nodes: <=20ms hit %.3f  pulse corr %.3f  chords %.3f (max run %d)  "
+              "strength chord/single %.3f/%.3f  min 8s density %.2fx"
+              % (nm["hit"], nm["phase_corr"], nm["chord_rate"], nm["max_run"],
+                 nm["chord_strength"], nm["single_strength"], nm["valley"]))
         print("        pattern: eq %.3f / %.3f  stair %.3f / %.3f  symrun %.3f / %.3f  symchord %.3f / %.3f"
               % (gs["eq"], EQ_GAP_RATE, gs["stair"], STAIR_RATE,
                  gs["symrun"], SYM_RUN_RATE, gs["symchord"], SYM_CHORD_RATE))
@@ -977,10 +1099,30 @@ def main(paths):
         if any(not 0.05 <= x <= 0.25 for x in gs["lanes"]):
             print("  FAIL lane distribution collapsed")
             ok = False
-        eo = expected_odd(lv)
-        if abs(gs["odd"] - eo) > 0.13:
-            print("  FAIL odd-step share %.3f too far from the measured %.3f"
-                  % (gs["odd"], eo))
+        # The point of the generator: one keypress, one audible sound.
+        if nm["hit"] < 0.90:
+            print("  FAIL only %.3f of notes land within 20ms of an instrument onset"
+                  % nm["hit"])
+            ok = False
+        if nm["phase_corr"] < 0.50:
+            print("  FAIL note phase does not follow the onset pulse (r=%.3f)"
+                  % nm["phase_corr"])
+            ok = False
+        # Fewer simultaneous notes than the reference is the requested
+        # direction; only a total absence (or an excess) is a failure.
+        if not (st["p2"] * 0.55 <= nm["chord_rate"] <= st["p2"] + 0.05):
+            print("  FAIL chord rate %.3f outside [%.3f, %.3f]"
+                  % (nm["chord_rate"], st["p2"] * 0.55, st["p2"] + 0.05))
+            ok = False
+        if nm["max_run"] > 2:
+            print("  FAIL %d consecutive chords blur which note carries the sound"
+                  % nm["max_run"])
+            ok = False
+        if nm["chord_strength"] < nm["single_strength"] * 1.20:
+            print("  FAIL chords are not confined to the strongest onsets")
+            ok = False
+        if nm["valley"] < 0.40:
+            print("  FAIL 8s density valley down to %.2fx of the mean" % nm["valley"])
             ok = False
     gp = gen_patterns
     agg = (gp["eq"] / max(1, gp["gaps"]), gp["stair"] / max(1, gp["runs"]),
@@ -990,12 +1132,28 @@ def main(paths):
           % (agg[0], EQ_GAP_RATE, agg[1], min(0.35, STAIR_RATE * PATTERN_EMPHASIS),
              agg[2], min(0.15, SYM_RUN_RATE * PATTERN_EMPHASIS),
              agg[3], min(0.6, SYM_CHORD_RATE * PATTERN_EMPHASIS)))
-    for name, got, want, tol in [("equal-gap", agg[0], EQ_GAP_RATE, 0.12),
-                                 ("stair", agg[1], min(0.35, STAIR_RATE * PATTERN_EMPHASIS), 0.08),
+    # A phrase broken by one chord or one refilled grid point no longer
+    # counts as an equal-gap run, so `eq` is stricter than "reads evenly"
+    # once notes must sit on onsets. Guard against a scatter chart with the
+    # corpus's own 1/4+1/2-beat spacing rate, and keep eq as a floor only.
+    print("  equal-gap %.3f / corpus %.3f (floor 0.15); 1/4+1/2-beat gaps avg %.3f / corpus 0.753"
+          % (agg[0], EQ_GAP_RATE, statistics.mean(beat_rates)))
+    if agg[0] < 0.15:
+        print("  FAIL equal-gap runs collapsed into scattered notes")
+        ok = False
+    if statistics.mean(beat_rates) < 0.60:
+        print("  FAIL note spacing no longer follows the beat grid")
+        ok = False
+    for name, got, want, tol in [("stair", agg[1], min(0.35, STAIR_RATE * PATTERN_EMPHASIS), 0.08),
                                  ("symmetric run", agg[2], min(0.15, SYM_RUN_RATE * PATTERN_EMPHASIS), 0.06),
                                  ("symmetric chord", agg[3], min(0.6, SYM_CHORD_RATE * PATTERN_EMPHASIS), 0.08)]:
         if abs(got - want) > tol:
             print("  FAIL %s share too far from the OJN reference" % name)
+            ok = False
+    for bpm, hit in slow_tempo_alignment(ref_rows, rust_gap, rust_hold):
+        print("  slow tempo %.0f BPM: notes within 20ms of an onset %.3f" % (bpm, hit))
+        if hit < 0.90:
+            print("  FAIL slow-tempo keypresses drift off the instrument sound")
             ok = False
     print("\nworst density deviation: %.3f" % worst_dev)
     print("ALL CHECKS PASS" if ok else "FAILED")

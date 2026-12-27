@@ -22,20 +22,27 @@
 //! retry that keeps the real density within 3% of the level's reference).
 //! Onsets come from the non-vocal accompaniment (`tags::accompaniment_pcm`:
 //! centre cancellation plus a kick/bass low-pass), so notes follow the
-//! instruments rather than the lead vocal. They are snapped to a 1/4-beat
-//! grid whose phase is fitted to the music's downbeats / backbeats; the
-//! tiered `beat_weight` puts bar downbeats and beats 2/4 well above the
-//! sixteenth positions. Each 16-step bar cell gets its own budget from its
-//! onset energy (bounded by the corpus's empty-window rate and longest
-//! silent run), and inside a cell one contiguous constant-spacing phrase
-//! sits on the strongest onset window: that builds the equal-gap runs real
-//! charts are made of without clumping notes into a few distant blocks.
+//! instruments rather than the lead vocal. **Approximating the keysound feel
+//! is the generator's point**: real O2JAM fires one keysound per note with
+//! ~0.2 ms of leading silence (99% under 20 ms), so a note time is the
+//! sound's onset. These charts have no keysounds, hence each note is placed
+//! exactly on a detected onset (up to the BMS 1/192-measure slot, a few ms)
+//! instead of on the metrical grid point it was snapped to for planning.
+//! The grid phase is fitted to onsets alone, with no 4/4 accent template,
+//! so a halftime / 6-step pulse leads the chart when that is what the song
+//! plays. Bar-cell budgets are nearly flat (the corpus's energy-to-density
+//! correlation is only 0.248), and a cell with no onsets gets no notes:
+//! no fill notes in silent passages and no energy-driven density valleys.
+//! Inside a cell one contiguous constant-spacing phrase sits on the
+//! strongest onset window; simultaneous notes are kept to the level's
+//! chord budget, placed only on the strongest onsets and never more than
+//! two in a row, so a single press always has one identifiable sound.
 //! Lanes follow the real charts' hand-transition, chord-interval, stair,
 //! mirror and equal-gap statistics (measured by `tools/analyze_patterns.py`,
 //! used at `PATTERN_EMPHASIS` times the corpus rates), and long notes go to
-//! intro / verse / outro windows of low onset strength but sustained energy. Generated files start with a UTF-8
-//! BOM so the BMS text decoder never guesses a legacy encoding and mangles
-//! the absolute `#WAV01` declaration.
+//! intro / verse / outro windows of low onset strength but sustained energy.
+//! Generated files start with a UTF-8 BOM so the BMS text decoder never
+//! guesses a legacy encoding and mangles the absolute `#WAV01` declaration.
 
 use crate::songdb::SongEntry;
 use crate::tags;
@@ -185,35 +192,19 @@ fn best_bpm(env: &[f32], rate: u32) -> f32 {
 /// placement; note budgets now live on 16-step bar cells (see `CELL_STEPS`).
 const SEG_MS: f64 = 8000.0;
 
-/// Weight of one 1/4-beat grid step inside a 4/4 bar (16 steps per bar),
-/// measured from 114 kept OJN difficulty charts paired with their whole-song
-/// OJM Ogg (tools/analyze_beat_alignment.py): note count per step divided by
-/// the uniform expectation, scaled so the downbeat is 3.2. The corpus's
-/// downbeat / backbeat / beat-3 accents and its ~23% odd-step share are now
-/// reproduced by note selection instead of the hand-set 3.2/2.6/2.0/0.85/0.35
-/// tiers, which put ~47% of generated notes on odd steps.
-const BEAT_STEP_W: [f32; 16] = [
-    3.20, 0.55, 1.91, 0.72, 2.77, 0.59, 2.21, 0.83,
-    2.61, 0.93, 2.11, 0.78, 2.68, 0.80, 2.16, 0.76,
-];
-const BEAT_W_MAX: f32 = 3.2;
-
-fn beat_weight(g: i64) -> f32 {
-    BEAT_STEP_W[g.rem_euclid(16) as usize]
-}
-
-/// Fit the 1/4-beat grid's phase to the music instead of assuming a downbeat
-/// at t=0 (silence, fade-ins and detection drift all shift the first beat).
-/// For each candidate offset, onsets near a grid point vote with the same
-/// tiered `beat_weight` used by note selection; the winning offset is what
-/// `plan_times` uses as the grid origin.
+/// Fit the 1/4-beat grid's phase to the *instrument onsets*, not to a 4/4
+/// accent template. Real O2JAM charts fire one keysound per note, and the
+/// keysound's leading silence is ~0.2 ms (99% under 20 ms,
+/// tools/analyze_beat_alignment.py): a note time **is** the sound's onset. A
+/// metrical template fitted to one song's 4/4 downbeats fits a halftime /
+/// DnB song's 6-step pulse badly, so it must not bias the phase either.
+/// Onsets vote only with their own detected strength and distance to the grid.
 fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
     let grid = 15_000.0 / bpm.max(1.0) as f64; // 1/4 beat
     if onsets.is_empty() || grid <= 0.0 { return 0.0 }
     let mut best = (0.0f64, f64::NEG_INFINITY);
-    // 48 candidates resolve the grid origin to 1/48 of a step. The chart's
-    // own measure origin and the audio-fitted phase differ by ~0.25 step
-    // (median), so finer candidates are cheap and directly measurable.
+    // 48 candidates resolve the grid origin to 1/48 of a step; the grid is
+    // only a planning scaffold, since the emitted note time is the onset's.
     for k in 0..48 {
         let p = grid * k as f64 / 48.0;
         let mut score = 0.0f64;
@@ -221,8 +212,7 @@ fn beat_phase(onsets: &[(f64, f32)], bpm: f32) -> f64 {
             let g = ((t - p) / grid).round() as i64;
             let r = (t - (p + g as f64 * grid)).abs();
             if r > grid * 0.4 { continue }
-            let w = beat_weight(g) as f64;
-            score += s as f64 * w * (1.0 - r / (grid * 0.4));
+            score += s as f64 * (1.0 - r / (grid * 0.4));
         }
         if score > best.1 { best = (p, score); }
     }
@@ -525,85 +515,62 @@ fn weighted_pick(h: u32, w: &[u32]) -> usize {
     w.len() - 1
 }
 
-/// Real OJN charts put ~75% of adjacent note times 1/4 or 1/2 beat apart;
-/// only ~21% of notes sit on the odd 1/4-beat positions. Candidates are
-/// snapped to a 1/4-beat grid (`15000 / bpm` ms = 12 of the 192 slots per
-/// measure) whose origin is `phase`, fitted to the music's downbeat /
-/// backbeat in `beat_phase`. `BEAT_STEP_W` carries the measured 16-step
-/// accents, so downbeats and backbeats dominate the weak positions.
+/// One note, one audible instrument onset. Real O2JAM charts fire a
+/// keysound for every note; the keysound's leading silence is ~0.2 ms (99%
+/// under 20 ms), so the note time *is* the sound's onset. A generated chart
+/// has no keysounds, so the closest approximation is to place each note on a
+/// detected onset from the song and emit that onset's time (BMS 1/192-measure
+/// slots quantise it by at most a few ms, inside the 20 ms tolerance).
 ///
-/// Every 16-step cell (one 4/4 bar) gets its own budget from the level's
-/// density and the cell's onset energy; the corpus's 1-second-window empty
-/// rate is used as the bar-cell empty rate (at most `st.empty_1s` of cells),
-/// and no silent run exceeds `st.max_empty_s`. This is the fix for
-/// notes clumping into a few phrases with seconds of blank screen in
-/// between: the old segment-wide phrases could put a whole 8-second budget
-/// into one contiguous run.
+/// Candidate points are the 1/4-beat grid cells that carry an onset; the
+/// grid phase comes from `beat_phase`, fitted to onsets without any metrical
+/// accent template. This is what lets a halftime / 6-step pulse or an odd
+/// offbeat lead the chart instead of a 4/4 downbeat template laid over it.
+/// Bar-cell budgets keep the level's density and the corpus's even spacing
+/// (PHRASE_GAPS / lattice phrases), but a cell with no onsets gets no notes:
+/// no "fill" notes in silent passages and no energy-driven density valleys.
 ///
-/// Inside a cell the notes form *one* contiguous constant-spacing phrase
-/// (`PHRASE_GAPS`, chosen with the level's `gap_w`): the lattice offset and
-/// the phrase window are both chosen by onset strength, so the phrase sits
-/// on the music while staying visually even. Cells share the same grid
-/// origin, so neighbouring bars often continue the same spacing -- the
-/// 等距 runs that stairs / symmetric runs are built from. Grid points
-/// without an onset carry `0.25 * beat_weight / 3.2` as a small floor.
+/// Returns (grid time, onset strength, onset time). `plan_lanes` uses the
+/// clean grid times for equal-gap motif detection; the writer uses the onset
+/// time so the keypress coincides with the instrument.
 const CELL_STEPS: i64 = 16;
 
 fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
-              scale: f64) -> Vec<(f64, f32)> {
+              scale: f64) -> Vec<(f64, f32, f64)> {
     let avg = 1.0 + st.p2 + st.p3;
     let budget = (st.density * end_ms / 1000.0 / avg * scale).max(8.0) as usize;
     let grid = 15_000.0 / bpm.max(1.0) as f64;
     let g_end = ((end_ms - phase) / grid).ceil().max(0.0) as i64;
     let n_cells = ((g_end + CELL_STEPS - 1) / CELL_STEPS).max(1) as usize;
-    let mut score: std::collections::BTreeMap<i64, f32> = std::collections::BTreeMap::new();
+    // Strongest onset snapped to each 1/4-beat grid point: (strength, time).
+    let mut node: std::collections::BTreeMap<i64, (f32, f64)> = std::collections::BTreeMap::new();
     let mut energy = vec![0f64; n_cells];
+    let mut node_count = vec![0usize; n_cells];
     for &(t, s) in &a.onsets {
         if t < phase || t >= end_ms || s < 0.08 { continue }
         let g = ((t - phase) / grid).round() as i64;
         if g < 0 || g >= g_end { continue }
-        energy[(g / CELL_STEPS) as usize] += s as f64;
-        // Real note-bearing grid points carry only ~1.14x the onset strength
-        // of empty ones, so strength must not dominate the step weight.
-        let v = (0.30 + 0.70 * s) * beat_weight(g);
-        let e = score.entry(g).or_insert(0.0);
-        if v > *e { *e = v; }
+        let d = (t - (phase + g as f64 * grid)).abs();
+        if d > grid * 0.4 { continue }
+        let c = (g / CELL_STEPS) as usize;
+        energy[c] += s as f64;
+        match node.get(&g) {
+            Some(&(old, _)) if old >= s => {}
+            _ => {
+                if !node.contains_key(&g) { node_count[c] += 1; }
+                node.insert(g, (s, t));
+            }
+        }
     }
     let mean_e = energy.iter().sum::<f64>() / n_cells.max(1) as f64;
-    // Empty cells go to the quietest bars, but never more than
-    // max_empty_s / cell length in a row, so no multi-second blank stays.
-    let cell_ms = CELL_STEPS as f64 * grid;
-    let max_empty_cells = (st.max_empty_s * 1000.0 / cell_ms).floor().max(1.0) as usize;
-    let allow_empty = ((n_cells as f64 * st.empty_1s).round() as usize)
-        .min(n_cells.saturating_sub(1));
-    let mut order: Vec<usize> = (0..n_cells).collect();
-    order.sort_by(|&x, &y| energy[x].partial_cmp(&energy[y]).unwrap().then(x.cmp(&y)));
-    let mut empty = vec![false; n_cells];
-    // Segment coverage is measured on the audio's 8-second windows, which
-    // do not necessarily align with the bar cells (the last one is partial).
-    let n_segs = ((end_ms / SEG_MS).ceil() as usize).max(1);
-    let mut seg_alive = vec![0usize; n_segs];
-    for c in 0..n_cells {
-        let s = ((c as f64 * CELL_STEPS as f64 * grid + phase) / SEG_MS).max(0.0) as usize;
-        if s < n_segs { seg_alive[s] += 1; }
-    }
-    let mut placed_empty = 0usize;
-    for &c in &order {
-        if placed_empty >= allow_empty { break }
-        let before = (0..c).rev().take_while(|&q| empty[q]).count();
-        let after = (c + 1..n_cells).take_while(|&q| empty[q]).count();
-        if before + 1 + after > max_empty_cells { continue }
-        let s = ((c as f64 * CELL_STEPS as f64 * grid + phase) / SEG_MS).max(0.0) as usize;
-        if s < n_segs && seg_alive[s] <= 1 { continue }
-        empty[c] = true;
-        if s < n_segs { seg_alive[s] -= 1; }
-        placed_empty += 1;
-    }
+    // The corpus's body is nearly flat (32-bin mean profile 1.05..1.12) with
+    // only the first and last eighth tapered; onset energy and note count
+    // correlate just 0.248 there. Let energy contribute only 15% instead of
+    // 65%, which used to cut visible 8-second valleys down to 0.23x.
     let weights: Vec<f64> = (0..n_cells).map(|c| {
-        if empty[c] { 0.0 } else {
-            let r = if mean_e > 0.0 { energy[c] / mean_e } else { 1.0 };
-            0.35 + 0.65 * r
-        }
+        if node_count[c] == 0 { return 0.0 }
+        let r = if mean_e > 0.0 { (energy[c] / mean_e).min(2.0) } else { 1.0 };
+        0.85 + 0.15 * r
     }).collect();
     let wsum: f64 = weights.iter().sum();
     let cap = CELL_STEPS as usize;
@@ -611,22 +578,25 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
     if wsum > 0.0 {
         for c in 0..n_cells {
             if weights[c] > 0.0 {
-                wants[c] = ((budget as f64 * weights[c] / wsum).round() as usize).clamp(1, cap);
+                wants[c] = ((budget as f64 * weights[c] / wsum).round() as usize)
+                    .min(cap.min(node_count[c]));
             }
         }
     }
     // Clamping changes the total: move single notes between cells by their
-    // marginal energy until the level's density is met exactly.
+    // marginal weight until the level's density is met, never past a cell's
+    // number of audible onsets.
     let mut total: usize = wants.iter().sum();
     let mut guard = 0usize;
     while total != budget && guard < budget + n_cells {
         let mut best: Option<(usize, bool, f64)> = None;
         for c in 0..n_cells {
             if weights[c] <= 0.0 { continue }
-            if total < budget && wants[c] < cap {
+            let hi = cap.min(node_count[c]);
+            if total < budget && wants[c] < hi {
                 let p = weights[c] / (1 + wants[c]) as f64;
                 if best.map_or(true, |(_, _, q)| p > q) { best = Some((c, true, p)); }
-            } else if total > budget && wants[c] > 1 {
+            } else if total > budget && wants[c] > 0 {
                 let p = -(weights[c] / wants[c] as f64);
                 if best.map_or(true, |(_, _, q)| p > q) { best = Some((c, false, p)); }
             }
@@ -635,20 +605,22 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
         if add { wants[c] += 1; total += 1; } else { wants[c] -= 1; total -= 1; }
         guard += 1;
     }
-    let val = |g: i64| -> f32 {
-        score.get(&g).copied().unwrap_or(0.30 * beat_weight(g) / BEAT_W_MAX)
-    };
+    // No metrical floor: a grid point with no onset is worth nothing.
+    let val = |g: i64| -> f32 { node.get(&g).map(|x| x.0).unwrap_or(0.0) };
     let mut out = Vec::with_capacity(budget);
     for c in 0..n_cells {
         let want = wants[c];
         if want == 0 { continue }
         let g0 = c as i64 * CELL_STEPS;
         let g1 = g0 + CELL_STEPS;
-        let h = hash32(c, energy[c] as f32);
+        // A four-bar phrase shares one spacing, so neighbouring cells keep
+        // the same equal-gap run instead of breaking it at every bar line.
+        let h = hash32(c / 4, energy[c] as f32);
         let d = PHRASE_GAPS[weighted_pick(h, &st.gap_w)];
         // Cell starts are multiples of CELL_STEPS and d divides it, so the
-        // lattice offset is relative to the cell start and shared by all
-        // cells with the same d.
+        // lattice offset is relative to the cell start. A four-cell group
+        // shares d, but each cell picks its own best offset and window from
+        // its onsets rather than a 16-step accent table.
         let mut best_off = 0i64;
         let mut best_sum = -1.0f64;
         for off in 0..d {
@@ -660,25 +632,71 @@ fn plan_times(a: &Analysis, st: LevelStats, bpm: f32, phase: f64, end_ms: f64,
         let mut lat: Vec<i64> = Vec::new();
         let mut g = g0 + best_off;
         while g < g1 { lat.push(g); g += d; }
-        let take = want.min(lat.len());
-        let mut bw = 0usize;
+        // Prefer the longest unbroken run of sounded lattice steps: that is
+        // the equal-gap (等距) phrase the corpus measures. A gap in the
+        // lattice breaks the run even if its grid points are refilled later,
+        // and the phrase is grown only at that run's two ends.
+        let mut seg_start = 0usize;
+        let mut seg_len = 0usize;
+        let mut cur = 0usize;
+        for (i, &g) in lat.iter().enumerate() {
+            if node.contains_key(&g) { cur += 1; }
+            else { cur = 0; }
+            if cur > seg_len { seg_len = cur; seg_start = i + 1 - cur; }
+        }
+        let take = want.min(seg_len).min(lat.len());
+        let mut bw = seg_start;
         let mut bs = -1.0f64;
-        for start in 0..=(lat.len() - take) {
+        for start in seg_start..=(seg_start + seg_len - take) {
             let sum: f64 = (0..take).map(|i| val(lat[start + i]) as f64).sum();
             if sum > bs { bs = sum; bw = start; }
         }
         let mut chosen: Vec<i64> = lat[bw..bw + take].to_vec();
         if chosen.len() < want {
-            let mut extra: Vec<(i64, f32)> = (g0..g1)
-                .filter(|g| !chosen.contains(g)).map(|g| (g, val(g))).collect();
-            extra.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
-            for (g, _) in extra {
-                if chosen.len() >= want { break }
-                chosen.push(g);
+            // Grow the phrase at its two ends first: an extended contiguous
+            // lattice window keeps the equal-gap run intact, whereas picking
+            // the loudest leftover grid points scatters the phrase.
+            let mut lo = bw;
+            let mut hi = bw + take;
+            while chosen.len() < want {
+                let left = lo.checked_sub(1).and_then(|i| {
+                    let g = lat[i]; node.contains_key(&g).then_some((g, val(g)))
+                });
+                let right = (hi < lat.len()).and_then(|_| {
+                    let g = lat[hi]; node.contains_key(&g).then_some((g, val(g)))
+                });
+                match (left, right) {
+                    (Some((g, a)), Some((h, b))) if b > a => { chosen.push(h); hi += 1; }
+                    (Some((g, _)), _) => { chosen.push(g); lo -= 1; }
+                    (None, Some((h, _))) => { chosen.push(h); hi += 1; }
+                    _ => break,
+                }
+            }
+            if chosen.len() < want {
+                let mut extra: Vec<(i64, f32)> = (g0..g1)
+                    .filter(|g| !chosen.contains(g) && node.contains_key(g))
+                    .map(|g| (g, val(g))).collect();
+                extra.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap().then(x.0.cmp(&y.0)));
+                for (g, _) in extra {
+                    if chosen.len() >= want { break }
+                    chosen.push(g);
+                }
             }
         }
+        // `extra` and the window above only ever pick sounded grid points,
+        // so every emitted note already has an instrument sound behind it.
         chosen.sort_unstable();
-        for g in chosen { out.push((phase + g as f64 * grid, val(g))); }
+        for g in chosen {
+            let gt = phase + g as f64 * grid;
+            // Emit the instrument's onset time, not the grid time. The
+            // snapped onset is at most 0.4 grid away, so `plan_notes_once`
+            // can recover the planning grid from the note via `round`; the
+            // structural metrics use that grid, the keysound tolerance uses
+            // this time, and clamping the move to 20 ms would break the
+            // alignment on slow songs (grid grows as 15000/BPM).
+            let t = node.get(&g).map(|x| x.1).unwrap_or(gt);
+            out.push((gt, val(g), t));
+        }
     }
     out
 }
@@ -739,29 +757,41 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
 
 /// Lane sets for every note time. Baseline is the measured hand-transition
 /// and chord-interval distribution; on top of that the reference charts'
-/// 对称 / 等距 / 阶梯 patterns are reproduced. Chords come in four-note
-/// phrases so single-note stretches stay long enough for equal gaps,
-/// mirror-symmetric chords about lane 3 and constant-step stairs /
-/// mirror-symmetric runs are placed at `PATTERN_EMPHASIS` times their
-/// corpus rates (更积极的使用对称/等距/阶梯).
+/// 对称 / 等距 / 阶梯 patterns are reproduced. The level's chord budget is
+/// spent on the strongest onsets and broken up into runs of at most two,
+/// leaving stretches of single presses for the equal-gap runs. Mirror-
+/// symmetric chords about lane 3 and constant-step stairs / mirror-
+/// symmetric runs are placed at `PATTERN_EMPHASIS` times their corpus
+/// rates (更积极的使用对称/等距/阶梯).
 /// Runs that are not patterned have an accidental constant-delta stair
 /// broken, so the final rates match the reference instead of doubling it.
-fn plan_lanes(times: &[(f64, f32)], st: LevelStats, grid: f64) -> Vec<Vec<usize>> {
+fn plan_lanes(times: &[(f64, f32, f64)], st: LevelStats, grid: f64) -> Vec<Vec<usize>> {
+    // Simultaneous notes fire several keysounds at once (97% of reference
+    // chords use different samples), which is exactly when the player cannot
+    // tell which sound the keypress belongs to. Put the level's chord budget
+    // on the *strongest* instrument onsets only and keep runs short, so the
+    // single presses in between each carry one audible sound apiece.
+    let n = times.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| times[b].1.partial_cmp(&times[a].1).unwrap().then(a.cmp(&b)));
+    let n3 = (st.p3 * n as f32).round() as usize;
+    let n2 = (st.p2 * n as f32).round() as usize;
+    let mut counts = vec![1usize; n];
+    for (i, &k) in order.iter().enumerate() {
+        if i < n3 { counts[k] = 3; }
+        else if i < n2 { counts[k] = 2; }
+    }
+    // No more than two chords back to back: 70% of reference runs are
+    // length 1 and >=4 is under 9%, yet high levels still need their chord
+    // share to reach the reference density.
+    for k in 2..n {
+        if counts[k - 2] >= 2 && counts[k - 1] >= 2 && counts[k] >= 2 { counts[k] = 1; }
+    }
     let mut lanes: Vec<Vec<usize>> = Vec::with_capacity(times.len());
     let mut prev_base = 0usize;
-    for (k, &(_, s)) in times.iter().enumerate() {
+    for (k, &(_, s, _)) in times.iter().enumerate() {
         let hh = hash32(k, s);
-        // Chords arrive in short phrases of four consecutive note times,
-        // not scattered uniformly: leaving long single-note stretches is
-        // what makes the equal-gap runs (等距) of real charts possible.
-        // Mix the group index so short charts still hit the level's chord
-        // ratios (consecutive `hash32` values alone are badly distributed
-        // over the first few hundred groups).
-        let phrase_h = hash32(k / 4, 1.0).wrapping_mul(2_654_435_761)
-            ^ ((k / 4) as u32).wrapping_mul(3_812_015_801);
-        let d = phrase_h % 1000;
-        let count = if d < (st.p3 * 1000.0) as u32 { 3 }
-                    else if d < (st.p2 * 1000.0) as u32 { 2 } else { 1 };
+        let count = counts[k];
         let delta = weighted_pick(hh.wrapping_mul(2_654_435_761), &LANE_DELTA_W);
         let base = (prev_base + delta) % 7;
         prev_base = base;
@@ -866,8 +896,10 @@ fn plan_notes_once(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
     let mut out: Vec<Planned> = Vec::with_capacity(times.len() * 2);
     let mut cands: Vec<(usize, f32)> = Vec::new(); // single-note times, for holds
     let mut last_slot = -1i64;
-    for (k, &(t, s)) in times.iter().enumerate() {
-        let slot = (t / slot_ms).round().max(0.0) as i64;
+    for (k, &(_, s, sound_ms)) in times.iter().enumerate() {
+        // The keypress lands on the instrument's own onset, not on the
+        // metrical grid point it was snapped to for phrase planning.
+        let slot = (sound_ms / slot_ms).round().max(0.0) as i64;
         if slot == last_slot { continue }
         last_slot = slot;
         let before = out.len();
