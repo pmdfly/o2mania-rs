@@ -29,10 +29,9 @@ def lane_gaps(b, h, i):
 
 
 def main(paths):
+    import analyze_style_profiles as S
     packs = [p for p in paths if os.path.isfile(p)] or [p for p in V.PACKS if os.path.isfile(p)]
-    _, _, rows = L.collect(packs)
-    kept, _ = L.reject_style_outliers(rows)
-    ids = {ident for ident, _, _ in kept}
+    ids = S.style_aware_corpus(packs)["kept"]
     by_level = collections.defaultdict(list)
     all_gaps = []
     for z in packs:
@@ -45,7 +44,7 @@ def main(paths):
                 if not h:
                     continue
                 for i in range(3):
-                    if (z, name, i) not in ids:
+                    if (os.path.basename(z), name, i) not in ids:
                         continue
                     gaps = lane_gaps(b, h, i)
                     if gaps:

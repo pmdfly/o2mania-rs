@@ -140,8 +140,9 @@ def analyze(path):
 
 
 def stream_lane_report(notes, onsets, streams, slot_ms, bpm):
-    """Instrument <-> lane consistency of a generated chart, vs corpus
-    modal-lane share 0.890 and 0.872 reuse (analyze_keysound_lanes.py)."""
+    """Instrument <-> lane consistency of a generated chart, vs the full
+    1359-chart corpus: modal-lane share 0.855 and 0.857 reuse
+    (analyze_keysound_lanes.py)."""
     ot = [t for t, _ in onsets]
     note_streams = defaultdict(list)
     for slot, lane, _ in notes:
@@ -160,9 +161,9 @@ def stream_lane_report(notes, onsets, streams, slot_ms, bpm):
     reused = sum(len(v) for v in note_streams.values() if len(v) >= 2)
     near4 = sum(1 for g in gaps if 0 < round(g) <= 4 and abs(g - round(g)) < 0.3)
     print(f"  instrument streams: {len(note_streams)} used, modal-lane share "
-          f"{statistics.mean(modal) if modal else 0:.3f} (corpus 0.890), "
-          f"reused>=2 {reused/max(1,nnotes):.3f} (corpus 0.872), "
-          f"same-stream gaps <=4 steps {near4/max(1,len(gaps)):.3f} (corpus 0.445)")
+          f"{statistics.mean(modal) if modal else 0:.3f} (corpus 0.855), "
+          f"reused>=2 {reused/max(1,nnotes):.3f} (corpus 0.857), "
+          f"same-stream gaps <=4 steps {near4/max(1,len(gaps)):.3f} (corpus 0.395)")
     return (statistics.mean(modal) if modal else 0, reused / max(1, nnotes))
 
 

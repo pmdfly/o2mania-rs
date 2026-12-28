@@ -11,8 +11,9 @@
 //! the video BGA the user asked to be recorded in the chart.
 //!
 //! Difficulty style is calibrated against the real OJN packs supplied with
-//! the project (63 OJN / 189 difficulty charts; 10 density + 21 style
-//! outliers rejected by `tools/analyze_levels.py`, 158 kept): `LEVEL_STATS`
+//! the project (31 packs / 468 OJN / 1404 difficulty charts; 6 custom charts
+//! excluded and 39 outliers rejected by
+//! `tools/analyze_style_profiles.py`, 1359 kept): `LEVEL_STATS`
 //! holds the per-level note density, chord ratios and long-note share/length,
 //! while `LEVEL_GAP_W` / `LEVEL_HOLD_MAX` hold the phrase-spacing and
 //! concurrent-hold patterns, all measured from the playable lanes (OJN
@@ -20,20 +21,26 @@
 //! `tools/verify_chartgen.py` recomputes the tables, reports the corpus
 //! rhythm/lane style and checks generated charts against them (including the
 //! retry that keeps the real density within 3% of the level's reference).
+//! `apply_style` then adds a bounded, level-adjusted (genre, BPM band) offset
+//! measured by `tools/analyze_style_profiles.py`, plus a quiet-section term
+//! from `section_energy`, so each song keeps its own phrase spacing / chord /
+//! long-note / coverage habits instead of converging onto one global median;
+//! the level's density is left untouched.
 //! Onsets come from the non-vocal accompaniment (`tags::accompaniment_pcm`:
 //! centre cancellation plus a kick/bass low-pass), so notes follow the
 //! instruments rather than the lead vocal. **Approximating the keysound feel
 //! is the generator's point**, and the mechanic is instrument streams, not
 //! "a note on any onset": a real O2JAM note refs one W-bank keysound, the
-//! same ref fires at every place that instrument plays (87% of notes belong
-//! to a ref used >= 2 times, 45% to >= 20), and 76.8% of refs live on one
-//! lane (modal share 0.890) -- `tools/analyze_keysound_lanes.py`.
+//! same ref fires at every place that instrument plays (85.7% of notes belong
+//! to a ref used >= 2 times, 40.1% to >= 20), and 71.1% of refs live on one
+//! lane (modal share 0.855) -- `tools/analyze_keysound_lanes.py`, full 1359
+//! kept charts.
 //! `stream_ids` clusters short-window timbre fingerprints into those
 //! instruments; `plan_streams` binds each chosen stream to one lane and puts
 //! a note at **every trigger** of it, at the onset's exact time (BMS
 //! 1/192-measure slots quantise by a few ms, inside the 20 ms keysound
 //! leading-silence tolerance). Chords are different streams sounding
-//! together (96.9% of real chord times use different refs), so a single
+//! together (97.4% of real chord times use different refs), so a single
 //! press always has one identifiable instrument sound; density comes from
 //! *which* streams a difficulty uses, not from a bar-cell budget or a
 //! metrical accent template. 对称 means mirror lane pairs (1,7), (2,6),
@@ -42,8 +49,10 @@
 //! `apply_patterns` does the same for mirrored single-lane runs. The grid phase is still fitted to onsets alone
 //! for pattern/rhythm checks, and `apply_patterns` adds the real charts'
 //! stair / mirror / equal-gap shapes (used at `PATTERN_EMPHASIS` times the
-//! corpus rates) on continuous single-lane runs. Long notes go to intro /
-//! verse / outro windows of low onset strength but sustained energy.
+//! corpus rates) on continuous single-lane runs. Long notes go to clear
+//! instrument onsets with sustained passage energy, preferably on the first
+//! or last 1/4-beat step of a bar (`tools/analyze_hold_music.py`), and low
+//! levels get their measured one or two concurrent holds instead of none.
 //! Songs with a changing BPM keep the whole tempo map: `analyze` measures an
 //! 8-second-segment tempo list and `TempoMap` converts onset times to BMS
 //! 1/192-measure slots under the local tempo, emitting `#BPMxx` definitions
@@ -125,8 +134,8 @@ pub struct Analysis {
     /// Instrument streams per onset (parallel to `onsets`): the dominant
     /// instrument plus up to two others sounding at the same instant
     /// (-1 = none). Real O2JAM reuses one keysound ref at every place that
-    /// instrument plays and keeps it on one lane (modal-lane share 0.890,
-    /// H(lane|ref) 1.028 bits vs 2.796), while 96.9% of chord times fire
+    /// instrument plays and keeps it on one lane (modal-lane share 0.855,
+    /// H(lane|ref) 1.259 bits vs 2.802), while 97.4% of chord times fire
     /// *different* refs -- `tools/analyze_keysound_lanes.py`. Clusters are
     /// short-window timbre fingerprints, an audio-only analogue of "that
     /// instrument" and "the other instruments playing with it".
@@ -477,24 +486,28 @@ fn section_energy(onsets: &[(f64, f32)], duration_ms: f64) -> Vec<f32> {
     e
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Section { Intro, Verse, Chorus, Outro }
-
-/// intro / verse / chorus / outro from position and relative energy: the
-/// outer eighth of the song is intro/outro, the loudest segments are the
-/// chorus, everything else is a verse.
-fn section_kind(i: usize, n: usize, e: &[f32]) -> Section {
-    let edge = (n / 8).max(1);
-    if i < edge { return Section::Intro }
-    if i + edge >= n { return Section::Outro }
-    if e.get(i).copied().unwrap_or(0.0) >= 0.75 { return Section::Chorus }
-    Section::Verse
-}
-
-/// Long notes belong to sparse, sustained passages; a dense chorus has fewer.
-fn hold_section_weight(k: Section) -> f64 {
-    match k { Section::Intro | Section::Outro => 1.25, Section::Verse => 1.0, Section::Chorus => 0.65 }
-}
+/// Where the real corpus puts long notes, measured by
+/// `tools/analyze_hold_music.py` over the whole 1359 kept charts (57278
+/// holds / 853144 taps: original whole-song Ogg for 288 charts, W-bank
+/// keysound remix for 1068). A hold start is itself an instrument onset
+/// (strength 0.231 vs 0.195 for taps, distance 7.2 ms vs 10.2 ms), lies in
+/// slightly higher sustained RMS (0.335 vs 0.316 in an equal-length window
+/// after a tap), and has ordinary onset density inside it (9.60 vs 9.33
+/// onsets/s). It is *not* an intro/outro effect (position 0.561 vs 0.516);
+/// the 99-song dual-source calibration keeps these ratios within 0.061.
+/// The remix fires samples on the chart's own timeline, so its 16-step
+/// phase is circular (odd share 0.265 vs 0.467 on the same songs); bar phase
+/// therefore stays anchored on the 288 unbiased Ogg charts: 18.9% of holds
+/// start at phase 0 and 13.9% at phase 15, versus 8.7% / 7.8% for taps,
+/// odd-phase share unchanged (0.467 vs 0.463). The hold's keysound is a
+/// decaying sample (effective duration median 320 ms, tail/head RMS 0.750).
+const HOLD_ONSET_W: [f64; 2] = [0.8, 0.4];   // 0.8 + 0.4 * onset strength
+const HOLD_SUSTAIN_W: [f64; 2] = [0.35, 0.65]; // 0.35 + 0.65 * section energy
+/// A score multiplier would be amplified by top-`want` selection (1.05
+/// already puts 41% of holds on phases 0/15). Instead cap the share itself:
+/// the corpus has 0.189 + 0.139 = 0.328 of holds starting on phase 0/15,
+/// versus 0.165 of taps.
+const HOLD_BAR_EDGE_RATE: f64 = 0.328;
 
 /// Displayed BPM of a no-chart song, read from its first generated chart's
 /// `#BPM` line (the initial tempo when the song changes BPM).
@@ -551,9 +564,9 @@ pub fn analyze(path: &Path) -> Analysis {
 }
 
 /// Per-level style measured from the playable notes of the supplied real OJN
-/// packs (63 OJN / 189 difficulty charts, OJM audio, `.sr` and every other
-/// example pack excluded; 10 density outliers plus 21 multi-dimension style
-/// outliers removed by `tools/analyze_levels.py`, 158 charts kept). Fields
+/// packs (31 packs / 468 OJN / 1404 difficulty charts; 6 custom charts
+/// excluded and 39 outliers removed by `tools/analyze_style_profiles.py`,
+/// 1359 charts kept). Fields
 /// are (level, notes/s, chord>=2 ratio, chord>=3 ratio, hold share, hold ms):
 /// note *starts* only (note_type 0/2) on OJN channels 2..=8 -- what
 /// `chart::build` turns into `Note`s. Channels >= 9 are auto-played samples,
@@ -569,94 +582,134 @@ pub fn analyze(path: &Path) -> Analysis {
 /// previous `LEVEL_STATS` (fitted with auto samples and outliers included).
 /// Low levels are now genuinely sparse: ~1.4 notes/s, no chords, no long notes.
 const LEVEL_STATS: &[(u32, f64, f64, f64, f64, f64)] = &[
-    (1, 1.4180, 0.0097, 0.0000, 0.0000, 396.0),
-    (2, 2.0471, 0.0544, 0.0000, 0.0000, 394.0),
-    (3, 2.4949, 0.0980, 0.0000, 0.0000, 392.0),
-    (4, 2.8279, 0.0618, 0.0043, 0.0006, 389.0),
-    (5, 3.1341, 0.0789, 0.0060, 0.0015, 387.0),
-    (6, 3.8346, 0.1548, 0.0149, 0.0025, 385.0),
-    (7, 4.3167, 0.2005, 0.0208, 0.0034, 383.0),
-    (8, 4.7931, 0.2299, 0.0210, 0.0044, 381.0),
-    (9, 5.0263, 0.2903, 0.0384, 0.0053, 378.0),
-    (10, 5.9609, 0.3127, 0.0298, 0.0063, 376.0),
-    (11, 6.0628, 0.2478, 0.0315, 0.0072, 374.0),
-    (12, 6.7269, 0.3216, 0.0498, 0.0082, 372.0),
-    (13, 7.5296, 0.3446, 0.0827, 0.0091, 370.0),
-    (14, 7.5296, 0.5195, 0.1320, 0.0684, 419.0),
-    (15, 8.5248, 0.4633, 0.0692, 0.0110, 365.0),
-    (16, 8.5248, 0.4767, 0.0930, 0.0400, 311.0),
-    (17, 8.5248, 0.3504, 0.0638, 0.0699, 236.0),
-    (18, 8.5248, 0.5501, 0.1440, 0.0673, 406.0),
-    (20, 8.5248, 0.4606, 0.0723, 0.0856, 283.0),
-    (21, 10.0188, 0.6475, 0.2046, 0.0468, 281.0),
-    (23, 10.2339, 0.5060, 0.1657, 0.1067, 212.0),
-    (25, 10.4579, 0.4948, 0.0813, 0.0878, 260.0),
-    (26, 10.9206, 0.5382, 0.1753, 0.0792, 228.0),
+    (1, 1.3946, 0.0500, 0.0000, 0.0092, 683.0),
+    (2, 1.9249, 0.0606, 0.0000, 0.0091, 547.0),
+    (3, 2.2594, 0.0721, 0.0008, 0.0185, 848.0),
+    (4, 2.7072, 0.0854, 0.0027, 0.0202, 801.0),
+    (5, 3.1058, 0.1001, 0.0066, 0.0260, 651.0),
+    (6, 3.6976, 0.1403, 0.0107, 0.0163, 550.0),
+    (7, 4.0027, 0.1850, 0.0163, 0.0338, 581.0),
+    (8, 4.4391, 0.2032, 0.0216, 0.0231, 558.0),
+    (9, 4.6736, 0.2471, 0.0268, 0.0377, 538.0),
+    (10, 5.1603, 0.2613, 0.0318, 0.0454, 563.0),
+    (11, 5.3660, 0.2760, 0.0401, 0.0490, 567.0),
+    (12, 5.7109, 0.2937, 0.0468, 0.0556, 585.0),
+    (13, 6.4156, 0.3032, 0.0520, 0.0461, 528.0),
+    (14, 6.5488, 0.3618, 0.0601, 0.0610, 522.0),
+    (15, 7.0643, 0.3520, 0.0646, 0.0573, 518.0),
+    (16, 7.1656, 0.3804, 0.0683, 0.0770, 479.0),
+    (17, 7.6892, 0.4174, 0.0941, 0.0710, 479.0),
+    (18, 8.1262, 0.4703, 0.1235, 0.0706, 449.0),
+    (19, 8.4112, 0.4472, 0.0985, 0.0815, 452.0),
+    (20, 8.4112, 0.4246, 0.0921, 0.0877, 365.0),
+    (21, 9.0482, 0.4708, 0.1428, 0.0885, 358.0),
+    (22, 9.6509, 0.4771, 0.1119, 0.0746, 483.0),
+    (23, 9.7486, 0.4804, 0.1326, 0.0763, 286.0),
+    (24, 9.7844, 0.4584, 0.1296, 0.1000, 303.0),
+    (25, 9.7844, 0.4720, 0.1219, 0.0952, 290.0),
+    (26, 9.7844, 0.4963, 0.1611, 0.1200, 277.0),
+    (27, 10.5673, 0.5076, 0.2081, 0.1098, 254.0),
+    (28, 11.4682, 0.4942, 0.1269, 0.1198, 234.0),
+    (29, 11.4682, 0.5369, 0.1241, 0.1154, 495.0),
+    (30, 12.3676, 0.5356, 0.2408, 0.1200, 195.0),
+    (31, 12.3676, 0.5065, 0.1316, 0.1200, 234.0),
+    (32, 12.3676, 0.6741, 0.2360, 0.1200, 167.0),
+    (33, 12.3676, 0.7000, 0.3000, 0.1200, 214.0),
+    (34, 12.3676, 0.5928, 0.1492, 0.1131, 295.0),
+    (36, 12.5235, 0.6448, 0.2418, 0.1200, 150.0),
+    (38, 12.7025, 0.5851, 0.1431, 0.1200, 265.0),
+    (50, 13.2000, 0.5894, 0.1891, 0.1200, 150.0),
 ];
 const LEVEL_GAP_W: &[(u32, [u32; 3])] = &[
-    (1, [1545, 5426, 3029]),
-    (2, [1844, 5351, 2805]),
-    (3, [2132, 5279, 2589]),
-    (4, [2410, 5210, 2380]),
-    (5, [2679, 5143, 2179]),
-    (6, [2938, 5078, 1984]),
-    (7, [3189, 5015, 1796]),
-    (8, [3432, 4954, 1614]),
-    (9, [3667, 4896, 1438]),
-    (10, [3894, 4839, 1267]),
-    (11, [4114, 4784, 1102]),
-    (12, [4328, 4731, 942]),
-    (13, [4535, 4679, 786]),
-    (14, [4736, 4629, 636]),
-    (15, [4931, 4580, 489]),
-    (16, [5120, 4533, 347]),
-    (17, [5304, 4487, 209]),
-    (18, [5468, 4430, 102]),
-    (20, [5666, 4237, 96]),
-    (21, [5758, 4148, 94]),
-    (23, [5928, 3983, 89]),
-    (25, [6083, 3832, 85]),
-    (26, [6155, 3762, 83]),
+    (1, [1079, 5421, 3500]),
+    (2, [1446, 5301, 3253]),
+    (3, [1798, 5186, 3016]),
+    (4, [2136, 5075, 2789]),
+    (5, [2460, 4969, 2571]),
+    (6, [2771, 4868, 2361]),
+    (7, [3071, 4770, 2159]),
+    (8, [3360, 4675, 1965]),
+    (9, [3637, 4585, 1778]),
+    (10, [3905, 4497, 1598]),
+    (11, [4164, 4413, 1424]),
+    (12, [4413, 4331, 1256]),
+    (13, [4654, 4252, 1094]),
+    (14, [4887, 4176, 937]),
+    (15, [5112, 4103, 786]),
+    (16, [5329, 4032, 639]),
+    (17, [5540, 3963, 497]),
+    (18, [5744, 3896, 360]),
+    (19, [5942, 3831, 227]),
+    (20, [6131, 3767, 102]),
+    (21, [6240, 3661, 99]),
+    (22, [6343, 3561, 97]),
+    (23, [6440, 3465, 94]),
+    (24, [6533, 3375, 92]),
+    (25, [6621, 3289, 90]),
+    (26, [6706, 3207, 88]),
+    (27, [6786, 3129, 85]),
+    (28, [6862, 3054, 84]),
+    (29, [6935, 2983, 82]),
+    (30, [7005, 2915, 80]),
+    (31, [7072, 2850, 78]),
+    (32, [7136, 2787, 77]),
+    (33, [7198, 2727, 75]),
+    (34, [7257, 2670, 73]),
+    (36, [7368, 2561, 71]),
+    (38, [7471, 2461, 68]),
+    (50, [7958, 1986, 56]),
 ];
 
 /// Maximum simultaneous long notes, smoothed from the same corpus
 /// (single-chart high levels are noisy: 15 -> 0, 26 -> 5). Below 14
 /// real charts have no holds at all; above it 2..5 can overlap.
 const LEVEL_HOLD_MAX: &[(u32, usize)] = &[
-    (1, 0),
-    (2, 0),
-    (3, 0),
-    (4, 0),
-    (5, 0),
-    (6, 0),
-    (7, 0),
-    (8, 0),
-    (9, 0),
-    (10, 0),
-    (11, 0),
-    (12, 0),
-    (13, 0),
+    (1, 1),
+    (2, 1),
+    (3, 1),
+    (4, 1),
+    (5, 1),
+    (6, 1),
+    (7, 1),
+    (8, 1),
+    (9, 1),
+    (10, 2),
+    (11, 2),
+    (12, 2),
+    (13, 2),
     (14, 2),
     (15, 2),
     (16, 2),
     (17, 2),
     (18, 3),
+    (19, 3),
     (20, 3),
     (21, 3),
+    (22, 4),
     (23, 4),
+    (24, 4),
     (25, 4),
     (26, 5),
+    (27, 5),
+    (28, 5),
+    (29, 5),
+    (30, 5),
+    (31, 5),
+    (32, 5),
+    (33, 5),
+    (34, 5),
+    (36, 5),
+    (38, 5),
+    (50, 5),
 ];
 
-/// Level-independent coverage targets: the kept real charts leave ~8% of
-/// their 1-second windows empty and their longest silent run averages ~4-5 s
-/// (means across the 158 kept charts; single-chart high levels reach 24 s
-/// and are the "clearly above/below" cases rejected by
-/// `tools/analyze_levels.py`). Level 1 is deliberately sparser, matching its
-/// 0.31 observed empty rate.
-const EMPTY_1S: f64 = 0.08;
-const L1_EMPTY_1S: f64 = 0.30;
-const MAX_EMPTY_S: f64 = 5.0;
+/// Level-independent coverage targets: the 1359 kept charts leave 7.8% of
+/// their 1-second windows empty and their longest silent run has a 4 s
+/// median (`tools/analyze_style_profiles.py`). Level 1 is deliberately
+/// sparser, matching its 0.27 observed empty rate.
+const EMPTY_1S: f64 = 0.078;
+const L1_EMPTY_1S: f64 = 0.27;
+const MAX_EMPTY_S: f64 = 4.0;
 /// The user asked for a more *active* use of 对称 / 等距 / 阶梯: the corpus
 /// rates measured by `tools/analyze_patterns.py` are multiplied by this when
 /// deciding whether an equal-gap run becomes a stair / symmetric run / mirror
@@ -674,8 +727,8 @@ struct LevelStats {
 }
 
 /// Style for a requested difficulty. Levels absent from the reference packs
-/// interpolate between neighbours; beyond 26 the last measured style is held
-/// (the reference data stops there), so 27..99 do not invent a harder chart.
+/// interpolate between neighbours; beyond 50 the last measured style is held
+/// (the reference data stops there), so 51..99 do not invent a harder chart.
 fn stats_for(difficulty: u32) -> LevelStats {
     let lv = difficulty.max(1).min(99);
     let row = |i: usize| -> (f64, LevelStats) {
@@ -718,6 +771,128 @@ fn stats_for(difficulty: u32) -> LevelStats {
     b
 }
 
+/// Song-style offsets from `tools/analyze_style_profiles.py` (31 packs,
+/// 1359 kept charts, 2.8% outliers). They are *level-adjusted* medians: a
+/// style group's value at level L is divided by all charts at level L before
+/// aggregating, so a genre's level mix cannot be mistaken for style.
+///
+/// The song's own (genre, BPM band) group decides arrangement: `genre` is
+/// already normalised to the same 11-name table by `songdb::bms_genre`, the
+/// BPM band comes from the detected tempo, and `Analysis.section_energy`
+/// supplies the quiet-section shape. Groups with fewer than 8 charts fall
+/// back to the BPM band alone. Density stays exactly at the level's
+/// reference -- 等级定密度, 段别定编排 -- and the blend is bounded so one
+/// song cannot take a chart outside the corpus's observed range.
+const STYLE_MIX: f64 = 0.30;
+const STYLE_CLIP_LO: f64 = 0.60;
+const STYLE_CLIP_HI: f64 = 1.60;
+
+/// Row order: g1, g2, g4, p2, p3, hold_share, hold_ms, empty_1s.
+type StyleRow = [f64; 8];
+
+#[derive(Debug, Clone, Copy)]
+struct StyleProfile {
+    g1: f64, g2: f64, g4: f64, p2: f64, p3: f64,
+    hold_share: f64, hold_ms: f64, empty_1s: f64,
+}
+
+impl StyleProfile {
+    fn from_row(r: StyleRow) -> Self {
+        Self { g1: r[0], g2: r[1], g4: r[2], p2: r[3], p3: r[4],
+               hold_share: r[5], hold_ms: r[6], empty_1s: r[7] }
+    }
+}
+
+/// Level-adjusted ratios for the three BPM bands (n = 427 / 704 / 228).
+const BPM_STYLE: [StyleRow; 3] = [
+    [1.401, 0.961, 0.662, 1.161, 1.381, 1.409, 1.182, 1.021], // <120
+    [0.968, 1.000, 1.029, 1.000, 0.994, 0.916, 0.938, 0.987], // 120-160
+    [0.480, 1.085, 1.699, 0.854, 0.725, 0.749, 0.892, 1.084], // >=160
+];
+
+/// (genre, BPM band, ratios) for every (genre, band) group with >= 8 kept
+/// charts. These are measured together, not multiplied from the two axes, so
+/// e.g. fast electronic songs keep their own sparse-long-note habit.
+const GENRE_BPM_STYLE: &[(&str, u8, StyleRow)] = &[
+    ("其他", 1, [0.751, 1.079, 1.191, 0.921, 0.494, 2.045, 1.406, 0.896]),
+    ("其他", 0, [1.599, 1.187, 0.617, 1.707, 2.306, 0.404, 0.990, 0.766]),
+    ("其他", 2, [0.652, 0.998, 1.577, 0.692, 0.679, 1.612, 1.375, 0.939]),
+    ("古典", 1, [1.066, 0.821, 1.008, 0.976, 0.882, 0.412, 0.566, 0.904]),
+    ("古典", 0, [1.852, 0.720, 0.849, 1.352, 1.005, 0.254, 0.000, 1.249]),
+    ("古典", 2, [0.321, 1.139, 1.208, 0.827, 0.490, 0.130, 0.000, 1.720]),
+    ("嘻哈", 1, [0.763, 1.365, 1.250, 1.260, 1.344, 1.715, 0.445, 0.149]),
+    ("嘻哈", 0, [1.388, 0.876, 0.717, 0.897, 1.000, 1.787, 1.151, 0.959]),
+    ("抒情", 0, [1.535, 1.102, 0.577, 1.264, 2.847, 1.579, 1.315, 1.170]),
+    ("摇滚", 1, [0.931, 1.000, 1.089, 1.006, 1.154, 1.167, 1.000, 1.042]),
+    ("摇滚", 0, [1.386, 0.951, 0.689, 1.055, 1.068, 1.380, 1.327, 1.022]),
+    ("摇滚", 2, [0.244, 1.208, 1.945, 0.821, 0.776, 1.000, 1.000, 0.925]),
+    ("放克", 0, [1.409, 0.836, 0.844, 1.144, 1.220, 1.235, 1.061, 0.638]),
+    ("民族", 1, [0.516, 0.957, 1.990, 1.455, 1.248, 0.553, 0.978, 0.817]),
+    ("灵魂/R&B", 0, [1.218, 0.925, 0.990, 1.315, 2.383, 2.258, 1.262, 1.045]),
+    ("爵士", 1, [1.147, 0.744, 1.106, 0.671, 0.653, 0.833, 1.282, 1.178]),
+    ("电子", 1, [1.025, 0.866, 0.860, 0.801, 0.585, 0.612, 0.846, 1.092]),
+    ("电子", 0, [1.285, 1.147, 0.861, 0.795, 0.831, 1.900, 1.008, 0.722]),
+    ("电子", 2, [0.884, 0.961, 1.580, 0.867, 0.783, 0.173, 0.195, 1.099]),
+    ("舞曲", 1, [0.939, 1.065, 1.012, 1.050, 1.122, 0.978, 0.910, 0.945]),
+    ("舞曲", 0, [1.283, 0.981, 0.566, 1.173, 1.481, 0.978, 1.196, 0.996]),
+    ("舞曲", 2, [0.641, 1.026, 1.849, 1.055, 0.609, 1.109, 1.315, 1.327]),
+];
+
+/// A changing-BPM song uses the median of its detected tempo segments, not
+/// the maximum (which would otherwise push it into the fast band).
+fn song_bpm(a: &Analysis) -> f32 {
+    let mut v: Vec<f32> = a.bpm_segments.iter().copied()
+        .filter(|b| b.is_finite() && *b > 0.0).collect();
+    if v.is_empty() { return a.bpm_max.max(60.0).min(300.0) }
+    v.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2].max(60.0).min(300.0)
+}
+
+fn bpm_band(bpm: f32) -> u8 {
+    if bpm < 120.0 { 0 } else if bpm < 160.0 { 1 } else { 2 }
+}
+
+fn song_style_profile(genre: &str, bpm: f32) -> StyleProfile {
+    let band = bpm_band(bpm);
+    if let Some((_, _, r)) = GENRE_BPM_STYLE.iter()
+        .find(|(g, b, _)| *g == genre && *b == band) {
+        return StyleProfile::from_row(*r)
+    }
+    StyleProfile::from_row(BPM_STYLE[band as usize])
+}
+
+fn blend(v: f64, ratio: f64) -> f64 {
+    v * (1.0 - STYLE_MIX + STYLE_MIX * ratio.max(STYLE_CLIP_LO).min(STYLE_CLIP_HI))
+}
+
+/// Fraction of 8-second sections whose onset energy is under 30% of the
+/// whole-song mean: the audio's own quiet/breakdown sections.
+fn quiet_ratio(energy: &[f32]) -> f64 {
+    if energy.is_empty() { return 0.0 }
+    let mean = energy.iter().map(|&x| x as f64).sum::<f64>() / energy.len() as f64;
+    if mean <= 0.0 { return 0.0 }
+    energy.iter().filter(|&&x| (x as f64) < mean * 0.3).count() as f64
+        / energy.len() as f64
+}
+
+/// Apply the song's (genre, BPM band) style and its quiet-section shape on
+/// top of the global level table. Density and `hold_max` stay untouched.
+fn apply_style(mut st: LevelStats, song: &SongEntry, a: &Analysis) -> LevelStats {
+    let p = song_style_profile(&song.genre, song_bpm(a));
+    let w = [st.gap_w[0] as f64 * p.g1, st.gap_w[1] as f64 * p.g2,
+             st.gap_w[2] as f64 * p.g4];
+    let sum: f64 = w.iter().sum();
+    st.gap_w = [0, 1, 2].map(|j| (w[j] / sum * 10000.0).round().max(1.0) as u32);
+    st.p2 = blend(st.p2, p.p2).min(0.95);
+    st.p3 = blend(st.p3, p.p3).min(0.95);
+    st.hold = blend(st.hold, p.hold_share).min(0.95);
+    st.hold_ms = blend(st.hold_ms, p.hold_ms).max(150.0).min(900.0);
+    let quiet = quiet_ratio(&a.section_energy);
+    st.empty_1s = (blend(st.empty_1s, p.empty_1s) * (1.0 + 0.5 * quiet)).min(0.5);
+    st.max_empty_s = (st.max_empty_s * (1.0 + 0.5 * quiet)).min(8.0);
+    st
+}
+
 /// One note on the 1/192-measure grid. `hold_end` is set for the long notes
 /// (written as a paired 51..57 channel); its share comes from `LevelStats`.
 #[derive(Debug, Clone, Copy)]
@@ -733,16 +908,17 @@ fn hash32(k: usize, s: f32) -> u32 {
     (h & 0xffff) as u32
 }
 
-/// 46.01% of consecutive note gaps repeat the previous gap (等距), 10.63% of
-/// equal-gap runs are constant-step stairs (阶梯), 3.89% are mirror-symmetric
-/// runs, and 25.66% of chords are left/right mirror-symmetric (对称). The stair
+/// 47.53% of consecutive note gaps repeat the previous gap (等距), 15.94% of
+/// equal-gap runs are constant-step stairs (阶梯), 5.27% are mirror-symmetric
+/// runs, and 26.33% of chords are left/right mirror-symmetric (对称). The stair
 /// step histogram below is over deltas 1..6 on the 7 lanes. These are the
-/// corpus baselines; `PATTERN_EMPHASIS` lifts their actual use in generated
-/// charts so the shapes are used more actively than in the average chart.
-const STAIR_RATE: f64 = 0.1063;
-const SYM_RUN_RATE: f64 = 0.0389;
-const SYM_CHORD_RATE: f64 = 0.2566;
-const STAIR_STEP_W: [u32; 6] = [262, 55, 33, 32, 30, 181];
+/// 1359-chart corpus baselines (`tools/analyze_patterns.py`);
+/// `PATTERN_EMPHASIS` lifts their actual use in generated charts so the
+/// shapes are used more actively than in the average chart.
+const STAIR_RATE: f64 = 0.1594;
+const SYM_RUN_RATE: f64 = 0.0527;
+const SYM_CHORD_RATE: f64 = 0.2633;
+const STAIR_STEP_W: [u32; 6] = [427, 75, 48, 58, 60, 333];
 fn mirror_lane(l: usize) -> usize { 6 - l }
 
 fn weighted_pick(h: u32, w: &[u32]) -> usize {
@@ -755,9 +931,9 @@ fn weighted_pick(h: u32, w: &[u32]) -> usize {
     w.len() - 1
 }
 
-/// Lane histogram of the kept OJN note tables (percent, 7 playable lanes),
-/// measured by `tools/verify_chartgen.py::real_style`.
-const LANE_HIST_W: [u32; 7] = [163, 126, 153, 116, 162, 147, 135];
+/// Lane histogram of the 1359 kept OJN note tables (percent x10, 7 playable
+/// lanes), measured by `tools/verify_chartgen.py::real_style`.
+const LANE_HIST_W: [u32; 7] = [135, 138, 157, 133, 163, 148, 127];
 
 /// Chord-size distribution for one note time: `st.p3` of the times carry 3+
 /// lanes and `st.p2` carry 2. The corpus's >=3 lane chords are 14% 4-6 lane
@@ -868,12 +1044,13 @@ fn notes_from(chosen: &[usize],
 ///
 /// This is the keysound mechanic in audio-only form: a real O2JAM note is a
 /// ref to one W-bank keysound, the same ref fires at every place that
-/// instrument plays (87% of notes belong to a ref used >= 2 times, 45% to
-/// >= 20), and 76.8% of refs live on exactly one lane (modal share 0.890,
-/// mutual information 1.768 bits) -- `tools/analyze_keysound_lanes.py`.
+/// instrument plays (85.7% of notes belong to a ref used >= 2 times, 40.1%
+/// to >= 20), and 71.1% of refs live on exactly one lane (modal share 0.855,
+/// mutual information 1.543 bits) -- `tools/analyze_keysound_lanes.py`
+/// (full 1359 kept charts).
 /// So a stream is bound to one lane for the whole song, every trigger of a
 /// chosen stream becomes a note at its exact onset time, and chords are
-/// different streams sounding together (96.9% of real chord times use
+/// different streams sounding together (97.4% of real chord times use
 /// different refs). No bar-cell budget and no "strongest onset per cell":
 /// density comes from *which instruments* the difficulty uses, spread over
 /// the seven lanes so each lane carries several instruments (corpus median
@@ -886,7 +1063,7 @@ fn plan_streams(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
     // Hits per instrument stream, in time order; every onset's dominant
     // instrument belongs to exactly one stream. `co_hits` are the *other*
     // instruments sounding at the same instant: they only ever join a chosen
-    // instrument at that instant to form a chord (96.9% of real chord times
+    // instrument at that instant to form a chord (97.4% of real chord times
     // use different keysounds), never create notes of their own.
     let mut hits: Vec<Vec<(f64, f32)>> = vec![Vec::new(); STREAM_K];
     let mut co_hits: Vec<(f64, f32, usize)> = Vec::new();
@@ -1055,6 +1232,13 @@ fn plan_streams(a: &Analysis, st: LevelStats, bpm: f32, end_ms: f64,
 /// ownership otherwise stays fixed for the whole song.
 fn apply_patterns(out: &mut Vec<(f64, f32, Vec<usize>)>, grid: f64) {
     let eps = grid * 0.05;
+    // Structural shapes follow the phrase grid, not the sound-alignment
+    // offset (up to 0.4 grid step): compare grid-quantised times while
+    // leaving the onset times themselves untouched, so the keypress still
+    // lands on the instrument sound. Without this the humanised onsets fail
+    // the tight equal-gap test and most of the final chart's equal-gap runs
+    // never receive a stair / mirror shape.
+    let qt = |t: f64| (t / grid).round() * grid;
     // Motifs store *relative* lane offsets, so reusing a phrase keeps its
     // shape but starts from whichever lane the instrument owns there.
     let mut motifs: std::collections::HashMap<(usize, u32), Vec<i64>> =
@@ -1066,11 +1250,11 @@ fn apply_patterns(out: &mut Vec<(f64, f32, Vec<usize>)>, grid: f64) {
             k += 1;
             continue;
         }
-        let gap = out[k + 1].0 - out[k].0;
+        let gap = qt(out[k + 1].0) - qt(out[k].0);
         if gap <= 0.0 || gap > 2.0 * grid + eps { k += 1; continue }
         let mut j = k;
         while j + 1 < out.len() && out[j + 1].2.len() == 1
-            && (out[j + 1].0 - out[j].0 - gap).abs() <= eps { j += 1; }
+            && (qt(out[j + 1].0) - qt(out[j].0) - gap).abs() <= eps { j += 1; }
         let len = j - k + 1;
         if len >= 3 {
             let h = hash32(run_id, gap as f32).wrapping_mul(2_654_435_761);
@@ -1115,11 +1299,14 @@ fn apply_patterns(out: &mut Vec<(f64, f32, Vec<usize>)>, grid: f64) {
 
 
 /// Choose long notes after the taps/chords are laid down. The share is exactly
-/// `st.hold * notes`, but the *positions* follow the song's sections: intro /
-/// verse / outro and low-onset-strength, sustained-energy passages are
-/// preferred over a dense chorus. A hold is only kept when no note (including
-/// the LN tail slot) on its lane falls inside its span, and no more than
-/// `st.hold_max` holds overlap at once (the corpus's 同时出现的长音符数量).
+/// `st.hold * notes`; the *positions* follow the corpus's measured music
+/// under a hold (`tools/analyze_hold_music.py`): a real onset of slightly
+/// above-average strength, sustained passage energy, and a preference for
+/// the first / last 1/4-beat step of a bar. No intro/outro bias: the corpus's
+/// hold positions match tap positions. A hold is only kept when no note
+/// (including the LN tail slot) on its lane falls inside its span, and no
+/// more than `st.hold_max` holds overlap at once (the corpus's 同时出现的
+/// 长音符数量; lv1..9 median 1, lv10..13 median 2).
 fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
              st: LevelStats, slots: u32, map: &TempoMap) {
     let want = (st.hold * out.len() as f64).round() as usize;
@@ -1129,8 +1316,8 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
         let t = map.time_of_slot(out[idx].slot);
         let seg = ((t / SEG_MS) as usize).min(n - 1);
         let e = a.section_energy.get(seg).copied().unwrap_or(0.0) as f64;
-        let score = hold_section_weight(section_kind(seg, n, &a.section_energy))
-            * (0.35 + 0.65 * e) * (1.0 - 0.6 * (s as f64).min(1.0));
+        let score = (HOLD_ONSET_W[0] + HOLD_ONSET_W[1] * (s as f64).min(1.0))
+            * (HOLD_SUSTAIN_W[0] + HOLD_SUSTAIN_W[1] * e);
         (score, idx)
     }).collect();
     scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
@@ -1142,11 +1329,20 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
     // concurrent-hold budget.
     let mut spans: Vec<(u32, u32)> = Vec::new();
     let mut placed = 0usize;
-    for order in [&score_order, &time_order] {
+    let edge_cap = (want as f64 * HOLD_BAR_EDGE_RATE).round() as usize;
+    let mut edge_placed = 0usize;
+    let grid_slots = (slots / 16).max(1);
+    let is_edge = |slot: u32| { let p = (slot % slots) / grid_slots; p == 0 || p == 15 };
+    let mut edge_order = score_order.clone();
+    edge_order.retain(|&i| is_edge(out[i].slot));
+    for (edge_pass, order) in [(true, &edge_order), (false, &score_order),
+                               (false, &time_order)] {
         for &idx in order {
-            if placed >= want { break }
+            if placed >= want || (edge_pass && edge_placed >= edge_cap) { break }
             if out[idx].hold_end.is_some() { continue }
             let slot = out[idx].slot;
+            let edge = is_edge(slot);
+            if edge_pass != edge || (edge && edge_placed >= edge_cap) { continue }
             let lane = out[idx].lane;
             // At a changing tempo one slot's ms is not constant: convert the
             // level's hold length using the tempo at *this* position.
@@ -1166,6 +1362,7 @@ fn add_holds(out: &mut Vec<Planned>, cands: &[(usize, f32)], a: &Analysis,
             out[idx].hold_end = Some(end);
             spans.push((slot, end));
             placed += 1;
+            if edge { edge_placed += 1; }
         }
     }
 }
@@ -1271,7 +1468,9 @@ pub fn generate(song: &SongEntry, difficulty: u32, a: &Analysis) -> Option<PathB
     // events; otherwise this is the old flat grid at `bpm`.
     let map = TempoMap::from_segments(&a.bpm_segments, bpm);
     let measures = map.measures(end_ms);
-    let st = stats_for(difficulty);
+    // Level decides density; the song's genre, tempo band and quiet sections
+    // decide arrangement.
+    let st = apply_style(stats_for(difficulty), song, a);
     let notes = plan_notes(a, st, bpm, end_ms, slots, &map);
 
     // A UTF-8 BOM is an explicit encoding declaration: bms::decode_text

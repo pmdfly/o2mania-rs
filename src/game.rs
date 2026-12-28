@@ -5530,8 +5530,9 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             app.select.jump_scroll = 0;
             None
         }
-        // 轨道分段只用于给出命中矩形；实际位置在 update() 里按指针 y 算，
-        // 这样点击与按住拖动都只滚动列表，不改动选择。
+        // 轨道分段只用于给出命中矩形；实际位置在 update() 里按同帧指针
+        // 在轨道 y 范围内的比例算，这样点击与按住拖动都只滚动列表，
+        // 不改动选择。
         Action::ScrollBar(_) => None,
         Action::ScrollTop => {
             app.select.scroll = 0;
@@ -6218,8 +6219,15 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
     }
     // 右侧滚动条：点击某段或按住拖动都按指针 y 在整条轨道上的位置换算，
-    // 只改列表滚动位置，不触碰选择。
+    // 只改列表滚动位置，不触碰选择。命中外缘以画出来的轨道为界：点击帧
+    // 严格落在轨道内，纯拖动帧最多放宽 8px，横纵都不许超出这个范围。
+    // 否则轨道上方/下方的任意点击会被 clamp 成"滚到最上/最下"，等于把
+    // ▲▼ 两个按钮的响应范围放大到整条竖带。
+    // 按下那一帧的换算坐标取 input.click，与 apply_action 的 clicked 同源：
+    // winit 的 CursorMoved 和 MouseInput 是同一批里的独立事件，鼠标位置可能
+    // 已经更新，若换算仍用 input.mouse，点在歌曲行上也会把列表滚走。
     if matches!(&app.screen, Screen::Select) && (input.click.is_some() || input.mouse_held) {
+        let (px, py) = input.click.unwrap_or(input.mouse);
         let track: Vec<&Hit> = hits
             .iter()
             .filter(|h| matches!(h.action, Action::ScrollBar(_)))
@@ -6227,15 +6235,27 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         if track.len() >= 2 {
             let x0 = track[0].rect[0];
             let x1 = x0 + track[0].rect[2];
-            // 只在指针确实落在轨道（拖动时留 8px 容差）才换算，
-            // 否则点击歌曲行 / 按住左键也会意外把列表滚走。
-            if input.mouse.0 >= x0 - 8.0 && input.mouse.0 <= x1 + 8.0 {
-                let y0 = track.iter().map(|h| h.rect[1]).fold(f32::INFINITY, f32::min);
-                let y1 = track
-                    .iter()
-                    .map(|h| h.rect[1] + h.rect[3])
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let frac = ((input.mouse.1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+            let y0 = track.iter().map(|h| h.rect[1]).fold(f32::INFINITY, f32::min);
+            let y1 = track
+                .iter()
+                .map(|h| h.rect[1] + h.rect[3])
+                .fold(f32::NEG_INFINITY, f32::max);
+            // 只有"纯拖动"帧（没有新按下的 click）才放宽 8px；按下那一帧
+            // mouse_held 也为 true，但必须严格落在画出来的轨道内，否则
+            // 轨道外 8px 的一圈会变成隐形的响应范围。
+            let tol = if input.click.is_none() && input.mouse_held { 8.0 } else { 0.0 };
+            let in_track = px >= x0 - tol
+                && px <= x1 + tol
+                && py >= y0 - tol
+                && py <= y1 + tol;
+            // 落在 ▲▼ 按钮上时不换算：点击帧由 apply_action 处理，拖到按钮
+            // 上方则按钮与换算都不动作。
+            let on_button = matches!(
+                hit_at(hits, px, py),
+                Some(Action::ScrollTop | Action::ScrollBottom)
+            );
+            if in_track && !on_button {
+                let frac = ((py - y0) / (y1 - y0)).clamp(0.0, 1.0);
                 let v = display_repr(app);
                 let max_scroll = v.len().saturating_sub(1);
                 app.select.scroll = (frac * max_scroll as f32).round() as usize;

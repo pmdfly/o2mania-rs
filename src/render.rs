@@ -1065,8 +1065,10 @@ fn draw_select(
         let denom = vis.len().saturating_sub(max_rows).max(1);
         let f = (start as f32 / denom as f32).min(1.0);
         rect(out, sb_x, sb_y + (sb_h - thumb_h) * f, sb_w, thumb_h, skin.accent.with_alpha(0.75));
-        // 轨道等分 20 段给出命中矩形；game::update 按指针 y 在整条轨道上的
-        // 比例换算滚动位置，所以点击和按住拖动都有效。
+        // 轨道等分 20 段给出命中矩形；game::update 仅在指针落在这条轨道
+        // 内时按 y 的比例换算滚动位置（按住拖动才放 8px 容差），所以点击
+        // 和拖动都有效，但轨道上方的 ▲ 按钮、下方的 ▼ 按钮各自只响应
+        // 自己这个方块。
         const SB_SEG: usize = 20;
         let seg_h = sb_h / SB_SEG as f32;
         for i in 0..SB_SEG {
@@ -2112,17 +2114,143 @@ fn combo_bar(
 /// `BoxText` commands (the alpha is in the quad colour, so no extra draw
 /// calls, textures or passes are needed).
 const LYRIC_RADIUS: usize = 3;
+/// Height of one *wrapped* sub-line; a short LRC line is exactly one row, so
+/// the old 36 px row distance is unchanged.
 const LYRIC_LINE_H: f32 = 36.0;
+const LYRIC_WRAP_PAD: f32 = 8.0;
+/// Extra spacing between the current line and its two neighbours.
+const LYRIC_CUR_GAP: f32 = 18.0;
+const LYRIC_HUD_GAP: f32 = 12.0;
+const LYRIC_MIN_W: f32 = 120.0;
 /// Duration of the ease-in-out scroll just before the next lyric line.
 const LYRIC_SWITCH_MS: f64 = 220.0;
+
+/// Upper bound on a glyph's advance, used only to decide where to wrap.
+/// Measured against the shipped fonts: CJK / Kana / Hangul are exactly one
+/// em, space <= 0.26, and all but 15 printable ASCII chars are <= 0.646 em.
+/// Those 15 wide ones (`% & @ B D G H M N O Q U W m w`) reach 0.946 em.
+/// So 0.65 / 0.95 em are tight upper bounds; plus LYRIC_WRAP_PAD on each
+/// side, `BoxText` (which does not clip) stays inside the lyric column. An
+/// "ASCII is half an em" estimate under-measures a run of wide capitals by
+/// 1.6x and lets those lines spill out. `verify_play_layout.py` re-checks
+/// every printable ASCII char against the real fonts, so a font swap cannot
+/// silently break this bound.
+fn lyric_char_w(ch: char, size: f32) -> f32 {
+    if !ch.is_ascii() {
+        size
+    } else if ch.is_ascii_whitespace() {
+        size * 0.30
+    } else if matches!(ch, '%' | '&' | '@' | 'B' | 'D' | 'G' | 'H' | 'M' | 'N'
+                       | 'O' | 'Q' | 'U' | 'W' | 'm' | 'w') {
+        size * 0.95
+    } else {
+        size * 0.65
+    }
+}
+
+fn lyric_width(s: &str, size: f32) -> f32 {
+    s.chars().map(|c| lyric_char_w(c, size)).sum()
+}
+
+/// Greedy wrap at the last whitespace; CJK / long ASCII words break between
+/// characters so a single long line can never run off the column.
+fn lyric_wrap(text: &str, size: f32, w: f32) -> Vec<String> {
+    let max = (w - 2.0 * LYRIC_WRAP_PAD).max(size);
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut lw = 0.0f32;
+    let mut last_space: Option<(usize, f32)> = None;
+    for ch in text.chars() {
+        let a = lyric_char_w(ch, size);
+        if lw + a > max && !line.is_empty() {
+            // Prefer a recent space; otherwise break at the current char.
+            let cut = match last_space {
+                Some((p, before)) if p > 0 && before > max * 0.45 => p,
+                _ => line.len(),
+            };
+            let mut head: String = line[..cut].to_string();
+            while head.ends_with(' ') { head.pop(); }
+            out.push(head);
+            line = line[cut..].trim_start().to_string();
+            lw = lyric_width(&line, size);
+            last_space = None;
+            // A wrapped line must not start with the space that caused the break.
+            if ch.is_whitespace() { continue }
+        }
+        if ch == ' ' { last_space = Some((line.len(), lw)); }
+        line.push(ch);
+        lw += a;
+    }
+    let tail = line.trim_end().to_string();
+    if !tail.is_empty() || out.is_empty() { out.push(tail); }
+    out
+}
+
+/// Longest horizontal interval of `[a, b]` that clears every HUD rectangle.
+/// HUD strips are excluded by x alone so the column stays fixed while the
+/// lyric stack scrolls across their vertical band.
+fn lyric_free_interval(a: f32, b: f32, hud: &[[f32; 4]], gap: f32) -> (f32, f32) {
+    let mut blocked: Vec<(f32, f32)> = hud
+        .iter()
+        .map(|r| (r[0] - gap, r[0] + r[2] + gap))
+        .filter(|&(x0, x1)| x1 > a && x0 < b)
+        .collect();
+    blocked.sort_by(|u, v| u.0.partial_cmp(&v.0).unwrap());
+    let mut best = (a, a);
+    let mut cur = a;
+    for (x0, x1) in blocked {
+        if x0 > cur && x0 - cur > best.1 - best.0 { best = (cur, x0.min(b)); }
+        cur = cur.max(x1);
+    }
+    if b > cur && b - cur > best.1 - best.0 { best = (cur, b); }
+    best
+}
+
+/// Row centres with `active` as the current row: adjacent rows are separated
+/// by half their heights plus the extra breathing gap only next to `active`.
+/// With one sub-line per row this is exactly the old
+/// `j * LYRIC_LINE_H + clamp(j,-1,1) * LYRIC_CUR_GAP` layout.
+fn lyric_centers(active: usize, lo: usize, hi: usize, rows: &[Vec<String>], cy: f64) -> Vec<f64> {
+    let row_h = |i: usize| rows[i - lo].len() as f64 * LYRIC_LINE_H as f64;
+    let step = |a: usize, b: usize| {
+        (row_h(a) + row_h(b)) * 0.5
+            + (if a == active || b == active { LYRIC_CUR_GAP as f64 } else { 0.0 })
+    };
+    let mut c = vec![0.0f64; hi - lo + 1];
+    c[active - lo] = cy;
+    for i in active + 1..=hi { c[i - lo] = c[i - 1 - lo] + step(i - 1, i); }
+    for i in (lo..active).rev() { c[i - lo] = c[i + 1 - lo] - step(i, i + 1); }
+    c
+}
+
+/// Lyrics live on the side opposite the play field, in the widest free strip
+/// left by the health bar, shield dots, combo bar and score-detail block. If
+/// no strip is wide enough, use the whole side and lift the stack above the
+/// HUD as far as the viewport height allows (clamped to stay on screen).
+fn lyric_column(l: &Layout, pos: FieldPosition, vp: Viewport, hud: &[[f32; 4]]) -> (f32, f32, f32) {
+    let base = match pos {
+        FieldPosition::Left => (l.x0 + l.field_w + 24.0, vp.w - 24.0),
+        _ => (24.0, l.x0 - 24.0),
+    };
+    let (x0, x1) = lyric_free_interval(base.0, base.1, hud, LYRIC_HUD_GAP);
+    let mut cy = vp.h * 0.55;
+    if x1 - x0 < LYRIC_MIN_W {
+        let hud_top = hud.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+        let half = (2 * LYRIC_RADIUS + 1) as f32 * LYRIC_LINE_H * 0.5 + LYRIC_CUR_GAP;
+        cy = cy.min(hud_top - LYRIC_HUD_GAP - half).max(half + LYRIC_HUD_GAP);
+        return (base.0, base.1 - base.0, cy);
+    }
+    (x0, x1 - x0, cy)
+}
 
 /// LRC fallback: shown once every declared video BGA has failed to open (or
 /// none was declared) -- not merely when the file is missing. Centered /
 /// right-positioned play fields get lyrics on the left, a left-positioned
-/// field gets them on the right. The stack stays still and eases up by one
-/// row only in the short window before the next line's timestamp.
+/// field gets them on the right; the column avoids the four HUD strips and
+/// long lines wrap. The stack stays still and eases up by one row only in the
+/// short window before the next line's timestamp.
 fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
-               skin: &Skin, vp: Viewport) {
+               skin: &Skin, vp: Viewport, hud: &[[f32; 4]]) {
     if play.lyrics.is_empty() { return }
     // Video BGA has priority; lyrics only appear once its readers have
     // actually failed, not merely when a declared file is missing from disk.
@@ -2146,30 +2274,40 @@ fn draw_lyrics(out: &mut Frame, play: &Play, l: &Layout, pos: FieldPosition,
         }
         _ => 0.0,
     };
-    let (x, w) = match pos {
-        FieldPosition::Left => (l.x0 + l.field_w + 24.0, (vp.w - l.x0 - l.field_w - 48.0).max(80.0)),
-        _ => (24.0, (l.x0 - 48.0).max(80.0)),
-    };
-    let cy = vp.h * 0.55;
-    // Current line gets breathing room from its two neighbours; all other
-    // lines keep the regular line height. The extra spacing is spread over
-    // the row distance |j| <= 1 so a line switch stays smooth.
-    const LYRIC_CUR_GAP: f32 = 18.0;
+    let (x, w, cy) = lyric_column(l, pos, vp, hud);
+    // Fade by row distance, not by pixels: the enlarged gap must not make
+    // the outer lines fade faster than before.
     let fade_dist = LYRIC_RADIUS as f32 + 0.6;
     let lo = cur.saturating_sub(LYRIC_RADIUS);
     let hi = (cur + LYRIC_RADIUS).min(play.lyrics.len() - 1);
+    // Wrap at the largest lyric size so a row never changes its sub-line
+    // count when it becomes the current row; smaller rows simply draw short.
+    let rows: Vec<Vec<String>> = (lo..=hi)
+        .map(|i| lyric_wrap(&play.lyrics[i].1, TXT_LARGE, w))
+        .collect();
+    // Interpolate between "cur is the current row" and "cur+1 is the current
+    // row" layouts. At shift=1 this is exactly the next frame's layout, so
+    // wrapped rows of different heights stay continuous across the switch.
+    let u = lyric_centers(cur, lo, hi, &rows, cy as f64);
+    let v = if cur + 1 <= hi {
+        lyric_centers(cur + 1, lo, hi, &rows, cy as f64)
+    } else {
+        u.clone()
+    };
     for i in lo..=hi {
+        let k = i - lo;
+        let center = u[k] + shift * (v[k] - u[k]);
         let j = i as f64 - cur as f64 - shift;
-        let dy = j * LYRIC_LINE_H as f64 + j.clamp(-1.0, 1.0) * LYRIC_CUR_GAP as f64;
-        // Fade by row distance, not by pixels: the enlarged gap must not make
-        // the outer lines fade faster than before.
         let fade = (1.0f32 - ((j.abs() as f32 / fade_dist).powf(1.5))).clamp(0.0, 1.0);
         if fade <= 0.01 { continue }
         let size = if i == cur { TXT_LARGE } else { TXT_LARGE * 0.82 };
         let alpha = fade * if i == cur { 1.0 } else { 0.85 };
-        box_text(out, &play.lyrics[i].1,
-                 [x, cy + dy as f32 - LYRIC_LINE_H * 0.5, w, LYRIC_LINE_H],
-                 size, skin.text.with_alpha(alpha), true);
+        let h = rows[k].len() as f64 * LYRIC_LINE_H as f64;
+        for (n, sub) in rows[k].iter().enumerate() {
+            let y = center - h * 0.5 + n as f64 * LYRIC_LINE_H as f64;
+            box_text(out, sub, [x, y as f32, w, LYRIC_LINE_H],
+                     size, skin.text.with_alpha(alpha), true);
+        }
     }
 }
 
@@ -2743,8 +2881,19 @@ fn draw_play(
     button_sized(out, hits, &fav_text, [top_x(1.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::TogglePlayFavorite, skin, mouse);
     button_sized(out, hits, "重新开始", [top_x(2.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::RestartSong, skin, mouse);
     button_sized(out, hits, "退出", [top_x(3.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::BackToSelect, skin, mouse);
-    // 视频 BGA 不存在时的歌词回退，按弹奏区位置放在对侧。
-    draw_lyrics(out, play, &l, field_pos, skin, vp);
+    // 视频 BGA 不存在时的歌词回退，按弹奏区位置放在对侧，并避开血条、
+    // 护盾指示、连击条和得分明细区。护盾方块竖排在血条上方，最上一个的
+    // 顶端就是护盾区上界；明细区底端与两条竖条对齐。
+    let shield_top = bar_y - 20.0
+        - (ScoreBoard::SHIELD_MAX as usize - 1) as f32 * (bar_w + 10.0)
+        - bar_w;
+    let hud = [
+        [life_x, bar_y, bar_w, bar_h],
+        [life_x, shield_top, bar_w, bar_y - shield_top],
+        [l.x0 + l.field_w + 12.0, bar_y, bar_w, bar_h],
+        [stats_x, stats_top, STATS_W, STATS_ROWS as f32 * STATS_STEP],
+    ];
+    draw_lyrics(out, play, &l, field_pos, skin, vp, &hud);
 
 }
 

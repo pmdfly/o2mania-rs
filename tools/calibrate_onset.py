@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Reproduce the retired difficulty curve from the real OJN packs.
 
-HISTORICAL ONLY. The three O2Jam*.zip bundles contain 63 OJN files with three
-difficulty sections each; this script reads only their 300-byte headers (no
-Rust toolchain / audio device needed), reports `note_counts / duration` per
-level, and compares it with the old linear fit. With no arguments it uses the
-supplied pack paths, like verify_chartgen.py / analyze_style.py; paths can also
-be given explicitly:
+HISTORICAL ONLY. Reads only the 300-byte OJN headers (no Rust toolchain /
+audio device needed), reports `note_counts / duration` per level, and compares
+it with the old linear fit. With no arguments it uses the same 31 packs as
+verify_chartgen.py / analyze_style_profiles.py, so the retired curve's
+origin is measured on the whole corpus rather than the original 63 songs;
+paths can also be given explicitly:
 
     python3 tools/calibrate_onset.py [O2Jam.zip ...]
 
@@ -28,9 +28,13 @@ import zipfile
 from collections import defaultdict
 
 MS_PER_MEASURE_NUM = 240000.0
-DIFF_NAMES = ("EX", "NX", "HD")
 
-PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
+def default_packs():
+    import analyze_style_profiles as S
+    return S.default_packs()
+
+
+PACKS = default_packs()
 
 
 def read_ojn(b):

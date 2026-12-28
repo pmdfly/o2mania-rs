@@ -5,9 +5,10 @@ Dimensions (all on the playable lanes 2..=8 of the kept O2JAM charts):
 notes/s, inter-note gaps (in 1/4-beat grid steps: 1 / 2 / 4 / other),
 simultaneous notes (2 / 3 / 4+), long notes (rate, share, length, maximum
 concurrent holds, overlapping seconds), and empty 1-second windows / longest
-silent run. Charts clearly above or below the same-level median in several
-dimensions are rejected before the per-level table is fitted; the density
-column of that table is made monotone in level by verify_chartgen.expected_table.
+silent run. Cleaning is the single style-aware corpus from
+analyze_style_profiles.py (6 custom charts excluded, 39 group-relative
+double-evidence outliers removed, 1359 kept); the density column of the
+table is made monotone in level by verify_chartgen.expected_table.
 
 The Rust constants in src/chartgen.rs (LEVEL_STATS / LEVEL_GAP_W /
 LEVEL_HOLD_MAX plus EMPTY_1S / MAX_EMPTY_S) are produced here and
@@ -28,7 +29,6 @@ from collections import Counter, defaultdict
 import verify_chartgen as V
 
 MS_PER_MEASURE_NUM = 240000.0
-SEG_MS = 8000.0
 
 
 def chart_events(b, h, i):
@@ -119,60 +119,6 @@ def features(notes, dur, grid):
     )
 
 
-def collect(paths):
-    charts = V.reference(paths)
-    kept, keep = V.filter_outliers(charts)
-    rows = []
-    for z in paths:
-        with zipfile.ZipFile(z) as f:
-            for name in f.namelist():
-                if not name.lower().endswith(".ojn"):
-                    continue
-                b = f.read(name)
-                h = V.header(b)
-                if not h:
-                    continue
-                for i in range(3):
-                    lv = h[1][i]
-                    if lv <= 0 or (z, name, i) not in keep:
-                        continue
-                    notes, dur, grid, beat = chart_events(b, h, i)
-                    ft = features(notes, dur, grid)
-                    if ft:
-                        rows.append(((z, name, i), lv, ft))
-    return charts, keep, rows
-
-
-def reject_style_outliers(rows):
-    """Second-stage rejection: charts far from their level's median in
-    several *style* dimensions at once (density outliers were already
-    removed by filter_outliers). Robust log-ratios avoid punishing the many
-    zero-hold low-level charts."""
-    by = defaultdict(list)
-    for _, lv, ft in rows:
-        by[lv].append(ft)
-    dims = ["gap_med", "g1", "g2", "p2", "p3", "hold_rate", "hold_ms",
-            "empty_1s", "max_empty_s"]
-    med = {lv: {k: statistics.median([x[k] for x in v]) for k in dims}
-           for lv, v in by.items()}
-    kept = []
-    dropped = []
-    for ident, lv, ft in rows:
-        bad = []
-        for k in dims:
-            m = med[lv][k]
-            if m < 1e-6:
-                continue
-            r = (ft[k] + 1e-3) / (m + 1e-3)
-            if r > 3.0 or r < 0.28:
-                bad.append(k)
-        if len(bad) >= 3:
-            dropped.append((ident, lv, bad))
-        else:
-            kept.append((ident, lv, ft))
-    return kept, dropped
-
-
 def level_table(rows):
     by = defaultdict(list)
     for _, lv, ft in rows:
@@ -234,11 +180,14 @@ def rust_tables(rows):
 
 
 def main(paths):
+    import analyze_style_profiles as S
     packs = [p for p in paths if os.path.isfile(p)] or [p for p in V.PACKS if os.path.isfile(p)]
-    charts, keep, rows = collect(packs)
-    kept, dropped = reject_style_outliers(rows)
-    print("reference: %d charts, %d density-outliers removed, %d style-outliers removed, %d kept"
-          % (len(charts), len(charts) - len(keep), len(dropped), len(kept)))
+    c = S.style_aware_corpus(packs)
+    kept = [(r["key"], r["level"], r) for r in c["kept_rows"]]
+    dropped = [(r["key"], r["level"], []) for r in c["rows"]
+               if r["key"] in c["drops"]]
+    print("reference: %d charts, %d custom excluded, %d outliers removed, %d kept"
+          % (c["n_charts"], c["n_custom"], c["n_outliers"], c["n_kept"]))
     print("style outliers (identity, level, offending dimensions):")
     for ident, lv, bad in dropped[:40]:
         print("  ", os.path.basename(ident[1]), ident[2], lv, ",".join(bad))

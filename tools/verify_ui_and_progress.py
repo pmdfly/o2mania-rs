@@ -135,6 +135,9 @@ def confirm_prompt(p, app_songs, diffs):
 
 
 # ---------- switch-only lyric scroll ----------
+# Flat (one sub-line per LRC line) case: the wrapped layout in
+# render.rs::lyric_centers degenerates to this dy. The wrapped case, HUD
+# avoidance and scrollbar bounds are covered by verify_play_layout.py.
 
 def lyric_shift(cur_t, next_t, now):
     span = next_t - cur_t

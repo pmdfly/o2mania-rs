@@ -4,7 +4,8 @@
 O2JAM does not place notes on "any onset". Each note carries a sample ref
 into the OJM W-bank; the same instrument sound is reused at every place that
 instrument plays, and a given sound tends to live on one lane. This tool
-measures that relationship on the kept OJN charts so the generator can
+measures that relationship on the single style-aware kept corpus
+(analyze_style_profiles.py, 31 packs / 1359 charts) so the generator can
 reproduce the feel with audio-derived instrument streams:
 
   * H(lane | ref) and the modal-lane share of every ref
@@ -14,58 +15,27 @@ reproduce the feel with audio-derived instrument streams:
   * chord composition and lane<->instrument consistency at chord times
   * W-bank keysound timbre (duration / spectral centroid / RMS) per lane
 
-    python3 tools/analyze_keysound_lanes.py [O2Jam.zip ...]
+    python3 tools/analyze_keysound_lanes.py [pack.zip ...]
 
-Needs ffmpeg on PATH for the timbre section; the note-table section is pure
-Python. No Rust toolchain or GPU.
+Needs soundfile (libsndfile) for the timbre section; the note-table section is
+pure Python. No Rust toolchain or GPU.
 """
 
 import collections
 import math
+import os
 import statistics
 import struct
-import subprocess
 import sys
 import zipfile
 
 import numpy as np
 
+import analyze_style_profiles as S
+import remix_keysounds as R
 import verify_chartgen as V
 
-PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip",
-         "/data/inputs/O2Jam（3）.zip"]
 MS_PER_MEASURE_NUM = V.MS_PER_MEASURE_NUM
-
-
-def xor4(d, key):
-    a = bytearray(d)
-    for i in range(len(a)):
-        a[i] ^= key[i & 3]
-    return bytes(a)
-
-
-def m30(raw):
-    if raw[:4] != b"M30\x00" or len(raw) < 28:
-        return {}
-    _, flag, cnt, soff, _, _ = struct.unpack_from("<6i", raw, 4)
-    pos = soff if 28 <= soff < len(raw) else 28
-    out = {}
-    for _ in range(cnt):
-        if pos + 52 > len(raw):
-            break
-        size, codec, _, _, ref, _, _ = struct.unpack_from("<ihhihhi", raw, pos + 32)
-        pos += 52
-        if pos + size > len(raw):
-            break
-        d = raw[pos:pos + size]
-        pos += size
-        if flag == 16:
-            d = xor4(d, b"nami")
-        elif flag == 32:
-            d = xor4(d, b"0412")
-        if d[:4] == b"OggS":
-            out[(1000 + ref) if codec == 0 else ref] = d
-    return out
 
 
 def note_events(b, i):
@@ -92,56 +62,100 @@ def entropy(counter):
     return -sum((c / n) * math.log2(c / n) for c in counter.values() if c)
 
 
+def timbre(x):
+    """(duration_ms, centroid_hz, rms) of a decoded mono keysound."""
+    if x is None or len(x) < 256:
+        return None
+    w = x[:min(len(x), R.RATE)]
+    if not np.abs(w).max():
+        return None
+    sp = np.abs(np.fft.rfft(w * np.hanning(len(w))))
+    fr = np.fft.rfftfreq(len(w), 1 / R.RATE)
+    cen = float((sp * fr).sum() / max(1e-9, sp.sum()))
+    return (len(x) / R.RATE * 1000, cen, float(np.sqrt((w ** 2).mean())))
+
+
 def analyse(paths):
-    cache = {}
-    for z in paths:
-        with zipfile.ZipFile(z) as f:
-            for n in f.namelist():
-                cache[n] = f.read(n)
-    kept, _ = V.filter_outliers(V.reference(paths))
-    ref_lanes = collections.defaultdict(collections.Counter)   # (chart, ref) -> lanes
-    lane_refs = collections.defaultdict(collections.Counter)   # (chart, lane) -> refs
-    ref_times = collections.defaultdict(list)                 # (chart, ref) -> times
-    chord_sets = []                                          # list of (lane, ref) sets
-    ref_charts = collections.defaultdict(set)                # ref -> charts using it
+    packs = [p for p in paths if os.path.isfile(p)] or S.default_packs()
+    corpus = S.style_aware_corpus(packs)
+    kept = corpus["kept"]            # {(pack basename, ojn name, difficulty)}
+    ref_lanes = collections.defaultdict(collections.Counter)
+    lane_refs = collections.defaultdict(collections.Counter)
+    ref_times = collections.defaultdict(list)
+    chord_sets = []
+    ref_charts = collections.defaultdict(set)
     chart_bpm = {}
+    lane_tim = collections.defaultdict(list)
     nnotes = 0
     ncharts = 0
+    samples_seen = 0
 
-    for (z, name, i), lv, _ in kept:
-        b = cache[name]
-        ev, bpm = note_events(b, i)
-        if not ev:
-            continue
-        ncharts += 1
-        chart_bpm[(name, i)] = bpm
-        tag = (name, i)
-        by_time = collections.defaultdict(list)
-        for t, lane, ref, nt in ev:
-            if nt not in (0, 2):
-                continue
-            nnotes += 1
-            ref_lanes[(tag, ref)][lane] += 1
-            lane_refs[(tag, lane)][ref] += 1
-            ref_times[(tag, ref)].append(t)
-            ref_charts[ref].add(tag)
-            by_time[round(t, 2)].append((lane, ref))
-        for t, group in by_time.items():
-            if len(group) >= 2:
-                chord_sets.append((tag, t, group))
+    for z in packs:
+        pack = os.path.basename(z)
+        dec = {}
+        with zipfile.ZipFile(z) as f:
+            names = {n.lower(): n for n in f.namelist()}
+            wanted = {k[1] for k in kept if k[0] == pack}
+            ojm = {}
+            for low in wanted:
+                key = low[:-4] + ".ojm"
+                if key in names:
+                    ojm[low] = R.m30_samples(f.read(names[key]))
+                    samples_seen += len(ojm[low])
+            for low in sorted(wanted):
+                if low not in names:
+                    continue
+                b = f.read(names[low])
+                for i in range(3):
+                    if (pack, low, i) not in kept:
+                        continue
+                    ev, bpm = note_events(b, i)
+                    if not ev:
+                        continue
+                    ncharts += 1
+                    tag = (low, i)
+                    chart_bpm[tag] = bpm
+                    by_time = collections.defaultdict(list)
+                    for t, lane, ref, nt in ev:
+                        if nt not in (0, 2):
+                            continue
+                        nnotes += 1
+                        ref_lanes[(tag, ref)][lane] += 1
+                        lane_refs[(tag, lane)][ref] += 1
+                        ref_times[(tag, ref)].append(t)
+                        ref_charts[ref].add(tag)
+                        by_time[round(t, 2)].append((lane, ref))
+                    for t, group in by_time.items():
+                        if len(group) >= 2:
+                            chord_sets.append((tag, t, group))
+                    # timbre of this chart's top refs on each lane
+                    smp = ojm.get(low, {})
+                    for lane in range(7):
+                        c = lane_refs.get((tag, lane))
+                        if not c:
+                            continue
+                        for ref, cnt in c.most_common(6):
+                            k = (low, ref)  # refs are per-OJM, not per-pack
+                            if k not in dec:
+                                d = smp.get(ref)
+                                dec[k] = (R.decode_sample(d[1])
+                                          if d is not None and d[0] == 5 else None)
+                            q = timbre(dec[k])
+                            if q:
+                                lane_tim[lane].append((ref, cnt) + q)
 
-    print(f"kept charts {ncharts}   playable notes {nnotes}   distinct (chart,ref) {len(ref_lanes)}")
+    print(f"kept charts {ncharts}   playable notes {nnotes}   "
+          f"distinct (chart,ref) {len(ref_lanes)}   OJM samples seen {samples_seen}")
 
     # ---- A. ref -> lane concentration ----
-    modal, cond, sizes = [], [], []
+    modal, cond = [], []
+    lane_totals = collections.Counter()
     for (tag, ref), c in ref_lanes.items():
         n = sum(c.values())
         modal.append(c.most_common(1)[0][1] / n)
         cond.append((n, entropy(c)))
-        sizes.append(n)
-    h_lane = entropy(collections.Counter(
-        {l: sum(c[l] for (t, r), c in ref_lanes.items() if t[0] in cache)
-         for l in range(7)}))
+        lane_totals.update(c)
+    h_lane = entropy(lane_totals)
     h_cond = sum(n * e for n, e in cond) / sum(n for n, _ in cond)
     print("\n== instrument -> lane ==")
     print(f"  modal-lane share: mean {statistics.mean(modal):.3f}  "
@@ -157,7 +171,8 @@ def analyse(paths):
     per_lane = collections.defaultdict(list)
     for (tag, lane), c in lane_refs.items():
         n = sum(c.values())
-        per_lane[lane].append((n, c.most_common(1)[0][1] / n, len(c)))
+        if n:
+            per_lane[lane].append((n, c.most_common(1)[0][1] / n, len(c)))
     for lane in range(7):
         v = per_lane[lane]
         print(f"  lane {lane}: charts {len(v)}  distinct refs/chart median "
@@ -170,8 +185,7 @@ def analyse(paths):
           f"top-ref share {statistics.mean(top):.3f}")
 
     # ---- C. ref reuse ----
-    reuse = sorted((len(t), r, tag) for (tag, r), t in ref_times.items())
-    counts = [x[0] for x in reuse]
+    counts = [len(t) for t in ref_times.values()]
     print("\n== instrument reuse ==")
     print(f"  (chart,ref) triggers: median {statistics.median(counts):.0f}  "
           f"mean {statistics.mean(counts):.1f}  p90 {np.percentile(counts, 90):.0f}  "
@@ -188,8 +202,7 @@ def analyse(paths):
     for (tag, ref), times in ref_times.items():
         if len(times) < 4:
             continue
-        bpm = chart_bpm[tag]
-        grid = 15000.0 / bpm
+        grid = 15000.0 / chart_bpm[tag]
         ts = sorted(times)
         for a, b in zip(ts, ts[1:]):
             g = (b - a) / grid
@@ -200,14 +213,12 @@ def analyse(paths):
     tot = sum(steps.values())
     print(f"  classified {tot} gaps; " +
           "  ".join(f"{k}:{steps[k]/tot:.3f}" for k in sorted(steps)[:10]))
-    within = sum(c for k, c in steps.items() if k <= 4)
-    print(f"  gaps <= 4 steps: {within/max(1,tot):.3f}")
+    print(f"  gaps <= 4 steps: {sum(c for k, c in steps.items() if k <= 4)/max(1,tot):.3f}")
 
     # ---- E. chords ----
     print("\n== chords ==")
     diff = sum(1 for _, _, g in chord_sets if len({r for _, r in g}) > 1)
     print(f"  chord times {len(chord_sets)}  different refs {diff/max(1,len(chord_sets)):.3f}")
-    # Do the same ref+lane pairs repeat across chord times of a chart?
     repeat = []
     by_chart = collections.defaultdict(list)
     for tag, t, g in chord_sets:
@@ -219,37 +230,7 @@ def analyse(paths):
           f"{statistics.mean(repeat):.3f}")
 
     # ---- F. timbre per lane ----
-    print("\n== W-bank timbre by lane (ffmpeg decode) ==")
-    ojm = {}
-    for n, b in cache.items():
-        if n.lower().endswith(".ojm"):
-            ojm.update(m30(b))
-    dec = {}
-    def decode(ref):
-        if ref in dec:
-            return dec[ref]
-        raw = ojm.get(ref)
-        if raw is None:
-            dec[ref] = None
-            return None
-        p = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le",
-                            "-ac", "1", "-ar", "22050", "pipe:1"], input=raw,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        x = np.frombuffer(p.stdout, dtype="<f4")
-        dec[ref] = x if x.size else None
-        return dec[ref]
-    lane_tim = collections.defaultdict(list)
-    for (tag, lane), c in lane_refs.items():
-        for ref, cnt in c.most_common(6):
-            x = decode(ref)
-            if x is None or len(x) < 256 or not np.abs(x).max():
-                continue
-            w = x[:min(len(x), 22050)]
-            sp = np.abs(np.fft.rfft(w * np.hanning(len(w))))
-            fr = np.fft.rfftfreq(len(w), 1 / 22050)
-            cen = float((sp * fr).sum() / max(1e-9, sp.sum()))
-            lane_tim[lane].append((ref, cnt, len(x) / 22050 * 1000, cen,
-                                   float(np.sqrt((w**2).mean()))))
+    print("\n== W-bank timbre by lane ==")
     for lane in range(7):
         v = lane_tim[lane]
         if not v:
@@ -258,11 +239,11 @@ def analyse(paths):
               f"{statistics.median(x[3] for x in v):7.0f} Hz  "
               f"duration median {statistics.median(x[2] for x in v):6.1f} ms  "
               f"rms median {statistics.median(x[4] for x in v):.3f}")
-    # centroid spread within a lane vs across lanes
     within_c = [statistics.pstdev([x[3] for x in v]) for v in lane_tim.values() if len(v) > 2]
     allc = [x[3] for v in lane_tim.values() for x in v]
-    print(f"  centroid std within lane median {statistics.median(within_c):.0f} Hz  "
-          f"across all {statistics.pstdev(allc):.0f} Hz")
+    if allc:
+        print(f"  centroid std within lane median {statistics.median(within_c):.0f} Hz  "
+              f"across all {statistics.pstdev(allc):.0f} Hz")
 
     return dict(ref_lanes=ref_lanes, lane_refs=lane_refs, ref_times=ref_times,
                 chord_sets=chord_sets, chart_bpm=chart_bpm, nnotes=nnotes,
@@ -270,4 +251,4 @@ def analyse(paths):
 
 
 if __name__ == "__main__":
-    analyse(sys.argv[1:] or PACKS)
+    analyse(sys.argv[1:])

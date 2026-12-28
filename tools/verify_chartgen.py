@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Check generated-chart difficulty against the same-level real OJN charts.
 
-Recomputes the per-level reference tables from the supplied OJN packs,
-rejects the density and multi-dimension style outlier charts, compares the
-cleaned reference tables (density made monotone in level) with `LEVEL_STATS` /
+Recomputes the per-level reference tables from the 31 supplied OJN packs via
+analyze_style_profiles.style_aware_corpus (1359 kept charts), compares the
+reference tables (density made monotone in level) with `LEVEL_STATS` /
 `LEVEL_GAP_W` / `LEVEL_HOLD_MAX` in src/chartgen.rs, then replays chartgen's
 onset-fitted grid phase, timbre-clustered instrument streams, stream-to-lane
 binding, per-trigger keypresses, different-instrument chords, mirror-pair
-combinations, stair / mirror / equal-gap motifs, section-aware long notes, empty-window coverage and the
+combinations, stair / mirror / equal-gap motifs, onset/bar-edge scored long notes, empty-window coverage and the
 per-measure BMS channel lines in Python. The real corpus's 等距 / 阶梯 / 对称
 pattern rates are recomputed and compared with the generator's aggregate
 (tools/analyze_patterns.py keeps the same measurement standalone), and the
@@ -20,6 +20,7 @@ from instrument streams on the 1/4-beat lattice, with ~11 onsets/s like real
 OJM audio and the corpus's same-instrument spacing histogram.
 """
 
+import glob
 import math
 import os
 import random
@@ -36,23 +37,28 @@ SEG_MS = 8000.0
 M64 = (1 << 64) - 1
 SLOTS = 192
 
-# Pattern statistics of the same kept charts (tools/analyze_patterns.py).
-EQ_GAP_RATE = 0.4601
-STAIR_RATE = 0.1063
-SYM_RUN_RATE = 0.0389
-SYM_CHORD_RATE = 0.2566
-STAIR_STEP_W = [262, 55, 33, 32, 30, 181]
+# Pattern statistics of the 1359 kept charts (tools/analyze_patterns.py).
+EQ_GAP_RATE = 0.4753
+STAIR_RATE = 0.1594
+SYM_RUN_RATE = 0.0527
+SYM_CHORD_RATE = 0.2633
+STAIR_STEP_W = [427, 75, 48, 58, 60, 333]
 PATTERN_EMPHASIS = 1.5     # 更积极的使用对称/等距/阶梯
-EMPTY_1S = 0.08
-L1_EMPTY_1S = 0.30
-MAX_EMPTY_S = 5.0
-# Same-lane spacing of the 158 kept charts (tools/analyze_lane_density.py):
-# only 0.9% of consecutive same-lane gaps are under one 1/4-beat grid step
-# and 8.8% under two. The generator must not stack a lane much tighter.
-LANE_GAP_LT1 = 0.0090
-LANE_GAP_LT2 = 0.0876
+EMPTY_1S = 0.078
+L1_EMPTY_1S = 0.27
+MAX_EMPTY_S = 4.0
+# Same-lane spacing of the 1359 kept charts (tools/analyze_lane_density.py):
+# 1.05% of consecutive same-lane gaps are under one 1/4-beat grid step and
+# 8.23% under two. The generator must not stack a lane much tighter.
+LANE_GAP_LT1 = 0.0105
+LANE_GAP_LT2 = 0.0823
 
-PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
+# All reference packs. Cleaning (two confirmed custom charts excluded,
+# double-evidence density + group-relative style outliers) lives in
+# analyze_style_profiles.style_aware_corpus; the 1359 kept charts it returns
+# are the calibration baseline for LEVEL_STATS / LEVEL_GAP_W / LEVEL_HOLD_MAX.
+PACKS = sorted(set(glob.glob("/data/inputs/O2Jam*.zip")
+                   + glob.glob("/data/inputs/补充*.zip")))
 
 
 # ---------- real-chart reference ----------
@@ -131,25 +137,6 @@ def reference(paths):
     return out
 
 
-def filter_outliers(charts):
-    """Drop charts noticeably above/below the same-level average AND the
-    global level trend. This is the 'clearly above or below average' step:
-    a chart is kept only if 0.6..1.4x its level median and 0.7..1.4x the
-    global linear fit. Returns (kept charts, kept identities)."""
-    by = defaultdict(list)
-    for _, lv, v in charts:
-        by[lv].append(v[0])
-    med = {lv: statistics.median(ds) for lv, ds in by.items()}
-    pts = [(lv, [v[0]]) for _, lv, v in charts]
-    a, b = fit(pts, 0)
-    kept = []
-    for key, lv, v in charts:
-        d, f = v[0], a + b * lv
-        if 0.6 * med[lv] <= d <= 1.4 * med[lv] and 0.7 * f <= d <= 1.4 * f:
-            kept.append((key, lv, v))
-    return kept, {k for k, _, _ in kept}
-
-
 def fit(pts, col):
     n = len(pts)
     sx = sum(l for l, _ in pts)
@@ -213,10 +200,11 @@ def rust_hold_max_table(path):
 
 
 def style_hold_max(tab):
-    """Smoothed concurrent-hold ceiling: none below 14, then 2 rising by
-    one every four levels to at most 5 (raw single-chart high levels are
-    far noisier: 15 -> 0 while 26 -> 5)."""
-    return [(lv, 0 if lv < 14 else min(5, 2 + (lv - 14) // 4))
+    """Smoothed concurrent-hold ceiling from the kept corpus's per-level
+    median `hold_max_overlap`: 1 at lv1..9, 2 at lv10..17, then 3 / 4 / 5
+    every four levels to at most 5 (raw single-chart high levels are far
+    noisier: 15 -> 0 while 26 -> 5)."""
+    return [(lv, 1 if lv <= 9 else (2 if lv <= 17 else min(5, 3 + (lv - 18) // 4)))
             for lv in sorted(tab)]
 
 
@@ -300,19 +288,12 @@ def section_energy(onsets, end_ms):
     return [x / m for x in e] if m > 0 else e
 
 
-def section_kind(i, n, energy):
-    edge = max(1, n // 8)
-    if i < edge:
-        return "intro"
-    if i + edge >= n:
-        return "outro"
-    if energy[i] >= 0.75:
-        return "chorus"
-    return "verse"
-
-
-def hold_section_weight(k):
-    return 1.25 if k in ("intro", "outro") else 0.65 if k == "chorus" else 1.0
+# Hold scoring mirrors chartgen.rs::add_holds and the corpus measurement in
+# tools/analyze_hold_music.py (clear onset, sustained energy, first/last
+# step of a bar; no intro/outro bias).
+HOLD_ONSET_W = [0.8, 0.4]
+HOLD_SUSTAIN_W = [0.35, 0.65]
+HOLD_BAR_EDGE_RATE = 0.328
 
 
 LANE_HIST_W = [163, 126, 153, 116, 162, 147, 135]
@@ -549,6 +530,7 @@ def plan_streams(onsets, streams, st, bpm, end_ms, scale):
 def apply_patterns(out, grid):
     """Replay of chartgen::apply_patterns (stair / mirror / equal-gap runs)."""
     eps = grid * 0.05
+    qt = lambda t: round(t / grid) * grid
     motifs = {}
     k = 0
     run_id = 0
@@ -556,13 +538,13 @@ def apply_patterns(out, grid):
         if len(out[k][2]) != 1 or k + 1 >= len(out) or len(out[k + 1][2]) != 1:
             k += 1
             continue
-        gap = out[k + 1][0] - out[k][0]
+        gap = qt(out[k + 1][0]) - qt(out[k][0])
         if gap <= 0 or gap > 2.0 * grid + eps:
             k += 1
             continue
         j = k
         while j + 1 < len(out) and len(out[j + 1][2]) == 1 \
-                and abs(out[j + 1][0] - out[j][0] - gap) <= eps:
+                and abs(qt(out[j + 1][0]) - qt(out[j][0]) - gap) <= eps:
             j += 1
         length = j - k + 1
         if length >= 3:
@@ -603,7 +585,7 @@ def apply_patterns(out, grid):
 
 
 def add_holds(out, cands, energy, st, slot_ms, hold_slots):
-    """Replay of chartgen::add_holds (section-aware, low-strength windows,
+    """Replay of chartgen::add_holds (onset / sustain / bar-edge scoring,
     bounded concurrent holds)."""
     want = round(st["hold"] * len(out))
     if want == 0 or st["hold_max"] == 0:
@@ -612,20 +594,29 @@ def add_holds(out, cands, energy, st, slot_ms, hold_slots):
     scored = []
     for idx, s in cands:
         seg = min(n - 1, int(out[idx][0] * slot_ms // SEG_MS))
-        kind = section_kind(seg, n, energy)
-        score = hold_section_weight(kind) * (0.35 + 0.65 * energy[seg]) * (1.0 - 0.6 * min(1.0, s))
+        score = ((HOLD_ONSET_W[0] + HOLD_ONSET_W[1] * min(1.0, s))
+                 * (HOLD_SUSTAIN_W[0] + HOLD_SUSTAIN_W[1] * energy[seg]))
         scored.append((score, idx))
     scored.sort(key=lambda x: (-x[0], x[1]))
     score_order = [i for _, i in scored]
     time_order = sorted(score_order, key=lambda i: out[i][0])
     spans = []
     placed = 0
-    for order in (score_order, time_order):
+    edge_cap = round(want * HOLD_BAR_EDGE_RATE)
+    edge_placed = 0
+    grid_slots = max(1, SLOTS // 16)
+    is_edge = lambda s: (s % SLOTS) // grid_slots in (0, 15)
+    edge_order = [i for i in score_order if is_edge(out[i][0])]
+    for edge_pass, order in ((True, edge_order), (False, score_order),
+                            (False, time_order)):
         for idx in order:
-            if placed >= want:
+            if placed >= want or (edge_pass and edge_placed >= edge_cap):
                 break
             slot, lane, he = out[idx]
             if he is not None:
+                continue
+            edge = is_edge(slot)
+            if edge_pass != edge or (edge and edge_placed >= edge_cap):
                 continue
             end = min(slot + hold_slots, (slot // SLOTS + 1) * SLOTS - 1)
             if end <= slot + 1:
@@ -639,6 +630,8 @@ def add_holds(out, cands, energy, st, slot_ms, hold_slots):
             out[idx] = (slot, lane, end)
             spans.append((slot, end))
             placed += 1
+            if edge:
+                edge_placed += 1
 
 
 
@@ -737,16 +730,17 @@ def synthetic_onsets(seed, end_ms):
     """Instrument streams, not uniform noise.
 
     Each stream is one "instrument" with its own 1/4-beat lattice period and
-    strength range; 96.9% of real chord times fire different instruments, so
+    strength range; 97.4% of real chord times fire different instruments, so
     a dominant instrument is often accompanied by 1-2 other streams at the
-    exact same instant. Periods follow the same-instrument spacing histogram
-    (4 steps 0.206, 2 0.129, 8 0.110, 1 0.059, 3 0.052, 6 0.044); ~11
-    onsets/s like real OJM audio. Returns (onsets, streams).
+    exact same instant. Periods follow the full-corpus same-instrument
+    spacing histogram (4 steps 0.188, 8 0.131, 2 0.105, 1 0.061, 3 0.042,
+    6 0.039; 566153 gaps); ~11 onsets/s like real OJM audio. Returns
+    (onsets, streams).
     """
     rnd = random.Random(seed)
     grid = 15000.0 / 148.026
     periods = [1, 2, 3, 4, 6, 8, 12, 16]
-    weights = [90, 200, 60, 200, 40, 80, 20, 10]
+    weights = [72, 123, 49, 221, 46, 154, 23, 12]
     out = []
     for stream in range(STREAM_K):
         period = [6, 12, 3][stream] if stream < 3 else rnd.choices(periods, weights)[0]
@@ -845,7 +839,7 @@ def real_style(paths, keep):
                 beat = 60000.0 / max(bpm, 1.0)
                 mm = MS_PER_MEASURE_NUM / max(bpm, 1.0)
                 for i in range(3):
-                    if levels[i] <= 0 or (z, name, i) not in keep:
+                    if levels[i] <= 0 or (os.path.basename(z), name, i) not in keep:
                         continue
                     times = set()
                     notes = []
@@ -1013,7 +1007,7 @@ def node_metrics(notes, onsets, phase, bpm, end_ms, slot_ms, phase_onsets=None):
 def chord_stream_diversity(notes, onsets, streams, slot_ms):
     """Share of chord times where >= 2 *different* instrument streams sound.
 
-    Real O2JAM chords fire different keysounds at 96.9% of chord times
+    Real O2JAM chords fire different keysounds at 97.4% of chord times
     (tools/analyze_keysound_lanes.py); in the stream model that, not a
     louder onset, is what makes a chord legible.
     """
@@ -1097,13 +1091,14 @@ def generated_style(notes, slot_ms, bpm, end_ms, phase):
 
 def main(paths):
     import analyze_levels as L
+    import analyze_style_profiles as S
     packs = [p for p in paths if os.path.isfile(p)] or [p for p in PACKS if os.path.isfile(p)]
-    charts, keep, rows = L.collect(packs)
-    kept, dropped = L.reject_style_outliers(rows)
-    keep_final = {ident for ident, _, _ in kept}
-    pts = [(lv, [ft["density"], ft["p2"], ft["p3"], ft["hold_share"],
-                 ft["hold_ms"] if ft["hold_ms"] > 0 else 350.0])
-           for _, lv, ft in kept]
+    corpus = S.style_aware_corpus(packs)
+    keep_final = corpus["kept"]
+    kept = [(r["key"], r["level"], r) for r in corpus["kept_rows"]]
+    pts = [(r["level"], [r["density"], r["p2"], r["p3"], r["hold_share"],
+                         r["hold_ms"] if r["hold_ms"] > 0 else 350.0])
+           for r in corpus["kept_rows"]]
     ref_rows, by = expected_table(pts)
     tab, by_ft = L.level_table(kept)
     gap_rows = L.smoothed_gap_weights(tab, by_ft)
@@ -1112,8 +1107,9 @@ def main(paths):
     rust = rust_table(path)
     rust_gap = rust_gap_table(path)
     rust_hold = rust_hold_max_table(path)
-    print("reference charts: %d kept / %d total (%d density + %d style outliers removed), levels: %d"
-          % (len(pts), len(charts), len(charts) - len(keep), len(dropped), len(by)))
+    print("reference charts: %d kept / %d total (%d custom excluded, %d outliers removed), levels: %d"
+          % (len(pts), corpus["n_charts"], corpus["n_custom"],
+             corpus["n_outliers"], len(by)))
     rs = real_style(packs, keep_final)
     print("OJN-only style (%d charts; OJM audio, .sr and non-O2JAM packs excluded):" % rs["charts"])
     print("  1/4+1/2-beat gaps %.1f%%   odd 1/4-beat phase %.1f%%   8s density CV %.3f   lanes %s"
@@ -1289,10 +1285,11 @@ def main(paths):
             print("  FAIL %d consecutive chords blur which note carries the sound"
                   % nm["max_run"])
             ok = False
-        # Corpus: chord-bearing onsets are only ~1.14x stronger than empty
-        # ones (tools/analyze_beat_alignment.py). In the stream model a chord
-        # is several instruments sounding together, not just the loudest hit,
-        # so 1.20 was stricter than the reference itself.
+        # Full-corpus onset strength at note grid points / empty points is
+        # 1.28x on original Ogg, 1.96x on remixed keysounds, 1.80x combined
+        # (tools/analyze_beat_alignment.py, 1356 charts); the old 1.14x came
+        # from the 99-song Ogg subset only. In the stream model a chord is
+        # several instruments sounding together, not just the loudest hit.
         dv, mean_streams = chord_stream_diversity(notes, onsets, streams,
                                                    slot_ms)
         if nm["chord_rate"] > 0 and dv < 0.90:

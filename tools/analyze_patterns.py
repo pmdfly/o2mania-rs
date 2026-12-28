@@ -2,9 +2,9 @@
 """Measure 对称 / 等距 / 阶梯 and hand-shape statistics of the OJN corpus.
 
 Only the playable lanes (OJN channels 2..=8) of the final kept charts are
-counted: OJM audio containers, .sr files and every non-O2JAM example pack
-are excluded, and the same 10 density + 21 style outliers as
-analyze_levels.py / verify_chartgen.py are removed (158 charts kept).
+counted. The corpus is the single style-aware one from
+analyze_style_profiles.style_aware_corpus: 31 packs, 6 confirmed custom
+charts excluded, 39 outliers removed, 1359 charts kept.
 
 The constants in src/chartgen.rs (STAIR_RATE / SYM_RUN_RATE / SYM_CHORD_RATE /
 STAIR_STEP_W / LANE_DELTA_W / CHORD_STEP_W) and the targets in
@@ -95,10 +95,10 @@ def normalized(counter, keys, total=1000):
 
 
 def main(paths):
+    import analyze_style_profiles as S
     packs = [p for p in paths if os.path.isfile(p)] or [p for p in V.PACKS if os.path.isfile(p)]
-    charts, keep, rows = L.collect(packs)
-    kept, dropped = L.reject_style_outliers(rows)
-    keep_final = {ident for ident, _, _ in kept}
+    c = S.style_aware_corpus(packs)
+    keep_final = c["kept"]
     total = Counter()
     stair = Counter()
     gaphist = Counter()
@@ -114,17 +114,17 @@ def main(paths):
                 if not h:
                     continue
                 for i in range(3):
-                    if h[1][i] <= 0 or (z, name, i) not in keep_final:
+                    if h[1][i] <= 0 or (os.path.basename(z), name, i) not in keep_final:
                         continue
                     notes, grid = chart_notes(b, h, i)
                     total.update(V.pattern_stats(notes, grid))
                     stair.update(steps(notes, grid))
                     gaphist.update(gaps(notes, grid))
-                    d, c = shape_weights(notes)
+                    d, cw = shape_weights(notes)
                     delta.update(d)
-                    chord.update(c)
-    print("kept charts: %d / %d (%d density + %d style outliers removed)"
-          % (len(kept), len(charts), len(charts) - len(keep), len(dropped)))
+                    chord.update(cw)
+    print("kept charts: %d / %d (%d custom excluded, %d outliers removed)"
+          % (c["n_kept"], c["n_charts"], c["n_custom"], c["n_outliers"]))
     print("equal-gap pairs %.4f (%d / %d)"
           % (total["eq"] / max(1, total["gaps"]), total["eq"], total["gaps"]))
     print("stair runs %.4f (%d / %d equal-gap runs)"

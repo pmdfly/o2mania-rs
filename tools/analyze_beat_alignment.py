@@ -2,12 +2,15 @@
 """Measure how the real OJN reference charts lock to their song's *instrument
 onsets* -- the keysound mechanic, not the metrical beat.
 
-Pairs each OJN with the whole-song Ogg carried by its OJM (M30 codec 0),
-decodes it with ffmpeg, replays `chartgen::analyze`'s envelope / peak-pick /
-autocorrelation / phase fit, then compares the *playable* note times of the
-reference charts against that grid and onset list. It also opens the other
-OJM samples (M30 codec 5 == W-bank keysounds) to measure the mechanic a
-generated chart has to imitate:
+Runs on the single style-aware kept corpus (31 packs / 1359 charts). Each
+chart gets its song's audio from the whole-song Ogg carried by its OJM
+(M30 codec 0, 99 songs) or, when there is none, from a remix of the OJM's
+W-bank keysounds replayed on the OJN event timeline
+(tools/remix_keysounds.py). It replays `chartgen::analyze`'s envelope /
+peak-pick / autocorrelation / phase fit, then compares the *playable* note
+times of the reference charts against that grid and onset list. It also
+opens the other OJM samples (M30 codec 5 == W-bank keysounds) to measure the
+mechanic a generated chart has to imitate:
 
   * leading silence of the keysound behind a note (note time == sound onset)
   * whether simultaneous notes share a keysound or fire different ones
@@ -41,7 +44,12 @@ import verify_chartgen as V
 ENV_HOP = 512
 MS_PER_MEASURE_NUM = 240000.0
 SEG_MS = 8000.0
-PACKS = ["/data/inputs/O2Jam.zip", "/data/inputs/O2Jam (2).zip", "/data/inputs/O2Jam（3）.zip"]
+def default_packs():
+    import analyze_style_profiles as S
+    return S.default_packs()
+
+
+PACKS = default_packs()
 
 
 def xor4(d, key):
@@ -185,107 +193,138 @@ def chart_notes(b, i):
     return sorted(times), bpm, (durs[i] or 0)
 
 
-def main(paths):
-    packs = {}
+def _songs(paths):
+    """Stream (ojn name, ojn bytes, original ogg or None, ojm bytes) per pack."""
     for z in paths:
         with zipfile.ZipFile(z) as f:
-            for name in f.namelist():
-                packs[name.lower()] = f.read(name)
-    pairs = []
-    for name, ojn in packs.items():
-        if not name.endswith(".ojn"):
-            continue
-        stem = name[:-4]
-        ogg = ojm_ogg(packs.get(stem + ".ojm", b""))
-        if ogg:
-            pairs.append((name, ojn, ogg))
-    print(f"paired OJN + whole-song Ogg: {len(pairs)}")
+            names = {n.lower(): n for n in f.namelist()}
+            for low, orig in names.items():
+                if not low.endswith(".ojn"):
+                    continue
+                ojm = f.read(names[low[:-4] + ".ojm"]) if low[:-4] + ".ojm" in names else None
+                yield (low, f.read(orig), ojm_ogg(ojm) if ojm is not None else None, ojm)
 
-    phase_hist = Counter()
-    onset_hits = Counter()
-    note_strength, empty_strength = [], []
-    phase_errs, seg_pairs, bpm_errs = [], [], []
-    used = 0
-    for name, ojn, ogg in pairs:
-        pcm, rate = decode_ogg(ogg)
-        if pcm is None or len(pcm) < 44100:
-            continue
-        env = envelope(pcm)
-        onsets = peak_pick(env, rate)
-        abpm = best_bpm(env, rate)
-        if not onsets or abpm <= 0:
-            continue
-        for i in range(3):
-            times, cbpm, dur = chart_notes(ojn, i)
-            if len(times) < 30:
-                continue
-            used += 1
-            bpm_errs.append(abpm / cbpm)
-            # Use the chart's own BPM: the audio-detected tempo is off by
-            # more than 2% for a third of the corpus, and over a whole song
-            # that drift would smear the 16-step phase histogram.
-            grid = 15000.0 / cbpm
-            audio_phase = V.beat_phase(onsets, cbpm)
-            # Onset strength per grid point (max when several onsets share one).
-            gs = defaultdict(float)
-            for t, s in onsets:
-                g = round((t - audio_phase) / grid)
-                if abs(t - (audio_phase + g * grid)) <= 0.4 * grid:
-                    gs[g] = max(gs[g], s)
-            near_t = sorted(t for t, _ in onsets)
-            # Phase histogram relative to the chart's own measure origin,
-            # the same frame verify_chartgen.corpus_style uses.
-            for t in times:
-                g = round(t / grid)
-                phase_hist[g % 16] += 1
-            cphase = fit_phase(times, cbpm, [1.0] * 16)
-            # Circular phase difference in grid steps.
-            d = abs(cphase - audio_phase) % grid
-            phase_errs.append(min(d, grid - d) / grid)
-            for t in times:
-                g = round((t - audio_phase) / grid)
-                j = _bisect(near_t, t)
-                r = min(abs(t - near_t[k]) for k in (j - 1, j, j + 1) if 0 <= k < len(near_t)) \
-                    if near_t else math.inf
-                if r <= 0.2 * grid:
-                    onset_hits["0.2"] += 1
-                if r <= 0.4 * grid:
-                    onset_hits["0.4"] += 1
-                onset_hits["total"] += 1
-                note_strength.append(gs.get(g, 0.0))
-            # Empty grid points in the chart's span for the same measure.
-            span = range(int((times[0] - audio_phase) / grid), int((times[-1] - audio_phase) / grid) + 1)
-            occupied = {round((t - audio_phase) / grid) for t in times}
-            for g in span:
-                if g not in occupied:
-                    empty_strength.append(gs.get(g, 0.0))
-            # 8-second segment energy vs note count.
-            e = Counter()
-            for t, s in onsets:
-                e[int(t // SEG_MS)] += s
-            n = Counter(int(t // SEG_MS) for t in times)
-            for k in set(e) | set(n):
-                seg_pairs.append((e[k], n[k]))
 
-    print(f"usable chart/difficulty pairs: {used}")
-    tot = sum(phase_hist.values())
-    print("\n16-step phase weight (notes per step / uniform expectation):")
+def _accumulate(M, pcm, rate, ojn, i, cbpm, source):
+    env = envelope(pcm)
+    onsets = peak_pick(env, rate)
+    if not onsets:
+        return
+    times, _, _ = chart_notes(ojn, i)
+    if len(times) < 30:
+        return
+    abpm = best_bpm(env, rate)
+    grid = 15000.0 / max(cbpm, 1.0)
+    audio_phase = V.beat_phase(onsets, max(cbpm, 1.0))
+    gs = defaultdict(float)
+    for t, s in onsets:
+        g = round((t - audio_phase) / grid)
+        if abs(t - (audio_phase + g * grid)) <= 0.4 * grid:
+            gs[g] = max(gs[g], s)
+    near_t = sorted(t for t, _ in onsets)
+    m = M[source]
+    for t in times:
+        m["phase_hist"][round(t / grid) % 16] += 1
+        g = round((t - audio_phase) / grid)
+        j = _bisect(near_t, t)
+        r = min(abs(t - near_t[k]) for k in (j - 1, j, j + 1) if 0 <= k < len(near_t)) \
+            if near_t else math.inf
+        if r <= 0.2 * grid:
+            m["hits"]["0.2"] += 1
+        if r <= 0.4 * grid:
+            m["hits"]["0.4"] += 1
+        m["hits"]["total"] += 1
+        m["note_strength"].append(gs.get(g, 0.0))
+    occupied = {round((t - audio_phase) / grid) for t in times}
+    for g in range(int((times[0] - audio_phase) / grid), int((times[-1] - audio_phase) / grid) + 1):
+        if g not in occupied:
+            m["empty_strength"].append(gs.get(g, 0.0))
+    cphase = fit_phase(times, cbpm, [1.0] * 16)
+    d = abs(cphase - audio_phase) % grid
+    m["phase_errs"].append(min(d, grid - d) / grid)
+    if abpm > 0:
+        m["bpm_errs"].append(abpm / cbpm)
+    e, n = Counter(), Counter()
+    for t, s in onsets:
+        e[int(t // SEG_MS)] += s
+    for t in times:
+        n[int(t // SEG_MS)] += 1
+    for k in set(e) | set(n):
+        m["seg_pairs"].append((e[k], n[k]))
+    m["used"] += 1
+
+
+def _report(name, m):
+    tot = sum(m["phase_hist"].values())
+    print(f"\n== {name}: usable chart/difficulty pairs {m['used']} ==")
+    if not tot:
+        return
+    print("16-step phase weight (notes per step / uniform expectation):")
     for k in range(16):
-        w = phase_hist[k] / max(1, tot / 16)
-        print(f"  {k:2d} {phase_hist[k]:7d}  x{w:.3f}")
-    print(f"  odd steps share: {sum(phase_hist[k] for k in range(16) if k % 2) / max(1, tot):.3f}")
-    print("\nonset alignment (fraction of note times):")
+        print(f"  {k:2d} {m['phase_hist'][k]:7d}  x{m['phase_hist'][k] / (tot / 16):.3f}")
+    print(f"  odd steps share: {sum(m['phase_hist'][k] for k in range(16) if k % 2) / tot:.3f}")
+    print("onset alignment (fraction of note times):")
     for k in ("0.2", "0.4"):
-        print(f"  within {k} grid step: {onset_hits[k] / max(1, onset_hits['total']):.3f}")
-    ns, es = statistics.mean(note_strength), statistics.mean(empty_strength)
-    print(f"  onset strength at note grid points {ns:.3f}, empty {es:.3f}, ratio {ns / max(es, 1e-6):.3f}")
-    print(f"  chart-fitted vs audio-fitted phase: median {statistics.median(phase_errs):.3f} grid steps")
-    print(f"  audio BPM / chart BPM median {statistics.median(bpm_errs):.3f}, "
-          f"within 2%: {sum(1 for x in bpm_errs if 0.98 <= x <= 1.02) / len(bpm_errs):.3f}")
-    if len(seg_pairs) > 2:
-        a = np.array([x for x, _ in seg_pairs]); b = np.array([y for _, y in seg_pairs])
+        print(f"  within {k} grid step: {m['hits'][k] / max(1, m['hits']['total']):.3f}")
+    ns = statistics.mean(m["note_strength"]) if m["note_strength"] else 0.0
+    es = statistics.mean(m["empty_strength"]) if m["empty_strength"] else 0.0
+    print(f"  onset strength at note grid points {ns:.3f}, empty {es:.3f}, "
+          f"ratio {ns / max(es, 1e-6):.3f}")
+    print(f"  chart-fitted vs audio-fitted phase: median "
+          f"{statistics.median(m['phase_errs']):.3f} grid steps")
+    print(f"  audio BPM / chart BPM median {statistics.median(m['bpm_errs']):.3f}, "
+          f"within 2%: {sum(1 for x in m['bpm_errs'] if 0.98 <= x <= 1.02) / max(1, len(m['bpm_errs'])):.3f}")
+    if len(m["seg_pairs"]) > 2:
+        a = np.array([x for x, _ in m["seg_pairs"]])
+        b = np.array([y for _, y in m["seg_pairs"]])
         print(f"  8s onset energy vs note count: r = {np.corrcoef(a, b)[0, 1]:.3f}")
-    return phase_hist, tot
+
+
+def main(paths):
+    import analyze_style_profiles as S
+    import remix_keysounds as R
+    packs = [p for p in paths if os.path.isfile(p)] or S.default_packs()
+    corpus = S.style_aware_corpus(packs)
+    allowed = {(k[1], k[2]) for k in corpus["kept"]}
+    def fresh():
+        return dict(phase_hist=Counter(), hits=Counter(), note_strength=[],
+                    empty_strength=[], phase_errs=[], bpm_errs=[], seg_pairs=[], used=0)
+    M = {"original": fresh(), "remix": fresh()}
+    rx = R.Remixer()
+    for name, ojn, ogg, ojm in _songs(packs):
+        rx.reset_song()
+        h = V.header(ojn)
+        if not h:
+            continue
+        orig_pcm, orig_rate = (decode_ogg(ogg) if ogg is not None else (None, 0))
+        if orig_pcm is not None and len(orig_pcm) < 44100:
+            orig_pcm = None
+        for i in range(3):
+            if (name, i) not in allowed:
+                continue
+            cbpm = max(h[0], 1.0)
+            if orig_pcm is not None:
+                _accumulate(M, orig_pcm, orig_rate, ojn, i, cbpm, "original")
+            elif ojm is not None:
+                ev = R.ojn_events(ojn, i)
+                if ev:
+                    dur = (h[2][i] or 180) * 1000.0
+                    pcm = rx.pcm(ev, ojm, dur, key=name)
+                    if np.abs(pcm).max() > 1e-6:
+                        _accumulate(M, pcm, R.RATE, ojn, i, cbpm, "remix")
+    print("whole-song Ogg charts: %d   remixed charts: %d   remix stats %s"
+          % (M["original"]["used"], M["remix"]["used"], rx.stats))
+    for k in ("original", "remix"):
+        _report(k, M[k])
+    comb = fresh()
+    for k in ("original", "remix"):
+        for f in ("phase_hist", "hits"):
+            comb[f].update(M[k][f])
+        for f in ("note_strength", "empty_strength", "phase_errs", "bpm_errs", "seg_pairs"):
+            comb[f].extend(M[k][f])
+        comb["used"] += M[k]["used"]
+    _report("COMBINED (whole 1359-chart corpus)", comb)
+    return comb["phase_hist"], sum(comb["phase_hist"].values())
 
 
 def _bisect(a, x):
@@ -295,102 +334,77 @@ def _bisect(a, x):
 
 
 def keysound_analysis(paths):
-    """The reference charts' note -> OJM keysound relationship."""
-    import struct
-    cache = {}
-    for z in paths:
-        with zipfile.ZipFile(z) as f:
-            for n in f.namelist():
-                cache[n] = f.read(n)
-
-    def xor4(d, key):
-        a = bytearray(d)
-        for i in range(len(a)):
-            a[i] ^= key[i & 3]
-        return bytes(a)
-
-    def m30(raw):
-        if raw[:4] != b"M30\x00" or len(raw) < 28:
-            return {}
-        _, flag, cnt, soff, _, _ = struct.unpack_from("<6i", raw, 4)
-        pos = soff if 28 <= soff < len(raw) else 28
-        out = {}
-        for _ in range(cnt):
-            if pos + 52 > len(raw):
-                break
-            size, codec, _, _, ref, _, _ = struct.unpack_from("<ihhihhi", raw, pos + 32)
-            pos += 52
-            if pos + size > len(raw):
-                break
-            d = raw[pos:pos + size]
-            pos += size
-            if flag == 16:
-                d = xor4(d, b"nami")
-            elif flag == 32:
-                d = xor4(d, b"0412")
-            if d[:4] == b"OggS":
-                out[(1000 + ref) if codec == 0 else ref] = d
-        return out
+    """Note -> keysound over the whole style-aware corpus (streamed by pack)."""
+    import analyze_style_profiles as S
+    import remix_keysounds as R
+    packs = [p for p in paths if os.path.isfile(p)] or S.default_packs()
+    corpus = S.style_aware_corpus(packs)
+    allowed = {(k[1], k[2]) for k in corpus["kept"]}
 
     def leading_silence(ogg):
-        p = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le",
-                            "-ac", "1", "pipe:1"], input=ogg, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL)
-        x = np.frombuffer(p.stdout, dtype="<f4")
-        if x.size == 0:
+        x = R.decode_sample(ogg)
+        if x is None or x.size == 0:
             return None
         pk = float(np.abs(x).max())
         if pk <= 0:
             return None
-        return int(np.argmax(np.abs(x) > pk * 0.05)) / 48000.0 * 1000.0
+        return int(np.argmax(np.abs(x) > pk * 0.05)) / R.RATE * 1000.0
 
-    pairs = [(n[:-4] + ".ojm", n) for n in cache
-             if n.lower().endswith(".ojn") and n[:-4] + ".ojm" in cache]
     lead, chord, diff_ref, same_ref, runs = [], 0, 0, 0, []
-    for ojm, ojn in pairs:
-        sm = m30(cache[ojm])
-        b = cache[ojn]
-        h = V.header(b)
-        if not h:
-            continue
-        bpm, levels, durs, offs = h
-        mm = MS_PER_MEASURE_NUM / bpm
-        for i in range(3):
-            if levels[i] <= 0:
-                continue
-            ev = defaultdict(list)
-            for m, ch, pkg in V.packages(b, offs[i], offs[i + 1]):
-                if not 2 <= ch <= 8:
+    pairs = 0
+    for z in packs:
+        with zipfile.ZipFile(z) as f:
+            names = {n.lower(): n for n in f.namelist()}
+            ojm_cache = {}
+            for low in names:
+                if not low.endswith(".ojn") or low[:-4] + ".ojm" not in names:
                     continue
-                for j, v in enumerate(pkg):
-                    if v[0] and v[2] in (0, 2):
-                        t = round(m * mm + j * mm / max(len(pkg), 1), 2)
-                        ev[t].append((ch - 2, v[0]))
-            run = 0
-            for t in sorted(ev):
-                a = ev[t]
-                if len(a) >= 2:
-                    chord += 1
-                    run += 1
-                    if len({r for _, r in a}) > 1:
-                        diff_ref += 1
-                    else:
-                        same_ref += 1
-                else:
+                ojm = f.read(names[low[:-4] + ".ojm"])
+                sm = {r: d for r, (c, d) in R.m30_samples(ojm).items()
+                      if c == 5 and d[:4] == b"OggS"}
+                b = f.read(names[low])
+                h = V.header(b)
+                if not h:
+                    continue
+                pairs += 1
+                bpm, levels, durs, offs = h
+                mm = MS_PER_MEASURE_NUM / max(bpm, 1.0)
+                for i in range(3):
+                    if (low, i) not in allowed:
+                        continue
+                    ev = defaultdict(list)
+                    for m, ch, pkg in V.packages(b, offs[i], offs[i + 1]):
+                        if not 2 <= ch <= 8:
+                            continue
+                        for j, v in enumerate(pkg):
+                            if v[0] and v[2] in (0, 2):
+                                t = round(m * mm + j * mm / max(len(pkg), 1), 2)
+                                ev[t].append((ch - 2, v[0]))
+                    run = 0
+                    for t in sorted(ev):
+                        a = ev[t]
+                        if len(a) >= 2:
+                            chord += 1
+                            run += 1
+                            if len({r for _, r in a}) > 1:
+                                diff_ref += 1
+                            else:
+                                same_ref += 1
+                        else:
+                            if run:
+                                runs.append(run)
+                            run = 0
                     if run:
                         runs.append(run)
-                    run = 0
-            if run:
-                runs.append(run)
-            # A handful of refs per chart is enough to date the sound onset.
-            for r in list({r for a in ev.values() for _, r in a})[:12]:
-                if r in sm:
-                    q = leading_silence(sm[r])
-                    if q is not None:
-                        lead.append(q)
+                    for r in list({r for a in ev.values() for _, r in a})[:12]:
+                        if r in sm:
+                            q = leading_silence(sm[r])
+                            if q is not None:
+                                lead.append(q)
     print("\n== note -> keysound (the mechanic to approximate) ==")
-    print(f"  OJN/OJM pairs {len(pairs)}   chord times {chord}   "
-          f"different keysounds {diff_ref} ({diff_ref/max(1,chord):.3f}), same {same_ref}")
+    print(f"  OJN/OJM pairs {pairs}   kept charts {len(allowed)}   "
+          f"chord times {chord}   different keysounds {diff_ref} "
+          f"({diff_ref/max(1,chord):.3f}), same {same_ref}")
     rc = Counter(runs)
     print(f"  chord run lengths: 1={rc[1]}  2={rc[2]}  3={rc[3]}  >=4={sum(c for k,c in rc.items() if k>=4)}")
     if lead:
