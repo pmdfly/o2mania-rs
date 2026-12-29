@@ -9,7 +9,7 @@
 
 use crate::game::{self, App};
 use crate::library::{exe_dir, Library, LibraryKind};
-use crate::replay::{self, ReplayFile};
+use crate::replay::{self, ReplayFile, ResourceEntry};
 use crate::songdb::SongEntry;
 use crate::tags::song_files;
 use std::fs;
@@ -140,7 +140,7 @@ pub fn save(file: &ReplayFile) -> Result<PathBuf, String> {
         '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_', _ => c,
     }).collect();
     let id = replay::crc32(&replay::encode(file).map_err(|e| e.to_string())?);
-    let name = format!("{safe}_{file.created_unix_ms}_{id:08x}.{EXT}");
+    let name = format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms);
     let p = dir.join(name);
     let bytes = replay::encode(file).map_err(|e| e.to_string())?;
     fs::write(&p, bytes).map_err(|e| format!("无法保存回放: {e}"))?;

@@ -3190,7 +3190,7 @@ impl Play {
         let bga = Some(bga.unwrap_or_else(|| cover.clone()));
 
         let start_life = score.life;
-        let play = Play {
+        let mut play = Play {
             song,
             chart,
             lyrics: Vec::new(),
@@ -5852,7 +5852,7 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
 }
 
 fn save_current_replay(p: &Play, player: &str, libs: &[crate::library::Library])
-    -> Result<Option<PathBuf>, String> {
+    -> std::result::Result<Option<PathBuf>, String> {
     let Some(f) = replay_from_play(p, player, libs) else { return Ok(None) };
     crate::replay_ui::save(&f).map(Some)
 }
@@ -7142,7 +7142,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut select_play: Option<bool> = None;
     let mut restart_auto: Option<bool> = None;
     let mut favorite_path: Option<PathBuf> = None;
-    let mut replay_save_result: Option<Result<Option<PathBuf>, String>> = None;
+    let mut replay_save_result: Option<std::result::Result<Option<PathBuf>, String>> = None;
     // Replay saving happens inside the `&mut app.screen` arm; these
     // snapshots avoid a second borrow of App.
     let replay_player = app.config.player_name.clone();

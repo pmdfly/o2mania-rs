@@ -606,7 +606,7 @@ def check_multi_select_set():
     # --- static wiring ---
     assert "pub saved_replays: Vec<PathBuf>" in GAME
     assert "saved_replays: Vec::new()," in GAME
-    assert "-> Result<Option<PathBuf>, String>" in GAME
+    assert "-> std::result::Result<Option<PathBuf>, String>" in GAME
     assert "app.saved_replays.push(path)" in GAME
     assert "app.saved_replays.clear();" in GAME
     assert "app.saved_replays.iter().cloned().collect()" in GAME
@@ -624,7 +624,7 @@ def check_multi_select_set():
     assert "app.saved_replays.clear();   // replay viewing must not record replays" in GAME
     assert "if !autoplay {\n                p.recorder = Some(ReplayRecorder {" in GAME
     # Filename carries a content id, so two different songs of one set differ.
-    assert 'format!("{safe}_{file.created_unix_ms}_{id:08x}.{EXT}")' in REPLAY_UI
+    assert 'format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms)' in REPLAY_UI
     assert "replay::crc32(&replay::encode(file)" in REPLAY_UI
     # The set position is recorded in the frozen env and shown in the detail.
     assert "env.set_index = p.set_index as u16;" in GAME
@@ -658,8 +658,9 @@ def check_extension_and_display_name():
     # --- extension: one constant drives scan / save / import / export ---
     assert 'pub const EXT: &str = "omr";' in REPLAY_UI
     assert "if p.extension().and_then(|x| x.to_str()) != Some(EXT)" in REPLAY_UI
-    assert 'format!("{safe}_{file.created_unix_ms}_{id:08x}.{EXT}")' in REPLAY_UI
+    assert 'format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms)' in REPLAY_UI
     assert "if ext == EXT {" in REPLAY_UI
+    assert 'use crate::replay::{self, ReplayFile, ResourceEntry};' in REPLAY_UI
     for text, name in [(REPLAY_UI, "replay_ui.rs"), (REPLAY, "replay.rs"),
                        (GAME, "game.rs"), (RENDER, "render.rs"),
                        (MAIN, "main.rs")]:
