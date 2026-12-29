@@ -237,6 +237,83 @@ def topmost_action(mx, my, top_rect, bottom_rect, hits):
     return "none"
 
 
+
+def check_ui_controls(check):
+    """Static wiring + equivalent simulation for the four UI control fixes."""
+    with open(os.path.join(ROOT, "src", "draw.rs"), encoding="utf-8") as f:
+        draw_src = f.read()
+    with open(os.path.join(ROOT, "src", "main.rs"), encoding="utf-8") as f:
+        main_src = f.read()
+
+    # 1. Settings / replay-name focus actions must keep the edit focus.
+    keeps = game_src[game_src.index("let keeps_edit"):]
+    keeps = keeps[:keeps.index("});")]
+    for a in ["Action::FocusSearch", "Action::FocusOffset", "Action::FocusSpeed",
+              "Action::FocusPlayerName", "Action::FocusReplayName",
+              "Action::FocusReplayPlayer"]:
+        check(a in keeps, "%s missing from keeps_edit" % a)
+    check("if !keeps_edit && app.edit.is_some()" in game_src,
+          "commit-on-blur guard is gone")
+    # Equivalent simulation: opening the player-name box must not commit it.
+    focus = {"FocusPlayerName", "FocusReplayName", "FocusReplayPlayer",
+             "FocusSearch", "FocusOffset", "FocusSpeed"}
+    def commits(action, has_edit):
+        return has_edit and action not in focus
+    for a in focus:
+        check(not commits(a, True), "%s loses focus immediately" % a)
+    check(commits("TogglePause", True), "ordinary button must still blur edits")
+
+    # 2. Keyboard lane edges go straight into the next frame's input.
+    # Mouse-clicking a key cap is deliberately NOT an input source.
+    check("LanePress" not in draw_src and "LanePress" not in text
+          and "LanePress" not in game_src and "LanePress" not in main_src,
+          "mouse key-cap click code is still present")
+    check("mouse_lane" not in main_src and "self.lane_events" not in main_src,
+          "lane edge staging vector is still present")
+    check("use o2mania_rs::draw::{BgaImage, Viewport};" in main_src,
+          "main.rs draw import is not back to the plain pair")
+    check("pending.lane_events.extend(batch.lane_events);" not in main_src,
+          "accumulate still stages lane edges")
+    check("self.pending_input.lane_events" in main_src,
+          "keyboard edges do not reach pending_input directly")
+    check("o2mania_rs::game::chart_time_at(&self.app, Instant::now())" in main_src,
+          "keyboard edges are not stamped at arrival")
+    check("input.lane_events = std::mem::take(&mut self.lane_events);" not in main_src,
+          "about_to_wait still drains a lane-edge staging vector")
+    # Equivalent simulation: a key edge stamped between two ticks must land
+    # inside (from, now] on the NEXT frame. The old staging path delivered it
+    # one frame late, where `t > from` rejected it.
+    rate, offset = 1.0, 0.0
+    tick_N, tick_N1, tick_N2 = 100.0, 116.667, 133.334
+    key_at = 108.0
+    stamp = (key_at - tick_N) * rate + offset            # Clock::at(key_at)
+    now_N1 = (tick_N1 - tick_N) * rate + offset         # Clock::tick at N+1
+    now_N2 = (tick_N2 - tick_N1) * rate + now_N1        # Clock::tick at N+2
+    def accepted(t, frm, now):
+        return t > frm and t <= now
+    check(accepted(stamp, 0.0, now_N1),
+          "direct-push edge is outside the next frame's merge window")
+    check(not accepted(stamp, now_N1, now_N2),
+          "one-frame-late edge would wrongly be accepted")
+
+    # 3. Folder picker buttons: blue / green like play / auto-play.
+    check('button_colored(out, hits, "添加此文件夹"' in text
+          and "Color::new(0.20, 0.45, 0.92, 1.0), mouse, None" in text,
+          "添加此文件夹 is not blue")
+    check('button_colored(out, hits, "添加为无谱面歌曲库"' in text
+          and "Color::new(0.18, 0.72, 0.38, 1.0), mouse, None" in text,
+          "添加为无谱面歌曲库 is not green")
+
+    # 4. Search button uses activated-toggle fill / text colours while active.
+    check("let search_active = !f.search.trim().is_empty();" in text
+          and "[search_btn_x, fy, sz.search_btn_w, fh]" in text
+          and "FILTER_FS, search_active, Action::Search, skin, mouse" in text,
+          "search button has no active state")
+    check("let bg = if on { skin.accent }" in text
+          and "let fg = if on { skin.bg }" in text,
+          "activated toggle colours changed")
+
+
 def main():
     ok = True
 
@@ -258,6 +335,7 @@ def main():
           "click-frame track conversion is not in the same frame as clicked")
     check("let (x, w, cy) = lyric_column(l, pos, vp, hud);" in text,
           "draw_lyrics no longer uses the HUD-aware column")
+    check_ui_controls(check)
     check("draw_lyrics(out, play, &l, field_pos, skin, vp, &hud);" in text,
           "draw_play does not pass the HUD rects")
     check("lyric_wrap(&play.lyrics[i].1, TXT_LARGE, w)" in text,

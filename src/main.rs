@@ -88,7 +88,6 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.lane_down = batch.lane_down;
     // 边沿必须无损累积：原版逐条派发事件队列，每帧只留一个布尔会把
     // 同轨连打压成一次，也让判定时刻被量化到帧。
-    pending.lane_events.extend(batch.lane_events);
     pending.page_up |= batch.page_up;
     pending.page_down |= batch.page_down;
     pending.enter |= batch.enter;
@@ -130,7 +129,6 @@ struct State {
     app: App,
     held: HashSet<PhysicalKey>,
     just: Vec<PhysicalKey>,
-    lane_events: Vec<(u8, bool, f64)>,
     typed: Vec<char>,
     /// Physical key names collected while a binding slot is being captured.
     raw_keys: Vec<String>,
@@ -217,7 +215,6 @@ impl State {
             app,
             held: HashSet::new(),
             just: Vec::new(),
-            lane_events: Vec::new(),
             typed: Vec::new(),
             raw_keys: Vec::new(),
             ime_enabled: false,
@@ -625,7 +622,12 @@ impl ApplicationHandler for State {
                             if let Some(t) =
                                 o2mania_rs::game::chart_time_at(&self.app, Instant::now())
                             {
-                                self.lane_events
+                                // The edge must be in the very next
+                                // game::update's input: routing it through a
+                                // staging vector drained in about_to_wait
+                                // delays it one frame, and advance_to then
+                                // rejects `t <= last_advanced_t`.
+                                self.pending_input.lane_events
                                     .push((lane as u8, key.state == ElementState::Pressed, t));
                             }
                         }
@@ -967,7 +969,6 @@ impl ApplicationHandler for State {
                 input.lane_down[lane] = self.held.contains(&PhysicalKey::Code(code));
             }
         }
-        input.lane_events = std::mem::take(&mut self.lane_events);
         input.key_presses = std::mem::take(&mut self.raw_keys);
         // Ctrl/Command combos are only used for text copy/paste.
         let ctrl = self.held.contains(&PhysicalKey::Code(KeyCode::ControlLeft))

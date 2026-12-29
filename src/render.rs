@@ -700,10 +700,12 @@ fn draw_select(
     );
     let count_x = w - 142.0;
     let search_btn_x = search_x + search_w + FILTER_PAD;
-    button_sized(
+    // 搜索生效时用激活按钮的填充色 / 文字色（与筛选开关同一套 on 状态）。
+    let search_active = !f.search.trim().is_empty();
+    toggle_button(
         out, hits, "搜索",
         [search_btn_x, fy, sz.search_btn_w, fh],
-        FILTER_FS, Action::Search, skin, mouse,
+        FILTER_FS, search_active, Action::Search, skin, mouse,
     );
     let reset_x = search_btn_x + sz.search_btn_w + gap;
     button_sized(
@@ -1498,8 +1500,12 @@ fn draw_libraries(
             button(out, hits, "导出到此文件夹", [w - 288.0, 98.0, 160.0, 36.0], Action::ExportConfirm, skin, mouse);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
         } else {
-            button(out, hits, "添加此文件夹", [w - 496.0, 98.0, 160.0, 36.0], Action::BrowseAdd, skin, mouse);
-            button(out, hits, "添加为无谱面歌曲库", [w - 328.0, 98.0, 200.0, 36.0], Action::BrowseAddSongLib, skin, mouse);
+            button_colored(out, hits, "添加此文件夹", [w - 496.0, 98.0, 160.0, 36.0],
+                           TXT_SMALL, Action::BrowseAdd,
+                           Color::new(0.20, 0.45, 0.92, 1.0), mouse, None);
+            button_colored(out, hits, "添加为无谱面歌曲库", [w - 328.0, 98.0, 200.0, 36.0],
+                           TXT_SMALL, Action::BrowseAddSongLib,
+                           Color::new(0.18, 0.72, 0.38, 1.0), mouse, None);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ClosePanel, skin, mouse);
         }
         // 首行到「添加此文件夹」按钮的间隔，与按钮到上方分隔线的 8px 一致；

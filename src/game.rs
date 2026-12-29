@@ -7036,6 +7036,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 | Action::FocusLevelMax
                 | Action::FocusOffset
                 | Action::FocusSpeed
+                | Action::FocusPlayerName
+                | Action::FocusReplayName
+                | Action::FocusReplayPlayer
         ) || (app.chart_prompt.is_some()
             && !matches!(a, Action::ChartGenConfirm | Action::ChartGenCancel))
     });
