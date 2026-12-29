@@ -377,6 +377,14 @@ impl Chart {
         }
     }
 
+    /// Roll a fresh arrangement, as the original does on every opening. The
+    /// replay path uses `lane_permutation` + `apply_lane_perm` directly so it
+    /// can freeze the ACTUAL permutation instead of rolling again; this
+    /// convenience wrapper stays for live play and the chart tests.
+    pub fn shuffle_lanes(&mut self, seed: u64) {
+        self.apply_lane_perm(&Self::lane_permutation(seed));
+    }
+
     pub fn beat_ms_at(&self, time_ms: f64) -> f64 {
         let mut bpm = self.base_bpm.max(1.0) as f64;
         for t in &self.timings {

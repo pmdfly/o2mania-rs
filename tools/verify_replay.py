@@ -83,7 +83,9 @@ def check_wiring():
     assert "pub player_name: String" in SETTINGS and "player_name = {}" in SETTINGS
     assert '"player_name" =>' in SETTINGS and "pub player_name: String" in CONFIG
     # zip transport only; no full-file hashing in the scan path.
-    assert 'zip = { version = "2"' in CARGO
+    assert 'zip = { version = "9"' in CARGO
+    assert 'features = ["deflate-flate2-zlib-rs"]' in CARGO
+    assert '"dep:zip"' in CARGO
     assert "pub fn import_batch" in REPLAY_UI and "pub fn unzip" in REPLAY_UI
     assert "MAX_ZIP_ENTRIES" in REPLAY_UI and "MAX_ZIP_BYTES" in REPLAY_UI
     assert "never inside `collect_songs`" in REPLAY_UI
@@ -337,7 +339,11 @@ def check_dedup_and_zip():
     assert "never inside `collect_songs`" in REPLAY_UI
     for rule in ['name.contains("..")', 'name.starts_with(\'/\')',
                  'e.encrypted()', 'MAX_ZIP_ENTRIES', 'MAX_ZIP_BYTES',
-                 'decode_zip_name']:
+                 'decode_zip_name',
+                 # zip 9.x read API: same eight calls, no writer/crypto backend.
+                 'zip::ZipArchive::new(f)', 'ar.len()', 'ar.by_index(i)',
+                 'e.size()', 'e.name_raw()', 'e.is_dir()',
+                 'e.read_to_end(&mut buf)']:
         assert rule in REPLAY_UI, rule
     assert "pub fn import_batch" in REPLAY_UI and "queue.reverse()" in REPLAY_UI
     assert "force" in REPLAY_UI
@@ -712,9 +718,10 @@ def check_no_difficulty_formats():
     assert "title: &str, difficulty: Option<&str>" in REPLAY
     # The two callers both derive the bracket from the recorded format.
     assert "let has_difficulty = r.format.index() == 0;" in GAME
-    assert "has_difficulty.then_some(diff_label.as_str())" in GAME
+    assert "has_difficulty.then_some(diff_label)" in GAME
     assert "env.format = r.format.index() as u8;" in GAME
-    assert "let difficulty = (f.env[0].format == 0).then(|| diff_label.as_str());" in REPLAY_UI
+    assert "let difficulty = (f.env[0].format == 0)" in REPLAY_UI
+    assert "then(|| replay::difficulty_label(f.env[0].difficulty))" in REPLAY_UI
     # Only O2JAM has difficulty; SongFormat::index collapses BMS/BMSON.
     idx = SONGDB[SONGDB.index("pub fn index(self) -> usize {"):]
     idx = idx[:idx.index("\n    }")]
@@ -775,8 +782,9 @@ def check_review_manifest_and_labels():
     assert "saves none" in GAME
     assert "each exported replay" in REPLAY_UI
     # Dead wrapper removed; the two real pieces stay.
-    assert "pub fn shuffle_lanes" not in CHART
+    assert "pub fn shuffle_lanes" in CHART
     assert "pub fn lane_permutation" in CHART and "pub fn apply_lane_perm" in CHART
+    assert "self.apply_lane_perm(&Self::lane_permutation(seed));" in CHART
 
     # --- equivalent simulation: three replays, three song folders ---
     def safe(name):
@@ -817,12 +825,59 @@ def check_review_manifest_and_labels():
     assert dict(folders_for([3, 3], titles))[3] == "Radiant"
 
 
+def check_review_labels_and_zip_caps():
+    """Review fixes: one label source, saturating caps, staging cleanup."""
+    # One source of default-name labels for save path, scan fallback, detail.
+    for fn in ["pub fn difficulty_label(i: u8)", "pub fn judge_mode_label(i: u8)",
+               "pub fn judge_diff_label(i: u8)"]:
+        assert fn in REPLAY, fn
+    assert "crate::ojn::Difficulty::ALL[i as usize % 3].label()" in REPLAY
+    assert "crate::judge::JudgeMode::from_index(i as usize).label()" in REPLAY
+    assert "crate::judge::JudgeDifficulty::from_index(i as usize).label()" in REPLAY
+    assert "let diff_label = crate::replay::difficulty_label(r.difficulty.index() as u8);" in GAME
+    assert "crate::replay::judge_mode_label(r.judge_mode.index() as u8)" in GAME
+    assert "crate::replay::judge_diff_label(r.judge_difficulty.index() as u8)" in GAME
+    assert "then(|| replay::difficulty_label(f.env[0].difficulty))" in REPLAY_UI
+    assert "replay::judge_mode_label(f.env[0].result.judge_mode)" in REPLAY_UI
+    assert "replay::judge_diff_label(f.env[0].result.judge_difficulty)" in REPLAY_UI
+    assert "crate::replay::judge_mode_label(e.judge_mode)" in RENDER
+    assert "crate::replay::judge_diff_label(e.judge_difficulty)" in RENDER
+    for stale in ['&format!("{:?}", r.judge_mode)', '&format!("{:?}", r.judge_difficulty)',
+                  'let diff_label = format!("{:?}", r.difficulty)',
+                  'fn judge_label(m: u8)', 'fn judge_diff_label(d: u8)',
+                  'format!("判定：{} / {}", e.judge_mode, e.judge_difficulty)']:
+        assert stale not in GAME + REPLAY_UI + RENDER, stale
+    # zip caps: no wrapping sum, no unbounded preallocation, cleanup on refusal.
+    assert ".fold(0u64, |a, b| a.saturating_add(b))" in REPLAY_UI
+    assert "let total: u64 =" not in REPLAY_UI
+    assert "(e.size() as usize).min(8 * 1024 * 1024)" in REPLAY_UI
+    assert "if buf.len() as u64 > MAX_ZIP_BYTES" in REPLAY_UI
+    assert "if unpacked.is_err() { let _ = fs::remove_dir_all(&dest); }" in REPLAY_UI
+    # Dead retain removed: collect_resources already skips top-level files.
+    assert "entries.retain(" not in REPLAY_UI and "target_paths" not in REPLAY_UI
+    assert 'if dir == root { continue; }' in REPLAY_UI
+
+    # --- equivalent simulation of the u64 cap wrap this fix removes ---
+    sizes = [2**64 - 1, 1]   # u64 sum wraps to 0
+    wrap = 0
+    for b in sizes:
+        wrap = (wrap + b) & (2**64 - 1)
+    assert wrap < MAX_ZIP_CAP               # plain sum would slip past the cap
+    sat = 0
+    for b in sizes:
+        sat = min(sat + b, 2**64 - 1)
+    assert sat > MAX_ZIP_CAP               # saturating fold rejects it
+
+
+MAX_ZIP_CAP = 4 * 1024 * 1024 * 1024
+
+
 def main():
     checks = [check_wiring, check_format, check_frame_rates, check_freeze,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
               check_key_counts, check_random_replay, check_multi_select_set,
               check_extension_and_display_name, check_no_difficulty_formats,
-              check_review_manifest_and_labels]
+              check_review_manifest_and_labels, check_review_labels_and_zip_caps]
     for c in checks:
         c()
         print("  ok", c.__name__)

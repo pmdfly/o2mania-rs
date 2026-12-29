@@ -57,14 +57,14 @@ pub fn scan(app: &App) -> Vec<ReplayRow> {
         // A modified / unsupported file is refused with a notice, not shown.
         let Ok(f) = replay::decode(&bytes) else { continue };
         let title = chart_title(app, &f);
-        let diff_label = difficulty_label(&f);
-        let difficulty = (f.env[0].format == 0).then(|| diff_label.as_str());
+        let difficulty = (f.env[0].format == 0)
+            .then(|| replay::difficulty_label(f.env[0].difficulty));
         let display_name = if f.display_name.is_empty() {
             replay::default_display_name(
                 &title, difficulty, level_of(&f),
                 f.env[0].lane_count as u32,
-                &judge_label(f.env[0].result.judge_mode),
-                &judge_diff_label(f.env[0].result.judge_difficulty),
+                replay::judge_mode_label(f.env[0].result.judge_mode),
+                replay::judge_diff_label(f.env[0].result.judge_difficulty),
                 f.env[0].result.score, &f.player_name,
             )
         } else { f.display_name.clone() };
@@ -77,12 +77,7 @@ pub fn scan(app: &App) -> Vec<ReplayRow> {
     out
 }
 
-fn difficulty_label(f: &ReplayFile) -> String {
-    match f.env[0].difficulty { 0 => "简单", 1 => "普通", _ => "困难" }.into()
-}
 fn level_of(f: &ReplayFile) -> u32 { f.env[0].level as u32 }
-fn judge_label(m: u8) -> String { match m { 0 => "O2JAM", 1 => "MANIA", _ => "判定" }.into() }
-fn judge_diff_label(d: u8) -> String { format!("{d}") }
 
 fn chart_title(app: &App, f: &ReplayFile) -> String {
     let rel = Path::new(&f.chart.rel_path);
@@ -193,8 +188,6 @@ pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
         let _ = game::export_songs(app, dest, &indices);
         let mut entries: Vec<ResourceEntry> = Vec::new();
         collect_resources(dest, dest, &mut entries);
-        let target_paths: Vec<PathBuf> = targets.iter().map(|(p, _)| p.clone()).collect();
-        entries.retain(|e| !target_paths.contains(&dest.join(&e.rel_path)));
         // The program is the only writer of a replay; rewriting the exported
         // copy refreshes its CRC and leaves the installed filename untouched.
         for (target, folder) in &targets {
@@ -274,39 +267,53 @@ pub fn find_duplicate(ctx: &ImportCtx, files: &[PathBuf]) -> Option<usize> {
 
 /// Unpack a store/deflate zip into `import_tmp/<id>/`. Checks entry and size
 /// caps up front, then rejects path traversal, absolute paths, nested zips
-/// and encrypted entries before each individual write.
+/// and encrypted entries before each individual write; a refusal removes the
+/// staging tree. The id is a CRC32 of the zip path, so re-importing the same
+/// pack reuses and clears its staging directory.
 pub fn unzip(path: &Path) -> Result<PathBuf, String> {
     let f = fs::File::open(path).map_err(|e| format!("无法打开压缩包: {e}"))?;
     let mut ar = zip::ZipArchive::new(f).map_err(|e| format!("压缩包格式不支持: {e}"))?;
     if ar.len() > MAX_ZIP_ENTRIES { return Err("压缩包条目过多".into()) }
-    let total: u64 = (0..ar.len()).filter_map(|i| ar.by_index(i).ok().map(|x| x.size())).sum();
+    // Saturating: a crafted central directory can claim sizes whose plain u64
+    // sum wraps past the cap.
+    let total = (0..ar.len()).filter_map(|i| ar.by_index(i).ok().map(|x| x.size()))
+        .fold(0u64, |a, b| a.saturating_add(b));
     if total > MAX_ZIP_BYTES { return Err("压缩包体积过大".into()) }
     let id = format!("{:08x}", replay::crc32(path.to_string_lossy().as_bytes()));
     let dest = exe_dir().join("import_tmp").join(id);
     let _ = fs::remove_dir_all(&dest);
     fs::create_dir_all(&dest).map_err(|e| format!("无法创建临时目录: {e}"))?;
-    for i in 0..ar.len() {
-        let mut e = ar.by_index(i).map_err(|e| format!("读取压缩包条目失败: {e}"))?;
-        if e.encrypted() { return Err("不支持加密压缩包".into()) }
-        let raw_name = e.name_raw();
-        let name = decode_zip_name(raw_name, e.is_dir());
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\')
-            || name.contains(':') || name.to_lowercase().ends_with(".zip") {
-            return Err("压缩包含不安全路径".into())
+    // A refused entry must not leave a half-unpacked staging tree behind.
+    let unpacked: Result<(), String> = (|| {
+        for i in 0..ar.len() {
+            let mut e = ar.by_index(i).map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+            if e.encrypted() { return Err("不支持加密压缩包".into()) }
+            let raw_name = e.name_raw();
+            let name = decode_zip_name(raw_name, e.is_dir());
+            if name.contains("..") || name.starts_with('/') || name.starts_with('\\')
+                || name.contains(':') || name.to_lowercase().ends_with(".zip") {
+                return Err("压缩包含不安全路径".into())
+            }
+            let out = dest.join(&name);
+            if !game::path_under(&dest, &out) { return Err("压缩包路径越界".into()) }
+            if e.is_dir() {
+                fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+                continue;
+            }
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            // Do not preallocate from the declared (untrusted) size: a 4 GiB
+            // entry would allocate before a single byte is decompressed.
+            let mut buf = Vec::with_capacity((e.size() as usize).min(8 * 1024 * 1024));
+            e.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            if buf.len() as u64 > MAX_ZIP_BYTES { return Err("压缩包体积过大".into()) }
+            fs::write(&out, buf).map_err(|e| e.to_string())?;
         }
-        let out = dest.join(&name);
-        if !game::path_under(&dest, &out) { return Err("压缩包路径越界".into()) }
-        if e.is_dir() {
-            fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            continue;
-        }
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut buf = Vec::with_capacity(e.size() as usize);
-        e.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        fs::write(&out, buf).map_err(|e| e.to_string())?;
-    }
+        Ok(())
+    })();
+    if unpacked.is_err() { let _ = fs::remove_dir_all(&dest); }
+    unpacked?;
     Ok(dest)
 }
 

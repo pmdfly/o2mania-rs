@@ -21,7 +21,7 @@ metadata for the corresponding release track.
 | Crate | Range | License | Used for |
 |---|---|---|---|
 | `encoding_rs` | 0.8 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | OJN/BMS text encoding detection and decoding |
-| `zip` | 2 | `MIT OR Apache-2.0` | store/deflate zip import container for batch replay and song import |
+| `zip` | 9 | `MIT` | store/deflate zip import container for batch replay and song import (feature `game`) |
 | `serde_json` | 1 | `MIT OR Apache-2.0` | `.bmson` JSON chart parsing (core, headless) |
 | `winit` | 0.30 | `Apache-2.0` | windowing and input (feature `game`) |
 | `wgpu` | 31 | `MIT OR Apache-2.0` | rendering (feature `game`) |
@@ -34,6 +34,13 @@ metadata for the corresponding release track.
 | `arboard` | 3 | `MIT OR Apache-2.0` | clipboard in text inputs (feature `game`) |
 | `windows` | 0.101 | `MIT OR Apache-2.0` | Media Foundation video BGA, Windows only |
 | `winresource` | 0.1 | `MIT` | build script: embed the icon resource |
+
+`zip` 9.x is MIT-only (the 2.x track was `MIT OR Apache-2.0`); its MSRV
+1.89 is below this crate's `rust-version = 1.100.1`. With
+`default-features = false` and only `deflate-flate2-zlib-rs`, its dependency
+tree is the deflate reader (`flate2` + `zlib-rs`, Zlib), `crc32fast`,
+`indexmap`/`memchr`/`typed-path` and the other permissive families covered by
+the catch-all row below; no compression writer or crypto backend is enabled.
 
 `encoding_rs` carries the additional `BSD-3-Clause` condition for its
 WHATWG-derived encoding data; all three notices (Apache-2.0 / MIT /

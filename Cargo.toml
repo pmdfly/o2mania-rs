@@ -21,12 +21,19 @@ game = [
     "dep:ttf-parser",
     "dep:arboard",
     "dep:windows",
+    "dep:zip",
 ]
 
 [dependencies]
 encoding_rs = "0.8"
 # zip is only a transport container for batch import; stored/deflated entries.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Used by `replay_ui`, which is behind `game`, so headless core tests do not
+# pull it in (and cargo's unused_dependencies lint stays quiet).
+# 9.x: only the decompression backend we actually read. The `deflate`
+# umbrella would also pull zopfli (write side, unused); plain `deflate-flate2`
+# is not enough on its own -- it needs a flate2 backend to compile. MSRV 1.89
+# is below this crate's rust-version 1.100.1.
+zip = { version = "9", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # bmson is JSON; the headless core parses it too, so this is not behind `game`.
 serde_json = "1"
 winit = { version = "0.30", optional = true }

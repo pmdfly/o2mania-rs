@@ -212,6 +212,19 @@ pub fn default_display_name(
     s
 }
 
+/// Labels for `default_display_name`. The save path and the scan fallback
+/// both call these, so an empty display name is filled in exactly as a saved
+/// one (the old paths disagreed: Debug names / uppercase / numeric indices).
+pub fn difficulty_label(i: u8) -> &'static str {
+    crate::ojn::Difficulty::ALL[i as usize % 3].label()
+}
+pub fn judge_mode_label(i: u8) -> &'static str {
+    crate::judge::JudgeMode::from_index(i as usize).label()
+}
+pub fn judge_diff_label(i: u8) -> &'static str {
+    crate::judge::JudgeDifficulty::from_index(i as usize).label()
+}
+
 pub fn trim_name(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }

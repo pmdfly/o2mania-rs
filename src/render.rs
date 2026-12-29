@@ -3003,7 +3003,9 @@ fn draw_replays(
                     // BMS / DJMAX / VOS / generated charts have no EX/NM/HD.
                     format!("等级 {}", e.level)
                 },
-                format!("判定：{} / {}", e.judge_mode, e.judge_difficulty),
+                format!("判定：{} / {}",
+                        crate::replay::judge_mode_label(e.judge_mode),
+                        crate::replay::judge_diff_label(e.judge_difficulty)),
                 format!("下落 {} / 播放档 {} / 轨道 {}..{}", e.scroll_speed,
                         e.music_gear, e.lane_first, e.lane_count + e.lane_first),
                 format!("事件 {} / 资源 {} / 区 {}", r.file.events.len(),

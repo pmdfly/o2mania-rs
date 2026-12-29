@@ -5795,8 +5795,8 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     if rec.events.is_empty() { return None }
     let r = p.to_result();
     // Only O2JAM has EX/NM/HD sections; every other format drops the bracket.
-    let diff_label = format!("{:?}", r.difficulty);
     let has_difficulty = r.format.index() == 0;
+    let diff_label = crate::replay::difficulty_label(r.difficulty.index() as u8);
     let mut f = crate::replay::ReplayFile::default();
     f.created_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
@@ -5805,11 +5805,11 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     f.player_name = crate::replay::trim_name(player, 32);
     f.display_name = crate::replay::default_display_name(
         &r.title,
-        has_difficulty.then_some(diff_label.as_str()),
+        has_difficulty.then_some(diff_label),
         r.level as u32,
         p.lane_count as u32,
-        &format!("{:?}", r.judge_mode),
-        &format!("{:?}", r.judge_difficulty),
+        crate::replay::judge_mode_label(r.judge_mode.index() as u8),
+        crate::replay::judge_diff_label(r.judge_difficulty.index() as u8),
         r.score as u32,
         &f.player_name,
     );
