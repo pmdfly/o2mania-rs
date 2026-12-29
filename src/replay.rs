@@ -191,20 +191,19 @@ impl Default for ReplayFile {
     }
 }
 
-/// `标题[难度][等级][键数][判定类型][判定难度] - 分数 - 玩家名`, where
-/// `[难度]` is present only for O2JAM charts.
+/// `标题|难度|Lv.等级|键数键|判定类型判定-判定难度| - 分数 - 玩家名`。
 /// `difficulty` is `None` for formats with no EX/NM/HD sections (BMS, DJMAX,
-/// VOS, generated charts); the [难度] bracket is then omitted entirely.
+/// VOS, generated charts); that field is then omitted entirely.
 /// `key_count` is the visible-lane count of the frozen env (3 / 5 / 7), so a
-/// 7-key chart played in 5-key mode is labelled [5], not [7].
+/// 7-key chart played in 5-key mode reads `5键`, not `7键`.
 /// The player name and its separator are omitted when the player name is empty.
 pub fn default_display_name(
     title: &str, difficulty: Option<&str>, level: u32, key_count: u32,
     judge_mode: &str, judge_difficulty: &str, score: u32, player: &str,
 ) -> String {
-    let d = difficulty.map(|x| format!("[{x}]")).unwrap_or_default();
+    let d = difficulty.map(|x| format!("{x}|")).unwrap_or_default();
     let mut s = format!(
-        "{title}{d}[{level}][{key_count}][{judge_mode}][{judge_difficulty}] - {score}");
+        "{title}|{d}Lv.{level}|{key_count}键|{judge_mode}判定-{judge_difficulty}| - {score}");
     if !player.trim().is_empty() {
         s.push_str(" - ");
         s.push_str(player.trim());
@@ -622,20 +621,24 @@ mod tests {
     fn default_name_formula() {
         assert_eq!(
             default_display_name("Radiant", Some("EX"), 25, 7, "COOL", "NORMAL", 987654, "P1"),
-            "Radiant[EX][25][7][COOL][NORMAL] - 987654 - P1"
+            "Radiant|EX|Lv.25|7键|COOL判定-NORMAL| - 987654 - P1"
         );
         assert_eq!(
             default_display_name("Radiant", Some("EX"), 25, 5, "COOL", "NORMAL", 987654, ""),
-            "Radiant[EX][25][5][COOL][NORMAL] - 987654"
+            "Radiant|EX|Lv.25|5键|COOL判定-NORMAL| - 987654"
         );
         // No-difficulty formats (BMS / DJMAX / VOS / generated charts).
         assert_eq!(
             default_display_name("Radiant", None, 25, 7, "COOL", "NORMAL", 987654, "P1"),
-            "Radiant[25][7][COOL][NORMAL] - 987654 - P1"
+            "Radiant|Lv.25|7键|COOL判定-NORMAL| - 987654 - P1"
         );
         assert_eq!(
             default_display_name("Radiant", None, 12, 3, "COOL", "HARD", 42, ""),
-            "Radiant[12][3][COOL][HARD] - 42"
+            "Radiant|Lv.12|3键|COOL判定-HARD| - 42"
+        );
+        assert_eq!(
+            default_display_name("花好月元(圆)", Some("简单"), 4, 7, "O2Jam", "普通", 50000, "abc"),
+            "花好月元(圆)|简单|Lv.4|7键|O2Jam判定-普通| - 50000 - abc"
         );
     }
 

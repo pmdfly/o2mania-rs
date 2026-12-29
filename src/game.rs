@@ -1209,9 +1209,10 @@ pub struct LibUi {
     /// Folder picker is also used to choose an export destination; holds the
     /// song indices to export (single or multi-select), or None normally.
     pub export: Option<Vec<usize>>,
-    /// Folder picker opened from the replay manager: export / import mode.
+    /// Folder picker opened from the replay manager (export destination).
     pub replay_export: bool,
-    pub replay_import: bool,
+    /// 0 = not picking, 1 = replay import, 2 = song import.
+    pub import_kind: u8,
 }
 
 /// An export waiting for its ungenerated songs to get charts. The indices
@@ -1283,7 +1284,7 @@ impl LibUi {
     fn new() -> Self {
         Self {
             cursor: 0, rename: None, browse: None, error: None, export: None,
-            replay_export: false, replay_import: false,
+            replay_export: false, import_kind: 0,
         }
     }
 }
@@ -1371,21 +1372,21 @@ pub struct ReplayUi {
     pub rows: Vec<crate::replay_ui::ReplayRow>,
     pub selected: HashSet<usize>,
     pub scroll: usize,
-    pub detail: Option<usize>,
     pub confirm_delete: bool,
     /// (row index, display name, player name) while the rename dialog is open.
     pub rename: Option<(usize, String, String)>,
-    /// Export dialog's "also export songs and charts" switch (default off).
+    /// Only the results-screen naming window may edit the player name.
+    pub rename_player: bool,
+    /// Export path picker's "also export songs and charts" switch (default off).
     pub export_with_resources: bool,
-    /// 0 = replay import, 1 = song import.
-    pub import_mode: u8,
+    /// Song import path picker's "new library" switch (default off).
     pub import_new_lib: bool,
     /// Destination directory kept for the aggregated duplicate prompt.
     pub import_target_dir: PathBuf,
-    /// One aggregated confirmation for duplicate song imports.
-    /// `duplicate_items` is the whole pending batch, `duplicate_paths` the
-    /// subset that was detected as duplicate; the difference still needs
-    /// importing when the user chooses "skip duplicates".
+    /// One aggregated confirmation for duplicate song imports. The worker
+    /// already imported the non-duplicate part, so `duplicate_items` /
+    /// `duplicate_paths` hold only the skipped folders: "continue" imports
+    /// them under the `_2` rule, "skip" imports nothing further.
     pub duplicate_items: Vec<PathBuf>,
     pub duplicate_paths: Vec<PathBuf>,
     pub duplicate_names: Vec<String>,
@@ -1519,12 +1520,15 @@ pub struct App {
     pub replay_ui: ReplayUi,
     /// Replay files saved by the current PLAY set, in play order (an AUTO set
     /// saves none). A multi-select set saves one file per finished song; the
-    /// results-screen "save replay" button selects exactly this batch.
+    /// results-screen "save replay" button opens the naming window for the
+    /// newest of them and never switches to the replay manager.
     pub saved_replays: Vec<PathBuf>,
-    /// The replay whose frozen settings a results-screen "restart" must use.
-    /// Set by start_replay, cleared by reset_set / start_playback / advancing
-    /// to the next song, so it never leaks into a normal PLAY set.
-    pub replay_restart: Option<crate::replay::ReplayFile>,
+    /// Frozen replay for each slot of a replay set; multi-select replay play
+    /// is a real set, so 联播 and 上一首/下一首 reuse the normal queue paths.
+    pub replay_set: Vec<Option<crate::replay::ReplayFile>>,
+    /// This run is a replay viewing, not a live run: results must not offer
+    /// "save replay" and the play screen hides the segment-practice hint.
+    pub replay_viewing: bool,
     /// 批量导入后台任务；Some 时显示进度面板并吞掉输入。
     pub import_job: Option<ImportJob>,
     pub audio: AudioEngine,
@@ -1698,7 +1702,8 @@ impl App {
             drop_hint: false,
             replay_ui: ReplayUi::default(),
             saved_replays: Vec::new(),
-            replay_restart: None,
+            replay_set: Vec::new(),
+            replay_viewing: false,
             import_job: None,
             audio,
             font,
@@ -2816,6 +2821,8 @@ pub struct Play {
     /// 分段练习：谱面时刻（毫秒）的起点 / 终点。
     pub seg_start: Option<f64>,
     pub seg_end: Option<f64>,
+    /// 本局设置过区间练习；这类局不生成回放。
+    pub seg_used: bool,
     /// LRC lyrics, shown only when the declared video BGA cannot be played.
     /// Each entry is (time in ms, text); the renderer picks the current line.
     pub lyrics: Vec<(f64, String)>,
@@ -3242,6 +3249,7 @@ impl Play {
             bat_factor: 1.0,
             seg_start: None,
             seg_end: None,
+            seg_used: false,
             sel_once: false,
             paused: false,
             midi: midi_player,
@@ -3293,6 +3301,20 @@ impl Play {
         self.last_advanced_t = self.now_ms.max(0.0);
     }
 
+    /// Keep `lane_cursor[lane]` on the first Pending note of the lane.
+    /// Every path that changes a note's state calls this; without it the
+    /// cursor stalls on already-judged notes and `on_press` cannot see the
+    /// next ones, so correctly hit notes later expire as MISS. Monotonic,
+    /// so the total work across a song is O(notes).
+    fn advance_lane_cursor(&mut self, lane: usize) {
+        let mut c = self.lane_cursor[lane];
+        while c < self.lane_index[lane].len()
+            && self.notes[self.lane_index[lane][c]].state != NoteState::Pending {
+            c += 1;
+        }
+        self.lane_cursor[lane] = c;
+    }
+
     fn flash(&mut self, grade: u32, lane: usize, t: f64) {
         // Grade 0 is O2Mania's "outside the window": no judgement is shown.
         // Feedback is stamped with the judgement's own chart time, not the
@@ -3334,6 +3356,7 @@ impl Play {
             };
             self.score.apply(grade);
             self.flash(grade, lane, now);
+            self.advance_lane_cursor(lane);
         }
     }
 
@@ -3470,7 +3493,7 @@ impl Play {
             let start = self.lane_cursor[lane];
             let list = &self.lane_index[lane];
             let mut found = None;
-            for k in start..(start + 8).min(list.len()) {
+            for k in start..list.len() {
                 let idx = list[k];
                 if self.notes[idx].state != NoteState::Pending {
                     continue;
@@ -3503,6 +3526,7 @@ impl Play {
                 self.holding[lane] = Some(idx);
             }
         }
+        self.advance_lane_cursor(lane);
     }
 
     fn on_release(&mut self, lane: usize, now: f64) {
@@ -3543,6 +3567,7 @@ impl Play {
             self.seg_end = Some((t + len).min(self.chart.duration_ms));
         }
         self.sel_once = false;
+        self.seg_used = true;
         self.rebuild_points();
     }
 
@@ -3552,6 +3577,7 @@ impl Play {
             if t > a + 1000.0 {
                 self.seg_end = Some(t.min(self.chart.duration_ms));
                 self.sel_once = false;
+                self.seg_used = true;
             }
         }
         self.rebuild_points();
@@ -3659,18 +3685,6 @@ impl Play {
         true
     }
 
-    /// Windows' modal move/size loop withholds redraws while the audio thread
-    /// keeps playing. Deduct that real-time gap from the chart clock and put
-    /// the BGM back at the same chart instant, so the first frame back cannot
-    /// batch MISS / tail judgements or leave sound seconds ahead of the chart.
-    /// `update` clears the shared mute flag on the resumed frame.
-    pub fn freeze_window(&mut self, audio: &AudioEngine) {
-        if self.paused { return }
-        let _gap_ms = self.clock.hold();
-        audio.set_muted(true);
-        audio.resync(self.now_ms);
-    }
-
     pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
         // `-` / `=` change the falling speed only: the render layer's approach
         // time, never the chart clock, judgement, auto track or duration.
@@ -3680,7 +3694,9 @@ impl Play {
             self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
         }
         // F7 pause: the clock loses real time instead of advancing, and the
-        // shared mute flag freezes samples already sounding.
+        // shared mute flag freezes samples already sounding. A window drag is
+        // NOT a pause: the chart clock keeps real time and the audio thread
+        // keeps playing, so playback simply continues.
         if self.paused {
             self.clock.hold();
             audio.set_muted(true);
@@ -3844,10 +3860,12 @@ impl Play {
                                 self.auto_holding[lane] = Some(idx);
                             }
                         }
+                        self.advance_lane_cursor(lane);
                     } else if self.auto_holding[lane] == Some(idx) {
                         self.vos_key_off(lane);
                         self.auto_holding[lane] = None;
                         self.notes[idx].state = NoteState::Done;
+                        self.advance_lane_cursor(lane);
                         self.score.apply(self.rule.max_grade());
                     } else {
                         self.vos_key_off(lane);
@@ -3914,7 +3932,11 @@ impl Play {
             }
             Step::Point(PointKind::Expire(idx)) => {
                 let lane = self.notes[idx].note.lane;
-                if lane >= LANE_COUNT || self.notes[idx].state != NoteState::Pending {
+                if lane >= LANE_COUNT { return false; }
+                // The deadline has passed for this note: skip every note in
+                // this lane that is no longer Pending, hit or missed alike.
+                self.advance_lane_cursor(lane);
+                if self.notes[idx].state != NoteState::Pending {
                     return false;
                 }
                 let faded = matches!(self.notes[idx].note.kind, NoteKind::Hold { .. });
@@ -3922,12 +3944,7 @@ impl Play {
                 self.score.apply(MISS);
                 if self.holding[lane] == Some(idx) { self.holding[lane] = None; }
                 self.flash(MISS, lane, t);
-                let mut c = self.lane_cursor[lane];
-                while c < self.lane_index[lane].len()
-                    && self.notes[self.lane_index[lane][c]].state != NoteState::Pending {
-                    c += 1;
-                }
-                self.lane_cursor[lane] = c;
+                self.advance_lane_cursor(lane);
             }
             Step::Point(PointKind::SegmentEnd) => {
                 if let Some((_, end)) = self.segment() {
@@ -4460,12 +4477,14 @@ fn commit_edit(app: &mut App) {
             save_cfg(app);
         },
         EditField::ReplayName | EditField::ReplayPlayer => {
+            // Only the results-screen naming window may edit the player name.
+            let can_edit_player = app.replay_ui.rename_player;
             // End the &mut borrow of `rename` before save_cfg(&mut App).
             let mut new_player: Option<String> = None;
             if let Some((_, d, p)) = &mut app.replay_ui.rename {
                 if field == EditField::ReplayName {
                     *d = crate::replay::trim_name(&text, crate::replay::MAX_DISPLAY_NAME);
-                } else {
+                } else if can_edit_player {
                     *p = crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
                     new_player = Some(p.clone());
                 }
@@ -5078,6 +5097,7 @@ fn apply_replay_env(audio: &AudioEngine, p: &mut Play,
     p.survival = e.survival;
     p.seg_start = (e.seg_start >= 0.0).then_some(e.seg_start);
     p.seg_end = (e.seg_end >= 0.0).then_some(e.seg_end);
+    p.seg_used = e.seg_start >= 0.0 || e.seg_end >= 0.0;
     p.sel_once = e.sel_once;
     p.rebuild_auto_events();
     p.rebuild_points();
@@ -5151,6 +5171,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
         env.as_ref().map(|e| PlayRandom { seed: e.random_seed, perm: e.random_perm }),
     ) {
         Ok(mut p) => {
+            app.replay_viewing = replay.map_or(false, |(_, view)| view);
             // A live finish records a replay. AUTO skips this, and plain
             // replay viewing clears it again (do not record a replay of a
             // replay). A results-screen restart keeps the recorder so the
@@ -5189,7 +5210,8 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
 
 fn reset_set(app: &mut App) {
     app.saved_replays.clear();
-    app.replay_restart = None;
+    app.replay_set.clear();
+    app.replay_viewing = false;
     app.set_list.clear();
     app.set_index = 0;
     app.set_total = 0;
@@ -5228,7 +5250,8 @@ fn shuffle_rows(rows: &mut [Row]) {
 /// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
 fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<Screen> {
     app.saved_replays.clear();
-    app.replay_restart = None;
+    app.replay_set.clear();
+    app.replay_viewing = false;
     if list.is_empty() {
         set_notice(app, "没有选中的歌曲".into());
         return None;
@@ -5259,13 +5282,15 @@ fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<S
 fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
     // 进入这一首时的血量：播放页「重新开始」回到它，而不是回满。
     app.set_entry_life = app.set_life;
-    // A replay-derived restart is a single song; the frozen env must not leak
-    // into later songs of a normal set.
-    let rf = if idx == 1 { app.replay_restart.clone() } else { None };
     while idx >= 1 && idx <= app.set_total {
         app.set_index = idx;
+        let rf = replay_at(app, idx);
+        if let Some(f) = &rf {
+            app.set_life = f.env[0].start_life;
+            app.set_entry_life = app.set_life;
+        }
         let (row, autoplay) = app.set_list[idx - 1];
-        let setup = if idx == 1 { rf.as_ref().map(|f| (f, false)) } else { None };
+        let setup = rf.as_ref().map(|f| (f, true));
         if let Some(s) = start_song(app, row, autoplay, setup) {
             return Some(s);
         }
@@ -5288,8 +5313,8 @@ fn start_prev(app: &mut App) -> Option<Screen> {
     while idx >= 1 {
         app.set_index = idx;
         let (row, autoplay) = app.set_list[idx - 1];
-        let rf = app.replay_restart.clone();
-        if let Some(s) = start_song(app, row, autoplay, rf.as_ref().map(|f| (f, false))) {
+        let rf = replay_at(app, idx);
+        if let Some(s) = start_song(app, row, autoplay, rf.as_ref().map(|f| (f, true))) {
             return Some(s);
         }
         idx -= 1;
@@ -5306,8 +5331,13 @@ fn restart_current(app: &mut App) -> Option<Screen> {
     // Coming from a replay's results screen: re-open with the SAME frozen
     // chart arrangement (branch seed / lane permutation / key count / env),
     // but as a live run, so the new attempt can itself be saved.
-    let rf = app.replay_restart.clone();
+    let rf = replay_at(app, idx);
     start_song(app, row, autoplay, rf.as_ref().map(|f| (f, false)))
+}
+
+/// Frozen replay for a set slot; None for ordinary PLAY / AUTO slots.
+fn replay_at(app: &App, idx: usize) -> Option<crate::replay::ReplayFile> {
+    app.replay_set.get(idx.saturating_sub(1)).cloned().flatten()
 }
 
 fn row_from(song: usize, d: u8) -> Row {
@@ -5488,7 +5518,7 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
         *entry
     };
     app.set_life = app.set_entry_life;
-    let rf = app.replay_restart.clone();
+    let rf = replay_at(app, idx);
     start_song(app, row, auto, rf.as_ref().map(|f| (f, false)))
 }
 
@@ -5701,6 +5731,47 @@ fn default_import_target(app: &App) -> PathBuf {
         .unwrap_or_else(|| crate::library::exe_dir().join("assets").join("songs"))
 }
 
+/// Folder picker kind: 1 = replay files only, 2 = song folders only.
+pub const IMPORT_REPLAY: u8 = 1;
+pub const IMPORT_SONG: u8 = 2;
+
+/// Expand zip transport packs before type classification. `unzip` rejects
+/// nested zips, so one level is enough; a bad pack becomes a notice.
+fn expand_zips(app: &mut App, items: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in items {
+        if p.extension().and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case("zip")) {
+            match crate::replay_ui::unzip(&p) {
+                Ok(d) => {
+                    if let Ok(rd) = fs::read_dir(&d) {
+                        for e in rd.flatten() { out.push(e.path()); }
+                    }
+                }
+                Err(e) => set_notice(app, e),
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Automatic classification for drag-and-drop: `.omr` files are replays,
+/// directories are song folders. The two import buttons pick just one side.
+fn split_import(items: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut replays = Vec::new();
+    let mut songs = Vec::new();
+    for p in items {
+        if p.is_dir() { songs.push(p); }
+        else if p.extension().and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)) {
+            replays.push(p);
+        }
+    }
+    (replays, songs)
+}
+
 /// Start a worker-driven batch import; the progress panel mirrors `done/total`.
 pub fn start_import(app: &mut App, items: Vec<PathBuf>, target: PathBuf, force: bool) {
     let total = items.len();
@@ -5717,36 +5788,6 @@ pub fn start_import(app: &mut App, items: Vec<PathBuf>, target: PathBuf, force: 
         d.store(total, Relaxed);
     });
     app.import_job = Some(ImportJob { done, total, target, outcome });
-}
-
-/// Song imports ask ONCE (aggregated) when duplicates exist. Replay files
-/// are deduplicated by content without a prompt; song folders skipped by the
-/// worker are offered the same aggregated prompt afterwards.
-fn import_with_ask(app: &mut App, items: Vec<PathBuf>, target: PathBuf, mode: u8) {
-    if mode == 1 {
-        let ctx = crate::replay_ui::ctx(app);
-        let mut dups = Vec::new();
-        let mut dup_paths = Vec::new();
-        for it in &items {
-            if !it.is_dir() { continue }
-            let files: Vec<PathBuf> = fs::read_dir(it).ok().into_iter().flatten().flatten()
-                .map(|e| e.path()).filter(|p| p.is_file()).collect();
-            if !files.is_empty() && crate::replay_ui::find_duplicate(&ctx, &files).is_some() {
-                dups.push(it.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                dup_paths.push(it.clone());
-            }
-        }
-        if !dups.is_empty() {
-            app.replay_ui.duplicate_names = dups;
-            app.replay_ui.duplicate_paths = dup_paths;
-            app.replay_ui.duplicate_items = items;
-            app.replay_ui.import_target_dir = target;
-            set_notice(app, format!("有 {} 首歌曲与曲库重复，请选择是否继续导入",
-                app.replay_ui.duplicate_names.len()));
-            return;
-        }
-    }
-    start_import(app, items, target, false);
 }
 
 /// Mirror the worker's counter; on completion rescan and repopulate the list.
@@ -5791,6 +5832,9 @@ fn identity_rel(libs: &[crate::library::Library], p: &Path) -> String {
 /// copy only, never a source of playback state.
 fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     -> Option<crate::replay::ReplayFile> {
+    // A run that used segment practice has a truncated / looping chart time
+    // axis, so its event stream is not a complete replay.
+    if p.seg_used { return None }
     let rec = p.recorder.as_ref()?;
     if rec.events.is_empty() { return None }
     let r = p.to_result();
@@ -5869,22 +5913,24 @@ fn open_replay_export(app: &mut App) -> Option<Screen> {
     None
 }
 
-/// Open the folder picker for song / replay import.
-fn open_replay_import(app: &mut App) -> Option<Screen> {
-    app.lib_ui.replay_import = true;
+/// Open the folder picker for replay / song import. Each button imports
+/// ONLY its own type; drag-and-drop uses `split_import` to decide both.
+fn open_import_picker(app: &mut App, kind: u8) -> Option<Screen> {
+    app.lib_ui.import_kind = kind;
+    app.replay_ui.import_new_lib = false;
     app.screen = Screen::Libraries;
     open_browse(&mut LibCtx { libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false });
     None
 }
 
-/// Folder picker confirmed: dispatch to replay import / song import with
-/// optional new-library creation, then return to the replay manager.
+/// Folder picker confirmed: dispatch to replay export / replay import /
+/// song import, each with only its own file types.
 fn confirm_replay_import(app: &mut App) -> Option<Screen> {
     let dir = app.lib_ui.browse.as_ref().map(|b| b.dir.clone());
     app.lib_ui.browse = None;
-    let was_import = app.lib_ui.replay_import;
+    let kind = app.lib_ui.import_kind;
     let was_export = app.lib_ui.replay_export;
-    app.lib_ui.replay_import = false;
+    app.lib_ui.import_kind = 0;
     app.lib_ui.replay_export = false;
     if let Some(d) = dir {
         if was_export {
@@ -5895,61 +5941,101 @@ fn confirm_replay_import(app: &mut App) -> Option<Screen> {
                 Ok(n) => set_notice(app, format!("已导出 {n} 个回放")),
                 Err(e) => set_notice(app, e),
             }
-        } else if was_import {
-            if app.replay_ui.import_new_lib {
-                let kind = if app.replay_ui.import_mode == 1 {
-                    crate::library::LibraryKind::Song
-                } else {
-                    crate::library::LibraryKind::Chart
-                };
-                if crate::replay_ui::ensure_library(app, &d, kind) {
+        } else if kind != 0 {
+            if kind == IMPORT_SONG && app.replay_ui.import_new_lib {
+                if crate::replay_ui::ensure_library(app, &d,
+                                                    crate::library::LibraryKind::Song) {
                     save_libraries(&app.libraries);
                 }
             }
-            // Import the folder's own contents as one batch item.
-            let items = fs::read_dir(&d).ok().into_iter().flatten().flatten()
-                .map(|e| e.path()).collect::<Vec<_>>();
-            import_with_ask(app, items, d.clone(), app.replay_ui.import_mode);
+            let items = expand_zips(app, fs::read_dir(&d).ok().into_iter()
+                .flatten().flatten().map(|e| e.path()).collect::<Vec<_>>());
+            let (replays, songs) = split_import(items);
+            let picked = if kind == IMPORT_REPLAY { replays } else { songs };
+            start_import(app, picked, d.clone(), false);
         }
     }
-    Some(Screen::Replays)
+    if kind == IMPORT_SONG { Some(Screen::Libraries) } else { Some(Screen::Replays) }
 }
 
-/// Start a replay viewing: same Play::new, same judgement path, with the
-/// event stream injected by Play::update instead of live keyboard edges.
+/// Resolve a recorded chart identity to a playable row.
+fn replay_row(app: &App, f: &crate::replay::ReplayFile) -> Option<Row> {
+    let rel = std::path::Path::new(&f.chart.rel_path);
+    let idx = app.songs.iter().position(|s| s.path.ends_with(rel))?;
+    let diff = crate::ojn::Difficulty::ALL
+        .get(f.env[0].difficulty as usize).copied()
+        .unwrap_or(crate::ojn::Difficulty::Easy);
+    Some(Row { song: idx, difficulty: diff })
+}
+
+/// Start selected replays as a real set: 联播 and 上一首/下一首 go through
+/// the same `set_list` / `start_at` paths as a multi-select PLAY set.
 fn start_replay(app: &mut App) -> Option<Screen> {
-    let i = *app.replay_ui.selected.iter().next()?;
-    let row = app.replay_ui.rows.get(i)?.clone();
-    if row.missing {
+    let indices: Vec<usize> = app.replay_ui.selected.iter().copied()
+        .filter(|&i| i < app.replay_ui.rows.len()).collect();
+    if indices.is_empty() {
+        set_notice(app, "请先选择要播放的回放".into());
+        return None;
+    }
+    let mut list: Vec<(Row, bool)> = Vec::new();
+    let mut set: Vec<Option<crate::replay::ReplayFile>> = Vec::new();
+    let mut skipped = 0usize;
+    for i in indices {
+        let row = app.replay_ui.rows[i].clone();
+        let target = (!row.missing).then(|| replay_row(app, &row.file)).flatten();
+        if let Some(t) = target {
+            list.push((t, false));
+            set.push(Some(row.file));
+        } else {
+            skipped += 1;
+        }
+    }
+    if list.is_empty() {
         set_notice(app, "找不到该回放对应的谱面，请先导入歌曲".into());
         return None;
     }
-    let rel = std::path::Path::new(&row.file.chart.rel_path);
-    let idx = app.songs.iter().position(|s| s.path.ends_with(rel))?;
-    let diff = crate::ojn::Difficulty::ALL
-        .get(row.file.env[0].difficulty as usize).copied()
-        .unwrap_or(crate::ojn::Difficulty::Easy);
-    let target = Row { song: idx, difficulty: diff };
-    // A replay is its own one-song set. Without this the results screen's
-    // restart would read a stale (or empty) set_list from an earlier run.
-    app.set_list = vec![(target, false)];
-    app.set_total = 1;
+    if skipped > 0 { set_notice(app, format!("已跳过 {skipped} 份谱面缺失的回放")); }
+    app.set_list = list;
+    app.set_total = app.set_list.len();
     app.set_index = 1;
     app.set_results.clear();
     app.results_scroll = 0;
     app.saved_replays.clear();   // replay viewing must not record replays
-    app.set_life = row.file.env[0].start_life;
+    app.replay_set = set;
+    app.replay_viewing = true;
+    app.set_life = replay_at(app, 1).map_or(1000, |f| f.env[0].start_life);
     app.set_entry_life = app.set_life;
-    let screen = start_song(app, target, false, Some((&row.file, true)))?;
-    // Play::new / apply_replay_env consumed the frozen seed + permutation, so
-    // the same chart arrangement is already in place; remember it for restart.
-    app.replay_restart = Some(row.file);
-    Some(screen)
+    start_at(app, 1)
 }
 
 
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
-fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
+/// Visible replay rows in this frame: draw_replays emits exactly one
+/// `ReplayToggleRow` hit per drawn row, so wheel / ▲▼ / track conversion all
+/// share the renderer's `max_rows` without duplicating the viewport math.
+fn replay_visible_rows(hits: &[Hit]) -> usize {
+    hits.iter().filter(|h| matches!(h.action, Action::ReplayToggleRow(_))).count()
+}
+
+/// Largest start row that still fills the list; every scroll source clamps here.
+fn replay_max_scroll(app: &App, hits: &[Hit]) -> usize {
+    app.replay_ui.rows.len().saturating_sub(replay_visible_rows(hits))
+}
+
+/// Leave the results screen to Select with the whole set state cleared.
+fn leave_results(app: &mut App) {
+    app.replay_set.clear();
+    app.replay_viewing = false;
+    app.saved_replays.clear();
+    app.audio.clear_bank();
+    app.set_list.clear();
+    app.set_index = 0;
+    app.set_total = 0;
+    app.set_results.clear();
+    app.results_scroll = 0;
+}
+
+fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
     // 「触发选择或取消选择即视为已选信息变化」：动作发生时清掉正在显示的
     // 警告，让它立刻恢复已选歌曲信息。事件驱动，不产生每帧成本。
     if matches!(
@@ -5969,7 +6055,6 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             app.replay_ui.rows = crate::replay_ui::scan(app);
             app.replay_ui.selected.clear();
             app.replay_ui.scroll = 0;
-            app.replay_ui.detail = None;
             Some(Screen::Replays)
         }
         Action::CloseReplays => Some(Screen::Select),
@@ -5985,11 +6070,6 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             else { app.replay_ui.selected = (0..n).collect() }
             None
         }
-        Action::ReplayView => {
-            app.replay_ui.detail = app.replay_ui.selected.iter().copied().next()
-                .or_else(|| (!app.replay_ui.rows.is_empty()).then_some(0));
-            None
-        }
         Action::ReplayPlay => start_replay(app),
         Action::ReplayExport => open_replay_export(app),
         Action::ReplayExportResources => {
@@ -6003,12 +6083,12 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             crate::replay_ui::delete(&paths);
             app.replay_ui.selected.clear();
             app.replay_ui.confirm_delete = false;
-            app.replay_ui.detail = None;
             app.replay_ui.rows = crate::replay_ui::scan(app);
             None
         }
         Action::ReplayDeleteCancel => { app.replay_ui.confirm_delete = false; None }
-        Action::ReplayImport => open_replay_import(app),
+        Action::ReplayImport => open_import_picker(app, IMPORT_REPLAY),
+        Action::ImportSongs => open_import_picker(app, IMPORT_SONG),
         Action::ReplayImportNewLib => {
             app.replay_ui.import_new_lib = !app.replay_ui.import_new_lib;
             None
@@ -6018,17 +6098,23 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             let i = app.replay_ui.selected.iter().copied().next().unwrap_or(0);
             if let Some(r) = app.replay_ui.rows.get(i) {
                 app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
+                // Renaming in the manager must not change the player name.
+                app.replay_ui.rename_player = false;
                 open_edit(app, EditField::ReplayName);
             }
             None
         }
         Action::ReplayNameConfirm => {
+            // Results-screen naming returns to Select after the save; the
+            // manager's rename stays on the manager page.
+            let from_results = matches!(&app.screen, Screen::Results);
+            let can_edit_player = app.replay_ui.rename_player;
             // A click on 保存 does not go through the Enter-key commit path.
             if let Some((field, text)) = app.edit.take() {
                 if let Some((_, d, p)) = &mut app.replay_ui.rename {
                     if field == EditField::ReplayName {
                         *d = crate::replay::trim_name(&text, crate::replay::MAX_DISPLAY_NAME);
-                    } else if field == EditField::ReplayPlayer {
+                    } else if field == EditField::ReplayPlayer && can_edit_player {
                         *p = crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
                     }
                 }
@@ -6040,39 +6126,41 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                         Err(e) => set_notice(app, e),
                     }
                 }
-                app.config.player_name = p;
-                save_cfg(app);
+                if can_edit_player {
+                    app.config.player_name = p;
+                    save_cfg(app);
+                }
                 app.replay_ui.rows = crate::replay_ui::scan(app);
             }
             app.edit = None;
-            None
+            if from_results {
+                leave_results(app);
+                Some(Screen::Select)
+            } else {
+                None
+            }
         }
         Action::ReplayNameCancel => { app.replay_ui.rename = None; app.edit = None; None }
         Action::SaveReplay => {
-            // Every finished song was already written to disk. Select exactly
-            // this set's files (not just the newest one) so a multi-select
-            // run can be exported / renamed / deleted as a batch.
+            // Only the naming dialog opens; no jump to the replay manager.
+            // The current run's files were already written at p.done.
             app.replay_ui.rows = crate::replay_ui::scan(app);
             let paths: std::collections::HashSet<PathBuf> =
                 app.saved_replays.iter().cloned().collect();
             app.replay_ui.selected = app.replay_ui.rows.iter().enumerate()
                 .filter(|(_, r)| paths.contains(&r.path))
                 .map(|(i, _)| i).collect();
-            app.replay_ui.scroll = 0;
-            app.replay_ui.detail = None;
-            app.replay_ui.rename = None;
-            if app.replay_ui.selected.is_empty() {
-                set_notice(app, "本局没有生成回放（自动演奏不录制）".into());
-            } else if app.replay_ui.selected.len() == 1 {
-                // Single song: keep the explicit naming entry.
-                let i = *app.replay_ui.selected.iter().next().unwrap();
-                let r = &app.replay_ui.rows[i];
-                app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
-            } else {
-                set_notice(app, format!("已选中本组 {} 份回放",
-                                       app.replay_ui.selected.len()));
-            }
-            Some(Screen::Replays)
+            let newest = app.replay_ui.selected.iter().copied()
+                .max_by_key(|&i| app.replay_ui.rows[i].file.created_unix_ms);
+            let Some(i) = newest else {
+                set_notice(app, "本局没有生成回放（自动演奏不录制或设置过区间练习）".into());
+                return None;
+            };
+            let r = &app.replay_ui.rows[i];
+            app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
+            app.replay_ui.rename_player = true;
+            open_edit(app, EditField::ReplayName);
+            None
         }
         Action::ImportDuplicatesContinue => {
             let items = std::mem::take(&mut app.replay_ui.duplicate_items);
@@ -6082,24 +6170,19 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             None
         }
         Action::ImportDuplicatesCancel => {
-            let paths = std::mem::take(&mut app.replay_ui.duplicate_paths);
-            let mut items = std::mem::take(&mut app.replay_ui.duplicate_items);
-            items.retain(|p| !paths.contains(p));
-            let target = app.replay_ui.import_target_dir.clone();
-            let skipped = paths.len();
+            // The worker already imported every non-duplicate item; only the
+            // skipped folders await this answer, so do not import them again.
+            let skipped = app.replay_ui.duplicate_paths.len();
             app.replay_ui.duplicate_names.clear();
-            // The non-duplicate part of the batch must still be imported.
-            if !items.is_empty() { start_import(app, items, target, false); }
+            app.replay_ui.duplicate_paths.clear();
+            app.replay_ui.duplicate_items.clear();
+            app.replay_ui.import_target_dir = PathBuf::new();
             set_notice(app, format!("已跳过 {skipped} 首重复歌曲"));
             None
         }
         Action::FocusPlayerName => { open_edit(app, EditField::PlayerName); None }
         Action::FocusReplayName => { open_edit(app, EditField::ReplayName); None }
         Action::FocusReplayPlayer => { open_edit(app, EditField::ReplayPlayer); None }
-        Action::ReplayImportMode => {
-            app.replay_ui.import_mode = 1 - app.replay_ui.import_mode;
-            None
-        }
         Action::ChartGenConfirm => confirm_chart_prompt(app),
         Action::ChartGenCancel => {
             // Also drops a pending `export_after`: cancelling the level
@@ -6137,13 +6220,15 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             open_export(app, idx)
         }
         Action::ExportCancel => {
-            let was_replay = app.lib_ui.replay_export || app.lib_ui.replay_import;
+            let kind = app.lib_ui.import_kind;
+            let was_export = app.lib_ui.replay_export;
             app.lib_ui.export = None;
             app.lib_ui.browse = None;
             app.lib_ui.replay_export = false;
-            app.lib_ui.replay_import = false;
+            app.lib_ui.import_kind = 0;
             app.screen = Screen::Select;
-            if was_replay { return Some(Screen::Replays); }
+            if was_export || kind == IMPORT_REPLAY { return Some(Screen::Replays); }
+            if kind == IMPORT_SONG { return Some(Screen::Libraries); }
             None
         }
         Action::ExportConfirm => {
@@ -6345,12 +6430,20 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
         // 不改动选择。
         Action::ScrollBar(_) => None,
         Action::ScrollTop => {
-            app.select.scroll = 0;
+            if matches!(&app.screen, Screen::Replays) {
+                app.replay_ui.scroll = 0;
+            } else {
+                app.select.scroll = 0;
+            }
             None
         }
         Action::ScrollBottom => {
-            let v = display_repr(app);
-            app.select.scroll = v.len().saturating_sub(1);
+            if matches!(&app.screen, Screen::Replays) {
+                app.replay_ui.scroll = replay_max_scroll(app, hits);
+            } else {
+                let v = display_repr(app);
+                app.select.scroll = v.len().saturating_sub(1);
+            }
             None
         }
         Action::ToggleOrder => {
@@ -6546,26 +6639,16 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             }
             None
         }
-        Action::BackToSelect => match &mut app.screen {
-            Screen::Playing(p) => {
-                // 标记本帧跳过 update，由 update 把当前成绩送进结算页。
-                p.abort = true;
+        Action::BackToSelect => {
+            if matches!(&app.screen, Screen::Playing(_)) {
+                if let Screen::Playing(p) = &mut app.screen { p.abort = true; }
+                None
+            } else if matches!(&app.screen, Screen::Results) {
+                leave_results(app);
+                Some(Screen::Select)
+            } else {
                 None
             }
-            Screen::Results => {
-                // Field-only writes: `&mut app.screen` is still live here, so
-                // take(&mut App) helpers cannot be called from this arm.
-                app.replay_restart = None;
-                app.saved_replays.clear();
-                app.audio.clear_bank();
-                app.set_list.clear();
-                app.set_index = 0;
-                app.set_total = 0;
-                app.set_results.clear();
-                app.results_scroll = 0;
-                Some(Screen::Select)
-            }
-            _ => None,
         },
         Action::RestartSong => {
             // 多选结算页的「重新开始」= 从第一首重播整个连播；播放页按钮
@@ -6939,10 +7022,15 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         if app.chart_prompt.is_some() || app.cover_big.is_some() {
             set_notice(app, "请先完成当前操作再拖入文件".into());
         } else if matches!(app.screen, Screen::Select | Screen::Libraries | Screen::Replays) {
-            let items = std::mem::take(&mut input.dropped_files);
+            let items = expand_zips(app, std::mem::take(&mut input.dropped_files));
+            let (replays, songs) = split_import(items);
+            let mut all = replays;
+            all.extend(songs);
+            // The worker dispatches `.omr` to replay import and directories to
+            // song import by file type; replay dedup is silent, song duplicates
+            // come back as one aggregated prompt.
             let target = default_import_target(app);
-            let mode = app.replay_ui.import_mode;
-            import_with_ask(app, items, target, mode);
+            start_import(app, all, target, false);
         }
     }
     let right = input.right_click.take();
@@ -6986,7 +7074,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
     }
     if let Some(a) = clicked {
-        next = apply_action(app, a);
+        next = apply_action(app, a, hits);
     }
     // 音量滑块：按下时锁定轨道 kind，拖动期间只按指针 x 取值（忽略 y），
     // 松手那一帧再取一次最终值后解锁。快速拖动时指针常在两帧之间越过
@@ -7049,7 +7137,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         if let Some(Action::ToggleRow(s, d)) = hit_at(hits, x, y) {
             // Double-click a row to play just that difficulty, regardless of
             // how many rows are checked.
-            next = apply_action(app, Action::PlayRow(s, d));
+            next = apply_action(app, Action::PlayRow(s, d), hits);
         }
     }
     // 右侧滚动条：点击某段或按住拖动都按指针 y 在整条轨道上的位置换算，
@@ -7060,7 +7148,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     // 按下那一帧的换算坐标取 input.click，与 apply_action 的 clicked 同源：
     // winit 的 CursorMoved 和 MouseInput 是同一批里的独立事件，鼠标位置可能
     // 已经更新，若换算仍用 input.mouse，点在歌曲行上也会把列表滚走。
-    if matches!(&app.screen, Screen::Select) && (input.click.is_some() || input.mouse_held) {
+    if matches!(&app.screen, Screen::Select | Screen::Replays)
+        && (input.click.is_some() || input.mouse_held)
+    {
         let (px, py) = input.click.unwrap_or(input.mouse);
         let track: Vec<&Hit> = hits
             .iter()
@@ -7090,9 +7180,14 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             );
             if in_track && !on_button {
                 let frac = ((py - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                let v = display_repr(app);
-                let max_scroll = v.len().saturating_sub(1);
-                app.select.scroll = (frac * max_scroll as f32).round() as usize;
+                if matches!(&app.screen, Screen::Replays) {
+                    let max_scroll = replay_max_scroll(app, hits);
+                    app.replay_ui.scroll = (frac * max_scroll as f32).round() as usize;
+                } else {
+                    let v = display_repr(app);
+                    let max_scroll = v.len().saturating_sub(1);
+                    app.select.scroll = (frac * max_scroll as f32).round() as usize;
+                }
             }
         }
     }
@@ -7135,7 +7230,6 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut need_commit = false;
     let mut need_clamp = false;
     let mut need_rescan = false;
-    let mut need_reset = false;
     let mut need_save_speed = false;
     let mut speed_step: f32 = 0.0;
     let mut recorded: Option<ResultState> = None;
@@ -7262,10 +7356,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             // Wheel pages the replay list; Esc closes the topmost dialog,
             // otherwise it returns to Select.
             if input.wheel != 0 {
-                const PAGE: usize = 12;
-                let n = app.replay_ui.rows.len();
-                app.replay_ui.scroll = (app.replay_ui.scroll as i32 + input.wheel * PAGE as i32)
-                    .clamp(0, n.saturating_sub(PAGE) as i32) as usize;
+                // 一屏一翻，上界由本帧实际画出的行数决定，矮窗口也不会
+                // 有滚不到的末尾行；与 ▲▼ 和轨道拖动共用同一 clamp。
+                let vis = replay_visible_rows(hits).max(1);
+                let max_scroll = app.replay_ui.rows.len().saturating_sub(vis);
+                app.replay_ui.scroll = (app.replay_ui.scroll as i32
+                    + input.wheel * vis as i32).clamp(0, max_scroll as i32) as usize;
             }
             // The rename dialog's two fields use the generic typed path; only
             // ChartDiff has its own digit/comma filter. Esc closes ONE layer:
@@ -7378,14 +7474,33 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             }
         }
         Screen::Results => {
-            // Esc / 右键返回；回车不再返回选曲。
-            if input.escape {
-                app.audio.clear_bank();
-                need_reset = true;
-                next = Some(Screen::Select);
+            // 命名窗口的两个输入框走通用 typed 路径；与管理页一样，Esc
+            // 一次只关一层：焦点 -> 弹窗 -> 返回选曲。回车提交文本但不关窗。
+            let had_edit = app.edit.is_some();
+            if let Some((field, mut text)) = app.edit.take() {
+                for &ch in &input.typed { text.push(ch); }
+                if input.backspace { text.pop(); }
+                if input.enter {
+                    app.edit = Some((field, text));
+                    need_commit = true;
+                } else if !input.escape {
+                    app.edit = Some((field, text));
+                }
+            }
+            if input.escape && !had_edit {
+                if app.replay_ui.rename.is_some() {
+                    app.replay_ui.rename = None;
+                } else {
+                    // Esc / 右键返回；回车不再返回选曲。
+                    leave_results(app);
+                    next = Some(Screen::Select);
+                }
             } else if input.auto_play || input.play_start {
                 // F5 自动播放 / F6 播放：与播放页同义，按新演奏方式重开
-                // 当前曲；连播队列与槽位成绩都保留，逐首覆盖。
+                // 当前曲；连播队列与槽位成绩都保留，逐首覆盖。命名弹窗
+                // 属于结算页，重开前必须关掉，否则编辑焦点会带进播放页。
+                app.replay_ui.rename = None;
+                app.edit = None;
                 app.results_scroll = 0;
                 restart_auto = Some(input.auto_play);
             }
@@ -7402,9 +7517,6 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     if speed_step != 0.0 {
         set_speed(app, app.config.scroll_speed + speed_step);
-    }
-    if need_reset {
-        reset_set(app);
     }
     // 先落成绩：重试时覆盖同一槽位，结算表读到的就是最新一次。
     if let Some(r) = recorded {
@@ -7438,7 +7550,6 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         next = restart_with_autoplay(app, auto);
     }
     if advance && restart_auto.is_none() && select_play.is_none() {
-        app.replay_restart = None;
         let idx = app.set_index + 1;
         next = start_at(app, idx);
     }

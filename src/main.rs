@@ -193,10 +193,6 @@ struct State {
     animating: bool,
     focused: bool,
     pending_size: Option<(u32, u32)>,
-    /// A Moved / Resized / ScaleFactorChanged event arrived; the next long
-    /// frame gap is a Windows modal move/size loop and must be deducted from
-    /// the chart clock.
-    window_gap_pending: bool,
     /// System scale factor captured once at startup. Runtime changes are
     /// deliberately ignored: all layout and input stay in logical units.
     scale: f32,
@@ -256,7 +252,6 @@ impl State {
             animating: false,
             focused: true,
             pending_size: None,
-            window_gap_pending: false,
             scale: 1.0,
             list_cache: o2mania_rs::game::ListCache::default(),
             clipboard: arboard::Clipboard::new().ok(),
@@ -546,7 +541,6 @@ impl ApplicationHandler for State {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                self.window_gap_pending = true;
                 // Take an Arc clone first: borrowing self.window while also
                 // calling &mut self would not compile.
                 let win = self.window.clone();
@@ -588,7 +582,6 @@ impl ApplicationHandler for State {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
-                self.window_gap_pending = true;
                 // `surface.configure` rebuilds swapchain resources; doing it
                 // for every WM_SIZE during an edge drag stalls the UI thread.
                 self.pending_size = Some((size.width.max(1), size.height.max(1)));
@@ -786,18 +779,13 @@ impl ApplicationHandler for State {
                     &self.list_cache,
                 );
                 let cache_done = Instant::now();
-                // Windows' modal move/size loop stops delivering redraws while
-                // the audio thread keeps playing. Deduct that gap: otherwise
-                // the first frame back batches MISS / tail judgements and the
-                // BGM is seconds ahead of the chart.
-                if self.window_gap_pending && dt > 120.0 {
-                    if let Screen::Playing(p) = &mut self.app.screen {
-                        if !p.paused {
-                            p.freeze_window(&self.app.audio);
-                        }
-                    }
-                }
-                self.window_gap_pending = false;
+                // A Windows modal move/size loop is not a pause: no clock
+                // hold, no mute, no BGM resync. winit re-arms WM_PAINT on
+                // every window message, so redraws keep arriving while the
+                // user drags; if the modal loop withholds a frame completely,
+                // Clock::tick() catches up on real time and advance_to
+                // consumes the gap at each point's own chart time. Playback
+                // (audio thread + chart clock) simply continues.
                 let input = std::mem::take(&mut self.pending_input);
                 self.app.list_visible = scene.list_visible;
                 let rev_before = self.app.layout_rev;

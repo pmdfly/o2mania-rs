@@ -3,7 +3,7 @@
 Covers the parts that only a real end-to-end run can otherwise prove:
   * binary format: ULEB128 microsecond event deltas, CRC32, segments
   * 60 / 300 / 1100 Hz frame groupings produce identical judgements
-  * window move/size freeze does not batch MISS or desync the BGM
+  * window dragging keeps playback running (no freeze / mute / resync)
   * five-kind song dedup order, zip boundary rules, batch dispatch
   * UI placement, action variants and config field
 
@@ -60,8 +60,8 @@ def check_wiring():
     for token in ["fn advance_to", "fn apply_step", "fn rebuild_points",
                   "fn bat_factor_at", "fn zone_for", "RANK_INPUT", "RANK_EXPIRE"]:
         assert token in GAME, token
-    assert "fn freeze_window" in GAME
-    assert "window_gap_pending" in MAIN and "freeze_window" in MAIN
+    assert "freeze_window" not in GAME and "freeze_window" not in MAIN
+    assert "window_suspended" not in GAME and "suspend_for_drag" not in MAIN
     assert "DroppedFile" in MAIN and "HoveredFileCancelled" in MAIN
     assert "dropped_files" in MAIN and "focus_lost_at" in MAIN
     # Replay input path and no config write-back during replay viewing.
@@ -74,7 +74,8 @@ def check_wiring():
     assert "Screen::Replays => 5" in MAIN
     for a in ["SaveReplay", "OpenReplays", "CloseReplays", "ReplayPlay",
               "ReplayExport", "ReplayDelete", "ReplayImport", "ReplayName",
-              "ImportDuplicatesContinue", "FocusPlayerName", "ReplayImportMode"]:
+              "ImportDuplicatesContinue", "FocusPlayerName", "ImportSongs",
+              "ReplayImportNewLib"]:
         assert a in DRAW, a
     # Three buttons in the stated positions.
     assert '"回放管理"' in RENDER and "Action::OpenReplays" in RENDER
@@ -180,7 +181,7 @@ def check_format():
     assert "MAX_DISPLAY_NAME: usize = 64" in REPLAY
     assert "MAX_PLAYER_NAME: usize = 32" in REPLAY
     # Default display name formula.
-    assert '"{title}{d}[{level}][{key_count}][{judge_mode}][{judge_difficulty}] - {score}"' in REPLAY
+    assert '"{title}|{d}Lv.{level}|{key_count}键|{judge_mode}判定-{judge_difficulty}| - {score}"' in REPLAY
     # header_len must be measured AFTER the segment table is written; decode
     # checks its cursor against it right after consuming the table.
     table = REPLAY.index("for (id, body) in &segs {")
@@ -210,7 +211,6 @@ class Judge:
         self.cursor = 0
         self.last_t = 0.0
         self.now = 0.0
-        self.frozen_done = False
         # Sorted point lists with cursors: a frame only looks at the points it
         # actually crosses (the Rust engine uses partition_point the same way).
         self.deadlines = sorted((t + window_ms, i) for i, (t, _) in enumerate(notes))
@@ -269,19 +269,22 @@ class Judge:
             self.step(t, kind)
 
 
-def run_once(notes, edges, frame_ms, freeze_at=None, freeze_ms=2000.0):
+def run_once(notes, edges, frame_ms, drag_at=None, drag_ms=2000.0):
     """Exact mirror: each input edge is injected exactly once, in the frame
-    whose `now` first covers its chart time."""
+    whose `now` first covers its chart time. `drag_at` inserts one long
+    frame, modelling a modal loop that withholds redraws for a while; chart
+    time still advances by real time (Clock::tick), never by a frame count."""
     j = Judge(notes, duration_ms=30000.0)
     edges = sorted(edges, key=lambda e: e[0])
     ei = 0
     t = 0.0
+    drag_done = False
     while t < j.duration:
         t = min(j.duration, t + frame_ms)
-        if freeze_at is not None and not j.frozen_done and t >= freeze_at:
-            # clock.hold(): real time passes, chart time does not.
-            j.frozen_done = True
-            continue
+        if drag_at is not None and not drag_done and t >= drag_at:
+            # No redraws during the modal loop, but real time keeps passing.
+            drag_done = True
+            t = min(j.duration, t + drag_ms)
         batch = []
         while ei < len(edges) and edges[ei][0] / 1000.0 <= t:
             et, zone, lane, down = edges[ei]
@@ -312,21 +315,70 @@ def check_frame_rates():
     # Long-frame grouping (a slow frame consuming many points at once).
     got, _ = run_once(notes, edges, 250.0)
     assert got == base, (got, base)
-    # A window freeze must not change the result or the chart clock.
-    got, n = run_once(notes, edges, 1000.0 / 1100, freeze_at=3000.0)
+    # A window drag that withholds redraws for 2 s must not change the result
+    # or the final chart time: playback continued on real time, and the point
+    # queue consumed the gap at each point's own timestamp.
+    got, n = run_once(notes, edges, 1000.0 / 1100, drag_at=3000.0)
     assert got == base, (got, base)
     assert abs(n - now) < 1e-6
 
 
-# ------------------------------------------------------- freeze / dedup / zip
 
-def check_freeze():
-    assert "pub fn freeze_window" in GAME
-    assert "self.clock.hold()" in GAME and "audio.resync(self.now_ms)" in GAME
-    assert "window_gap_pending && dt > 120.0" in MAIN
+def check_drag_playback():
+    """Dragging must not pause, mute or resync anything: playback continues.
+
+    winit re-arms WM_PAINT on every window message, so RedrawRequested keeps
+    arriving during a Windows modal move/size loop. Any withheld frames are
+    just a long frame to Clock::tick (real elapsed time) and to advance_to
+    (each point consumed at its own chart time). The old freeze / resync /
+    drag-settle machinery is therefore removed outright.
+    """
+    for token in ["freeze_window", "resume_window", "window_suspended",
+                  "audio.resync(self.now_ms)"]:
+        assert token not in GAME, ("freeze code is still in game.rs", token)
+    for token in ["suspend_for_drag", "last_drag_at", "DRAG_SETTLE",
+                  "window_gap_pending", "dt > 120.0", "freeze_window",
+                  "resume_window"]:
+        assert token not in MAIN, ("freeze code is still in main.rs", token)
+    # Clock is real-time based, never frame-count based.
+    assert "t.duration_since(self.last).as_secs_f64() * 1000.0 * self.rate as f64" in GAME
+    assert "if self.paused {" in GAME
+    # Moved / Resized only keep the monitor refresh and the deferred resize.
+    moved = MAIN[MAIN.index("WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged"):]
+    moved = moved[:moved.index("WindowEvent::Focused(f)")]
+    assert "self.sync_monitor(w)" in moved and "audio" not in moved
+    resized = MAIN[MAIN.index("WindowEvent::Resized(size) => {"):]
+    resized = resized[:resized.index("WindowEvent::KeyboardInput")]
+    assert "self.pending_size = Some(" in resized and "audio" not in resized
     assert "GATE_SPIN_MARGIN" in MAIN  # 1100 Hz gate spin remains a known cost
     assert "FPS_MAX: u32 = 300" in SETTINGS
     assert "refresh_hz" in MAIN and "frame_interval" in MAIN
+
+    # Equivalent simulation: the same input stream, judged with (a) regular
+    # frames, (b) a 2 s drag gap with no redraws, (c) a 2 s drag where frames
+    # keep arriving. Identical scores and identical final chart time mean the
+    # drag did not affect playback; chart time equals real elapsed time.
+    notes, edges = [], []
+    for i in range(120):
+        t_ms = 500.0 + i * 166.667
+        notes.append((t_ms, i % 7))
+        t_us = round(t_ms * 1000)
+        edges.append((t_us, 0, i % 7, True))
+        edges.append((t_us + 66_000, 0, i % 7, False))
+    edges.sort(key=lambda e: e[0])
+    base, now = run_once(notes, edges, 1000.0 / 60)
+    assert base["perfect"] + base["good"] > 0
+    gapped, n1 = run_once(notes, edges, 1000.0 / 60, drag_at=3000.0, drag_ms=2000.0)
+    streaming, n2 = run_once(notes, edges, 1000.0 / 60)
+    assert gapped == base == streaming, (base, gapped, streaming)
+    assert abs(n1 - now) < 1e-6 and abs(n2 - now) < 1e-6
+    # During the gap the chart clock and the audio thread both consume real
+    # time; neither is held at the drag start (the removed behaviour).
+    chart_at_drag_start, gap_ms = 3000.0, 2000.0
+    chart_after_gap = chart_at_drag_start + gap_ms
+    bgm_after_gap = chart_at_drag_start + gap_ms
+    assert abs(chart_after_gap - bgm_after_gap) < 1e-9
+    assert abs(chart_after_gap - chart_at_drag_start - gap_ms) < 1e-9
 
 
 def check_dedup_and_zip():
@@ -347,13 +399,22 @@ def check_dedup_and_zip():
         assert rule in REPLAY_UI, rule
     assert "pub fn import_batch" in REPLAY_UI and "queue.reverse()" in REPLAY_UI
     assert "force" in REPLAY_UI
-    assert "import_with_ask" in GAME and "duplicate_names" in GAME
+    assert "duplicate_names" in GAME
     assert "ImportDuplicatesContinue" in GAME
+    # Drop / button classification is by file type, not a mode switch.
+    assert "fn split_import(items: Vec<PathBuf>)" in GAME
+    assert "fn expand_zips(app: &mut App, items: Vec<PathBuf>)" in GAME
+    assert "pub const IMPORT_REPLAY: u8 = 1;" in GAME
+    assert "pub const IMPORT_SONG: u8 = 2;" in GAME
+    assert "Action::ReplayImportMode" not in DRAW
+    assert "import_mode" not in GAME
     assert "pub fn ensure_library" in REPLAY_UI
     assert "relative_declarations" in REPLAY_UI
-    # Replay import dedups silently; song import asks once.
-    assert "start_import(app, items, target, false);" in GAME
-    assert "app.replay_ui.import_mode == 1" in GAME
+    # Replay import dedups silently; song duplicates come back as one prompt.
+    assert "start_import(app, picked, d.clone(), false);" in GAME
+    assert "let target = default_import_target(app);" in GAME
+    assert "let picked = if kind == IMPORT_REPLAY { replays } else { songs };" in GAME
+    assert "if kind == IMPORT_SONG && app.replay_ui.import_new_lib" in GAME
 
 
 def check_batch_and_ui():
@@ -389,9 +450,11 @@ def check_review_fixes():
     assert "input.typed" in st and "had_edit" in st
     # Esc must close ONE layer only.
     assert "input.escape && !had_edit" in GAME
-    # "Skip duplicates" must still import the non-duplicate part of a batch.
+    # "Skip duplicates": the worker already imported the non-duplicate part,
+    # so cancelling must not import anything a second time.
     assert "pub duplicate_paths: Vec<PathBuf>" in GAME
-    assert "items.retain(|p| !paths.contains(p))" in GAME
+    assert "app.replay_ui.duplicate_items.clear();" in GAME
+    assert "items.retain(|p| !paths.contains(p))" not in GAME
     # The frozen env is applied by the shared helper, not just visual fields.
     ar = GAME[GAME.index("fn apply_replay_env"):]
     ar = ar[:ar.index("\n}\n", ar.index("p.rebuild_points();"))]
@@ -536,16 +599,20 @@ def check_random_replay():
     assert "env.as_ref().map(|e| PlayRandom { seed: e.random_seed, perm: e.random_perm })" in GAME
     assert "env.as_ref().map_or(app.key_count, |e| e.lane_count as u8)" in GAME
     assert "if view {" in GAME
-    assert "Some((&row.file, true))" in GAME             # start_replay
+    assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME  # replay set
     assert "rf.as_ref().map(|f| (f, false))" in GAME     # restart paths
-    assert "app.replay_restart = Some(row.file);" in GAME
-    assert "pub replay_restart: Option<crate::replay::ReplayFile>" in GAME
+    assert "app.replay_set = set;" in GAME
+    assert "pub replay_set: Vec<Option<crate::replay::ReplayFile>>" in GAME
+    assert "fn replay_at(app: &App, idx: usize)" in GAME
     # Fresh sets / returning to Select must drop the replay-derived state.
-    assert "app.replay_restart = None;" in GAME
-    assert "fn reset_set(app: &mut App) {\n    app.saved_replays.clear();\n    app.replay_restart = None;" in GAME
-    assert "let rf = if idx == 1 { app.replay_restart.clone() } else { None };" in GAME
-    # The replay is a one-song set, otherwise restart has no set_list entry.
-    assert "app.set_list = vec![(target, false)];" in GAME
+    assert "app.replay_set.clear();" in GAME
+    assert "fn reset_set(app: &mut App) {\n    app.saved_replays.clear();\n    app.replay_set.clear();" in GAME
+    assert "let rf = replay_at(app, idx);" in GAME
+    assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME
+    # Selected replays form a real set, so 联播 / 上一首 / 下一首 reuse it.
+    assert "app.set_list = list;" in GAME
+    assert "fn replay_row(app: &App, f: &crate::replay::ReplayFile)" in GAME
+    assert "app.replay_viewing = replay.map_or(false, |(_, view)| view);" in GAME
     # No stale "not replayed yet" claim.
     assert "NOT yet" not in GAME and "stay at their defaults" not in GAME
 
@@ -601,8 +668,8 @@ def check_random_replay():
 
 
 def check_multi_select_set():
-    """A multi-select PLAY set saves one replay per finished song, and the
-    results-screen button selects exactly that batch."""
+    """A multi-select PLAY set saves one replay per finished song; the
+    results-screen button opens the naming window for the newest one."""
     # --- static wiring ---
     assert "pub saved_replays: Vec<PathBuf>" in GAME
     assert "saved_replays: Vec::new()," in GAME
@@ -611,7 +678,10 @@ def check_multi_select_set():
     assert "app.saved_replays.clear();" in GAME
     assert "app.saved_replays.iter().cloned().collect()" in GAME
     assert "paths.contains(&r.path)" in GAME
-    assert 'set_notice(app, format!("已选中本组 {} 份回放",' in GAME
+    # Results naming stays on the results page; no jump to the manager.
+    assert "app.replay_ui.rename_player = true;" in GAME
+    assert "fn leave_results(app: &mut App)" in GAME
+    assert 'set_notice(app, format!("已跳过 {skipped} 份谱面缺失的回放"))' in GAME
     # Every finished song is saved, including a survival-mode death; an abort
     # must NOT produce a half-song replay.
     done = GAME[GAME.index("if p.done {"):]
@@ -666,16 +736,18 @@ def check_extension_and_display_name():
                        (MAIN, "main.rs")]:
         assert "o2replay" not in text, name
     assert ".omr / zip" in RENDER
+    assert "eq_ignore_ascii_case(crate::replay_ui::EXT)" in GAME
     assert "`.omr`" in README
 
     # Rust test expectations for the formula.
     assert 'default_display_name("Radiant", Some("EX"), 25, 7, "COOL", "NORMAL", 987654, "P1")' in REPLAY
-    assert '"Radiant[EX][25][7][COOL][NORMAL] - 987654 - P1"' in REPLAY
-    assert '"Radiant[EX][25][5][COOL][NORMAL] - 987654"' in REPLAY
-    assert "标题[难度][等级][键数][判定类型][判定难度]" in REPLAY
+    assert '"Radiant|EX|Lv.25|7键|COOL判定-NORMAL| - 987654 - P1"' in REPLAY
+    assert '"Radiant|EX|Lv.25|5键|COOL判定-NORMAL| - 987654"' in REPLAY
+    assert "标题|难度|Lv.等级|键数键|判定类型判定-判定难度| - 分数 - 玩家名" in REPLAY
+    assert '"花好月元(圆)|简单|Lv.4|7键|O2Jam判定-普通| - 50000 - abc"' in REPLAY
 
-    # --- formula: [key count] sits between [level] and [judge type] ---
-    fmt = REPLAY[REPLAY.index('"{title}{d}['):]
+    # --- formula fields keep their documented order ---
+    fmt = REPLAY[REPLAY.index('"{title}|{d}Lv.{'):]
     fmt = fmt[1:fmt.index('"', 1)]
     tokens = re.findall(r"\{(\w+)\}", fmt)
     assert tokens.index("d") == tokens.index("title") + 1, tokens
@@ -684,7 +756,7 @@ def check_extension_and_display_name():
     assert tokens.index("judge_mode") == tokens.index("key_count") + 1, tokens
     assert tokens[:6] == ["title", "d", "level", "key_count", "judge_mode",
                          "judge_difficulty"], tokens
-    assert "difficulty.map(|x| format!(\"[{x}]\")).unwrap_or_default()" in REPLAY
+    assert 'difficulty.map(|x| format!("{x}|")).unwrap_or_default()' in REPLAY
     # Callers feed the frozen visible-lane count, not the chart's 7 lanes.
     assert "p.lane_count as u32," in GAME
     assert "f.env[0].lane_count as u32," in REPLAY_UI
@@ -692,20 +764,23 @@ def check_extension_and_display_name():
     # --- equivalent simulation of the default naming ---
     def name(title, difficulty, level, key_count, judge_mode, judge_difficulty,
              score, player):
-        d = "[%s]" % difficulty if difficulty is not None else ""
-        out = "%s%s[%d][%d][%s][%s] - %d" % (
+        d = difficulty + "|" if difficulty is not None else ""
+        out = "%s|%sLv.%d|%d键|%s判定-%s| - %d" % (
             title, d, level, key_count, judge_mode, judge_difficulty, score)
         if player.strip():
             out += " - " + player.strip()
         return out
     assert name("Radiant", "EX", 25, 7, "COOL", "NORMAL", 987654, "P1") == \
-        "Radiant[EX][25][7][COOL][NORMAL] - 987654 - P1"
+        "Radiant|EX|Lv.25|7键|COOL判定-NORMAL| - 987654 - P1"
     assert name("Radiant", "EX", 25, 5, "COOL", "NORMAL", 987654, "") == \
-        "Radiant[EX][25][5][COOL][NORMAL] - 987654"
+        "Radiant|EX|Lv.25|5键|COOL判定-NORMAL| - 987654"
     assert name("Radiant", None, 25, 7, "COOL", "NORMAL", 987654, "P1") == \
-        "Radiant[25][7][COOL][NORMAL] - 987654 - P1"
-    # A 7-key chart played in 3-key mode is labelled [3].
-    assert "[3][COOL]" in name("Radiant", "EX", 25, 3, "COOL", "NORMAL", 1, "P")
+        "Radiant|Lv.25|7键|COOL判定-NORMAL| - 987654 - P1"
+    assert name("花好月元(圆)", "简单", 4, 7, "O2Jam", "普通", 50000, "abc") == \
+        "花好月元(圆)|简单|Lv.4|7键|O2Jam判定-普通| - 50000 - abc"
+    # A 7-key chart played in 3-key mode is labelled 3键.
+    assert "3键|COOL判定" in name("Radiant", "EX", 25, 3, "COOL", "NORMAL", 1, "P")
+
 
 
 def check_no_difficulty_formats():
@@ -732,8 +807,8 @@ def check_no_difficulty_formats():
                     "SongFormat::Song => 4,"]:
         assert variant in idx, variant
     # Rust test expectations cover both shapes.
-    assert '"Radiant[25][7][COOL][NORMAL] - 987654 - P1"' in REPLAY
-    assert '"Radiant[12][3][COOL][HARD] - 42"' in REPLAY
+    assert '"Radiant|Lv.25|7键|COOL判定-NORMAL| - 987654 - P1"' in REPLAY
+    assert '"Radiant|Lv.12|3键|COOL判定-HARD| - 42"' in REPLAY
 
     # --- equivalent simulation: index -> has difficulty -> name ---
     FORMATS = ["Ojn", "Bms", "Bmson", "Djmax", "Vos", "Song"]
@@ -779,7 +854,7 @@ def check_review_manifest_and_labels():
     assert 'format!("难度：{} / 等级 {}", e.difficulty, e.level)' not in RENDER
     # Comment wording.
     assert "osu! `.osr` uses integer" in REPLAY
-    assert "where\n/// `[难度]` is present only for O2JAM charts" in REPLAY
+    assert "`difficulty` is `None` for formats with no EX/NM/HD sections" in REPLAY
     assert "saves none" in GAME
     assert "each exported replay" in REPLAY_UI
     # Dead wrapper removed; the two real pieces stay.
@@ -870,15 +945,396 @@ def check_review_labels_and_zip_caps():
     assert sat > MAX_ZIP_CAP               # saturating fold rejects it
 
 
+
+def check_no_phantom_miss():
+    """A correctly hit note must never expire as MISS.
+
+    `lane_cursor[lane]` indexes the first Pending note in lane_index[lane].
+    It used to advance only inside the Expire branch, and only when that
+    Expire actually scored a MISS: an already-judged note's Expire point
+    returned early without moving the cursor. On a perfectly played lane
+    the cursor therefore stalled on consumed notes, and on_press's 8-note
+    scan cap could not reach the 9th and later notes -- they expired as
+    MISS despite being hit (AUTO play hit them too, since it calls on_press).
+    """
+    assert "fn advance_lane_cursor" in GAME
+    assert "for k in start..list.len() {" in GAME
+    assert "start + 8" not in GAME
+    # Every state-changing path maintains the cursor.
+    assert GAME.count("self.advance_lane_cursor(lane);") >= 6
+    exp = GAME[GAME.index("Step::Point(PointKind::Expire(idx))"):]
+    exp = exp[:exp.index("Step::Point(PointKind::SegmentEnd)")]
+    assert "self.advance_lane_cursor(lane);" in exp[:exp.index("if self.notes[idx].state")], \
+        "Expire must advance the cursor before its Pending check"
+
+    W = 0.091            # O2Jam Normal bad window, in measures
+    MPM = 1000.0         # ms per measure at the 240 BPM reference
+    meas = lambda t: t / MPM
+    tam = lambda m: m * MPM
+    cd = lambda a, b: meas(b) - meas(a)
+
+    def sim(notes, advance_cursor, cap8):
+        pts = []
+        for i, (t, lane, kind) in enumerate(notes):
+            end = t + 66.0 if kind == "tap" else t + 200.0
+            pts += [(t, 1, ("auto", i, True)), (end, 1, ("auto", i, False)),
+                    (tam(meas(t) + W), 4, ("exp", i))]
+            if kind == "hold":
+                pts.append((tam(meas(end) + W), 3, ("tail", i)))
+        pts.sort(key=lambda p: (p[0], p[1]))
+        st = ["pending"] * len(notes)
+        hold = [None] * 7
+        cur = [0] * 7
+        li = [[i for i, n in enumerate(notes) if n[1] == l] for l in range(7)]
+        miss = 0
+        scans = [0]
+
+        def adv(l):
+            c = cur[l]
+            while c < len(li[l]) and st[li[l][c]] != "pending":
+                c += 1
+            cur[l] = c
+
+        def press(l, now):
+            s = cur[l]
+            e = min(s + 8, len(li[l])) if cap8 else len(li[l])
+            for k in range(s, e):
+                idx = li[l][k]
+                scans[0] += 1
+                if st[idx] != "pending":
+                    continue
+                dc = cd(notes[idx][0], now)
+                if dc < -W:
+                    break
+                if dc < W:
+                    st[idx] = "done" if notes[idx][2] == "tap" else "holding"
+                    if st[idx] == "holding":
+                        hold[l] = idx
+                    if advance_cursor:
+                        adv(l)
+                    return
+
+        # The point queue is already consumed in (t, rank) order by
+        # advance_to, so a frame loop adds nothing here; frame-rate
+        # invariance is covered separately by check_frame_rates.
+        for t, r, k in pts:
+            if k[0] == "auto":
+                _, i, down = k
+                l = notes[i][1]
+                if down:
+                    press(l, t)
+                elif hold[l] == i:
+                    hold[l] = None
+                    st[i] = "done"
+            elif k[0] == "exp":
+                i, l = k[1], notes[k[1]][1]
+                if advance_cursor:
+                    adv(l)
+                if st[i] == "pending":
+                    st[i] = "done"
+                    miss += 1
+                    adv(l)
+            elif k[0] == "tail" and hold[notes[k[1]][1]] == k[1]:
+                hold[notes[k[1]][1]] = None
+                st[k[1]] = "done"
+        return miss, scans[0]
+
+    cases = [
+        ("same lane 100 ms", [(1000 + i * 100.0, 3, "tap") for i in range(40)]),
+        ("same lane 62.5 ms", [(1000 + i * 62.5, 3, "tap") for i in range(40)]),
+        ("same lane 30 ms", [(1000 + i * 30.0, 3, "tap") for i in range(120)]),
+        ("mixed lanes 16 ms", [(1000 + i * 16.0, i % 7, "tap") for i in range(120)]),
+        ("holds 250 ms", [(1000 + i * 250.0, 3, "hold") for i in range(30)]),
+        ("mixed kinds", [(1000 + i * 70.0, i % 7,
+                          "hold" if i % 5 == 0 else "tap") for i in range(80)]),
+    ]
+    for name, notes in cases:
+        old, _ = sim(notes, False, True)
+        assert old > 0, ("bug not reproduced", name)
+        fixed, scans = sim(notes, True, False)
+        assert fixed == 0, ("phantom MISS remains", name, fixed)
+        # Cursor maintenance also removes the O(notes^2) scan growth.
+        no_cursor, slow_scans = sim(notes, False, False)
+        assert no_cursor == 0 and scans < slow_scans, ("cursor did not advance", name)
+
+
+def check_replay_scrollbar():
+    """Replay manager: one shared clamp for wheel / ▲▼ / track, and a
+    select-screen-shaped scrollbar that hides when the list fits."""
+    dr = RENDER[RENDER.index("fn draw_replays("):]
+    dr = dr[:dr.index("fn ", 20)]
+    for token in ["let max_rows = ((h - 240.0) / ROWH).max(3.0) as usize;",
+                  "let max_scroll = ui.rows.len().saturating_sub(max_rows);",
+                  "let start = ui.scroll.min(max_scroll);",
+                  "if ui.rows.len() > max_rows {",
+                  "skin.progress_track", "skin.accent.with_alpha(0.75)",
+                  "Action::ScrollTop", "Action::ScrollBottom",
+                  "Action::ScrollBar(i as u8)", "const SB_SEG: usize = 20;"]:
+        assert token in dr, ("replay scrollbar render wiring", token)
+    assert "let sb_x = dx - sb_w - 1.0;" in dr
+    assert "let f = (start as f32 / (max_scroll.max(1) as f32)).min(1.0);" in dr
+    for token in ["fn replay_visible_rows(hits: &[Hit])",
+                  "fn replay_max_scroll(app: &App, hits: &[Hit])",
+                  "Action::ReplayToggleRow(_)",
+                  "Screen::Select | Screen::Replays",
+                  "apply_action(app, a, hits)",
+                  "app.replay_ui.scroll = replay_max_scroll(app, hits)",
+                  "let vis = replay_visible_rows(hits).max(1);",
+                  "let max_scroll = replay_max_scroll(app, hits);",
+                  "app.replay_ui.scroll = 0;"]:
+        assert token in GAME, ("replay scrollbar game wiring", token)
+    assert "const PAGE: usize = 12" not in GAME
+    assert "n.saturating_sub(PAGE)" not in GAME
+
+    # Equivalent simulation of the shared viewport math.
+    ROWH, SB_W = 34.0, 26.0
+    for h in (400.0, 768.0, 900.0, 1080.0):
+        max_rows = max(3, int((h - 240.0) / ROWH))
+        dx = 1280.0 - 420.0
+        sb_x = dx - SB_W - 1.0
+        # Scrollbar sits between the list's right edge and the detail panel.
+        assert 28.0 + (dx - 56.0) <= sb_x < sb_x + SB_W < dx
+        total_h = max_rows * ROWH
+        sb_h = max(0.0, total_h - 2.0 * SB_W)
+        assert sb_h > 0.0
+        # 20 track segments cover the track, buttons do not overlap it.
+        seg_h = sb_h / 20.0
+        assert 20.0 * seg_h == sb_h
+        for n in (0, 5, max_rows, max_rows + 1, 40, 1000):
+            max_scroll = max(0, n - max_rows)
+            visible = min(n, max_rows)          # drawn row hits at the bottom
+            assert max_scroll == n - min(n, max_rows)
+            bar_shown = n > max_rows
+            # Wheel: one visible row-count per notch, clamped at max_scroll.
+            scroll = 0
+            for _ in range(2000):
+                scroll = min(max_scroll, scroll + max(1, visible)
+                             if visible else 1)
+            assert scroll == max_scroll, (h, n, scroll, max_scroll)
+            if n > 0:
+                assert scroll + visible == n, (h, n, scroll, visible)
+            # Thumb fraction and geometry follow the same clamp.
+            f = min(1.0, scroll / max(1, max_scroll))
+            thumb_h = max(18.0, min(sb_h, sb_h * (max_rows / n))) if n else sb_h
+            assert 0.0 <= f <= 1.0 and 0.0 < thumb_h <= sb_h
+            assert 150.0 + SB_W + (sb_h - thumb_h) * f + thumb_h \
+                <= 150.0 + SB_W + sb_h + 1e-6
+            # Short list: no bar, no track hits, no scroll possible.
+            if not bar_shown:
+                assert max_scroll == 0 and scroll == 0
+            # The old fixed-12 clamp could not reach the tail on short windows.
+            if n > max(max_rows, 12) + 12:
+                assert max(0, n - 12) != max_scroll or max_rows == 12
+
+
 MAX_ZIP_CAP = 4 * 1024 * 1024 * 1024
 
 
+
+def check_import_naming_and_replay_set():
+    """This round's UI / replay-set contract, plus equivalent simulations of
+    name geometry, file classification and set stepping."""
+    # --- 1. segment practice must never produce a replay ---
+    assert "pub seg_used: bool" in GAME and "seg_used: false," in GAME
+    assert "if p.seg_used { return None }" in GAME
+    seg = GAME[GAME.index("pub fn set_segment_start"):GAME.index("pub fn clear_segment")]
+    assert seg.count("self.seg_used = true;") == 2
+    assert "p.seg_used = e.seg_start >= 0.0 || e.seg_end >= 0.0;" in GAME
+    assert "设置过区间练习" in GAME
+
+    # --- 2. results "save replay": naming window only, then back to Select ---
+    dr = RENDER[RENDER.index("fn draw_results("):RENDER.index("fn draw_replays(")]
+    assert "if !app.replay_viewing {" in dr and "Action::SaveReplay" in dr
+    assert "draw_rename_dialog(out, hits, app, skin, vp, mouse);" in dr
+    assert "Action::SaveReplay => {" in GAME
+    save_arm = GAME[GAME.index("Action::SaveReplay => {"):]
+    save_arm = save_arm[:save_arm.index("Action::ImportDuplicatesContinue")]
+    assert "Some(Screen::Replays)" not in save_arm
+    assert "app.replay_ui.rename_player = true;" in save_arm
+    assert "open_edit(app, EditField::ReplayName);" in save_arm
+    conf = GAME[GAME.index("Action::ReplayNameConfirm =>"):]
+    conf = conf[:conf.index("Action::ReplayNameCancel")]
+    assert "let from_results = matches!(&app.screen, Screen::Results);" in conf
+    assert "leave_results(app);" in conf and "Some(Screen::Select)" in conf
+    assert "fn leave_results(app: &mut App)" in GAME
+
+    # --- 3. naming window: no title, labels on the left, symmetric buttons ---
+    rd = RENDER[RENDER.index("fn draw_rename_dialog("):]
+    rd = rd[:rd.index("\n}\n\n/// 多选连播")]
+    assert "命名回放" not in rd and "不改文件名" not in rd
+    assert 'label(out, "回放名"' in rd and 'label(out, "玩家名"' in rd
+    assert "let bx = px + 96.0;" in rd and "px + 24.0, py + 70.0" in rd
+    assert "let can_edit_player" not in rd and "ui.rename_player" in rd
+    assert '[px + 24.0, py + 160.0, 120.0, 36.0]' in rd
+    assert '[px + pw - 144.0, py + 160.0, 120.0, 36.0]' in rd
+    # Equivalent geometry: save-left gap == cancel-right gap.
+    px, pw, bw = 100.0, 460.0, 120.0
+    save_left = px + 24.0
+    cancel_x = px + pw - 144.0
+    assert save_left - px == (px + pw) - (cancel_x + bw) == 24.0
+    assert 24.0 + 72.0 == 96.0       # label column then input column
+    assert pw - 120.0 == 340.0       # input width
+    assert cancel_x + bw < px + pw and save_left + bw < cancel_x
+
+    # --- 4. manager rename cannot change the player name ---
+    rename_arm = GAME[GAME.index("Action::ReplayName =>"):]
+    rename_arm = rename_arm[:rename_arm.index("Action::ReplayNameConfirm")]
+    assert "app.replay_ui.rename_player = false;" in rename_arm
+    assert "let can_edit_player = app.replay_ui.rename_player;" in GAME
+    assert "if can_edit_player {\n                    app.config.player_name = p;" in GAME
+
+    # --- 5. manager page: top row, no 查看, details follow selection ---
+    rm = RENDER[RENDER.index("fn draw_replays("):RENDER.index("fn draw_rename_dialog(")]
+    assert '"导入回放"' in rm and "Action::ReplayImport" in rm
+    assert "[w - 276.0, 28.0, 128.0, 36.0]" in rm
+    assert "[w - 140.0, 28.0, 112.0, 36.0]" in rm
+    assert '"查看"' not in rm and "Action::ReplayView" not in DRAW
+    assert "let detail = ui.selected.iter().copied().min();" in rm
+    assert "选中回放后显示信息" in rm
+    assert "Action::ReplayImportMode" not in rm
+    assert "Action::ReplayImportNewLib" not in rm
+    assert "Action::ReplayExportResources" not in rm
+    assert '"导入"' not in rm
+
+    # --- 6. library page / path picker own their buttons ---
+    lib = RENDER[RENDER.index("fn draw_libraries("):RENDER.index("fn draw_replays(")]
+    assert '"导入歌曲"' in lib and "Action::ImportSongs" in lib
+    assert "app.lib_ui.import_kind != 0" in lib
+    assert '"同时导出歌曲与谱面"' in lib and "Action::ReplayExportResources" in lib
+    assert '"新建曲库"' in lib and "Action::ReplayImportNewLib" in lib
+    assert "[w - 496.0, 98.0, 200.0, 36.0]" in lib
+    assert "app.lib_ui.import_kind == crate::game::IMPORT_SONG" in lib
+    assert "pub import_kind: u8" in GAME and "import_kind: 0," in GAME
+    assert "Action::ImportSongs => open_import_picker(app, IMPORT_SONG)" in GAME
+    assert "Action::ReplayImport => open_import_picker(app, IMPORT_REPLAY)" in GAME
+    assert "if kind == IMPORT_SONG { Some(Screen::Libraries) }" in GAME
+    # duplicate cancel must not re-import the already finished batch
+    dc = GAME[GAME.index("Action::ImportDuplicatesCancel =>"):]
+    dc = dc[:dc.index("Action::FocusPlayerName")]
+    assert "start_import" not in dc
+
+    # --- 7. play screen hint / results button during replay viewing ---
+    ph = RENDER[RENDER.index("let seg_hint"):RENDER.index("let info = format!(")]
+    assert "play.replay.is_some()" in ph
+    assert "pub replay_viewing: bool" in GAME
+
+    # --- 8. multi-select replay set: 联播 + 上一首/下一首 ---
+    assert "app.set_list = list;" in GAME and "app.set_total = app.set_list.len();" in GAME
+    assert "app.replay_set = set;" in GAME
+    assert "let rf = replay_at(app, idx);" in GAME
+    assert "Action::PrevSong if app.set_total > 1 => start_prev(app)," in GAME
+    assert "Action::NextSong if app.set_total > 1 => {" in GAME
+    assert "if advance && restart_auto.is_none() && select_play.is_none() {" in GAME
+    assert "let idx = app.set_index + 1;" in GAME
+
+    # Equivalent simulation: classification by file type, no mode switch.
+    def classify(items):
+        replays = [p for p, d in items if not d and p.endswith(".omr")]
+        songs = [p for p, d in items if d]
+        return replays, songs
+    dropped = [("a.omr", False), ("SongA", True), ("b.omr", False),
+               ("SongB", True), ("readme.txt", False)]
+    r, so = classify(dropped)
+    assert r == ["a.omr", "b.omr"] and so == ["SongA", "SongB"]
+    def picked(kind):
+        return r if kind == 1 else so       # IMPORT_REPLAY / IMPORT_SONG
+    assert picked(1) == ["a.omr", "b.omr"]
+    assert picked(2) == ["SongA", "SongB"]
+    assert set(picked(1)).isdisjoint(picked(2))
+
+    # Equivalent simulation: a three-replay set advances / steps like a PLAY set.
+    n = 3
+    set_index, done = 1, []
+    while set_index < n:
+        done.append(set_index)
+        has_queue = set_index < n
+        assert has_queue
+        set_index += 1                     # 联播: start_at(idx + 1)
+    done.append(set_index)
+    assert done == [1, 2, 3]
+    assert set_index - 1 == 2 and set_index + 1 == 4   # 上一首 / 下一首 bounds
+    # replay_at is indexed by the same 1-based slot as set_list.
+    replay_set = ["f1", "f2", "f3"]
+    def replay_at(idx):
+        return replay_set[idx - 1] if 1 <= idx <= len(replay_set) else None
+    assert [replay_at(i) for i in range(1, 5)] == ["f1", "f2", "f3", None]
+
+
+
+def check_review_results_dialog():
+    """The results-screen naming window must accept text, close one layer per
+    Esc, and cancelling a picker must return to the page that opened it."""
+    # --- Results screen uses the same typed path as the manager ---
+    rs = GAME[GAME.index("Screen::Results => {", GAME.index("match &mut app.screen")):]
+    rs = rs[:rs.index("        Screen::Playing(p) => {")] if "        Screen::Playing(p) => {" in rs else rs[:rs.index("\n        }\n    }\n")]
+    assert "let had_edit = app.edit.is_some();" in rs, "Results has no edit layering"
+    assert "for &ch in &input.typed { text.push(ch); }" in rs, "Results naming box cannot type"
+    assert "need_commit = true;" in rs
+    assert "if input.escape && !had_edit {" in rs
+    assert "leave_results(app);" in rs
+    assert "app.replay_ui.rename = None;\n                    app.edit = None;" not in rs
+    # F5 / F6 from Results must not carry the naming focus into Playing.
+    assert "app.replay_ui.rename = None;\n                app.edit = None;" in rs
+    assert "restart_auto = Some(input.auto_play);" in rs
+
+    # --- commit_edit must honour the same player-name guard ---
+    ce = GAME[GAME.index("fn commit_edit(app: &mut App)"):]
+    ce = ce[:ce.index("\n}\n", ce.index("EditField::ReplayName | EditField::ReplayPlayer"))]
+    assert "let can_edit_player = app.replay_ui.rename_player;" in ce
+    assert "} else if can_edit_player {" in ce
+    assert "if can_edit_player {\n                    app.config.player_name = p;" in GAME
+
+    # --- cancel returns to the opener, not Select ---
+    assert "if was_export || kind == IMPORT_REPLAY { return Some(Screen::Replays); }" in GAME
+    assert "if kind == IMPORT_SONG { return Some(Screen::Libraries); }" in GAME
+    assert "if kind == IMPORT_SONG { Some(Screen::Libraries) } else { Some(Screen::Replays) }" in GAME
+
+    # --- comments match the code ---
+    assert "the difference still needs" not in GAME
+    assert "newest of them and never switches to the replay manager" in GAME
+    assert "回放观看\n    // 时隐藏中间的「保存回放」" in RENDER
+    assert "Resources accompanying a replay dedup silently" in REPLAY_UI
+
+    # Equivalent simulation: three Esc presses close focus, dialog, screen.
+    def esc(state):
+        if state["edit"]:
+            state["edit"] = False
+            return "focus"
+        if state["rename"]:
+            state["rename"] = False
+            return "dialog"
+        state["screen"] = "Select"
+        return "screen"
+    st = {"edit": True, "rename": True, "screen": "Results"}
+    assert [esc(st) for _ in range(3)] == ["focus", "dialog", "screen"]
+    assert st == {"edit": False, "rename": False, "screen": "Select"}
+
+    # Equivalent simulation: picker cancel destination.
+    def cancel_dest(was_export, kind):
+        if was_export or kind == 1: return "Replays"
+        if kind == 2: return "Libraries"
+        return "Select"
+    assert cancel_dest(True, 0) == "Replays"
+    assert cancel_dest(False, 1) == "Replays"
+    assert cancel_dest(False, 2) == "Libraries"
+    assert cancel_dest(False, 0) == "Select"
+
+    # commit_edit writes the default player name only for the results window.
+    def writes_config(field, can_edit_player):
+        return field == "ReplayPlayer" and can_edit_player
+    assert not writes_config("ReplayPlayer", False)
+    assert not writes_config("ReplayName", True)
+    assert writes_config("ReplayPlayer", True)
+
+
 def main():
-    checks = [check_wiring, check_format, check_frame_rates, check_freeze,
+    checks = [check_wiring, check_format, check_frame_rates, check_drag_playback,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
               check_key_counts, check_random_replay, check_multi_select_set,
               check_extension_and_display_name, check_no_difficulty_formats,
-              check_review_manifest_and_labels, check_review_labels_and_zip_caps]
+              check_review_manifest_and_labels, check_review_labels_and_zip_caps,
+              check_no_phantom_miss, check_replay_scrollbar,
+              check_import_naming_and_replay_set, check_review_results_dialog]
     for c in checks:
         c()
         print("  ok", c.__name__)

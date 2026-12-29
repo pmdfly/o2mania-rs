@@ -1492,10 +1492,26 @@ fn draw_libraries(
             hits.push(Hit { rect: path_rect, action: Action::FocusBrowsePath });
         }
         // 文件夹列表第一行已经是「（返回上级）」，操作按钮放在原返回按钮那一行。
-        if app.lib_ui.replay_export || app.lib_ui.replay_import {
-            let text = if app.lib_ui.replay_export { "导出到此文件夹" } else { "导入此文件夹" };
+        if app.lib_ui.replay_export || app.lib_ui.import_kind != 0 {
+            let text = if app.lib_ui.replay_export {
+                "导出到此文件夹"
+            } else if app.lib_ui.import_kind == crate::game::IMPORT_SONG {
+                "导入歌曲到此文件夹"
+            } else {
+                "导入回放到此文件夹"
+            };
             button(out, hits, text, [w - 288.0, 98.0, 160.0, 36.0], Action::ReplayImportConfirm, skin, mouse);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
+            // These switches belong to the path-picker page, not the manager.
+            if app.lib_ui.replay_export {
+                toggle_button(out, hits, "同时导出歌曲与谱面", [w - 496.0, 98.0, 200.0, 36.0],
+                              TXT_SMALL, app.replay_ui.export_with_resources,
+                              Action::ReplayExportResources, skin, mouse);
+            } else if app.lib_ui.import_kind == crate::game::IMPORT_SONG {
+                toggle_button(out, hits, "新建曲库", [w - 496.0, 98.0, 200.0, 36.0],
+                              TXT_SMALL, app.replay_ui.import_new_lib,
+                              Action::ReplayImportNewLib, skin, mouse);
+            }
         } else if app.lib_ui.export.is_some() {
             button(out, hits, "导出到此文件夹", [w - 288.0, 98.0, 160.0, 36.0], Action::ExportConfirm, skin, mouse);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
@@ -1546,6 +1562,7 @@ fn draw_libraries(
         // 与「返回」共用分隔线下的同一行；曲库列表随之上移，保持按钮到
         // 首行的间距不变，底部提示的留白也不变。
         button(out, hits, "+ 添加文件夹", [30.0, 98.0, 150.0, 36.0], Action::AddLibrary, skin, mouse);
+        button(out, hits, "导入歌曲", [188.0, 98.0, 150.0, 36.0], Action::ImportSongs, skin, mouse);
         let max_rows = ((h - 254.0) / 54.0).max(2.0) as usize;
         let start = ui
             .cursor
@@ -2856,16 +2873,22 @@ fn draw_play(
     let key = |sh: usize| {
         format!(" {} ", KeyBindings::display(kb.name_at((LANES + sh) as u8)))
     };
-    // 区间练习只提示下一步该按哪个键：1 起点 -> 2 终点 -> 3 取消。
-    let seg_hint = if play.segment().is_some() {
-        "区间练习：按 3 取消选区"
-    } else if play.seg_start.is_some() {
-        "区间练习：按 2 设置终点"
+    // 区间练习只提示下一步该按哪个键：1 起点 -> 2 终点 -> 3 取消；
+    // 播放回放时不显示这项提示。
+    let seg_hint = if play.replay.is_some() {
+        String::new()
     } else {
-        "区间练习：按 1 设置起点"
+        let text = if play.segment().is_some() {
+            "区间练习：按 3 取消选区"
+        } else if play.seg_start.is_some() {
+            "区间练习：按 2 设置终点"
+        } else {
+            "区间练习：按 1 设置起点"
+        };
+        format!(" {text}")
     };
     let info = format!(
-        "音符下落速度：{:.2}（按{}减速，按{}加速） 音乐播放速度：{:.1}（按{}减速，按{}加速，按{}恢复） {}",
+        "音符下落速度：{:.2}（按{}减速，按{}加速） 音乐播放速度：{:.1}（按{}减速，按{}加速，按{}恢复）{}",
         play.speed,
         key(SH_SLOWER),
         key(SH_FASTER),
@@ -2938,12 +2961,18 @@ fn draw_results(
     if app.config.show_fps {
         box_text(out, &format!("帧率 {:.0}", app.fps), [vp.w - 28.0 - 108.0, 28.0, 108.0, 36.0], TXT_SMALL, skin.accent, true);
     }
-    // 三格居中：重新开始 / 保存回放 / 返回，各 120 宽、间隔 20。
+    // 三格居中：重新开始 / 保存回放 / 返回，各 120 宽、间隔 20；回放观看
+    // 时隐藏中间的「保存回放」，另两格位置不变。
     let bx = vp.w * 0.5 - 200.0;
     button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
-    button(out, hits, "保存回放", [bx + 140.0, vp.h - 88.0, 120.0, 40.0], Action::SaveReplay, skin, mouse);
+    if !app.replay_viewing {
+        button(out, hits, "保存回放", [bx + 140.0, vp.h - 88.0, 120.0, 40.0],
+               Action::SaveReplay, skin, mouse);
+    }
     let back_text = format!("返回{}", shortcut_label(&app.config.keybinds, SH_ESCAPE));
     button(out, hits, &back_text, [bx + 280.0, vp.h - 88.0, 120.0, 40.0], Action::BackToSelect, skin, mouse);
+    // The results-screen "save replay" button opens only this window.
+    draw_rename_dialog(out, hits, app, skin, vp, mouse);
 }
 
 /// 回放管理：列表（可多选）、详情、批量导入进度与各类二次确认。
@@ -2962,9 +2991,13 @@ fn draw_replays(
     label(out, "回放管理", 28.0, 52.0, TXT_LARGE, skin.accent);
     label(out, "记录输入事件、回放时重算判定；可多选、导出、导入、命名与删除。", 30.0, 78.0, TXT_SMALL, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
-    button(out, hits, "返回", [w - 140.0, 98.0, 112.0, 36.0], Action::CloseReplays, skin, mouse);
+    // 右上与标题同行：导入回放 / 返回；帧率显示紧随其左。
+    button(out, hits, "导入回放", [w - 276.0, 28.0, 128.0, 36.0],
+           Action::ReplayImport, skin, mouse);
+    button(out, hits, "返回", [w - 140.0, 28.0, 112.0, 36.0], Action::CloseReplays, skin, mouse);
     if app.config.show_fps {
-        box_text(out, &format!("帧率 {:.0}", app.fps), [w - 140.0 - 116.0, 98.0, 108.0, 36.0], TXT_SMALL, skin.accent, true);
+        box_text(out, &format!("帧率 {:.0}", app.fps), [w - 392.0, 28.0, 108.0, 36.0],
+                 TXT_SMALL, skin.accent, true);
     }
 
     // List / detail split: rows on the left, frozen environment on the right.
@@ -2973,9 +3006,12 @@ fn draw_replays(
     let y0 = 150.0;
     const ROWH: f32 = 34.0;
     let max_rows = ((h - 240.0) / ROWH).max(3.0) as usize;
-    let start = ui.scroll.min(ui.rows.len());
+    // 起始行的上界是「总行数 - 一屏容量」，不是总行数本身：按 rows.len()
+    // 夹紧会多滚出整整一屏空白，而固定 12 的上界在矮窗口里够不到末尾。
+    let max_scroll = ui.rows.len().saturating_sub(max_rows);
+    let start = ui.scroll.min(max_scroll);
     if ui.rows.is_empty() {
-        label(out, "暂无回放。完成一局或拖入 .omr / zip 文件即可导入。",
+        label(out, "暂无回放。完成一局、点「导入回放」或拖入 .omr / zip 文件即可导入。",
               28.0, y0 + 24.0, TXT_SMALL, skin.dim);
     }
     for k in 0..max_rows {
@@ -2994,7 +3030,37 @@ fn draw_replays(
     }
     // 详情：环境快照与资源条目数，来自回放的各段，不改播放状态。
     rect(out, dx, y0, w - dx - 28.0, h - y0 - 130.0, skin.field);
-    if let Some(i) = ui.detail {
+    // 列表右侧滚动条：与选曲页同一套形状（▲▼ + 轨道 + 缩略块 + 20 段
+    // 命中），紧贴详情面板左边界，一屏放得下时整组隐藏，连命中也不注册。
+    if ui.rows.len() > max_rows {
+        let sb_w = 26.0;
+        let sb_x = dx - sb_w - 1.0;
+        let btn_h = sb_w;
+        let sb_h = (max_rows as f32 * ROWH - 2.0 * btn_h).max(0.0);
+        let sb_y = y0 + btn_h;
+        button(out, hits, "▲", [sb_x, y0, sb_w, btn_h], Action::ScrollTop, skin, mouse);
+        button(out, hits, "▼", [sb_x, sb_y + sb_h, sb_w, btn_h],
+               Action::ScrollBottom, skin, mouse);
+        rect(out, sb_x, sb_y, sb_w, sb_h, skin.progress_track);
+        let thumb_h = (sb_h * (max_rows as f32 / ui.rows.len() as f32))
+            .max(18.0).min(sb_h);
+        let f = (start as f32 / (max_scroll.max(1) as f32)).min(1.0);
+        rect(out, sb_x, sb_y + (sb_h - thumb_h) * f, sb_w, thumb_h,
+             skin.accent.with_alpha(0.75));
+        // 轨道等分 20 段给出命中矩形；game::update 按同帧指针在轨道内的
+        // 比例换算起始行，点击帧严格落在轨道内、纯拖动帧才放宽 8px。
+        const SB_SEG: usize = 20;
+        let seg_h = sb_h / SB_SEG as f32;
+        for i in 0..SB_SEG {
+            hits.push(Hit {
+                rect: [sb_x, sb_y + i as f32 * seg_h, sb_w, seg_h + 0.5],
+                action: Action::ScrollBar(i as u8),
+            });
+        }
+    }
+    // 选中即显示信息，不需要「查看」按钮。
+    let detail = ui.selected.iter().copied().min();
+    if let Some(i) = detail {
         if let Some(r) = ui.rows.get(i) {
             let e = &r.file.env[0];
             let mut ly = y0 + 28.0;
@@ -3030,7 +3096,7 @@ fn draw_replays(
             }
         }
     } else {
-        label(out, "点「查看」显示这份回放的环境快照。", dx + 12.0, y0 + 28.0, TXT_SMALL, skin.dim);
+        label(out, "选中回放后显示信息。", dx + 12.0, y0 + 28.0, TXT_SMALL, skin.dim);
     }
 
     // Bottom action row; every button is a real hit with its own rectangle.
@@ -3038,27 +3104,16 @@ fn draw_replays(
     let bw = 96.0;
     let gap = 8.0;
     let bx = 28.0;
-    let acts: [(&str, Action); 8] = [
+    let acts: [(&str, Action); 5] = [
         ("全选", Action::ReplaySelectAll),
-        ("查看", Action::ReplayView),
         ("播放", Action::ReplayPlay),
         ("导出", Action::ReplayExport),
         ("命名", Action::ReplayName),
         ("删除", Action::ReplayDelete),
-        ("导入", Action::ReplayImport),
-        ("新建曲库", Action::ReplayImportNewLib),
     ];
     for (k, (t, a)) in acts.iter().enumerate() {
         button(out, hits, t, [bx + k as f32 * (bw + gap), by, bw, 36.0], *a, skin, mouse);
     }
-    toggle_button(out, hits, "同时导出歌曲与谱面",
-                  [bx, by - 44.0, 240.0, 32.0], TXT_SMALL,
-                  ui.export_with_resources, Action::ReplayExportResources, skin, mouse);
-    let mode_text = if ui.import_mode == 1 { "导入类型：歌曲" } else { "导入类型：回放" };
-    toggle_button(out, hits, mode_text, [bx + 256.0, by - 44.0, 180.0, 32.0],
-                  TXT_SMALL, ui.import_mode == 1, Action::ReplayImportMode, skin, mouse);
-    toggle_button(out, hits, "新建曲库", [bx + 444.0, by - 44.0, 120.0, 32.0],
-                  TXT_SMALL, ui.import_new_lib, Action::ReplayImportNewLib, skin, mouse);
     if !ui.duplicate_names.is_empty() {
         label(out, &format!("有 {} 首歌曲与曲库重复", ui.duplicate_names.len()),
               bx + 256.0, by - 22.0, TXT_SMALL, skin.accent);
@@ -3109,26 +3164,45 @@ fn draw_replays(
                Action::ReplayDeleteCancel, skin, mouse);
     }
 
-    if let Some((_, d, p)) = &ui.rename {
-        backdrop(hits, vp);
-        let pw = 460.0;
-        let px = (w - pw) * 0.5;
-        let py = (h - 220.0) * 0.5;
-        rect(out, px, py, pw, 220.0, skin.key_cap);
-        label(out, "命名回放（不改文件名）", px + 24.0, py + 40.0, TXT_LARGE, skin.accent);
-        edit_box(out, hits, [px + 24.0, py + 60.0, pw - 48.0, 36.0],
-                 edit_text(app, EditField::ReplayName).unwrap_or(d), "显示名",
-                 matches!(app.edit, Some((EditField::ReplayName, _))),
-                 Action::FocusReplayName, skin, None);
-        edit_box(out, hits, [px + 24.0, py + 110.0, pw - 48.0, 36.0],
+    draw_rename_dialog(out, hits, app, skin, vp, mouse);
+}
+
+/// Naming window shared by the results screen and the replay manager. Labels
+/// sit to the left of the inputs; 保存 / 取消 are symmetric in the box: the
+/// save button's left gap equals the cancel button's right gap.
+fn draw_rename_dialog(
+    out: &mut Frame,
+    hits: &mut Hits,
+    app: &App,
+    skin: &Skin,
+    vp: Viewport,
+    mouse: Mouse,
+) {
+    let ui = &app.replay_ui;
+    let Some((_, d, p)) = &ui.rename else { return };
+    backdrop(hits, vp);
+    let pw = 460.0;
+    let px = (vp.w - pw) * 0.5;
+    let py = (vp.h - 220.0) * 0.5;
+    rect(out, px, py, pw, 220.0, skin.key_cap);
+    let bx = px + 96.0;
+    let bw = pw - 120.0;
+    label(out, "回放名", px + 24.0, py + 70.0, TXT_SMALL, skin.text);
+    edit_box(out, hits, [bx, py + 44.0, bw, 36.0],
+             edit_text(app, EditField::ReplayName).unwrap_or(d), "显示名",
+             matches!(app.edit, Some((EditField::ReplayName, _))),
+             Action::FocusReplayName, skin, None);
+    if ui.rename_player {
+        label(out, "玩家名", px + 24.0, py + 122.0, TXT_SMALL, skin.text);
+        edit_box(out, hits, [bx, py + 96.0, bw, 36.0],
                  edit_text(app, EditField::ReplayPlayer).unwrap_or(p), "玩家名",
                  matches!(app.edit, Some((EditField::ReplayPlayer, _))),
                  Action::FocusReplayPlayer, skin, None);
-        button(out, hits, "保存", [px + 24.0, py + 166.0, 120.0, 36.0],
-               Action::ReplayNameConfirm, skin, mouse);
-        button(out, hits, "取消", [px + 156.0, py + 166.0, 120.0, 36.0],
-               Action::ReplayNameCancel, skin, mouse);
     }
+    button(out, hits, "保存", [px + 24.0, py + 160.0, 120.0, 36.0],
+           Action::ReplayNameConfirm, skin, mouse);
+    button(out, hits, "取消", [px + pw - 144.0, py + 160.0, 120.0, 36.0],
+           Action::ReplayNameCancel, skin, mouse);
 }
 
 /// 多选连播：一张表列出本组每首歌的成绩，读 `set_results` 槽位，

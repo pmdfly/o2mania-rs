@@ -393,7 +393,8 @@ pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], target: &Path,
                 }
             }
             // Resource manifest pairs by relative path, never by guessed name.
-            // Replay import dedups songs AUTOMATICALLY (no prompt).
+            // Resources accompanying a replay dedup silently; song folders
+            // themselves are offered the one aggregated prompt afterwards.
             if !f.resources.is_empty() {
                 let root = p.parent().unwrap_or(target);
                 for r in &f.resources {

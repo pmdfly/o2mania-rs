@@ -333,6 +333,15 @@ def main():
           "scrollbar drag does not exclude the ▲▼ buttons")
     check("let (px, py) = input.click.unwrap_or(input.mouse);" in game_src,
           "click-frame track conversion is not in the same frame as clicked")
+    # The replay manager reuses the same bounded drag handler and 20-segment
+    # track shape; only the destination field differs per screen.
+    check("Screen::Select | Screen::Replays" in game_src,
+          "replay scrollbar is not wired to the bounded drag handler")
+    check("apply_action(app, a, hits)" in game_src,
+          "apply_action no longer receives the frame's hits")
+    check("fn replay_visible_rows(hits: &[Hit])" in game_src
+          and "fn replay_max_scroll(app: &App, hits: &[Hit])" in game_src,
+          "replay viewport clamp helpers are missing")
     check("let (x, w, cy) = lyric_column(l, pos, vp, hud);" in text,
           "draw_lyrics no longer uses the HUD-aware column")
     check_ui_controls(check)
@@ -487,6 +496,28 @@ def main():
     # The drawn button square is the whole button response area.
     check(top[2] == bottom[2] == SB_W and top[3] == bottom[3] == btn_h,
           "▲▼ button rects are not square")
+    # Replay manager uses the same track shape; replay the hit-bound cases
+    # against its geometry (26 px bar, 15 rows at 768 px height).
+    r_x, r_y, r_sb_h = 1280.0 - 420.0 - 27.0, 150.0, 15 * 34.0 - 2 * 26.0
+    r_hits = track_hits(r_x, r_y, 26.0, r_sb_h)
+    r_top = (r_x, r_y, 26.0, 26.0)
+    r_bottom = (r_x, r_y + 26.0 + r_sb_h, 26.0, 26.0)
+    r_y0, r_y1 = min(h[1] for h in r_hits), max(h[1] + h[3] for h in r_hits)
+    for name, mx, my, held, click, want in [
+        ("replay top button", r_x + 13, r_y + 13, True,
+         (r_x + 13, r_y + 13), "button"),
+        ("replay above bar", r_x + 13, r_y - 100.0, True,
+         (r_x + 13, r_y - 100.0), "none"),
+        ("replay track centre", r_x + 13, (r_y0 + r_y1) / 2, True,
+         (r_x + 13, (r_y0 + r_y1) / 2), "track"),
+        ("replay press 5px left", r_x - 5.0, r_y0 + 100.0, True,
+         (r_x - 5.0, r_y0 + 100.0), "none"),
+        ("replay drag 5px left", r_x - 5.0, r_y0 + 100.0, True, None, "track"),
+    ]:
+        act = topmost_action(*(click if click is not None else (mx, my)),
+                             r_top, r_bottom, r_hits)
+        got = scroll_action(mx, my, held, act, r_hits, click)
+        check(got == want, "%s: got %s, want %s" % (name, got, want))
 
     print("\nPLAY LAYOUT + LYRICS + SCROLLBAR CHECK " + ("PASS" if ok else "FAILED"))
     return 0 if ok else 1
