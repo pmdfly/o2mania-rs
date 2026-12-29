@@ -90,6 +90,8 @@ pub struct Settings {
     pub midi_chorus: bool,
     /// 7 个轨道键与 16 个界面快捷键的自定义绑定。
     pub keybinds: KeyBindings,
+    /// 回放的默认玩家名；设置页或回放命名时写回 settings.ini。
+    pub player_name: String,
 }
 
 impl Default for Settings {
@@ -115,6 +117,7 @@ impl Default for Settings {
             midi_reverb: true,
             midi_chorus: false,
             keybinds: KeyBindings::default(),
+            player_name: String::new(),
         }
     }
 }
@@ -205,7 +208,9 @@ pub fn serialize(s: &Settings) -> String {
          midi_port = {}\n\
          ; MIDI 端口余响(Reverb) / 合唱(Chorus)效果\n\
          midi_reverb = {}\n\
-         midi_chorus = {}\n",
+         midi_chorus = {}\n\
+         ; 回放默认玩家名\n\
+         player_name = {}\n",
         s.offset_ms,
         s.master_volume * 100.0,
         s.key_volume * 100.0,
@@ -222,6 +227,7 @@ pub fn serialize(s: &Settings) -> String {
         s.midi_port,
         if s.midi_reverb { 1 } else { 0 },
         if s.midi_chorus { 1 } else { 0 },
+        s.player_name,
     );
     text.push_str("; 自定义按键：键名见设置页「按键设置」\n");
     for i in 0..LANES {
@@ -293,6 +299,7 @@ pub fn parse(text: &str) -> Settings {
             "midi_port" => s.midi_port = v.trim().to_string(),
             "midi_reverb" => s.midi_reverb = flag(v, s.midi_reverb),
             "midi_chorus" => s.midi_chorus = flag(v, s.midi_chorus),
+            "player_name" => s.player_name = v.trim().chars().take(32).collect(),
             k if k.starts_with("key_lane_") => {
                 if let Some(i) = k
                     .strip_prefix("key_lane_")

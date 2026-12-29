@@ -591,7 +591,7 @@ fn draw_select(
     label(out, "o2mania-rs", 24.0, 48.0, TXT_LARGE, skin.accent);
     label(out, "O2Mania Rust重制", 24.0, 68.0, TXT_SMALL, skin.dim);
     let top_bw = sz.top_bw;
-    let lib_x = w - 28.0 - 2.0 * (top_bw + 8.0);
+    let lib_x = w - 28.0 - 3.0 * (top_bw + 8.0);
     // 帧率与两个顶栏按钮同 y、同高、同字号、同 8px 间距，像第三格一样
     // 排在「曲库管理」左侧；只在设置里打开帧率显示时出现。
     if app.config.show_fps {
@@ -601,6 +601,11 @@ fn draw_select(
         out, hits, "曲库管理",
         [lib_x, 28.0, top_bw, sz.top_bh],
         Action::OpenLibraries, skin, mouse,
+    );
+    button(
+        out, hits, "回放管理",
+        [lib_x + (top_bw + 8.0), 28.0, top_bw, sz.top_bh],
+        Action::OpenReplays, skin, mouse,
     );
     button(
         out, hits, "设置",
@@ -1485,7 +1490,11 @@ fn draw_libraries(
             hits.push(Hit { rect: path_rect, action: Action::FocusBrowsePath });
         }
         // 文件夹列表第一行已经是「（返回上级）」，操作按钮放在原返回按钮那一行。
-        if app.lib_ui.export.is_some() {
+        if app.lib_ui.replay_export || app.lib_ui.replay_import {
+            let text = if app.lib_ui.replay_export { "导出到此文件夹" } else { "导入此文件夹" };
+            button(out, hits, text, [w - 288.0, 98.0, 160.0, 36.0], Action::ReplayImportConfirm, skin, mouse);
+            button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
+        } else if app.lib_ui.export.is_some() {
             button(out, hits, "导出到此文件夹", [w - 288.0, 98.0, 160.0, 36.0], Action::ExportConfirm, skin, mouse);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
         } else {
@@ -1649,6 +1658,14 @@ fn draw_settings(
         off_focused, Action::FocusOffset, skin, None,
     );
     label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, baseline(y_offset), TXT_SMALL, skin.dim);
+    // 默认玩家名：保存回放时写回 settings.ini 作下次默认值。
+    let name_shown = edit_text(app, EditField::PlayerName).unwrap_or(&app.config.player_name);
+    let name_focus = matches!(&app.edit, Some((EditField::PlayerName, _)));
+    label(out, "默认玩家名", x + 520.0, baseline(y_offset), TXT_SMALL, skin.text);
+    edit_box(
+        out, hits, [x + 620.0, y_offset, 200.0, SET_H], name_shown, "留空则不显示",
+        name_focus, Action::FocusPlayerName, skin, None,
+    );
 
     // 判定方式 / 判定难度：同一行，各自互斥单选。
     let y_judge = ry(4.0);
@@ -2915,10 +2932,195 @@ fn draw_results(
     if app.config.show_fps {
         box_text(out, &format!("帧率 {:.0}", app.fps), [vp.w - 28.0 - 108.0, 28.0, 108.0, 36.0], TXT_SMALL, skin.accent, true);
     }
-    let bx = vp.w * 0.5 - 130.0;
+    // 三格居中：重新开始 / 保存回放 / 返回，各 120 宽、间隔 20。
+    let bx = vp.w * 0.5 - 200.0;
     button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
+    button(out, hits, "保存回放", [bx + 140.0, vp.h - 88.0, 120.0, 40.0], Action::SaveReplay, skin, mouse);
     let back_text = format!("返回{}", shortcut_label(&app.config.keybinds, SH_ESCAPE));
-    button(out, hits, &back_text, [bx + 140.0, vp.h - 88.0, 120.0, 40.0], Action::BackToSelect, skin, mouse);
+    button(out, hits, &back_text, [bx + 280.0, vp.h - 88.0, 120.0, 40.0], Action::BackToSelect, skin, mouse);
+}
+
+/// 回放管理：列表（可多选）、详情、批量导入进度与各类二次确认。
+fn draw_replays(
+    out: &mut Frame,
+    hits: &mut Hits,
+    app: &App,
+    skin: &Skin,
+    vp: Viewport,
+    mouse: Mouse,
+) {
+    out.push(Draw::Clear(skin.bg));
+    let w = vp.w;
+    let h = vp.h;
+    let ui = &app.replay_ui;
+    label(out, "回放管理", 28.0, 52.0, TXT_LARGE, skin.accent);
+    label(out, "记录输入事件、回放时重算判定；可多选、导出、导入、命名与删除。", 30.0, 78.0, TXT_SMALL, skin.dim);
+    line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
+    button(out, hits, "返回", [w - 140.0, 98.0, 112.0, 36.0], Action::CloseReplays, skin, mouse);
+    if app.config.show_fps {
+        box_text(out, &format!("帧率 {:.0}", app.fps), [w - 140.0 - 116.0, 98.0, 108.0, 36.0], TXT_SMALL, skin.accent, true);
+    }
+
+    // List / detail split: rows on the left, frozen environment on the right.
+    let dx = w - 420.0;
+    let rw = (dx - 56.0).max(240.0);
+    let y0 = 150.0;
+    const ROWH: f32 = 34.0;
+    let max_rows = ((h - 240.0) / ROWH).max(3.0) as usize;
+    let start = ui.scroll.min(ui.rows.len());
+    if ui.rows.is_empty() {
+        label(out, "暂无回放。完成一局或拖入 .omr / zip 文件即可导入。",
+              28.0, y0 + 24.0, TXT_SMALL, skin.dim);
+    }
+    for k in 0..max_rows {
+        let i = start + k;
+        let Some(r) = ui.rows.get(i) else { break };
+        let y = y0 + k as f32 * ROWH;
+        let on = ui.selected.contains(&i);
+        rect(out, 28.0, y, rw, ROWH - 2.0, if on { skin.select_hi } else { skin.field });
+        let mark = if on { "[x] " } else { "[ ] " };
+        let flag = if r.missing { " [谱面缺失]" } else { "" };
+        label(out, &format!("{mark}{}{flag}", r.display_name), 36.0, y + 22.0, TXT_SMALL,
+              if on { skin.accent } else { skin.text });
+        label(out, &format!("{} · {} 分 · {} 区", r.player_name, r.file.env[0].result.score,
+                           r.file.zone_count), rw - 170.0, y + 22.0, TXT_SMALL, skin.dim);
+        hits.push(Hit { rect: [28.0, y, rw, ROWH - 2.0], action: Action::ReplayToggleRow(i) });
+    }
+    // 详情：环境快照与资源条目数，来自回放的各段，不改播放状态。
+    rect(out, dx, y0, w - dx - 28.0, h - y0 - 130.0, skin.field);
+    if let Some(i) = ui.detail {
+        if let Some(r) = ui.rows.get(i) {
+            let e = &r.file.env[0];
+            let mut ly = y0 + 28.0;
+            for line_text in [
+                format!("显示名：{}", r.display_name),
+                format!("玩家名：{}", r.player_name),
+                format!("谱面：{}", r.file.chart.rel_path),
+                if e.format == 0 {
+                    let d = match e.difficulty { 0 => "简单", 1 => "普通", _ => "困难" };
+                    format!("难度：{} / 等级 {}", d, e.level)
+                } else {
+                    // BMS / DJMAX / VOS / generated charts have no EX/NM/HD.
+                    format!("等级 {}", e.level)
+                },
+                format!("判定：{} / {}", e.judge_mode, e.judge_difficulty),
+                format!("下落 {} / 播放档 {} / 轨道 {}..{}", e.scroll_speed,
+                        e.music_gear, e.lane_first, e.lane_count + e.lane_first),
+                format!("事件 {} / 资源 {} / 区 {}", r.file.events.len(),
+                        r.file.resources.len(), r.file.zone_count),
+                if e.set_total > 1 {
+                    format!("连播 {} / {}", e.set_index, e.set_total)
+                } else {
+                    "单曲".into()
+                },
+                format!("最大连击 {} / MISS {} / 准确率 {:.2}%",
+                        e.result.max_combo, e.result.miss,
+                        e.result.accuracy_e4 as f64 / 100.0),
+            ] {
+                label(out, &line_text, dx + 12.0, ly, TXT_SMALL, skin.text);
+                ly += 24.0;
+            }
+        }
+    } else {
+        label(out, "点「查看」显示这份回放的环境快照。", dx + 12.0, y0 + 28.0, TXT_SMALL, skin.dim);
+    }
+
+    // Bottom action row; every button is a real hit with its own rectangle.
+    let by = h - 88.0;
+    let bw = 96.0;
+    let gap = 8.0;
+    let bx = 28.0;
+    let acts: [(&str, Action); 8] = [
+        ("全选", Action::ReplaySelectAll),
+        ("查看", Action::ReplayView),
+        ("播放", Action::ReplayPlay),
+        ("导出", Action::ReplayExport),
+        ("命名", Action::ReplayName),
+        ("删除", Action::ReplayDelete),
+        ("导入", Action::ReplayImport),
+        ("新建曲库", Action::ReplayImportNewLib),
+    ];
+    for (k, (t, a)) in acts.iter().enumerate() {
+        button(out, hits, t, [bx + k as f32 * (bw + gap), by, bw, 36.0], *a, skin, mouse);
+    }
+    toggle_button(out, hits, "同时导出歌曲与谱面",
+                  [bx, by - 44.0, 240.0, 32.0], TXT_SMALL,
+                  ui.export_with_resources, Action::ReplayExportResources, skin, mouse);
+    let mode_text = if ui.import_mode == 1 { "导入类型：歌曲" } else { "导入类型：回放" };
+    toggle_button(out, hits, mode_text, [bx + 256.0, by - 44.0, 180.0, 32.0],
+                  TXT_SMALL, ui.import_mode == 1, Action::ReplayImportMode, skin, mouse);
+    toggle_button(out, hits, "新建曲库", [bx + 444.0, by - 44.0, 120.0, 32.0],
+                  TXT_SMALL, ui.import_new_lib, Action::ReplayImportNewLib, skin, mouse);
+    if !ui.duplicate_names.is_empty() {
+        label(out, &format!("有 {} 首歌曲与曲库重复", ui.duplicate_names.len()),
+              bx + 256.0, by - 22.0, TXT_SMALL, skin.accent);
+    }
+    if app.drop_hint {
+        center(out, "松开以批量导入回放 / 歌曲 / zip 压缩包", h - 130.0, TXT_LARGE, skin.accent);
+    }
+
+    // Batch import progress: same modal shape as the generation panel.
+    if let Some(job) = &app.import_job {
+        backdrop(hits, vp);
+        let pw = 420.0;
+        let px = (w - pw) * 0.5;
+        let py = (h - 140.0) * 0.5;
+        rect(out, px, py, pw, 140.0, skin.key_cap);
+        let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
+        label(out, "正在导入…", px + 24.0, py + 42.0, TXT_LARGE, skin.accent);
+        label(out, &format!("{done} / {}", job.total), px + 24.0, py + 82.0, TXT_SMALL, skin.text);
+    }
+
+    // Aggregated duplicate confirmation (song import only).
+    if !ui.duplicate_names.is_empty() {
+        backdrop(hits, vp);
+        let pw = 460.0;
+        let px = (w - pw) * 0.5;
+        let py = (h - 200.0) * 0.5;
+        rect(out, px, py, pw, 200.0, skin.key_cap);
+        label(out, "发现重复歌曲", px + 24.0, py + 40.0, TXT_LARGE, skin.accent);
+        label(out, &format!("{} 首歌曲已在曲库中，是否仍按 _2 规则继续导入？",
+                            ui.duplicate_names.len()), px + 24.0, py + 74.0, TXT_SMALL, skin.text);
+        button(out, hits, "继续导入", [px + 24.0, py + 130.0, 140.0, 38.0],
+               Action::ImportDuplicatesContinue, skin, mouse);
+        button(out, hits, "跳过重复", [px + 176.0, py + 130.0, 140.0, 38.0],
+               Action::ImportDuplicatesCancel, skin, mouse);
+    }
+
+    if ui.confirm_delete {
+        backdrop(hits, vp);
+        let pw = 420.0;
+        let px = (w - pw) * 0.5;
+        let py = (h - 160.0) * 0.5;
+        rect(out, px, py, pw, 160.0, skin.key_cap);
+        label(out, "删除选中的回放？", px + 24.0, py + 44.0, TXT_LARGE, skin.accent);
+        label(out, "只删除回放文件，不影响曲库与歌曲。", px + 24.0, py + 74.0, TXT_SMALL, skin.dim);
+        button(out, hits, "确认删除", [px + 24.0, py + 104.0, 120.0, 36.0],
+               Action::ReplayDeleteConfirm, skin, mouse);
+        button(out, hits, "取消", [px + 156.0, py + 104.0, 120.0, 36.0],
+               Action::ReplayDeleteCancel, skin, mouse);
+    }
+
+    if let Some((_, d, p)) = &ui.rename {
+        backdrop(hits, vp);
+        let pw = 460.0;
+        let px = (w - pw) * 0.5;
+        let py = (h - 220.0) * 0.5;
+        rect(out, px, py, pw, 220.0, skin.key_cap);
+        label(out, "命名回放（不改文件名）", px + 24.0, py + 40.0, TXT_LARGE, skin.accent);
+        edit_box(out, hits, [px + 24.0, py + 60.0, pw - 48.0, 36.0],
+                 edit_text(app, EditField::ReplayName).unwrap_or(d), "显示名",
+                 matches!(app.edit, Some((EditField::ReplayName, _))),
+                 Action::FocusReplayName, skin, None);
+        edit_box(out, hits, [px + 24.0, py + 110.0, pw - 48.0, 36.0],
+                 edit_text(app, EditField::ReplayPlayer).unwrap_or(p), "玩家名",
+                 matches!(app.edit, Some((EditField::ReplayPlayer, _))),
+                 Action::FocusReplayPlayer, skin, None);
+        button(out, hits, "保存", [px + 24.0, py + 166.0, 120.0, 36.0],
+               Action::ReplayNameConfirm, skin, mouse);
+        button(out, hits, "取消", [px + 156.0, py + 166.0, 120.0, 36.0],
+               Action::ReplayNameCancel, skin, mouse);
+    }
 }
 
 /// 多选连播：一张表列出本组每首歌的成绩，读 `set_results` 槽位，
@@ -3072,6 +3274,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
         }
         Screen::Libraries => draw_libraries(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Settings => draw_settings(&mut draws, &mut hits, app, skin, vp, mouse),
+        Screen::Replays => draw_replays(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Playing(p) => {
             // 剩余未播曲目 = 当前连播列表里当前这首之后的所有歌的曲长之和。
             let remaining_s: u32 = app

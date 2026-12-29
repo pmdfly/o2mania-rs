@@ -145,6 +145,11 @@ pub struct Input {
     /// Right button with its position: on a song row it opens the context
     /// menu, elsewhere it is the universal "back" (same as Escape).
     pub right_click: Option<(f32, f32)>,
+    /// winit `DroppedFile` payloads: replay files, song folders or zip packs.
+    pub dropped_files: Vec<std::path::PathBuf>,
+    /// Chart-time stamp of a focus loss, so the release fallback is an
+    /// explicit timed edge instead of the frame's `now`.
+    pub focus_lost_at: Option<f64>,
 }
 
 /// Load a FALLBACK CHAIN of font *files*, not parsed font objects.
@@ -957,6 +962,10 @@ pub enum EditField {
     Offset,
     /// 生成谱面等级输入框：逗号分隔的多个整数，只收数字与逗号。
     ChartDiff,
+    /// 设置页「默认玩家名」与回放命名弹窗的两个文本框。
+    PlayerName,
+    ReplayName,
+    ReplayPlayer,
 }
 
 /// 等级输入框允许的字符：ASCII 数字，以及英文 / 中文逗号。中文输入法
@@ -1170,6 +1179,8 @@ pub enum Screen {
     Select,
     Libraries,
     Settings,
+    /// 回放管理：列表 / 查看 / 播放 / 导出 / 删除 / 导入，支持多选。
+    Replays,
     Playing(Play),
     /// All results live in `App::set_results`; the screen itself carries no
     /// data so 重新开始 can return here without losing the other songs.
@@ -1198,6 +1209,9 @@ pub struct LibUi {
     /// Folder picker is also used to choose an export destination; holds the
     /// song indices to export (single or multi-select), or None normally.
     pub export: Option<Vec<usize>>,
+    /// Folder picker opened from the replay manager: export / import mode.
+    pub replay_export: bool,
+    pub replay_import: bool,
 }
 
 /// An export waiting for its ungenerated songs to get charts. The indices
@@ -1267,7 +1281,10 @@ pub fn chart_progress_text(job: &ChartJob) -> String {
 
 impl LibUi {
     fn new() -> Self {
-        Self { cursor: 0, rename: None, browse: None, error: None, export: None }
+        Self {
+            cursor: 0, rename: None, browse: None, error: None, export: None,
+            replay_export: false, replay_import: false,
+        }
     }
 }
 
@@ -1347,6 +1364,42 @@ impl CoverSize {
     }
 }
 
+/// State of the replay manager screen. The replay directory is read on
+/// replay-related actions only, never in `App::new` / `rescan` / startup.
+#[derive(Default)]
+pub struct ReplayUi {
+    pub rows: Vec<crate::replay_ui::ReplayRow>,
+    pub selected: HashSet<usize>,
+    pub scroll: usize,
+    pub detail: Option<usize>,
+    pub confirm_delete: bool,
+    /// (row index, display name, player name) while the rename dialog is open.
+    pub rename: Option<(usize, String, String)>,
+    /// Export dialog's "also export songs and charts" switch (default off).
+    pub export_with_resources: bool,
+    /// 0 = replay import, 1 = song import.
+    pub import_mode: u8,
+    pub import_new_lib: bool,
+    /// Destination directory kept for the aggregated duplicate prompt.
+    pub import_target_dir: PathBuf,
+    /// One aggregated confirmation for duplicate song imports.
+    /// `duplicate_items` is the whole pending batch, `duplicate_paths` the
+    /// subset that was detected as duplicate; the difference still needs
+    /// importing when the user chooses "skip duplicates".
+    pub duplicate_items: Vec<PathBuf>,
+    pub duplicate_paths: Vec<PathBuf>,
+    pub duplicate_names: Vec<String>,
+}
+
+/// Batch import runs on a worker with a shared completion counter, the same
+/// shape as `ChartJob`; the progress panel mirrors `done / total`.
+pub struct ImportJob {
+    pub done: Arc<AtomicUsize>,
+    pub total: usize,
+    pub target: PathBuf,
+    pub outcome: Arc<std::sync::Mutex<Option<crate::replay_ui::ImportOutcome>>>,
+}
+
 pub struct App {
     pub config: Config,
     pub songs: Vec<SongEntry>,
@@ -1387,7 +1440,8 @@ pub struct App {
     /// 选曲页的生存模式开关；血量归零时终止播放进结算页。
     pub survival: bool,
     /// 随机谱面：开启时 BMS 重摇 #RANDOM / #SWITCH 分支，OJN 用混乱戒指
-    /// 式的 7 轨随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。
+    /// 式的 7 轨随机置换；关闭时 BMS 固定 RANDOM 1 / CASE 1。实际 seed 与
+    /// 置换记进回放 env，回放与结算页重开都按冻结值复现。
     pub random_chart: bool,
     /// 选曲页三态特效：0 正常下落 / 1 4D Notes / 2 Speed Bat。
     pub note_fx: u8,
@@ -1459,6 +1513,20 @@ pub struct App {
     /// 0 表示平台未报告。
     pub refresh_hz: u32,
     pub screen: Screen,
+    /// 拖拽悬停提示（HoveredFile / HoveredFileCancelled）。
+    pub drop_hint: bool,
+    /// 回放管理页状态；只在打开该页时填列表。
+    pub replay_ui: ReplayUi,
+    /// Replay files saved by the current PLAY set, in play order (an AUTO set
+    /// saves none). A multi-select set saves one file per finished song; the
+    /// results-screen "save replay" button selects exactly this batch.
+    pub saved_replays: Vec<PathBuf>,
+    /// The replay whose frozen settings a results-screen "restart" must use.
+    /// Set by start_replay, cleared by reset_set / start_playback / advancing
+    /// to the next song, so it never leaks into a normal PLAY set.
+    pub replay_restart: Option<crate::replay::ReplayFile>,
+    /// 批量导入后台任务；Some 时显示进度面板并吞掉输入。
+    pub import_job: Option<ImportJob>,
     pub audio: AudioEngine,
     /// Ordered fallback chain; `gfx.rs` picks the first font with the glyph.
     pub font: Vec<FontBytes>,
@@ -1627,6 +1695,11 @@ impl App {
             fps: 60.0,
             refresh_hz: 0,
             screen: Screen::Select,
+            drop_hint: false,
+            replay_ui: ReplayUi::default(),
+            saved_replays: Vec::new(),
+            replay_restart: None,
+            import_job: None,
             audio,
             font,
             skin,
@@ -2552,6 +2625,111 @@ impl BgaTrack {
     }
 }
 
+/// Rank within one chart timestamp; a fixed order keeps same-time points
+/// deterministic across frame groupings. Input edges are rank 2.
+const RANK_AUTO: u8 = 0;
+const RANK_AUTO_EVENT: u8 = 1;
+const RANK_INPUT: u8 = 2;
+const RANK_HOLD_TAIL: u8 = 3;
+const RANK_EXPIRE: u8 = 4;
+const RANK_SEGMENT_END: u8 = 5;
+const RANK_DURATION: u8 = 6;
+
+/// A state change with its OWN chart time. The engine consumes these in chart
+/// time order; nothing reads the render frame's `now` as a judgement argument.
+/// That is what makes 60 / 300 / 1100 Hz produce identical results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointKind {
+    Auto(usize),
+    AutoEvent(usize),
+    HoldTail(usize),
+    Expire(usize),
+    SegmentEnd,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimePoint {
+    t: f64,
+    rank: u8,
+    kind: PointKind,
+}
+
+/// One merged step: either a deterministic point or a real player's edge.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Point(PointKind),
+    Input(u8, bool),
+}
+
+impl Step {
+    fn rank(&self) -> u8 {
+        match self {
+            Step::Input(..) => RANK_INPUT,
+            Step::Point(k) => match k {
+                PointKind::Auto(_) => RANK_AUTO,
+                PointKind::AutoEvent(_) => RANK_AUTO_EVENT,
+                PointKind::HoldTail(_) => RANK_HOLD_TAIL,
+                PointKind::Expire(_) => RANK_EXPIRE,
+                PointKind::SegmentEnd => RANK_SEGMENT_END,
+                PointKind::Duration => RANK_DURATION,
+            },
+        }
+    }
+}
+
+/// Frozen chart-level randomisation for one run. `seed == 0` means the
+/// "random chart" option was off (BMS fixed branch 1, identity OJN lanes).
+/// Otherwise `seed` is the BMS `#RANDOM` / `#SWITCH` branch seed and `perm`
+/// is the ACTUAL OJN 7-column permutation; neither is re-rolled on replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayRandom {
+    pub seed: u64,
+    pub perm: [u8; LANE_COUNT],
+}
+
+impl Default for PlayRandom {
+    fn default() -> Self { Self { seed: 0, perm: [0, 1, 2, 3, 4, 5, 6] } }
+}
+
+impl PlayRandom {
+    /// Roll a fresh arrangement when the random-chart option is on.
+    fn fresh(enabled: bool, path: &std::path::Path) -> Self {
+        if !enabled { return Self::default(); }
+        Self {
+            seed: BmsFile::seed_for(path),
+            perm: Chart::lane_permutation(crate::chart::fresh_seed()),
+        }
+    }
+}
+
+/// Replay input source. `zone` follows BMS channel groups 11..17 / 21..27;
+/// single play is always zone 0. Double play lands here without a new path.
+#[derive(Debug, Clone)]
+pub struct ReplayState {
+    pub file: crate::replay::ReplayFile,
+    pub cursor: usize,
+}
+
+impl ReplayState {
+    /// Absolute lane for (zone, lane-in-zone) from the frozen env snapshot.
+    pub fn lane(&self, zone: u8, lane: u8) -> usize {
+        let z = self.file.env.get(zone as usize);
+        let first = z.map_or(0, |e| e.lane_first as usize);
+        first + lane as usize
+    }
+}
+
+/// Records this run's input edges. Injected replay edges take the same
+/// `Step::Input` path, so a challenge run can reuse the recorder; the zone id
+/// comes from the frozen env snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayRecorder {
+    pub events: Vec<crate::replay::ReplayEvent>,
+    pub snapshots: Vec<crate::replay::LaneSnapshot>,
+    pub zone_count: u8,
+}
+
 pub struct Play {
     pub song: SongEntry,
     pub chart: Chart,
@@ -2559,7 +2737,6 @@ pub struct Play {
     pub notes: Vec<PlayNote>,
     pub lane_index: [Vec<usize>; LANE_COUNT],
     pub lane_cursor: [usize; LANE_COUNT],
-    pub auto_cursor: usize,
     /// 31-39 隐藏音：不进 `notes`，只在按下时按触发窗口取一次 keysound。
     invisible_index: [Vec<usize>; LANE_COUNT],
     invisible_cursor: [usize; LANE_COUNT],
@@ -2567,11 +2744,16 @@ pub struct Play {
     pub holding: [Option<usize>; LANE_COUNT],
     pub down: [bool; LANE_COUNT],
     pub score: ScoreBoard,
+    /// Life at the START of this run. The survival-mode threshold and the
+    /// result screen need the opening value, not `score.life` after the run.
+    pub start_life: i32,
     /// Judgement mode + difficulty, fixed when the song starts.
     pub rule: JudgeRule,
     /// Raw grade (1..3 / 1..10 / MISS), i.e. what O2Mania's OnJudge receives.
     pub last_judge: Option<u32>,
     pub last_judge_ms: f64,
+    /// This run's frozen chart randomisation, recorded into the replay env.
+    pub random: PlayRandom,
     /// 可见轨道范围 [lane_first, lane_first + lane_count)；其余隐藏。
     pub lane_first: usize,
     pub lane_count: usize,
@@ -2579,7 +2761,18 @@ pub struct Play {
     /// `autoplay` 时全部音符走与手动相同的判定路径；3/5 键时只有隐藏轨道
     /// 的音符走原版 -1 哨兵（绕过判定窗口直接最高档）。
     pub auto_events: Vec<(f64, usize, bool, bool)>,
-    pub auto_event_cursor: usize,
+    /// Deterministic state-change queue, sorted by (chart time, rank).
+    points: Vec<TimePoint>,
+    point_cursor: usize,
+    /// Chart time consumed by the last `advance_to`; the merge window is
+    /// `(last_advanced_t, now]`, so no point is skipped or repeated.
+    last_advanced_t: f64,
+    /// Replay input source (every zone's events are injected by `update`), or
+    /// None for live play. Re-simulated through the same judgement path.
+    pub replay: Option<ReplayState>,
+    /// Present for a recorded live / challenge run; absent for AUTO and for a
+    /// plain replay viewing (which must not record a replay of itself).
+    pub recorder: Option<ReplayRecorder>,
     /// 原版 -1 哨兵持有的长键尾（按轨道存音符索引）。
     auto_holding: [Option<usize>; LANE_COUNT],
     /// Per-lane feedback: when the key was last pressed / released, and when
@@ -2618,9 +2811,8 @@ pub struct Play {
     pub note_fx: u8,
     /// 4D Notes：7 条轨各自的随机下落倍率（0.5..1.5），开局定死。
     pub fx_lane_factor: [f32; LANE_COUNT],
-    /// Speed Bat：每帧摆动的第二乘数（1.0..0.1）与方向。
+    /// Speed Bat：按谱面时间解析求值的第二乘数（1.0..0.1）。
     pub bat_factor: f32,
-    pub bat_dir: f32,
     /// 分段练习：谱面时刻（毫秒）的起点 / 终点。
     pub seg_start: Option<f64>,
     pub seg_end: Option<f64>,
@@ -2658,7 +2850,11 @@ impl Play {
         random_chart: bool,
         music_gear: u8,
         note_fx: u8,
+        random: Option<PlayRandom>,
     ) -> Result<Self> {
+        // A replay carries the exact branch seed and lane permutation; a live
+        // run rolls them once, here, and keeps them for replay_from_play.
+        let random = random.unwrap_or_else(|| PlayRandom::fresh(random_chart, &song.path));
         let mode = M30Mode::Auto;
         // 与原版 `0x455670 -> 0x45d880` 一样，倍率在开局就作用于音频对象；
         // 已在响的声道也通过共享的 rate_bits 立即跟上。VOS 例外：原版只把
@@ -2705,10 +2901,8 @@ impl Play {
                     }
                 }
                 let mut chart = Chart::build(&ojn, difficulty)?;
-                if random_chart {
-                    // 混乱戒指：整曲 7 轨随机置换，每次开播重新摇。
-                    chart.shuffle_lanes(crate::chart::fresh_seed());
-                }
+                // 混乱戒指：整曲 7 轨置换。现场开播时重摇，回放时用冻结值。
+                chart.apply_lane_perm(&random.perm);
 
                 // OJN cover is a full-size JPEG, thumbnail a small BMP. Decode
                 // once here and keep the GPU texture for the whole song.
@@ -2751,9 +2945,10 @@ impl Play {
             }
             SongFormat::Bms => {
                 // 随机谱面开启时用带种子的加载：#RANDOM / #SWITCH 每次
-                // 重摇；关闭时用固定加载，一律走 RANDOM 1 / CASE 1。
-                let bms = if random_chart {
-                    BmsFile::load(&song.path)?
+                // 重摇；关闭时用固定加载，一律走 RANDOM 1 / CASE 1。回放
+                // 用 env 里冻结的 seed，分支与原局完全一致。
+                let bms = if random.seed != 0 {
+                    BmsFile::load_seeded(&song.path, random.seed)?
                 } else {
                     BmsFile::load_fixed(&song.path)?
                 };
@@ -2994,7 +3189,8 @@ impl Play {
         // cover falls through to a plain black panel even with BGA on.
         let bga = Some(bga.unwrap_or_else(|| cover.clone()));
 
-        Ok(Play {
+        let start_life = score.life;
+        let play = Play {
             song,
             chart,
             lyrics: Vec::new(),
@@ -3002,20 +3198,25 @@ impl Play {
             notes,
             lane_index,
             lane_cursor: [0; LANE_COUNT],
-            auto_cursor: 0,
             invisible_index,
             invisible_cursor: [0; LANE_COUNT],
             invisible_done,
             holding: [None; LANE_COUNT],
             down: [false; LANE_COUNT],
             score,
+            start_life,
             rule,
             last_judge: None,
             last_judge_ms: -10_000.0,
+            random,
             lane_first,
             lane_count,
             auto_events,
-            auto_event_cursor: 0,
+            points: Vec::new(),
+            point_cursor: 0,
+            last_advanced_t: 0.0,
+            replay: None,
+            recorder: None,
             auto_holding: [None; LANE_COUNT],
             press_ms: [-10_000.0; LANE_COUNT],
             release_ms: [-10_000.0; LANE_COUNT],
@@ -3039,25 +3240,70 @@ impl Play {
             note_fx,
             fx_lane_factor,
             bat_factor: 1.0,
-            bat_dir: -1.0,
             seg_start: None,
             seg_end: None,
             sel_once: false,
             paused: false,
             midi: midi_player,
             vos_keys: [None; LANE_COUNT],
-        })
+        };
+        play.rebuild_points();
+        Ok(play)
     }
 
-    fn flash(&mut self, grade: u32, lane: usize) {
+    /// Build the deterministic point queue once. Judgement windows are in
+    /// chart measures, so their deadline is `time_at_measure(measure_at(t)+w)`
+    /// instead of "the frame where chart_delta(t, now) first exceeds w".
+    fn rebuild_points(&mut self) {
+        let mut pts = Vec::with_capacity(
+            self.chart.auto.len() + self.auto_events.len() + self.notes.len() * 2 + 2,
+        );
+        for i in 0..self.chart.auto.len() {
+            pts.push(TimePoint { t: self.chart.auto[i].time_ms, rank: RANK_AUTO, kind: PointKind::Auto(i) });
+        }
+        for i in 0..self.auto_events.len() {
+            pts.push(TimePoint { t: self.auto_events[i].0, rank: RANK_AUTO_EVENT, kind: PointKind::AutoEvent(i) });
+        }
+        let w = self.rule.outer_window() as f64;
+        let chart = &self.chart;
+        // `lane_index` (and therefore the original MISS / tail loops) only
+        // contains notes with lane < LANE_COUNT. BMS 2P / PMS channels carry
+        // larger lane ids; giving them expire points would both score phantom
+        // MISSes and index `holding` / `lane_cursor` out of bounds.
+        for lane in 0..LANE_COUNT {
+            for &idx in &self.lane_index[lane] {
+                let pn = &self.notes[idx];
+                let t = pn.note.time_ms;
+                let deadline = chart.time_at_measure(chart.measure_at(t) + w);
+                pts.push(TimePoint { t: deadline, rank: RANK_EXPIRE, kind: PointKind::Expire(idx) });
+                if matches!(pn.note.kind, crate::chart::NoteKind::Hold { .. }) {
+                    let end = pn.note.end_ms();
+                    let tail = chart.time_at_measure(chart.measure_at(end) + w);
+                    pts.push(TimePoint { t: tail, rank: RANK_HOLD_TAIL, kind: PointKind::HoldTail(idx) });
+                }
+            }
+        }
+        if let Some((_, end)) = self.segment() {
+            pts.push(TimePoint { t: end, rank: RANK_SEGMENT_END, kind: PointKind::SegmentEnd });
+        }
+        pts.push(TimePoint { t: chart.duration_ms, rank: RANK_DURATION, kind: PointKind::Duration });
+        pts.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap().then(a.rank.cmp(&b.rank)));
+        self.points = pts;
+        self.point_cursor = 0;
+        self.last_advanced_t = self.now_ms.max(0.0);
+    }
+
+    fn flash(&mut self, grade: u32, lane: usize, t: f64) {
         // Grade 0 is O2Mania's "outside the window": no judgement is shown.
+        // Feedback is stamped with the judgement's own chart time, not the
+        // frame boundary: frame grouping must not change any state.
         if grade == 0 {
             return;
         }
         self.last_judge = Some(grade);
-        self.last_judge_ms = self.now_ms;
+        self.last_judge_ms = t;
         if lane < LANE_COUNT {
-            self.hit_fx[lane] = (self.now_ms, grade);
+            self.hit_fx[lane] = (t, grade);
         }
     }
 
@@ -3087,7 +3333,7 @@ impl Play {
                 NoteState::Missed
             };
             self.score.apply(grade);
-            self.flash(grade, lane);
+            self.flash(grade, lane, now);
         }
     }
 
@@ -3248,7 +3494,7 @@ impl Play {
             return;
         }
         self.score.apply(grade);
-        self.flash(grade, lane);
+        self.flash(grade, lane, now);
         let n = self.notes[idx].note.clone();
         match n.kind {
             NoteKind::Tap => self.notes[idx].state = NoteState::Done,
@@ -3297,6 +3543,7 @@ impl Play {
             self.seg_end = Some((t + len).min(self.chart.duration_ms));
         }
         self.sel_once = false;
+        self.rebuild_points();
     }
 
     /// 播放中按 2：只在晚于起点（至少 1 秒）时设为终点。
@@ -3307,6 +3554,7 @@ impl Play {
                 self.sel_once = false;
             }
         }
+        self.rebuild_points();
     }
 
     /// 播放中按 3：取消设置。
@@ -3314,6 +3562,7 @@ impl Play {
         self.seg_start = None;
         self.seg_end = None;
         self.sel_once = false;
+        self.rebuild_points();
     }
 
     /// 重建自动演奏队列；切换玩家 / 自动演奏时需要它。
@@ -3344,8 +3593,8 @@ impl Play {
                 .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
         });
         self.auto_events = events;
-        self.auto_event_cursor = 0;
         self.auto_holding = [None; LANE_COUNT];
+        self.rebuild_points();
     }
 
     /// 静音重放到 `t`：把 t 之前的音符 / 自动音 / 隐藏音游标标成已消费，
@@ -3356,7 +3605,8 @@ impl Play {
         audio.resync(t);
         self.clock.seek(t);
         self.now_ms = t;
-        self.auto_cursor = self.chart.auto.partition_point(|a| a.time_ms < t);
+        self.point_cursor = self.points.partition_point(|p| p.t < t);
+        self.last_advanced_t = t;
         for pn in self.notes.iter_mut() {
             pn.state = if pn.note.end_ms() < t { NoteState::Done } else { NoteState::Pending };
         }
@@ -3380,7 +3630,6 @@ impl Play {
             self.release_ms[lane] = -10_000.0;
             self.hit_fx[lane] = (-10_000.0, 0);
         }
-        self.auto_event_cursor = self.auto_events.partition_point(|e| e.0 < t);
         // midi.seek() sends All Notes Off, so the key-driven notes are gone
         // too; drop their note-off bookkeeping rather than sending stale ones.
         self.vos_keys = [None; LANE_COUNT];
@@ -3410,138 +3659,225 @@ impl Play {
         true
     }
 
+    /// Windows' modal move/size loop withholds redraws while the audio thread
+    /// keeps playing. Deduct that real-time gap from the chart clock and put
+    /// the BGM back at the same chart instant, so the first frame back cannot
+    /// batch MISS / tail judgements or leave sound seconds ahead of the chart.
+    /// `update` clears the shared mute flag on the resumed frame.
+    pub fn freeze_window(&mut self, audio: &AudioEngine) {
+        if self.paused { return }
+        let _gap_ms = self.clock.hold();
+        audio.set_muted(true);
+        audio.resync(self.now_ms);
+    }
+
     pub fn update(&mut self, audio: &AudioEngine, _config: &Config, input: &Input) {
-        // `-` / `=` 每按一次走一步，范围与选曲页的速度设置一致。
-        // speed 只是音符下落倍率：改的是渲染层的提前可见时间，不改 now_ms。
-        // 音乐、自动音轨、判定、进度和歌曲时长始终按谱面真实时间推进。
+        // `-` / `=` change the falling speed only: the render layer's approach
+        // time, never the chart clock, judgement, auto track or duration.
+        // game::update skips the config write-back while replay is Some.
         if input.slower || input.faster {
             let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
             self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
         }
-        // F7 暂停期间谱面时间不推进；已在响的样本由 AudioEngine 的共享
-        // 静音标志冻结，恢复后接着播放。开局只保留谱面自带的「准备」段。
+        // F7 pause: the clock loses real time instead of advancing, and the
+        // shared mute flag freezes samples already sounding.
         if self.paused {
             self.clock.hold();
             audio.set_muted(true);
-            // `0x45e560`'s note-off slots are stamped with chart time, and
-            // `vos_expire` is only called on the running clock below, so
-            // freezing the clock also freezes their delivery. No All Notes Off.
             self.now_ms = self.clock.peek();
             return;
         }
         audio.set_muted(false);
-        let before = self.now_ms;
         let now = self.clock.tick();
         self.now_ms = now;
-        if let Some(midi) = &mut self.midi {
-            midi.advance(now);
-        }
-        self.vos_expire(now);
 
-        // Speed Bat：原版 `0x455570` 每帧把速度对象 +0x90 的第二乘数在
-        // 1.0 与 0.1 之间按 ±0.7·Δt 摆动；这里按真实帧时间做同样的事。
-        if self.note_fx == 2 {
-            let dt_s = ((now - before) / music_rate(self.music_gear) as f64 / 1000.0) as f32;
-            self.bat_factor = (self.bat_factor + self.bat_dir * 0.7 * dt_s * self.bat_factor)
-                .clamp(0.1, 1.0);
-            if self.bat_factor <= 0.1 {
-                self.bat_dir = 1.0;
-            } else if self.bat_factor >= 1.0 {
-                self.bat_dir = -1.0;
+        // Replay source: inject every event whose chart time has arrived into
+        // the SAME judgement path. Live keyboard input is ignored while a
+        // replay is driving the run (ESC / pause / hi-speed still work).
+        let mut edges: Vec<(u8, bool, f64)> = Vec::new();
+        if let Some(rs) = &mut self.replay {
+            while rs.cursor < rs.file.events.len() {
+                let e = rs.file.events[rs.cursor];
+                let t = crate::replay::event_time_ms(&e);
+                if t > now { break; }
+                rs.cursor += 1;
+                edges.push((rs.lane(e.zone, e.lane) as u8, e.down, t));
+            }
+        } else {
+            edges.extend_from_slice(&input.lane_events);
+        }
+        self.advance_to(now, audio, input, &edges);
+    }
+
+    /// Deterministic state machine. Merge the point queue with this frame's
+    /// input edges and consume in (chart time, rank) order. Every judgement
+    /// uses its own `t`; `now` is only the upper bound of the merge window.
+    /// 60 / 300 / 1100 Hz therefore differ only in how many steps one frame
+    /// happens to consume, never in the resulting state.
+    fn advance_to(&mut self, now: f64, audio: &AudioEngine,
+                  input: &Input, edges: &[(u8, bool, f64)]) {
+        let from = self.last_advanced_t;
+        let mut steps: Vec<(f64, u8, Step)> = Vec::new();
+        while self.point_cursor < self.points.len() {
+            let p = self.points[self.point_cursor];
+            if p.t > now { break; }
+            self.point_cursor += 1;
+            if p.t > from {
+                steps.push((p.t, p.rank, Step::Point(p.kind)));
             }
         }
-
-        // 自动音轨（OJN channel >= 9 的伴奏 / 整曲 BGM）：由谱面时间触发。
-        // 可击打轨道 (channel 2..8) 的 keysound 不在这里，PLAY 下只由按键触发。
-        while self.auto_cursor < self.chart.auto.len()
-            && self.chart.auto[self.auto_cursor].time_ms <= now
-        {
-            let a = &self.chart.auto[self.auto_cursor];
-            // The whole-song BGM must never be dropped for a slow frame.
-            if now - a.time_ms <= 250.0 || Some(a.sample_ref) == self.bgm_ref {
-                audio.play_auto(a.sample_ref, a.volume, a.pan);
+        for &(lane, down, t) in edges {
+            if t > from && t <= now {
+                steps.push((t, RANK_INPUT, Step::Input(lane, down)));
             }
-            self.auto_cursor += 1;
         }
-
-        // 自动演奏事件按谱面时刻触发，与帧率无关。两套实现共用队列：
-        //   autoplay=true -> 所有音符走与手动相同的 on_press / on_release；
-        //   3/5 键         -> 隐藏轨道的音符走原版 -1 哨兵，绕过判定窗口
-        //                    直接取最高档（等价于 0x442317 的短路分支）。
-        while self.auto_event_cursor < self.auto_events.len() {
-            let (t, idx, down, sentinel) = self.auto_events[self.auto_event_cursor];
-            if t > now {
+        steps.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+        self.last_advanced_t = now;
+        for (t, _, step) in steps {
+            if self.apply_step(t, step, audio) {
                 break;
             }
-            self.auto_event_cursor += 1;
-            let lane = self.notes[idx].note.lane;
-            if lane >= LANE_COUNT {
-                continue;
+            // Time-driven bookkeeping is also a function of the step's own
+            // chart time, not of the render frame that consumed it.
+            self.vos_expire(t);
+            if let Some(midi) = &mut self.midi {
+                midi.advance(t);
             }
-            if sentinel {
-                if down {
-                    if self.notes[idx].state != NoteState::Pending {
-                        continue;
-                    }
-                    let n = self.notes[idx].note.clone();
-                    if n.sample_ref & VOS_KEY_REF != 0 {
-                        self.vos_key_on(lane, n.sample_ref, t + n.end_ms() - n.time_ms);
-                    } else {
-                        audio.play_key(lane, n.sample_ref, n.volume, n.pan);
-                    }
-                    self.score.apply(self.rule.max_grade());
-                    match n.kind {
-                        NoteKind::Tap => self.notes[idx].state = NoteState::Done,
-                        NoteKind::Hold { .. } => {
-                            self.notes[idx].state = NoteState::Holding;
-                            self.auto_holding[lane] = Some(idx);
-                        }
-                    }
-                } else if self.auto_holding[lane] == Some(idx) {
-                    // 长键尾同样走 -1：尾端时刻直接取最高档。
-                    self.vos_key_off(lane);
-                    self.auto_holding[lane] = None;
-                    self.notes[idx].state = NoteState::Done;
-                    self.score.apply(self.rule.max_grade());
-                } else {
-                    // Sentinel tap's synthetic release 66 ms later.
-                    self.vos_key_off(lane);
-                }
-                continue;
+            if self.note_fx == 2 {
+                self.bat_factor = Self::bat_factor_at(t, self.music_gear);
             }
-            // 与手动完全相同的判定路径，只是按键时刻是谱面上的精确时刻。
-            if down {
-                self.press_ms[lane] = t;
-                self.release_ms[lane] = -10_000.0;
-                self.down[lane] = true;
-                self.on_press(lane, t, audio);
-            } else {
-                // 合成事件按谱面时刻全局排序，同一时刻先按下再松开。同轨
-                // 「短音符 66ms 松开」可能与「下一颗长键按下」重合，此时
-                // on_release 不带 idx 会把刚按下的长键在起点就判尾。松开
-                // 必须认领自己的音符；down 也按该轨是否仍持有自动音符维护，
-                // 否则持到尾补判的 down[lane] 会被无关松开事件误关掉。
-                if self.holding[lane] == Some(idx) {
-                    self.on_release(lane, t);
-                }
-                let still_held = self.holding[lane].is_some();
-                self.down[lane] = still_held;
-                if !still_held {
-                    self.release_ms[lane] = t;
+            if self.survival && self.score.life <= 0 {
+                // Original 0x4611a0 terminates the whole set when life hits 0
+                // outside AUTO; the check is attached to a state change here.
+                self.failed = true;
+                self.done = true;
+            }
+        }
+        if self.survival && self.score.life <= 0 && !self.done {
+            self.failed = true;
+            self.done = true;
+        }
+        // Focus-loss fallback: `main.rs` stamps the loss with `clock.at`, so
+        // the synthetic release is an explicit timed edge, not `now`.
+        if self.replay.is_none() {
+            if let Some(ft) = input.focus_lost_at {
+                for lane in self.lane_first..self.lane_first + self.lane_count {
+                    let held = input.lane_down[lane];
+                    if self.down[lane] && !held && self.holding[lane].is_some() {
+                        self.on_release(lane, ft);
+                    }
+                    self.down[lane] = held;
                 }
             }
         }
+        // Record down-mask changes for the lane-snapshot segment. Playback
+        // does not consume them yet; they are kept for the format contract.
+        if let Some(rec) = &mut self.recorder {
+            let mut mask = 0u8;
+            for lane in 0..LANE_COUNT {
+                if self.down[lane] { mask |= 1 << lane; }
+            }
+            if rec.snapshots.last().map_or(true, |x| x.mask != mask) {
+                rec.snapshots.push(crate::replay::LaneSnapshot {
+                    t_us: (now.max(0.0) * 1000.0).round() as u64,
+                    zone: 0,
+                    mask,
+                });
+            }
+        }
+    }
 
-        // 真人按键：原版 0x458440 逐条派发事件队列，每条带自己的时戳。
-        // 布尔边沿会把「按下到下一帧」的误差和「同帧多次按下」都吃掉，
-        // 这里改为逐事件处理，判定时刻与帧边界彻底解耦。
-        if !self.autoplay {
-            for &(lane, down, t) in &input.lane_events {
-                let lane = lane as usize;
-                // 3/5 键时隐藏轨道由原版 AUTO 演奏，真人按对应键不应
-                // 再去 on_press 里挑走尚未到点的自动音符。
-                if lane < self.lane_first || lane >= self.lane_first + self.lane_count {
-                    continue;
+    /// Speed Bat as an analytic function of chart time. The old per-frame
+    /// ±0.7·dt multiplicative swing is a log-domain triangle wave here, so
+    /// it cannot depend on how frames are grouped.
+    fn bat_factor_at(t: f64, gear: u8) -> f32 {
+        let s = (t - LEAD_IN_MS).max(0.0) / music_rate(gear) as f64 / 1000.0;
+        let lo = 0.1f64.ln();
+        let period = 2.0 * (lo.abs()) / 0.7;
+        let x = (s / period).rem_euclid(1.0) * 2.0;
+        let lf = if x < 1.0 { x * lo } else { (2.0 - x) * lo };
+        lf.exp().clamp(0.1, 1.0) as f32
+    }
+
+    /// Which zone an absolute lane belongs to (double play: two lane ranges).
+    fn zone_for(&self, lane: usize) -> u8 {
+        if let Some(rs) = &self.replay {
+            for (z, e) in rs.file.env.iter().enumerate() {
+                let a = e.lane_first as usize;
+                if lane >= a && lane < a + e.lane_count as usize { return z as u8; }
+            }
+        }
+        0
+    }
+
+    /// Apply ONE deterministic step. Returns true when the frame must stop
+    /// consuming (segment loop / single-shot selection ended).
+    fn apply_step(&mut self, t: f64, step: Step, audio: &AudioEngine) -> bool {
+        match step {
+            Step::Point(PointKind::Auto(i)) => {
+                // The point itself carries the chart time, so the whole-song
+                // BGM cannot be dropped by a slow frame; no 250 ms guard.
+                let (r, v, p) = {
+                    let a = &self.chart.auto[i];
+                    (a.sample_ref, a.volume, a.pan)
+                };
+                audio.play_auto(r, v, p);
+            }
+            Step::Point(PointKind::AutoEvent(i)) => {
+                let (et, idx, down, sentinel) = self.auto_events[i];
+                let lane = self.notes[idx].note.lane;
+                if lane >= LANE_COUNT { return false; }
+                if sentinel {
+                    if down {
+                        if self.notes[idx].state != NoteState::Pending { return false; }
+                        let n = self.notes[idx].note.clone();
+                        if n.sample_ref & VOS_KEY_REF != 0 {
+                            self.vos_key_on(lane, n.sample_ref, et + n.end_ms() - n.time_ms);
+                        } else {
+                            audio.play_key(lane, n.sample_ref, n.volume, n.pan);
+                        }
+                        self.score.apply(self.rule.max_grade());
+                        match n.kind {
+                            NoteKind::Tap => self.notes[idx].state = NoteState::Done,
+                            NoteKind::Hold { .. } => {
+                                self.notes[idx].state = NoteState::Holding;
+                                self.auto_holding[lane] = Some(idx);
+                            }
+                        }
+                    } else if self.auto_holding[lane] == Some(idx) {
+                        self.vos_key_off(lane);
+                        self.auto_holding[lane] = None;
+                        self.notes[idx].state = NoteState::Done;
+                        self.score.apply(self.rule.max_grade());
+                    } else {
+                        self.vos_key_off(lane);
+                    }
+                    return false;
+                }
+                if down {
+                    self.press_ms[lane] = et;
+                    self.release_ms[lane] = -10_000.0;
+                    self.down[lane] = true;
+                    self.on_press(lane, et, audio);
+                } else {
+                    if self.holding[lane] == Some(idx) {
+                        self.on_release(lane, et);
+                    }
+                    let still_held = self.holding[lane].is_some();
+                    self.down[lane] = still_held;
+                    if !still_held { self.release_ms[lane] = et; }
+                }
+            }
+            Step::Input(lane8, down) => {
+                if self.autoplay { return false; }
+                let lane = lane8 as usize;
+                if lane >= LANE_COUNT { return false; }
+                // 3/5 key hidden lanes are played by the original AUTO path
+                // during LIVE play. Replay events carry an explicit zone id,
+                // so each zone's own lane range is authoritative (double play).
+                if self.replay.is_none()
+                    && (lane < self.lane_first || lane >= self.lane_first + self.lane_count) {
+                    return false;
                 }
                 if down {
                     self.press_ms[lane] = t;
@@ -3552,88 +3888,66 @@ impl Play {
                     self.down[lane] = false;
                     self.on_release(lane, t);
                 }
-            }
-            // 焦点丢失时的松开没有键盘事件边沿：用 held 快照兜住，并给
-            // 仍按住的长键补一次尾判，避免 holding 卡住。
-            for lane in self.lane_first..self.lane_first + self.lane_count {
-                let held = input.lane_down[lane];
-                if self.down[lane] && !held && self.holding[lane].is_some() {
-                    self.on_release(lane, now);
-                }
-                self.down[lane] = held;
-            }
-        }
-
-        // 尾判只由松开事件触发：一直按住不放不能白拿 COOL。超过尾端最外
-        // 窗口仍未松开时按「过晚松开」收掉，dc 取 chart_delta(now, end)，
-        // finish_hold 因超窗口记 MISS；传 true 消费掉长键，避免 holding
-        // 永久卡住该轨，也与 on_release 里 now >= end 的状态一致。
-        let tail_w = self.rule.outer_window() as f64;
-        for lane in self.lane_first..self.lane_first + self.lane_count {
-            if let Some(idx) = self.holding[lane] {
-                let end = self.notes[idx].note.end_ms();
-                if self.chart.chart_delta(end, now) > tail_w {
-                    self.finish_hold(lane, now, true);
-                    self.release_ms[lane] = now;
+                // Resolve the zone before taking the &mut recorder borrow.
+                // A replay zone's lane base is its own env snapshot, not the
+                // Play's lane_first; saturating_sub avoids a usize underflow.
+                let zone = self.zone_for(lane);
+                let base = self.replay.as_ref()
+                    .and_then(|rs| rs.file.env.get(zone as usize))
+                    .map_or(self.lane_first, |e| e.lane_first as usize);
+                let lane_in_zone = lane.saturating_sub(base).min(6) as u8;
+                if let Some(rec) = &mut self.recorder {
+                    rec.events.push(crate::replay::ReplayEvent {
+                        t_us: (t.max(0.0) * 1000.0).round() as u64,
+                        zone, lane: lane_in_zone, down,
+                    });
                 }
             }
-        }
-
-        // Expired notes. The outer window is in chart measures, so compare
-        // against the integrated coordinate delta instead of milliseconds.
-        let expire_w = self.rule.outer_window() as f64;
-        for lane in 0..LANE_COUNT {
-            let mut c = self.lane_cursor[lane];
-            while c < self.lane_index[lane].len() {
-                let idx = self.lane_index[lane][c];
-                let st = self.notes[idx].state;
-                if st != NoteState::Pending {
+            Step::Point(PointKind::HoldTail(idx)) => {
+                // Held past the outer window: close with the deadline's own
+                // chart time, so dc == -tail_w and the tail scores MISS.
+                let lane = self.notes[idx].note.lane;
+                if lane < LANE_COUNT && self.holding[lane] == Some(idx) {
+                    self.finish_hold(lane, t, true);
+                    self.release_ms[lane] = t;
+                }
+            }
+            Step::Point(PointKind::Expire(idx)) => {
+                let lane = self.notes[idx].note.lane;
+                if lane >= LANE_COUNT || self.notes[idx].state != NoteState::Pending {
+                    return false;
+                }
+                let faded = matches!(self.notes[idx].note.kind, NoteKind::Hold { .. });
+                self.notes[idx].state = if faded { NoteState::Missed } else { NoteState::Done };
+                self.score.apply(MISS);
+                if self.holding[lane] == Some(idx) { self.holding[lane] = None; }
+                self.flash(MISS, lane, t);
+                let mut c = self.lane_cursor[lane];
+                while c < self.lane_index[lane].len()
+                    && self.notes[self.lane_index[lane][c]].state != NoteState::Pending {
                     c += 1;
-                    continue;
                 }
-                if self.chart.chart_delta(self.notes[idx].note.time_ms, now) > expire_w {
-                    // 长键开头漏击后保留可见的音符，只把颜色变淡；短音符仍消除。
-                    let faded = matches!(self.notes[idx].note.kind, NoteKind::Hold { .. });
-                    self.notes[idx].state = if faded { NoteState::Missed } else { NoteState::Done };
-                    // 原版 0x458ce0 对整条漏掉的长键只调一次 0x458c50，
-                    // 即一次 0xffff MISS；第二个判定点由命中率分母
-                    // （total_points 里长键算 2 点）按零档消化。
-                    self.score.apply(MISS);
-                    if self.holding[lane] == Some(idx) {
-                        self.holding[lane] = None;
+                self.lane_cursor[lane] = c;
+            }
+            Step::Point(PointKind::SegmentEnd) => {
+                if let Some((_, end)) = self.segment() {
+                    if t >= end {
+                        if self.sel_once {
+                            self.sel_once = false;
+                            self.paused = true;
+                        } else {
+                            let start = self.seg_start.unwrap();
+                            self.seek(start, audio);
+                        }
+                        return true;
                     }
-                    self.flash(MISS, lane);
-                    c += 1;
-                } else {
-                    break;
                 }
             }
-            self.lane_cursor[lane] = c;
-        }
-
-        // 选区处理优先于整曲结束：F5 / F6 的单次选区播完即暂停，普通
-        // 分段练习则回到起点无限循环。
-        if let Some((_, end)) = self.segment() {
-            if now >= end {
-                if self.sel_once {
-                    self.sel_once = false;
-                    self.paused = true;
-                } else {
-                    let start = self.seg_start.unwrap();
-                    self.seek(start, audio);
-                }
-                return;
+            Step::Point(PointKind::Duration) => {
+                if t >= self.chart.duration_ms { self.done = true; }
             }
         }
-
-        if self.survival && self.score.life <= 0 {
-            // 原版 0x4611a0 在血量归零且非 AUTO 时调用 0x456d90 终止播放。
-            // 这里直接结束整组，不再推进到下一首。
-            self.failed = true;
-            self.done = true;
-        } else if now >= self.chart.duration_ms {
-            self.done = true;
-        }
+        false
     }
 
     pub fn to_result(&self) -> ResultState {
@@ -3666,7 +3980,7 @@ fn pick_difficulty(song: &SongEntry, wanted: Difficulty) -> Option<Difficulty> {
 /// sides are canonicalised when they exist. The comparison checks a path
 /// boundary, so `Music2` is not "inside" `Music`; Windows paths compare
 /// case-insensitively.
-fn path_under(root: &Path, p: &Path) -> bool {
+pub(crate) fn path_under(root: &Path, p: &Path) -> bool {
     fn norm(p: &Path) -> String {
         let q = crate::library::resolve(p);
         let q = std::fs::canonicalize(&q).unwrap_or(q);
@@ -4099,6 +4413,9 @@ fn open_edit(app: &mut App, field: EditField) {
         EditField::Speed => format!("{:.2}", app.config.scroll_speed),
         EditField::Offset => format!("{:+.0}", app.config.offset_ms),
         EditField::ChartDiff => String::new(),
+        EditField::PlayerName => app.config.player_name.clone(),
+        EditField::ReplayName => app.replay_ui.rename.as_ref().map(|x| x.1.clone()).unwrap_or_default(),
+        EditField::ReplayPlayer => app.replay_ui.rename.as_ref().map(|x| x.2.clone()).unwrap_or_default(),
     };
     app.edit = Some((field, text));
     app.context = None;
@@ -4138,6 +4455,26 @@ fn commit_edit(app: &mut App) {
             }
         },
         // The chart-difficulty box is committed by its own prompt action.
+        EditField::PlayerName => {
+            app.config.player_name = crate::replay::trim_name(&text, 32);
+            save_cfg(app);
+        },
+        EditField::ReplayName | EditField::ReplayPlayer => {
+            // End the &mut borrow of `rename` before save_cfg(&mut App).
+            let mut new_player: Option<String> = None;
+            if let Some((_, d, p)) = &mut app.replay_ui.rename {
+                if field == EditField::ReplayName {
+                    *d = crate::replay::trim_name(&text, crate::replay::MAX_DISPLAY_NAME);
+                } else {
+                    *p = crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
+                    new_player = Some(p.clone());
+                }
+            }
+            if let Some(p) = new_player {
+                app.config.player_name = p;
+                save_cfg(app);
+            }
+        },
         EditField::ChartDiff => {},
         EditField::Offset => match text.trim().parse::<i32>() {
             Ok(v) if (-500..=500).contains(&v) => {
@@ -4717,7 +5054,41 @@ fn maybe_lyrics(audio: &std::path::Path) -> Vec<(f64, String)> {
     std::fs::read_to_string(&p).ok().map(|s| parse_lrc(&s)).unwrap_or_default()
 }
 
-fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
+/// Apply one zone's frozen environment to a freshly built `Play`, before the
+/// deterministic point queue is rebuilt: deadlines and the AUTO lane set both
+/// derive from these values. Shared by replay viewing and results-restart.
+fn apply_replay_env(audio: &AudioEngine, p: &mut Play,
+                    e: &crate::replay::ZoneEnv) {
+    let mode = JudgeMode::from_index(e.judge_mode as usize);
+    let jd = JudgeDifficulty::from_index(e.judge_difficulty as usize);
+    p.rule = JudgeRule::new(mode, jd);
+    p.score = ScoreBoard::with_rule(p.rule);
+    p.score.total_points = p.chart.total_judgement_points;
+    p.score.life = e.start_life;
+    p.start_life = e.start_life;
+    p.clock = Clock::new(e.offset_ms, music_rate(e.music_gear));
+    audio.set_music_rate(music_rate(e.music_gear));
+    p.offset_ms = e.offset_ms;
+    p.music_gear = e.music_gear;
+    p.lane_first = e.lane_first as usize;
+    p.lane_count = e.lane_count as usize;
+    p.speed = e.scroll_speed;
+    p.note_fx = e.note_fx;
+    p.fx_lane_factor = e.fx_lane_factor;
+    p.survival = e.survival;
+    p.seg_start = (e.seg_start >= 0.0).then_some(e.seg_start);
+    p.seg_end = (e.seg_end >= 0.0).then_some(e.seg_end);
+    p.sel_once = e.sel_once;
+    p.rebuild_auto_events();
+    p.rebuild_points();
+}
+
+/// `replay` carries a frozen environment: `(file, view)`. `view=true` plays
+/// the recorded input stream; `view=false` starts a LIVE run with the same
+/// chart arrangement (used by the results screen's restart after a replay).
+fn start_song(app: &mut App, row: Row, autoplay: bool,
+              replay: Option<(&crate::replay::ReplayFile, bool)>) -> Option<Screen> {
+    let env = replay.and_then(|(f, _)| f.env.first().cloned());
     if row.song >= app.songs.len() {
         return None;
     }
@@ -4737,7 +5108,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         if let Some(i) = idx {
             let mut r = row;
             r.song = i;
-            let mut screen = start_song(app, r, autoplay);
+            let mut screen = start_song(app, r, autoplay, replay);
             if let Some(Screen::Playing(p)) = &mut screen {
                 p.lyrics = maybe_lyrics(&source.path);
             }
@@ -4773,12 +5144,31 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
         set_total,
         app.set_life,
         app.survival,
-        app.key_count,
+        env.as_ref().map_or(app.key_count, |e| e.lane_count as u8),
         app.random_chart,
-        app.music_gear,
-        app.note_fx,
+        env.as_ref().map_or(app.music_gear, |e| e.music_gear),
+        env.as_ref().map_or(app.note_fx, |e| e.note_fx),
+        env.as_ref().map(|e| PlayRandom { seed: e.random_seed, perm: e.random_perm }),
     ) {
         Ok(mut p) => {
+            // A live finish records a replay. AUTO skips this, and plain
+            // replay viewing clears it again (do not record a replay of a
+            // replay). A results-screen restart keeps the recorder so the
+            // new live run is itself saveable.
+            if !autoplay {
+                p.recorder = Some(ReplayRecorder {
+                    events: Vec::new(), snapshots: Vec::new(), zone_count: 1,
+                });
+            }
+            if let Some((f, view)) = replay {
+                if let Some(e) = &env {
+                    apply_replay_env(&app.audio, &mut p, e);
+                }
+                if view {
+                    p.replay = Some(ReplayState { file: f.clone(), cursor: 0 });
+                    p.recorder = None;
+                }
+            }
             // Lyrics are parsed for generated charts but only drawn once no
             // video can reach the screen (see draw_lyrics / BgaWorker).
             if crate::chartgen::is_generated_chart(&p.song) {
@@ -4798,6 +5188,8 @@ fn start_song(app: &mut App, row: Row, autoplay: bool) -> Option<Screen> {
 }
 
 fn reset_set(app: &mut App) {
+    app.saved_replays.clear();
+    app.replay_restart = None;
     app.set_list.clear();
     app.set_index = 0;
     app.set_total = 0;
@@ -4835,6 +5227,8 @@ fn shuffle_rows(rows: &mut [Row]) {
 
 /// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
 fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<Screen> {
+    app.saved_replays.clear();
+    app.replay_restart = None;
     if list.is_empty() {
         set_notice(app, "没有选中的歌曲".into());
         return None;
@@ -4865,10 +5259,14 @@ fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<S
 fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
     // 进入这一首时的血量：播放页「重新开始」回到它，而不是回满。
     app.set_entry_life = app.set_life;
+    // A replay-derived restart is a single song; the frozen env must not leak
+    // into later songs of a normal set.
+    let rf = if idx == 1 { app.replay_restart.clone() } else { None };
     while idx >= 1 && idx <= app.set_total {
         app.set_index = idx;
         let (row, autoplay) = app.set_list[idx - 1];
-        if let Some(s) = start_song(app, row, autoplay) {
+        let setup = if idx == 1 { rf.as_ref().map(|f| (f, false)) } else { None };
+        if let Some(s) = start_song(app, row, autoplay, setup) {
             return Some(s);
         }
         // A no-chart song opened the level prompt: hold the queue here
@@ -4890,7 +5288,8 @@ fn start_prev(app: &mut App) -> Option<Screen> {
     while idx >= 1 {
         app.set_index = idx;
         let (row, autoplay) = app.set_list[idx - 1];
-        if let Some(s) = start_song(app, row, autoplay) {
+        let rf = app.replay_restart.clone();
+        if let Some(s) = start_song(app, row, autoplay, rf.as_ref().map(|f| (f, false))) {
             return Some(s);
         }
         idx -= 1;
@@ -4904,7 +5303,11 @@ fn restart_current(app: &mut App) -> Option<Screen> {
     let idx = app.set_index.max(1);
     let (row, autoplay) = *app.set_list.get(idx - 1)?;
     app.set_life = app.set_entry_life;
-    start_song(app, row, autoplay)
+    // Coming from a replay's results screen: re-open with the SAME frozen
+    // chart arrangement (branch seed / lane permutation / key count / env),
+    // but as a live run, so the new attempt can itself be saved.
+    let rf = app.replay_restart.clone();
+    start_song(app, row, autoplay, rf.as_ref().map(|f| (f, false)))
 }
 
 fn row_from(song: usize, d: u8) -> Row {
@@ -5085,21 +5488,24 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
         *entry
     };
     app.set_life = app.set_entry_life;
-    start_song(app, row, auto)
+    let rf = app.replay_restart.clone();
+    start_song(app, row, auto, rf.as_ref().map(|f| (f, false)))
 }
 
 /// Copy every file a song uses into its own subdirectory of `dest`.
 /// Missing files are skipped. Ungenerated no-chart songs are handled by the
 /// export flow's level prompt before this is called, so no chart is written
 /// here and no level is silently chosen on the user's behalf.
-fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String {
-    let mut copied = 0usize;
-    let mut dirs = 0usize;
+/// Folder name for each distinct song index, in the exact order used by
+/// `export_songs`: safe title + `_2` avoidance. This is the single source of
+/// truth for export / replay-manifest pairing, so the two cannot drift.
+/// `app.selected` holds Rows, so one song may appear under several
+/// difficulties; indices are deduplicated here.
+pub fn export_folder_names(app: &App, indices: &[usize]) -> Vec<(usize, String)> {
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // `app.selected` holds Rows, so one song may appear under several
-    // difficulties. Export each song exactly once.
-    let mut seen_songs = std::collections::HashSet::new();
-    for &i in indices.iter().filter(|&&i| seen_songs.insert(i)) {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &i in indices.iter().filter(|&&i| seen.insert(i)) {
         let Some(song) = app.songs.get(i) else { continue };
         let name = if song.title.trim().is_empty() {
             song.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -5117,7 +5523,17 @@ fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String 
             folder = format!("{}_{}", safe, n);
             n += 1;
         }
-        let dir = dest.join(folder);
+        out.push((i, folder));
+    }
+    out
+}
+
+pub fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String {
+    let mut copied = 0usize;
+    let mut dirs = 0usize;
+    for (i, folder) in export_folder_names(app, indices) {
+        let Some(song) = app.songs.get(i) else { continue };
+        let dir = dest.join(&folder);
         if std::fs::create_dir_all(&dir).is_err() { continue }
         dirs += 1;
         for src in crate::tags::song_files(song) {
@@ -5277,6 +5693,261 @@ fn open_export(app: &mut App, idx: Vec<usize>) -> Option<Screen> {
     None
 }
 
+/// Default song-import target: the first enabled library, or the bundled
+/// songs folder. Replay files themselves always go to `replay/`.
+fn default_import_target(app: &App) -> PathBuf {
+    app.libraries.iter().find(|l| l.enabled)
+        .map(|l| crate::library::resolve(&l.path))
+        .unwrap_or_else(|| crate::library::exe_dir().join("assets").join("songs"))
+}
+
+/// Start a worker-driven batch import; the progress panel mirrors `done/total`.
+pub fn start_import(app: &mut App, items: Vec<PathBuf>, target: PathBuf, force: bool) {
+    let total = items.len();
+    if total == 0 { return }
+    let ctx = crate::replay_ui::ctx(app);
+    let done = Arc::new(AtomicUsize::new(0));
+    let outcome = Arc::new(std::sync::Mutex::new(None));
+    let d = done.clone();
+    let o = outcome.clone();
+    let worker_target = target.clone();
+    std::thread::spawn(move || {
+        let r = crate::replay_ui::import_batch(&ctx, &items, &worker_target, force, Some(&d));
+        if let Ok(mut g) = o.lock() { *g = Some(r); }
+        d.store(total, Relaxed);
+    });
+    app.import_job = Some(ImportJob { done, total, target, outcome });
+}
+
+/// Song imports ask ONCE (aggregated) when duplicates exist. Replay files
+/// are deduplicated by content without a prompt; song folders skipped by the
+/// worker are offered the same aggregated prompt afterwards.
+fn import_with_ask(app: &mut App, items: Vec<PathBuf>, target: PathBuf, mode: u8) {
+    if mode == 1 {
+        let ctx = crate::replay_ui::ctx(app);
+        let mut dups = Vec::new();
+        let mut dup_paths = Vec::new();
+        for it in &items {
+            if !it.is_dir() { continue }
+            let files: Vec<PathBuf> = fs::read_dir(it).ok().into_iter().flatten().flatten()
+                .map(|e| e.path()).filter(|p| p.is_file()).collect();
+            if !files.is_empty() && crate::replay_ui::find_duplicate(&ctx, &files).is_some() {
+                dups.push(it.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                dup_paths.push(it.clone());
+            }
+        }
+        if !dups.is_empty() {
+            app.replay_ui.duplicate_names = dups;
+            app.replay_ui.duplicate_paths = dup_paths;
+            app.replay_ui.duplicate_items = items;
+            app.replay_ui.import_target_dir = target;
+            set_notice(app, format!("有 {} 首歌曲与曲库重复，请选择是否继续导入",
+                app.replay_ui.duplicate_names.len()));
+            return;
+        }
+    }
+    start_import(app, items, target, false);
+}
+
+/// Mirror the worker's counter; on completion rescan and repopulate the list.
+fn pump_import_job(app: &mut App) {
+    let (done, total) = app.import_job.as_ref()
+        .map(|j| (j.done.load(Relaxed), j.total)).unwrap_or((0, 0));
+    if done < total { return }
+    let Some(job) = app.import_job.take() else { return };
+    let out = job.outcome.lock().ok().and_then(|mut x| x.take()).unwrap_or_default();
+    if !out.duplicates.is_empty() {
+        app.replay_ui.duplicate_names = out.duplicates.clone();
+        app.replay_ui.duplicate_paths = out.duplicate_items.clone();
+        // Worker already imported the rest, so only the skipped items await
+        // the "continue" answer.
+        app.replay_ui.duplicate_items = out.duplicate_items.clone();
+        app.replay_ui.import_target_dir = job.target.clone();
+    }
+    if !out.errors.is_empty() {
+        set_notice(app, format!("导入完成：回放 {} / 歌曲 {}，{} 条错误",
+            out.replays, out.songs, out.errors.len()));
+    } else {
+        set_notice(app, format!("导入完成：回放 {} / 歌曲 {}", out.replays, out.songs));
+    }
+    rescan(app);
+    app.replay_ui.rows = crate::replay_ui::scan(app);
+    app.replay_ui.selected.clear();
+}
+
+/// A path relative to an enabled library root, written into the chart
+/// identity segment. Moving the library later does not rewrite the replay.
+fn identity_rel(libs: &[crate::library::Library], p: &Path) -> String {
+    for l in libs.iter().filter(|l| l.enabled) {
+        let root = crate::library::resolve(&l.path);
+        if let Ok(r) = p.strip_prefix(&root) {
+            return r.to_string_lossy().replace('\\', "/");
+        }
+    }
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Build the replay file from a finished run; the result is a verification
+/// copy only, never a source of playback state.
+fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
+    -> Option<crate::replay::ReplayFile> {
+    let rec = p.recorder.as_ref()?;
+    if rec.events.is_empty() { return None }
+    let r = p.to_result();
+    // Only O2JAM has EX/NM/HD sections; every other format drops the bracket.
+    let diff_label = format!("{:?}", r.difficulty);
+    let has_difficulty = r.format.index() == 0;
+    let mut f = crate::replay::ReplayFile::default();
+    f.created_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    f.duration_ms = p.chart.duration_ms;
+    f.zone_count = rec.zone_count.max(1);
+    f.player_name = crate::replay::trim_name(player, 32);
+    f.display_name = crate::replay::default_display_name(
+        &r.title,
+        has_difficulty.then_some(diff_label.as_str()),
+        r.level as u32,
+        p.lane_count as u32,
+        &format!("{:?}", r.judge_mode),
+        &format!("{:?}", r.judge_difficulty),
+        r.score as u32,
+        &f.player_name,
+    );
+    let mut env = crate::replay::ZoneEnv::default();
+    env.lane_first = p.lane_first as u8;
+    env.lane_count = p.lane_count as u8;
+    env.key_count = p.lane_count as u8;
+    env.judge_mode = r.judge_mode.index() as u8;
+    env.judge_difficulty = r.judge_difficulty.index() as u8;
+    env.difficulty = r.difficulty.index() as u8;
+    env.level = r.level.min(255) as u8;
+    env.format = r.format.index() as u8;
+    env.offset_ms = p.offset_ms;
+    env.music_gear = p.music_gear;
+    env.scroll_speed = p.speed;
+    env.random_seed = p.random.seed;
+    env.random_perm = p.random.perm;
+    env.note_fx = p.note_fx;
+    env.fx_lane_factor = p.fx_lane_factor;
+    env.survival = p.survival;
+    env.start_life = p.start_life;
+    env.set_index = p.set_index as u16;
+    env.set_total = p.set_total as u16;
+    env.seg_start = p.seg_start.unwrap_or(-1.0);
+    env.seg_end = p.seg_end.unwrap_or(-1.0);
+    env.sel_once = p.sel_once;
+    env.result = crate::replay::ReplayResult {
+        score: r.score as u32, max_combo: r.max_combo, miss: r.misses,
+        accuracy_e4: (r.accuracy * 10000.0).round() as u32,
+        judge_mode: r.judge_mode.index() as u8,
+        judge_difficulty: r.judge_difficulty.index() as u8,
+    };
+    f.env = vec![env];
+    f.chart.rel_path = identity_rel(libs, &p.song.path);
+    if let Ok(md) = fs::metadata(&p.song.path) { f.chart.size = md.len() }
+    f.chart.fingerprint = crate::replay_ui::partial_fingerprint(&p.song.path);
+    f.events = rec.events.clone();
+    f.lane_snapshots = rec.snapshots.clone();
+    Some(f)
+}
+
+fn save_current_replay(p: &Play, player: &str, libs: &[crate::library::Library])
+    -> Result<Option<PathBuf>, String> {
+    let Some(f) = replay_from_play(p, player, libs) else { return Ok(None) };
+    crate::replay_ui::save(&f).map(Some)
+}
+
+/// Open the folder picker for replay export (`lib_ui.replay_export`).
+fn open_replay_export(app: &mut App) -> Option<Screen> {
+    if app.replay_ui.selected.is_empty() {
+        set_notice(app, "请先选择要导出的回放".into());
+        return None;
+    }
+    app.lib_ui.replay_export = true;
+    app.screen = Screen::Libraries;
+    open_browse(&mut LibCtx { libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false });
+    None
+}
+
+/// Open the folder picker for song / replay import.
+fn open_replay_import(app: &mut App) -> Option<Screen> {
+    app.lib_ui.replay_import = true;
+    app.screen = Screen::Libraries;
+    open_browse(&mut LibCtx { libs: &mut app.libraries, ui: &mut app.lib_ui, dirty: false });
+    None
+}
+
+/// Folder picker confirmed: dispatch to replay import / song import with
+/// optional new-library creation, then return to the replay manager.
+fn confirm_replay_import(app: &mut App) -> Option<Screen> {
+    let dir = app.lib_ui.browse.as_ref().map(|b| b.dir.clone());
+    app.lib_ui.browse = None;
+    let was_import = app.lib_ui.replay_import;
+    let was_export = app.lib_ui.replay_export;
+    app.lib_ui.replay_import = false;
+    app.lib_ui.replay_export = false;
+    if let Some(d) = dir {
+        if was_export {
+            let rows: Vec<&crate::replay_ui::ReplayRow> = app.replay_ui.selected.iter()
+                .filter_map(|&i| app.replay_ui.rows.get(i)).collect();
+            match crate::replay_ui::export_replays(app, &rows, &d,
+                                                  app.replay_ui.export_with_resources) {
+                Ok(n) => set_notice(app, format!("已导出 {n} 个回放")),
+                Err(e) => set_notice(app, e),
+            }
+        } else if was_import {
+            if app.replay_ui.import_new_lib {
+                let kind = if app.replay_ui.import_mode == 1 {
+                    crate::library::LibraryKind::Song
+                } else {
+                    crate::library::LibraryKind::Chart
+                };
+                if crate::replay_ui::ensure_library(app, &d, kind) {
+                    save_libraries(&app.libraries);
+                }
+            }
+            // Import the folder's own contents as one batch item.
+            let items = fs::read_dir(&d).ok().into_iter().flatten().flatten()
+                .map(|e| e.path()).collect::<Vec<_>>();
+            import_with_ask(app, items, d.clone(), app.replay_ui.import_mode);
+        }
+    }
+    Some(Screen::Replays)
+}
+
+/// Start a replay viewing: same Play::new, same judgement path, with the
+/// event stream injected by Play::update instead of live keyboard edges.
+fn start_replay(app: &mut App) -> Option<Screen> {
+    let i = *app.replay_ui.selected.iter().next()?;
+    let row = app.replay_ui.rows.get(i)?.clone();
+    if row.missing {
+        set_notice(app, "找不到该回放对应的谱面，请先导入歌曲".into());
+        return None;
+    }
+    let rel = std::path::Path::new(&row.file.chart.rel_path);
+    let idx = app.songs.iter().position(|s| s.path.ends_with(rel))?;
+    let diff = crate::ojn::Difficulty::ALL
+        .get(row.file.env[0].difficulty as usize).copied()
+        .unwrap_or(crate::ojn::Difficulty::Easy);
+    let target = Row { song: idx, difficulty: diff };
+    // A replay is its own one-song set. Without this the results screen's
+    // restart would read a stale (or empty) set_list from an earlier run.
+    app.set_list = vec![(target, false)];
+    app.set_total = 1;
+    app.set_index = 1;
+    app.set_results.clear();
+    app.results_scroll = 0;
+    app.saved_replays.clear();   // replay viewing must not record replays
+    app.set_life = row.file.env[0].start_life;
+    app.set_entry_life = app.set_life;
+    let screen = start_song(app, target, false, Some((&row.file, true)))?;
+    // Play::new / apply_replay_env consumed the frozen seed + permutation, so
+    // the same chart arrangement is already in place; remember it for restart.
+    app.replay_restart = Some(row.file);
+    Some(screen)
+}
+
+
 /// Mouse actions on the whole app. Returns a screen switch when one is needed.
 fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     // 「触发选择或取消选择即视为已选信息变化」：动作发生时清掉正在显示的
@@ -5294,6 +5965,141 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
     }
     match a {
         Action::Noop => None,
+        Action::OpenReplays => {
+            app.replay_ui.rows = crate::replay_ui::scan(app);
+            app.replay_ui.selected.clear();
+            app.replay_ui.scroll = 0;
+            app.replay_ui.detail = None;
+            Some(Screen::Replays)
+        }
+        Action::CloseReplays => Some(Screen::Select),
+        Action::ReplayToggleRow(i) => {
+            if i < app.replay_ui.rows.len() && !app.replay_ui.selected.insert(i) {
+                app.replay_ui.selected.remove(&i);
+            }
+            None
+        }
+        Action::ReplaySelectAll => {
+            let n = app.replay_ui.rows.len();
+            if app.replay_ui.selected.len() == n { app.replay_ui.selected.clear() }
+            else { app.replay_ui.selected = (0..n).collect() }
+            None
+        }
+        Action::ReplayView => {
+            app.replay_ui.detail = app.replay_ui.selected.iter().copied().next()
+                .or_else(|| (!app.replay_ui.rows.is_empty()).then_some(0));
+            None
+        }
+        Action::ReplayPlay => start_replay(app),
+        Action::ReplayExport => open_replay_export(app),
+        Action::ReplayExportResources => {
+            app.replay_ui.export_with_resources = !app.replay_ui.export_with_resources;
+            None
+        }
+        Action::ReplayDelete => { app.replay_ui.confirm_delete = true; None }
+        Action::ReplayDeleteConfirm => {
+            let paths: Vec<PathBuf> = app.replay_ui.selected.iter()
+                .filter_map(|&i| app.replay_ui.rows.get(i).map(|r| r.path.clone())).collect();
+            crate::replay_ui::delete(&paths);
+            app.replay_ui.selected.clear();
+            app.replay_ui.confirm_delete = false;
+            app.replay_ui.detail = None;
+            app.replay_ui.rows = crate::replay_ui::scan(app);
+            None
+        }
+        Action::ReplayDeleteCancel => { app.replay_ui.confirm_delete = false; None }
+        Action::ReplayImport => open_replay_import(app),
+        Action::ReplayImportNewLib => {
+            app.replay_ui.import_new_lib = !app.replay_ui.import_new_lib;
+            None
+        }
+        Action::ReplayImportConfirm => confirm_replay_import(app),
+        Action::ReplayName => {
+            let i = app.replay_ui.selected.iter().copied().next().unwrap_or(0);
+            if let Some(r) = app.replay_ui.rows.get(i) {
+                app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
+                open_edit(app, EditField::ReplayName);
+            }
+            None
+        }
+        Action::ReplayNameConfirm => {
+            // A click on 保存 does not go through the Enter-key commit path.
+            if let Some((field, text)) = app.edit.take() {
+                if let Some((_, d, p)) = &mut app.replay_ui.rename {
+                    if field == EditField::ReplayName {
+                        *d = crate::replay::trim_name(&text, crate::replay::MAX_DISPLAY_NAME);
+                    } else if field == EditField::ReplayPlayer {
+                        *p = crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
+                    }
+                }
+            }
+            if let Some((i, d, p)) = app.replay_ui.rename.take() {
+                if let Some(r) = app.replay_ui.rows.get(i) {
+                    match crate::replay_ui::rename(&r.path, &d, &p) {
+                        Ok(()) => set_notice(app, "回放名称已保存".into()),
+                        Err(e) => set_notice(app, e),
+                    }
+                }
+                app.config.player_name = p;
+                save_cfg(app);
+                app.replay_ui.rows = crate::replay_ui::scan(app);
+            }
+            app.edit = None;
+            None
+        }
+        Action::ReplayNameCancel => { app.replay_ui.rename = None; app.edit = None; None }
+        Action::SaveReplay => {
+            // Every finished song was already written to disk. Select exactly
+            // this set's files (not just the newest one) so a multi-select
+            // run can be exported / renamed / deleted as a batch.
+            app.replay_ui.rows = crate::replay_ui::scan(app);
+            let paths: std::collections::HashSet<PathBuf> =
+                app.saved_replays.iter().cloned().collect();
+            app.replay_ui.selected = app.replay_ui.rows.iter().enumerate()
+                .filter(|(_, r)| paths.contains(&r.path))
+                .map(|(i, _)| i).collect();
+            app.replay_ui.scroll = 0;
+            app.replay_ui.detail = None;
+            app.replay_ui.rename = None;
+            if app.replay_ui.selected.is_empty() {
+                set_notice(app, "本局没有生成回放（自动演奏不录制）".into());
+            } else if app.replay_ui.selected.len() == 1 {
+                // Single song: keep the explicit naming entry.
+                let i = *app.replay_ui.selected.iter().next().unwrap();
+                let r = &app.replay_ui.rows[i];
+                app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
+            } else {
+                set_notice(app, format!("已选中本组 {} 份回放",
+                                       app.replay_ui.selected.len()));
+            }
+            Some(Screen::Replays)
+        }
+        Action::ImportDuplicatesContinue => {
+            let items = std::mem::take(&mut app.replay_ui.duplicate_items);
+            let target = app.replay_ui.import_target_dir.clone();
+            app.replay_ui.duplicate_names.clear();
+            start_import(app, items, target, true);
+            None
+        }
+        Action::ImportDuplicatesCancel => {
+            let paths = std::mem::take(&mut app.replay_ui.duplicate_paths);
+            let mut items = std::mem::take(&mut app.replay_ui.duplicate_items);
+            items.retain(|p| !paths.contains(p));
+            let target = app.replay_ui.import_target_dir.clone();
+            let skipped = paths.len();
+            app.replay_ui.duplicate_names.clear();
+            // The non-duplicate part of the batch must still be imported.
+            if !items.is_empty() { start_import(app, items, target, false); }
+            set_notice(app, format!("已跳过 {skipped} 首重复歌曲"));
+            None
+        }
+        Action::FocusPlayerName => { open_edit(app, EditField::PlayerName); None }
+        Action::FocusReplayName => { open_edit(app, EditField::ReplayName); None }
+        Action::FocusReplayPlayer => { open_edit(app, EditField::ReplayPlayer); None }
+        Action::ReplayImportMode => {
+            app.replay_ui.import_mode = 1 - app.replay_ui.import_mode;
+            None
+        }
         Action::ChartGenConfirm => confirm_chart_prompt(app),
         Action::ChartGenCancel => {
             // Also drops a pending `export_after`: cancelling the level
@@ -5331,9 +6137,13 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             open_export(app, idx)
         }
         Action::ExportCancel => {
+            let was_replay = app.lib_ui.replay_export || app.lib_ui.replay_import;
             app.lib_ui.export = None;
             app.lib_ui.browse = None;
+            app.lib_ui.replay_export = false;
+            app.lib_ui.replay_import = false;
             app.screen = Screen::Select;
+            if was_replay { return Some(Screen::Replays); }
             None
         }
         Action::ExportConfirm => {
@@ -5745,6 +6555,8 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
             Screen::Results => {
                 // Field-only writes: `&mut app.screen` is still live here, so
                 // take(&mut App) helpers cannot be called from this arm.
+                app.replay_restart = None;
+                app.saved_replays.clear();
                 app.audio.clear_bank();
                 app.set_list.clear();
                 app.set_index = 0;
@@ -5872,7 +6684,7 @@ fn apply_action(app: &mut App, a: Action) -> Option<Screen> {
                      ; dt = build + cpu + gate + 事件循环其余部分；cpu 内含 acq\n\
                      ; 事件循环其余部分 = dt_avg - build_avg - cpu_avg - gate_avg（可由现有列相减得到）\n\
                      ; quads=主pass实例数 compose=窗口内离屏合成次数 uploads=视频上传次数(各视频id分别计)\n\
-                     ; video=最后一次上传的视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算)\n\
+                     ; video=最后一次上传的视频宽x高 fmt=平面格式码 screen=界面枚举(0选曲/1曲库/2设置/3播放/4结算/5回放管理)\n\
                      ; bga=背景类型枚举(0无/1静态封面/2视频或DJMAX的GPU目标/3BMS图层)\n\
                      ; mf=MFStartup结果(-1未请求/0成功/其它失败码低16位) songs=曲库歌曲数\n\
                      ; libs=启用曲库数 bank=keysound样本数 lrev=窗口内layout_rev增量\n\
@@ -6058,6 +6870,12 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         pump_chart_job(app);
         return;
     }
+    // Batch import is modal like generation: a worker does the file work and
+    // the panel mirrors its atomic completion counter.
+    if app.import_job.is_some() {
+        pump_import_job(app);
+        return;
+    }
     // Capturing a binding is modal for keyboard input: the next physical key
     // belongs to that slot, and every key stays bindable (including Escape).
     // Mouse cancellation is handled here because the early return below would
@@ -6114,6 +6932,19 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut next: Option<Screen> = None;
     // 非选曲界面的右键仍等同 Esc（返回）；选曲界面交给下面的菜单逻辑。
     let mut input = input.clone();
+    // Drag-and-drop: a Vec of paths is a batch by construction. Only the
+    // select / library / replay screens accept drops; a running modal task
+    // gets a clear notice instead of silently dropping the payload.
+    if !input.dropped_files.is_empty() {
+        if app.chart_prompt.is_some() || app.cover_big.is_some() {
+            set_notice(app, "请先完成当前操作再拖入文件".into());
+        } else if matches!(app.screen, Screen::Select | Screen::Libraries | Screen::Replays) {
+            let items = std::mem::take(&mut input.dropped_files);
+            let target = default_import_target(app);
+            let mode = app.replay_ui.import_mode;
+            import_with_ask(app, items, target, mode);
+        }
+    }
     let right = input.right_click.take();
     if right.is_some() && !matches!(&app.screen, Screen::Select) {
         input.escape = true;
@@ -6311,6 +7142,11 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut select_play: Option<bool> = None;
     let mut restart_auto: Option<bool> = None;
     let mut favorite_path: Option<PathBuf> = None;
+    let mut replay_save_result: Option<Result<Option<PathBuf>, String>> = None;
+    // Replay saving happens inside the `&mut app.screen` arm; these
+    // snapshots avoid a second borrow of App.
+    let replay_player = app.config.player_name.clone();
+    let replay_libs = app.libraries.clone();
 
     match &mut app.screen {
         Screen::Select => {
@@ -6395,12 +7231,58 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             need_rescan = dirty;
         }
         Screen::Settings => {
-            if input.escape {
+            // 默认玩家名输入框走通用 typed 链；数字/逗号过滤只在选曲页的
+            // ChartDiff 框里做。Esc 先收起输入框焦点，再处理面板 / 返回。
+            let had_edit = app.edit.is_some();
+            if let Some((field, mut text)) = app.edit.take() {
+                for &ch in &input.typed { text.push(ch); }
+                if input.backspace { text.pop(); }
+                if input.enter {
+                    app.edit = Some((field, text));
+                    need_commit = true;
+                } else if !input.escape {
+                    app.edit = Some((field, text));
+                }
+            }
+            if input.escape && !had_edit {
                 if app.keybind_open {
                     app.keybind_open = false;
                 } else if app.confirm_reset {
                     app.confirm_reset = false;
                     app.reset_keybinds = false;
+                } else {
+                    next = Some(Screen::Select);
+                }
+            }
+        }
+        Screen::Replays => {
+            // Wheel pages the replay list; Esc closes the topmost dialog,
+            // otherwise it returns to Select.
+            if input.wheel != 0 {
+                const PAGE: usize = 12;
+                let n = app.replay_ui.rows.len();
+                app.replay_ui.scroll = (app.replay_ui.scroll as i32 + input.wheel * PAGE as i32)
+                    .clamp(0, n.saturating_sub(PAGE) as i32) as usize;
+            }
+            // The rename dialog's two fields use the generic typed path; only
+            // ChartDiff has its own digit/comma filter. Esc closes ONE layer:
+            // edit focus first, then the dialog, then the screen.
+            let had_edit = app.edit.is_some();
+            if let Some((field, mut text)) = app.edit.take() {
+                for &ch in &input.typed { text.push(ch); }
+                if input.backspace { text.pop(); }
+                if input.enter {
+                    app.edit = Some((field, text));
+                    need_commit = true;
+                } else if !input.escape {
+                    app.edit = Some((field, text));
+                }
+            }
+            if input.escape && !had_edit {
+                if app.replay_ui.confirm_delete {
+                    app.replay_ui.confirm_delete = false;
+                } else if app.replay_ui.rename.is_some() {
+                    app.replay_ui.rename = None;
                 } else {
                     next = Some(Screen::Select);
                 }
@@ -6462,12 +7344,13 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 局内调速写回 config 并持久化：Play::new 每次都从
                 // config.scroll_speed 取初值，因此既对本组后续曲目生效，
                 // 也带回选曲界面。单曲与多选连播一致。
-                if input.slower || input.faster {
+                if (input.slower || input.faster) && p.replay.is_none() {
                     app.config.scroll_speed = p.speed;
                     need_save_speed = true;
                 }
             }
             if p.done {
+                replay_save_result = Some(save_current_replay(p, &replay_player, &replay_libs));
                 recorded = Some(p.to_result());
                 app.set_life = p.score.life;
                 if p.failed {
@@ -6505,7 +7388,15 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             }
         }
     }
-    // The match borrow has ended here.
+    // The match borrow has ended here. Each finished song of a multi-select
+    // set appends its own file, so the results screen can select the batch.
+    if let Some(res) = replay_save_result {
+        match res {
+            Ok(Some(path)) => app.saved_replays.push(path),
+            Ok(None) => {}
+            Err(e) => set_notice(app, format!("回放保存失败: {e}")),
+        }
+    }
     if speed_step != 0.0 {
         set_speed(app, app.config.scroll_speed + speed_step);
     }
@@ -6544,6 +7435,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         next = restart_with_autoplay(app, auto);
     }
     if advance && restart_auto.is_none() && select_play.is_none() {
+        app.replay_restart = None;
         let idx = app.set_index + 1;
         next = start_at(app, idx);
     }

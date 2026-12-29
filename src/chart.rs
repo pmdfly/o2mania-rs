@@ -348,16 +348,13 @@ impl Chart {
         })
     }
 
-    /// O2Jam's Random / Chaos (混乱) ring: assign each of the seven columns
-    /// to another (possibly the same) column for the whole song -- 7! = 5040
-    /// permutations, original chart included. Keysounds travel with their
-    /// notes, so only `lane` changes; timing, judgement and auto samples are
-    /// untouched. Call with `fresh_seed()` so two openings can differ.
-    pub fn shuffle_lanes(&mut self, seed: u64) {
-        let mut perm = [0usize; LANE_COUNT];
-        for (i, p) in perm.iter_mut().enumerate() {
-            *p = i;
-        }
+    /// O2Jam's Random / Chaos (混乱) ring: the whole-song column permutation
+    /// derived from `seed` (7! = 5040 arrangements, original included).
+    /// Keeping it separate from `apply_lane_perm` lets a replay store the
+    /// ACTUAL permutation instead of rolling it again on load.
+    pub fn lane_permutation(seed: u64) -> [u8; LANE_COUNT] {
+        let mut perm = [0u8; LANE_COUNT];
+        for (i, p) in perm.iter_mut().enumerate() { *p = i as u8; }
         let mut s = seed | 1;
         for i in (1..LANE_COUNT).rev() {
             s = s
@@ -366,9 +363,16 @@ impl Chart {
             let j = ((s >> 33) as usize) % (i + 1);
             perm.swap(i, j);
         }
+        perm
+    }
+
+    /// Apply a frozen column permutation. Keysounds travel with their notes,
+    /// so only `lane` changes; timing, judgement and auto samples are
+    /// untouched. The identity permutation is a no-op.
+    pub fn apply_lane_perm(&mut self, perm: &[u8; LANE_COUNT]) {
         for n in &mut self.notes {
             if n.lane < LANE_COUNT {
-                n.lane = perm[n.lane];
+                n.lane = perm[n.lane] as usize;
             }
         }
     }

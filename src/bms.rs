@@ -499,18 +499,30 @@ impl Flow {
 }
 
 impl BmsFile {
-    pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        // Playing a chart rolls its branches on each load, as BMS players do.
-        // The song-list scan uses `load_fixed` (branch 1) so metadata is stable.
+    /// A fresh `#RANDOM` / `#SWITCH` branch seed for `path`. The path hash
+    /// makes two different charts opened in the same tick differ anyway.
+    /// `| 1` keeps it non-zero so a replay can use 0 for "option disabled".
+    pub fn seed_for(path: &Path) -> u64 {
         let path_hash = path
             .to_string_lossy()
             .as_bytes()
             .iter()
             .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
-        let seed = crate::chart::fresh_seed() ^ path_hash;
-        let mut f = Self::parse_seeded(&decode_text(&bytes), dir, Some(seed));
+        (crate::chart::fresh_seed() ^ path_hash) | 1
+    }
+
+    /// Playing a chart rolls its branches on each load, as BMS players do.
+    /// The song-list scan uses `load_fixed` (branch 1) so metadata is stable.
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::load_seeded(path, Self::seed_for(path))
+    }
+
+    /// Same as `load` with an explicit branch seed: replays call this with the
+    /// seed recorded from the original run so the same branches are taken.
+    pub fn load_seeded(path: &Path, seed: u64) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let mut f = Self::parse_seeded(&decode_text(&bytes), dir, Some(seed | 1));
         f.chart_stem = path_stem(path);
         Ok(f)
     }

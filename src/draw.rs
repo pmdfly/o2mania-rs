@@ -274,6 +274,37 @@ pub enum Action {
     TogglePlayFavorite,
     /// 播放页暂停 / 继续（F7）。
     TogglePause,
+    /// 结算页「保存回放」：对本局已自动落盘的那一份命名 / 写玩家名。
+    SaveReplay,
+    /// 选曲页「回放管理」以及管理页的返回。
+    OpenReplays,
+    CloseReplays,
+    ReplayToggleRow(usize),
+    ReplaySelectAll,
+    /// 查看、播放、导出、删除（含二次确认）。
+    ReplayView,
+    ReplayPlay,
+    ReplayExport,
+    ReplayExportResources,
+    ReplayDelete,
+    ReplayDeleteConfirm,
+    ReplayDeleteCancel,
+    ReplayImport,
+    ReplayImportNewLib,
+    ReplayImportConfirm,
+    ReplayName,
+    ReplayNameConfirm,
+    ReplayNameCancel,
+    /// 歌曲导入重复项的一次性汇总确认。
+    ImportDuplicatesContinue,
+    ImportDuplicatesCancel,
+    /// 设置页「默认玩家名」输入框。
+    FocusPlayerName,
+    /// 回放命名弹窗的两个输入框：只聚焦，不重开弹窗。
+    FocusReplayName,
+    FocusReplayPlayer,
+    /// 回放管理页导入模式切换：0 回放 / 1 歌曲。
+    ReplayImportMode,
     /// Swallows a click on a modal backdrop so it cannot reach the UI below.
     Noop,
 }

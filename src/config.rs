@@ -66,6 +66,8 @@ pub struct Config {
     pub midi_chorus: bool,
     /// 7 个轨道键与 16 个界面快捷键；由设置页「按键设置」修改。
     pub keybinds: KeyBindings,
+    /// 回放默认玩家名（设置页或回放命名时回写 settings.ini）。
+    pub player_name: String,
 }
 
 impl Default for Config {
@@ -98,6 +100,7 @@ impl Config {
             midi_reverb: s.midi_reverb,
             midi_chorus: s.midi_chorus,
             keybinds: s.keybinds,
+            player_name: s.player_name,
         }
     }
 
@@ -119,6 +122,7 @@ impl Config {
             midi_port: self.midi_port.clone(),
             midi_reverb: self.midi_reverb,
             midi_chorus: self.midi_chorus,
+            player_name: self.player_name.clone(),
             keybinds: self.keybinds.clone(),
         })
     }

@@ -116,6 +116,8 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.double_click = pending.double_click.or(batch.double_click);
     pending.wheel += batch.wheel;
     pending.right_click = pending.right_click.or(batch.right_click);
+    pending.dropped_files.extend(batch.dropped_files);
+    pending.focus_lost_at = pending.focus_lost_at.or(batch.focus_lost_at);
 }
 
 
@@ -193,6 +195,10 @@ struct State {
     animating: bool,
     focused: bool,
     pending_size: Option<(u32, u32)>,
+    /// A Moved / Resized / ScaleFactorChanged event arrived; the next long
+    /// frame gap is a Windows modal move/size loop and must be deducted from
+    /// the chart clock.
+    window_gap_pending: bool,
     /// System scale factor captured once at startup. Runtime changes are
     /// deliberately ignored: all layout and input stay in logical units.
     scale: f32,
@@ -253,6 +259,7 @@ impl State {
             animating: false,
             focused: true,
             pending_size: None,
+            window_gap_pending: false,
             scale: 1.0,
             list_cache: o2mania_rs::game::ListCache::default(),
             clipboard: arboard::Clipboard::new().ok(),
@@ -362,6 +369,7 @@ impl State {
             Screen::Settings => 2,
             Screen::Playing(_) => 3,
             Screen::Results => 4,
+            Screen::Replays => 5,
         };
         let bga = match &self.app.screen {
             Screen::Playing(play) if !self.app.config.play_bga || !self.app.skin.show_bga => 1,
@@ -541,6 +549,7 @@ impl ApplicationHandler for State {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.window_gap_pending = true;
                 // Take an Arc clone first: borrowing self.window while also
                 // calling &mut self would not compile.
                 let win = self.window.clone();
@@ -558,6 +567,11 @@ impl ApplicationHandler for State {
                     self.pending_input.mouse_held = false;
                     for lane in 0..LANE_COUNT {
                         self.pending_input.lane_down[lane] = false;
+                    }
+                    // The release fallback is an explicit timed edge: stamp it
+                    // at the loss instant so replay never needs a frame clock.
+                    if let Screen::Playing(p) = &self.app.screen {
+                        self.pending_input.focus_lost_at = Some(p.clock.at(Instant::now()));
                     }
                 }
             }
@@ -577,6 +591,7 @@ impl ApplicationHandler for State {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
+                self.window_gap_pending = true;
                 // `surface.configure` rebuilds swapchain resources; doing it
                 // for every WM_SIZE during an edge drag stalls the UI thread.
                 self.pending_size = Some((size.width.max(1), size.height.max(1)));
@@ -699,6 +714,21 @@ impl ApplicationHandler for State {
             WindowEvent::Ime(Ime::Disabled) => {
                 self.ime_active = false;
             }
+            WindowEvent::HoveredFile(_) => {
+                self.app.drop_hint = true;
+                self.dirty = true;
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.app.drop_hint = false;
+                self.dirty = true;
+            }
+            WindowEvent::DroppedFile(path) => {
+                // A Vec of paths is a batch by construction; `update`
+                // dispatches by extension / directory / zip content.
+                self.pending_input.dropped_files.push(path);
+                self.app.drop_hint = false;
+                self.dirty = true;
+            }
             WindowEvent::RedrawRequested => {
                 // Count real presented frames; the window is settled in
                 // about_to_wait, which also runs when no frame was presented.
@@ -754,6 +784,18 @@ impl ApplicationHandler for State {
                     &self.list_cache,
                 );
                 let cache_done = Instant::now();
+                // Windows' modal move/size loop stops delivering redraws while
+                // the audio thread keeps playing. Deduct that gap: otherwise
+                // the first frame back batches MISS / tail judgements and the
+                // BGM is seconds ahead of the chart.
+                if self.window_gap_pending && dt > 120.0 {
+                    if let Screen::Playing(p) = &mut self.app.screen {
+                        if !p.paused {
+                            p.freeze_window(&self.app.audio);
+                        }
+                    }
+                }
+                self.window_gap_pending = false;
                 let input = std::mem::take(&mut self.pending_input);
                 self.app.list_visible = scene.list_visible;
                 let rev_before = self.app.layout_rev;
@@ -990,7 +1032,8 @@ impl ApplicationHandler for State {
         // RedrawRequested right after the event batch for a requested redraw.
         // A chart-generation job runs on workers; keep requesting redraws
         // so the panel can mirror their completed steps.
-        if self.app.chart_job.is_some() { self.dirty = true; }
+        // Both worker-driven modals need frames to mirror their progress.
+        if self.app.chart_job.is_some() || self.app.import_job.is_some() { self.dirty = true; }
         let playing = matches!(self.app.screen, Screen::Playing(_));
         let animate = playing || (self.animating && self.focused);
         let frame = self.frame_interval();

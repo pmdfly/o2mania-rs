@@ -26,6 +26,7 @@ pub mod ojn;
 pub mod ojm;
 pub mod pak;
 pub mod rearrange;
+pub mod replay;
 pub mod settings;
 pub mod songdb;
 pub mod vos;
@@ -45,6 +46,8 @@ pub mod game;
 pub mod gfx;
 #[cfg(feature = "game")]
 pub mod render;
+#[cfg(feature = "game")]
+pub mod replay_ui;
 #[cfg(feature = "game")]
 pub mod tags;
 #[cfg(feature = "game")]

@@ -21,6 +21,7 @@ metadata for the corresponding release track.
 | Crate | Range | License | Used for |
 |---|---|---|---|
 | `encoding_rs` | 0.8 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | OJN/BMS text encoding detection and decoding |
+| `zip` | 2 | `MIT OR Apache-2.0` | store/deflate zip import container for batch replay and song import |
 | `serde_json` | 1 | `MIT OR Apache-2.0` | `.bmson` JSON chart parsing (core, headless) |
 | `winit` | 0.30 | `Apache-2.0` | windowing and input (feature `game`) |
 | `wgpu` | 31 | `MIT OR Apache-2.0` | rendering (feature `game`) |
