@@ -1466,6 +1466,9 @@ pub struct App {
     /// Kept on App so a 重新开始 from the results screen can overwrite the
     /// slot and still show every other song's score afterwards.
     pub set_results: Vec<Option<ResultState>>,
+    /// 2P result for each slot, parallel to `set_results`; empty in single
+    /// play. The multi-song table splits every metric column by this.
+    pub set_results_2p: Vec<Option<ResultState>>,
     /// 选曲页的生存模式开关；血量归零时终止播放进结算页。
     pub survival: bool,
     /// 随机谱面：开启时 BMS 重摇 #RANDOM / #SWITCH 分支，OJN 用混乱戒指
@@ -1694,6 +1697,7 @@ impl App {
             set_index: 0,
             set_total: 0,
             set_results: Vec::new(),
+            set_results_2p: Vec::new(),
             survival: false,
             random_chart: false,
             note_fx: 0,
@@ -2804,8 +2808,10 @@ pub struct Play {
     /// Judgement mode + difficulty, fixed when the song starts.
     pub rule: JudgeRule,
     /// Raw grade (1..3 / 1..10 / MISS), i.e. what O2Mania's OnJudge receives.
-    pub last_judge: Option<u32>,
-    pub last_judge_ms: f64,
+    /// Latest judgement shown over each zone's track; indexed by zone so two
+    /// zones never overwrite or duplicate each other's judgement text.
+    pub last_judge: [Option<u32>; crate::replay::MAX_ZONES],
+    pub last_judge_ms: [f64; crate::replay::MAX_ZONES],
     /// This run's frozen chart randomisation, recorded into the replay env.
     pub random: PlayRandom,
     /// 可见轨道范围 [lane_first, lane_first + lane_count)；其余隐藏。
@@ -2861,6 +2867,8 @@ pub struct Play {
     pub zone_silent: [bool; crate::replay::MAX_ZONES],
     /// 合奏: 1P plays the 1P chart, 2P the 2P channels of the same BMS.
     pub ensemble: bool,
+    /// Frozen mode label for the play screen's upper info block; None = single.
+    pub double_mode: Option<DoubleMode>,
     pub offset_ms: f64,
     pub now_ms: f64,
     /// Position in a multi-song PLAY / AUTO set (1-based); 0 means single song.
@@ -3201,6 +3209,12 @@ impl Play {
                 pn.note.lane += LANE_COUNT;
                 notes.push(pn);
             }
+            // `play.notes` is consumed by partition_point() in draw_play and
+            // by lane_cursor scans, both of which require a time-ordered vec.
+            // Appending a second copy breaks that order; a stable sort keeps
+            // each timestamp's original lane order, so lane_index / auto_events
+            // (built from enumerate() below) stay correct for both zones.
+            notes.sort_by(|a, b| a.note.time_ms.total_cmp(&b.note.time_ms));
         }
         // The chart's derived indices / auto-play event queue (pure reads of
         // `notes` and `chart`) and the cover image decode are independent.
@@ -3306,8 +3320,8 @@ impl Play {
             scores: [score, score_2],
             start_life,
             rule,
-            last_judge: None,
-            last_judge_ms: -10_000.0,
+            last_judge: [None; crate::replay::MAX_ZONES],
+            last_judge_ms: [-10_000.0; crate::replay::MAX_ZONES],
             random,
             lane_first,
             lane_count,
@@ -3333,6 +3347,7 @@ impl Play {
             zone_auto: zone_auto,
             zone_silent: [0usize, 1].map(|z| dbl.roles[z] != ZoneRole::Player),
             ensemble: dbl.mode == DoubleMode::Ensemble,
+            double_mode: (dbl.zone_count == 2).then_some(dbl.mode),
             offset_ms: config.offset_ms,
             now_ms: 0.0,
             set_index,
@@ -3443,8 +3458,9 @@ impl Play {
         if grade == 0 {
             return;
         }
-        self.last_judge = Some(grade);
-        self.last_judge_ms = t;
+        let z = zone_of(lane);
+        self.last_judge[z] = Some(grade);
+        self.last_judge_ms[z] = t;
         if lane < ZONE_LANES {
             self.hit_fx[lane] = (t, grade);
         }
@@ -3790,8 +3806,8 @@ impl Play {
         if let Some(midi) = &mut self.midi {
             midi.seek(t);
         }
-        self.last_judge = None;
-        self.last_judge_ms = -10_000.0;
+        self.last_judge = [None; crate::replay::MAX_ZONES];
+        self.last_judge_ms = [-10_000.0; crate::replay::MAX_ZONES];
         let rule = self.rule;
         let total = self.chart.total_judgement_points;
         let lives = [0, 1].map(|z| self.scores[z].life);
@@ -5394,6 +5410,7 @@ fn reset_set(app: &mut App) {
     app.set_index = 0;
     app.set_total = 0;
     app.set_results.clear();
+    app.set_results_2p.clear();
     app.double_result = None;
     app.results_scroll = 0;
 }
@@ -5401,11 +5418,13 @@ fn reset_set(app: &mut App) {
 /// Overwrite this slot's result. Called on every natural finish, so a retry
 /// (重新开始 from the results screen) replaces the old score instead of
 /// appending a second row.
-fn record_result(app: &mut App, r: ResultState) {
+fn record_result(app: &mut App, r: ResultState, r2: Option<ResultState>) {
     let idx = app.set_index.max(1);
     app.set_results.resize_with(app.set_total, || None);
+    app.set_results_2p.resize_with(app.set_total, || None);
     if idx >= 1 && idx <= app.set_results.len() {
         app.set_results[idx - 1] = Some(r);
+        app.set_results_2p[idx - 1] = r2;
     }
 }
 
@@ -5459,6 +5478,14 @@ pub fn replays_available(pr: &DoublePrompt) -> bool {
     pr.candidates.iter().all(|c| !c.is_empty())
 }
 
+/// Identification step for a role pair: two Player zones must be told apart,
+/// a single Player zone needs no keyboard identification at all (device_event
+/// sends every keyboard there). "> player count" means done.
+pub fn double_device_step(roles: [ZoneRole; 2]) -> u8 {
+    let players = roles.iter().filter(|r| **r == ZoneRole::Player).count() as u8;
+    if players > 1 { 1 } else { players + 1 }
+}
+
 /// 打开角色选择窗口：冻结已选歌曲、回放候选与逐首配对。
 fn open_double_prompt(app: &mut App,
                       prefill: Option<(Vec<Row>, Vec<Option<usize>>, [ZoneRole; 2])>)
@@ -5485,7 +5512,7 @@ fn open_double_prompt(app: &mut App,
         roles,
         songs, candidates, picks, rows,
         ensemble: false,
-        device_step: 1,
+        device_step: double_device_step(roles),
     });
     None
 }
@@ -5501,7 +5528,9 @@ fn confirm_double_prompt(app: &mut App) -> Option<Screen> {
         return None;
     };
     let players = pr.roles.iter().filter(|r| **r == ZoneRole::Player).count() as u8;
-    if pr.device_step <= players {
+    // Only a two-player session needs device identification to tell the
+    // keyboards apart; with one Player zone every keyboard drives that zone.
+    if players > 1 && pr.device_step <= players {
         set_notice(app, "请先按提示依次按下玩家的键盘".into());
         return None;
     }
@@ -5547,6 +5576,7 @@ fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<S
     app.set_total = app.set_list.len();
     app.set_index = 1;
     app.set_results.clear();
+    app.set_results_2p.clear();
     app.double_result = None;
     app.results_scroll = 0;
     // 新的一组从满血开始；血量上限按当前判定方式 / 判定难度决定。
@@ -6293,10 +6323,15 @@ fn start_replay(app: &mut App) -> Option<Screen> {
         return None;
     }
     if skipped > 0 { set_notice(app, format!("已跳过 {skipped} 份谱面缺失的回放")); }
+    // Replay viewing is not a double run: start_song reads `double` to decide
+    // zone_count, so a leftover setup from the last match would build an empty
+    // opponent zone (phantom misses) and split the multi-song results table.
+    app.double = None;
     app.set_list = list;
     app.set_total = app.set_list.len();
     app.set_index = 1;
     app.set_results.clear();
+    app.set_results_2p.clear();
     app.double_result = None;
     app.results_scroll = 0;
     app.pending_replays.clear();   // replay viewing must not record replays
@@ -6331,6 +6366,7 @@ fn leave_results(app: &mut App) {
     app.set_index = 0;
     app.set_total = 0;
     app.set_results.clear();
+    app.set_results_2p.clear();
     app.double_result = None;
     app.results_scroll = 0;
 }
@@ -6555,7 +6591,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                 // Auto / Replay 合计至多占一侧，另一侧必须是玩家。
                 if role != ZoneRole::Player { pr.roles[1 - z] = ZoneRole::Player; }
                 pr.roles[z] = role;
-                pr.device_step = 1;
+                pr.device_step = double_device_step(pr.roles);
             }
             None
         }
@@ -6584,7 +6620,9 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             None
         }
         Action::DoubleRescanDevices => {
-            if let Some(pr) = app.double_prompt.as_mut() { pr.device_step = 1; }
+            if let Some(pr) = app.double_prompt.as_mut() {
+                pr.device_step = double_device_step(pr.roles);
+            }
             None
         }
         Action::DoubleStart => confirm_double_prompt(app),
@@ -7076,7 +7114,9 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
         // 单选（连播队列只有一首）时这两个动作不生效：start_at 越过队尾会
         // reset_set 并返回选曲页，而音频不会被停掉，造成"回选曲但歌还在放"。
         Action::PrevSong if app.set_total > 1 => start_prev(app),
-        Action::NextSong if app.set_total > 1 => {
+        // On the last song there is no next entry; start_at would walk past
+        // the queue tail, reset the set and drop back to the select screen.
+        Action::NextSong if app.set_total > 1 && app.set_index < app.set_total => {
             let idx = app.set_index + 1;
             start_at(app, idx)
         }
@@ -7667,6 +7707,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut need_save_speed = false;
     let mut speed_step: f32 = 0.0;
     let mut recorded: Option<ResultState> = None;
+    let mut recorded_2p: Option<ResultState> = None;
     let mut advance = false;
     // 需要 &mut App 的动作不能在 `match &mut app.screen` 里直接调用，
     // 先记下来，等借用结束后统一执行。
@@ -7887,6 +7928,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 recorded_replay = replay_from_play(p, &replay_player, &replay_libs);
                 recorded = Some(p.to_result());
                 app.double_result = (p.zone_count == 2).then(|| p.to_result_zone(1));
+                recorded_2p = app.double_result.clone();
                 app.set_life = p.scores[0].life;
                 if p.failed {
                     // 生存模式血量归零：终止整组，不再推进下一首。
@@ -7905,6 +7947,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 结算页的返回按钮再清连播状态回选曲。
                 recorded = Some(p.to_result());
                 app.double_result = (p.zone_count == 2).then(|| p.to_result_zone(1));
+                recorded_2p = app.double_result.clone();
                 app.set_life = p.scores[0].life;
                 app.audio.clear_bank();
                 next = Some(Screen::Results);
@@ -7952,7 +7995,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     // 先落成绩：重试时覆盖同一槽位，结算表读到的就是最新一次。
     if let Some(r) = recorded {
-        record_result(app, r);
+        record_result(app, r, recorded_2p);
     }
     if need_save_speed {
         save_cfg(app);

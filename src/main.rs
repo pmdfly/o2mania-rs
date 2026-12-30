@@ -8,7 +8,7 @@ use o2mania_rs::game::{self, App, Input, Screen, ZoneRole};
 use o2mania_rs::replay::MAX_ZONES;
 use o2mania_rs::gfx::Gfx;
 use o2mania_rs::render::{BASE_H, BASE_W};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -140,13 +140,30 @@ struct State {
     window: Option<Arc<Window>>,
     app: App,
     held: HashSet<PhysicalKey>,
-    /// Raw-input edges are the only path that can tell two keyboards apart:
+    /// Raw-input edges are the only path that carries a real device id:
     /// WindowEvent::KeyboardInput has a constant device id on winit 0.30's
     /// Windows backend. The pair in the key makes same-key presses on two
-    /// keyboards independent (including auto-repeat filtering).
+    /// keyboards independent (including auto-repeat filtering). The window
+    /// path can fill a key the raw report omitted, but never resolves a device.
     raw_held: HashSet<(DeviceId, PhysicalKey)>,
     /// Cached device id -> player key index (0 / 1), -1 when unbound.
     dev_zone: std::collections::HashMap<DeviceId, i8>,
+    /// Raw lane edges awaiting pairing with a `WindowEvent::KeyboardInput`,
+    /// with the zone each was resolved to. winit registers only the standard
+    /// keyboard HID top-level collection, whose report carries six key codes;
+    /// the keyboard class driver merges NKRO collections into the full
+    /// WM_KEYDOWN stream, so a seventh simultaneous lane key has no raw
+    /// counterpart. Consuming these lets the window path fill in exactly that
+    /// missing key without double-firing anything the raw path already sent.
+    raw_edges: VecDeque<(Instant, PhysicalKey, bool, u8)>,
+    /// Zone of the most recent raw edge. Only a tie-break inside `fill_lane`
+    /// when two zones have the same raw-held lane count and both bind this key;
+    /// the window event itself carries no device information.
+    last_raw_zone: Option<u8>,
+    /// Synthetic (NKRO) lane presses and the zone they were emitted for, so
+    /// the paired release cannot be attributed to the other zone. Window
+    /// events carry no device id, so this is the only exact pairing available.
+    filled: HashMap<PhysicalKey, (u8, usize)>,
     just: Vec<PhysicalKey>,
     typed: Vec<char>,
     /// Physical key names collected while a binding slot is being captured.
@@ -231,6 +248,9 @@ impl State {
             held: HashSet::new(),
             raw_held: HashSet::new(),
             dev_zone: std::collections::HashMap::new(),
+            raw_edges: VecDeque::new(),
+            last_raw_zone: None,
+            filled: HashMap::new(),
             just: Vec::new(),
             typed: Vec::new(),
             raw_keys: Vec::new(),
@@ -342,6 +362,90 @@ impl State {
         };
         self.dev_zone.insert(id, v);
         (v >= 0).then_some(v as usize)
+    }
+
+    /// Zone a raw keyboard event belongs to. With only one Player zone there
+    /// is nothing to tell apart, so no keyboard identification is needed and
+    /// every keyboard drives that zone; with two, the persistent device name
+    /// decides. Both the edge path and the held-mask path go through here.
+    fn zone_for_device(&mut self, id: DeviceId) -> Option<u8> {
+        let zones = self.player_zones();
+        let players: Vec<u8> = zones.iter().flatten().copied().collect();
+        if players.len() == 1 { return Some(players[0]); }
+        self.player_of(id).and_then(|p| zones[p])
+    }
+
+    /// Which zone owns a lane key that the 6-slot standard keyboard HID report
+    /// left out. A full report (six raw-held lane keys) is the strongest signal;
+    /// on release the other keys may already be up, so rank by the raw-held lane
+    /// count and only then by the most recent raw zone. Guessing purely from
+    /// the most recent raw edge mis-attributes the key whenever the two
+    /// keyboards interleave -- the common shape in a 2P run.
+    fn fill_lane(&mut self, name: &str) -> Option<(u8, usize)> {
+        let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();
+        let resolved: Vec<(u8, PhysicalKey)> = held.into_iter()
+            .filter_map(|(id, pk)| self.zone_for_device(id).map(|z| (z, pk)))
+            .collect();
+        let kb = &self.app.config.keybinds;
+        let mut counts = [0usize; MAX_ZONES];
+        for (z, pk) in resolved {
+            let Some(n) = key_name(pk) else { continue };
+            let table = if z == 0 { &kb.lanes } else { &kb.lanes_2p };
+            if table.iter().any(|s| s.as_str() == n) { counts[z as usize] += 1; }
+        }
+        let mut candidates: Vec<(u8, usize)> = Vec::new();
+        for z in 0..MAX_ZONES as u8 {
+            let table = if z == 0 { &kb.lanes } else { &kb.lanes_2p };
+            if let Some(i) = table.iter().position(|s| s.as_str() == name) {
+                candidates.push((z, i));
+            }
+        }
+        candidates.sort_by_key(|(z, _)| (
+            std::cmp::Reverse(counts[*z as usize]),
+            std::cmp::Reverse(usize::from(Some(*z) == self.last_raw_zone)),
+            *z,
+        ));
+        candidates.into_iter().next()
+    }
+
+    /// Pair one `WindowEvent::KeyboardInput` with the raw edge it belongs to.
+    /// If no raw edge is waiting, this key was missing from the standard 6KRO
+    /// HID report but did reach the keyboard class driver (NKRO keyboard):
+    /// emit it for the zone whose report is full. `edge` is false for
+    /// auto-repeat and for a second keyboard holding the same physical key,
+    /// neither of which may synthesise a new play edge.
+    fn fill_window_edge(&mut self, pk: PhysicalKey, down: bool, edge: bool) {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_millis(250)).unwrap_or(now);
+        while self.raw_edges.front().is_some_and(|(t, ..)| *t < cutoff) {
+            self.raw_edges.pop_front();
+        }
+        if let Some(pos) = self.raw_edges.iter()
+            .position(|(_, k, d, _)| *k == pk && *d == down) {
+            let (_, _, _, z) = self.raw_edges.remove(pos).unwrap();
+            self.last_raw_zone = Some(z);
+            return;
+        }
+        if !edge { return }
+        let Some(name) = key_name(pk) else { return };
+        // A filled press records its zone; the release reuses it so the pair
+        // cannot straddle two zones. Ranking by raw-held count is only needed
+        // when a press had no raw counterpart to pair with.
+        let lane = if down {
+            let Some(l) = self.fill_lane(name) else { return };
+            self.filled.insert(pk, l);
+            l
+        } else {
+            match self.filled.remove(&pk) {
+                Some(l) => l,
+                None => { let Some(l) = self.fill_lane(name) else { return }; l },
+            }
+        };
+        let (z, i) = lane;
+        if let Some(t) = o2mania_rs::game::chart_time_at(&self.app, now) {
+            self.pending_input.lane_events.push(
+                ((z as usize * LANE_COUNT + i) as u8, down, t));
+        }
     }
 
     fn direct_keys(&self) -> bool {
@@ -610,6 +714,8 @@ impl ApplicationHandler for State {
                 if !self.focused {
                     self.held.clear();
                     self.raw_held.clear();
+                    self.raw_edges.clear();
+                    self.filled.clear();
                     self.left_held = false;
                     self.pending_input.mouse_held = false;
                     for lane in 0..o2mania_rs::game::ZONE_LANES {
@@ -658,6 +764,11 @@ impl ApplicationHandler for State {
                 // Convert to chart milliseconds at arrival time, not at the
                 // next frame's Clock::tick(): the original Judge uses message
                 // timestamps.
+                // 双打演奏局：raw 路径负责区分两把键盘，窗口路径补齐
+                // raw HID 报告里没有的第 7 个同时按下的轨道键。
+                if self.double_live() && self.app.keybind_capture.is_none() {
+                    self.fill_window_edge(pk, key.state == ElementState::Pressed, edge);
+                }
                 if edge && !self.double_live() {
                     if let Some(name) = key_name(pk) {
                         if self.app.keybind_capture.is_some() {
@@ -953,12 +1064,16 @@ impl ApplicationHandler for State {
                 // may still be holding the very same physical key.
                 self.raw_held.retain(|(id, _)| *id != device_id);
                 if was_bound {
+                    // Synthetic presses have no device id to invalidate by,
+                    // so a bound keyboard leaving discards all of them.
+                    self.filled.clear();
                     if let Some(p) = self.app.double_prompt.as_mut() {
-                        // Back to "waiting for the 1P keyboard". Setting 0
-                        // left the prompt showing "第 0 把键盘" while
-                        // device_event's `device_step > 0` guard rejected
-                        // every subsequent key press.
-                        p.device_step = 1;
+                        // Back to "waiting for the 1P keyboard" when two
+                        // keyboards must be identified; a single-player
+                        // session stays complete. Setting 0 left the prompt
+                        // showing "第 0 把键盘" while the `> 0` guard
+                        // rejected every subsequent key press.
+                        p.device_step = o2mania_rs::game::double_device_step(p.roles);
                     }
                 }
                 self.dirty = true;
@@ -973,12 +1088,12 @@ impl ApplicationHandler for State {
                     self.raw_held.remove(&(device_id, pk))
                 };
                 if !real_edge { return }
-                // 角色选择窗口的键盘识别：两区都是玩家时依次绑两把键盘。
-                // 先取整份角色表，避免在 &mut double_prompt 期间再借 &self。
-                let players_now = self.player_zones();
+                // 角色选择窗口的键盘识别：只有两区都是玩家时才需要区分
+                // 两把键盘；单玩家局任何键盘都驱动那一区，无需识别。
                 if let Some(pr) = self.app.double_prompt.as_mut() {
-                    let total = players_now.iter().filter(|z| z.is_some()).count() as u8;
-                    if pr.device_step > 0 && pr.device_step <= total {
+                    let total = pr.roles.iter()
+                        .filter(|r| **r == ZoneRole::Player).count() as u8;
+                    if total > 1 && pr.device_step > 0 && pr.device_step <= total {
                         // The same keyboard must not bind to two players:
                         // pressing the 1P keyboard again while waiting for 2P
                         // would overwrite its dev_zone slot and leave 1P with
@@ -1013,9 +1128,7 @@ impl ApplicationHandler for State {
                     }
                 }
                 if !self.double_live() || self.app.keybind_capture.is_some() { return }
-                let Some(p) = self.player_of(device_id) else { return };
-                let zones = self.player_zones();
-                let Some(zone) = zones[p] else { return };
+                let Some(zone) = self.zone_for_device(device_id) else { return };
                 let Some(name) = key_name(pk) else { return };
                 let kb = &self.app.config.keybinds;
                 // 两个玩家共用同一对下落速度快捷键，由区分键盘决定调谁。
@@ -1033,6 +1146,13 @@ impl ApplicationHandler for State {
                     self.pending_input.lane_events.push(
                         ((zone as usize * LANE_COUNT + i) as u8, down, t));
                 }
+                // Raw edge actually sent: remember its zone so the matching
+                // window event can consume it instead of firing twice. The
+                // zone also feeds the tie-break in `fill_lane` when two zones
+                // have an equally full raw report.
+                self.last_raw_zone = Some(zone);
+                self.raw_edges.push_back((Instant::now(), pk, down, zone));
+                if self.raw_edges.len() > 256 { self.raw_edges.pop_front(); }
             }
             _ => {}
         }
@@ -1115,20 +1235,25 @@ impl ApplicationHandler for State {
             // would let the other keyboard's identical key keep this zone's
             // down mask set, so focus-loss / device-removal never releases
             // this zone's hold.
-            let zones = self.player_zones();
-            // player_of also falls back to the persistent p1_device /
+            // zone_for_device also falls back to the persistent p1_device /
             // p2_device names, so this mask and device_event cannot disagree
             // after an Added event clears the session-only dev_zone slot.
             let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();
             for (id, pk) in held {
-                let Some(p) = self.player_of(id) else { continue };
-                let Some(z) = zones[p] else { continue };
+                let Some(z) = self.zone_for_device(id) else { continue };
                 let Some(name) = key_name(pk) else { continue };
                 let table = if z == 0 { &self.app.config.keybinds.lanes }
                             else { &self.app.config.keybinds.lanes_2p };
                 if let Some(i) = table.iter().position(|n| n.as_str() == name) {
                     input.lane_down[z as usize * LANE_COUNT + i] = true;
                 }
+            }
+            // The keyboard class driver sees the merged NKRO stream, so a
+            // seventh simultaneous lane key never enters `raw_held`. Its zone
+            // was recorded when the press was filled; use that same pairing
+            // here, or focus-loss / device-removal would think it is released.
+            for (_, (z, i)) in self.filled.iter() {
+                input.lane_down[*z as usize * LANE_COUNT + *i] = true;
             }
         } else {
             for (lane, name) in self.app.config.keybinds.lanes.iter().enumerate() {

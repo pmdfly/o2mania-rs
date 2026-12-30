@@ -1246,7 +1246,7 @@ def check_import_naming_and_replay_set():
     assert "app.replay_set = set;" in GAME
     assert "let rf = replay_at(app, idx);" in GAME
     assert "Action::PrevSong if app.set_total > 1 => start_prev(app)," in GAME
-    assert "Action::NextSong if app.set_total > 1 => {" in GAME
+    assert "Action::NextSong if app.set_total > 1 && app.set_index < app.set_total => {" in GAME
     assert "if advance && restart_auto.is_none() && select_play.is_none() {" in GAME
     assert "let idx = app.set_index + 1;" in GAME
 

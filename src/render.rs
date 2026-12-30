@@ -6,8 +6,8 @@ use crate::chart::{NoteKind, LANE_COUNT, LEAD_IN_MS};
 use crate::color::Color;
 use crate::draw::{Action, CoverState, Draw, Frame, Hit, Scene, Viewport, TXT_LARGE, TXT_SMALL};
 use crate::game::{
-    jump_items, App, ContextMenu, CoverSize, DisplayRow, EditField, ListCache, NoteState, Play,
-    Screen, SortKey,
+    jump_items, App, ContextMenu, CoverSize, DisplayRow, DoubleMode, EditField, ListCache,
+    NoteState, Play, Screen, SortKey,
 };
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
 use crate::keys::{
@@ -583,15 +583,19 @@ fn draw_double_prompt(out: &mut Frame, hits: &mut Hits, app: &App,
     // 键盘识别提示。
     let players = pr.roles.iter().filter(|r| **r == crate::game::ZoneRole::Player).count() as u8;
     let by = y + h - 62.0;
-    if pr.device_step <= players {
+    if players > 1 && pr.device_step <= players {
         label(out, &format!("请按下第 {} 把键盘的任意键（区分设备）", pr.device_step),
               x + 24.0, by - 24.0, TXT_SMALL, skin.accent);
-    } else {
+    } else if players > 1 {
         label(out, &format!("已识别 {} 把键盘", players),
               x + 24.0, by - 24.0, TXT_SMALL, skin.dim);
+    } else {
+        label(out, "单玩家无需识别键盘", x + 24.0, by - 24.0, TXT_SMALL, skin.dim);
     }
-    button(out, hits, "重新识别", [x + 24.0, by, 100.0, 34.0],
-           Action::DoubleRescanDevices, skin, mouse);
+    if players > 1 {
+        button(out, hits, "重新识别", [x + 24.0, by, 100.0, 34.0],
+               Action::DoubleRescanDevices, skin, mouse);
+    }
     let can_start = crate::game::double_mode(pr.roles, pr.ensemble).is_some()
         && pr.device_step > players
         && (!pr.roles.contains(&crate::game::ZoneRole::Replay)
@@ -1997,7 +2001,7 @@ fn draw_keybinds(
         backdrop(hits, vp);
     }
     let pw = 780.0;
-    let ph = 700.0;
+    let ph = 724.0;
     let px = (vp.w - pw) * 0.5;
     let py = ((vp.h - ph) * 0.5).max(20.0);
     rect(out, px, py, pw, ph, skin.key_cap);
@@ -2031,10 +2035,11 @@ fn draw_keybinds(
             button(out, hits, &name, [x, lane_box_y, lane_bw, 32.0], action, skin, mouse);
         }
     }
-    label(out, "快捷键", px + 30.0, py + 270.0, TXT_SMALL, skin.dim);
+    // 2P 轨道行结束于 py+268，标题下移留出与上行相同的呼吸空间。
+    label(out, "快捷键", px + 30.0, py + 292.0, TXT_SMALL, skin.dim);
     // 16 个快捷键分两列，每列 8 行。2P 槽位不进入这一区。
     let rows = (SLOT_2P - LANES + 1) / 2;
-    let shortcut_y0 = py + 288.0;
+    let shortcut_y0 = py + 310.0;
     for i in LANES..SLOT_2P {
         let k = i - LANES;
         let x = px + 30.0 + (k / rows) as f32 * 380.0;
@@ -2588,12 +2593,11 @@ fn draw_play(
             vp.w - 24.0 - bar_w - gap - l.field_w
         };
     }
-    // 2P's lane order is mirrored, so the two center lanes face each other.
-    let mirrored = zone == 1;
+    // Both zones lay out their visible lanes left-to-right in the SAME order.
+    // A mirrored layout dropped the boundary between lanes 6 and 7, since the
+    // divider loop walks lane_first..lane_end and draws each lane's left edge.
     let col = |lane: usize| -> f32 {
-        let i = lane - lane_first;
-        let k = if mirrored { play.lane_count - 1 - i } else { i };
-        l.x0 + k as f32 * l.lane_w
+        l.x0 + (lane - lane_first) as f32 * l.lane_w
     };
     let tone = |lane: usize| skin.lane_color(lane % LANE_COUNT);
     let score = &play.scores[zone];
@@ -2875,11 +2879,15 @@ fn draw_play(
             play.chart.difficulty.label(), play.chart.level, play.chart.base_bpm
         )
     };
-    let dim_text = format!(
-        "{}{}",
-        dim_text,
-        if play.autoplay { "  自动演奏" } else { "  玩家演奏" }
-    );
+    // 双打按左右角色显示模式名；单打沿用演奏方式。
+    let dim_text = format!("{}{}", dim_text, match play.double_mode {
+        Some(DoubleMode::Versus) => "  玩家对战",
+        Some(DoubleMode::VsAuto) => "  自动挑战",
+        Some(DoubleMode::Challenge) => "  回放挑战",
+        Some(DoubleMode::Ensemble) => "  玩家合奏",
+        None if play.autoplay => "  自动演奏",
+        None => "  玩家演奏",
+    });
     if !single {
         center_in(out, &dim_text, [info_x, 48.0, center_info_w, 24.0], TXT_SMALL, skin.dim);
     } else if right_hud {
@@ -3011,8 +3019,8 @@ fn draw_play(
     // 仅对同一套字形位图做缩放（gfx 的 size 就是 TXT_LARGE 的倍率），不
     // 产生新的字号 / 缓存键；窗口越宽，弹奏区连击数与判定文字越大。
     let field_scale = vp.w / BASE_W;
-    if let Some(g) = play.last_judge {
-        let age = now - play.last_judge_ms;
+    if let Some(g) = play.last_judge[zone] {
+        let age = now - play.last_judge_ms[zone];
         if age >= 0.0 && age < 420.0 {
             let t = (age / 420.0) as f32;
             let pop = 1.0 - (t * 3.0).min(1.0);
@@ -3026,7 +3034,7 @@ fn draw_play(
         }
     }
     if score.combo >= 3 {
-        let bump = (1.0 - ((now - play.last_judge_ms) / 260.0) as f32).clamp(0.0, 1.0);
+        let bump = (1.0 - ((now - play.last_judge_ms[zone]) / 260.0) as f32).clamp(0.0, 1.0);
         let pulse = 0.5 + 0.5 * (now as f64 / 620.0 * std::f64::consts::TAU).sin() as f32;
         field_center(
             out, &format!("{} COMBO", score.combo), fx_y - 104.0,
@@ -3156,12 +3164,13 @@ fn draw_results(
     out.push(Draw::Clear(skin.bg));
     if app.set_total > 1 {
         draw_set_results(out, app, skin, vp);
+    } else if let (Some(r), Some(r2)) = (
+        app.set_results.iter().flatten().last(), &app.double_result,
+    ) {
+        // 单曲双打：中间标签、左右各一区数值，与播放页得分明细区同形。
+        draw_double_results(out, r, r2, skin, vp);
     } else if let Some(r) = app.set_results.iter().flatten().last() {
         draw_single_results(out, r, skin);
-    }
-    // 双打：结算页两区成绩并列，1P 居中、2P 在右侧。
-    if let Some(r2) = &app.double_result {
-        draw_2p_result(out, r2, skin, vp);
     }
     // 右上角：与选曲页顶栏同一规格（右端 28px、y=28、36 高、TXT_SMALL）。
     if app.config.show_fps {
@@ -3413,24 +3422,18 @@ fn draw_rename_dialog(
 }
 
 /// 多选连播：一张表列出本组每首歌的成绩，读 `set_results` 槽位，
-/// 重试覆盖槽位后表里自然就是新成绩。滚轮翻页。
+/// 重试覆盖槽位后表里自然就是新成绩。双打局的每个指标拆成 1P / 2P
+/// 两列，第二列读与 `set_results` 平行的 `set_results_2p`。滚轮翻页。
 fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
     let total = app.set_total;
     center(out, &format!("共 {} 首 · 滚轮翻页", total), 124.0, TXT_SMALL, skin.dim);
-
     // 表头与每行共用同一组列坐标；数值列按可用宽度整体缩放，窄窗口也不越界。
     let name_w = (vp.w * 0.22).max(140.0);
     let c0 = 40.0;
     let c1 = 88.0;
-    let widths = [68.0, 120.0, 90.0, 100.0, 96.0, 96.0, 96.0, 76.0];
-    let sum: f32 = widths.iter().sum();
-    let scale = ((vp.w - 40.0 - c1 - name_w) / sum).min(1.0);
-    let mut c = [0.0f32; 8];
-    let mut x = c1 + name_w;
-    for (i, &w) in widths.iter().enumerate() {
-        c[i] = x;
-        x += w * scale;
-    }
+    let level_x = c1 + name_w;
+    let level_w = 68.0;
+    let start = level_x + level_w;
     let mode = app
         .set_results
         .iter()
@@ -3438,86 +3441,200 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
         .next()
         .map(|r| r.judge_mode)
         .unwrap_or(app.config.judge_mode);
-    let heads: [&str; 10] = match mode {
-        JudgeMode::O2Jam => [
-            "#", "歌曲", "等级", "得分", "准确率", "最大连击", "COOL", "GOOD", "BAD", "MISS",
-        ],
-        JudgeMode::Mania => [
-            "#", "歌曲", "等级", "得分", "准确率", "最大连击",
-            "MAX100%", "MAX90~50", "MAX40%~10%", "BREAK",
-        ],
+    let metric_heads: Vec<&str> = match mode {
+        JudgeMode::O2Jam =>
+            vec!["得分", "准确率", "最大连击", "COOL", "GOOD", "BAD", "MISS"],
+        JudgeMode::Mania =>
+            vec!["得分", "准确率", "最大连击", "MAX100%", "MAX90~50", "MAX40%~10%", "BREAK"],
     };
-    let cols = [c0, c1, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+    // 双打把除「歌曲」「等级」外的每一项拆成 1P / 2P 两列。
+    let double = app.double.is_some();
+    let per = if double { 2 } else { 1 };
+    let metric_cols = metric_heads.len() * per;
+    let (cols, col_w): (Vec<f32>, Vec<f32>) = if double {
+        let mw = ((vp.w - 28.0 - start) / metric_cols as f32).max(1.0);
+        ((0..metric_cols).map(|i| start + i as f32 * mw).collect(),
+         vec![mw; metric_cols])
+    } else {
+        let widths = [120.0, 90.0, 100.0, 96.0, 96.0, 96.0, 76.0];
+        let sum: f32 = widths.iter().sum();
+        let scale = ((vp.w - 40.0 - start) / sum).min(1.0);
+        let mut xs = Vec::with_capacity(widths.len());
+        let mut x = start;
+        for &w in &widths {
+            xs.push(x);
+            x += w * scale;
+        }
+        let ws = widths.iter().map(|w| w * scale).collect();
+        (xs, ws)
+    };
     let hy = 168.0;
-    rect(out, 28.0, hy - 26.0, vp.w - 56.0, 26.0, skin.field);
-    for (i, name) in heads.iter().enumerate() {
-        label(out, name, cols[i], hy - 8.0, TXT_SMALL, skin.dim);
+    if double {
+        // 两行表头：项目名跨其两列居中，下面一行标出 1P / 2P。
+        rect(out, 28.0, hy - 44.0, vp.w - 56.0, 44.0, skin.field);
+        label(out, "#", c0, hy - 20.0, TXT_SMALL, skin.dim);
+        label(out, "歌曲", c1, hy - 20.0, TXT_SMALL, skin.dim);
+        label(out, "等级", level_x, hy - 20.0, TXT_SMALL, skin.dim);
+        for (k, h) in metric_heads.iter().enumerate() {
+            let x = cols[k * 2];
+            center_in(out, h, [x, hy - 44.0, 2.0 * col_w[k * 2], 22.0],
+                      TXT_SMALL, skin.dim);
+            center_in(out, "1P", [x, hy - 22.0, col_w[k * 2], 20.0],
+                      TXT_SMALL, skin.accent);
+            center_in(out, "2P", [cols[k * 2 + 1], hy - 22.0, col_w[k * 2 + 1], 20.0],
+                      TXT_SMALL, skin.accent);
+        }
+    } else {
+        rect(out, 28.0, hy - 26.0, vp.w - 56.0, 26.0, skin.field);
+        label(out, "#", c0, hy - 8.0, TXT_SMALL, skin.dim);
+        label(out, "歌曲", c1, hy - 8.0, TXT_SMALL, skin.dim);
+        label(out, "等级", level_x, hy - 8.0, TXT_SMALL, skin.dim);
+        for (j, h) in metric_heads.iter().enumerate() {
+            label(out, h, cols[j], hy - 8.0, TXT_SMALL, skin.dim);
+        }
     }
 
     let step = 26.0;
     let first_y = hy + 10.0;
     let max_rows = ((vp.h - 130.0 - first_y) / step).max(1.0) as usize;
-    let start = app.results_scroll.min(total.saturating_sub(1));
-    for i in start..(start + max_rows).min(total) {
-        let y = first_y + (i - start) as f32 * step + 14.0;
-        let (row, _) = app.set_list[i];
-        let song = app.songs.get(row.song);
-        let title = song.map(|s| s.title.as_str()).unwrap_or("");
-        let res = app.set_results.get(i).and_then(|o| o.as_ref());
-        let col = if res.is_some() { skin.text } else { skin.dim };
-        label(out, &format!("{}", i + 1), cols[0], y, TXT_SMALL, col);
-        row_line(out, &if song.is_some_and(|s| s.format.is_single_chart()) {
-                title.to_string()
-            } else {
-                format!("{} [{}]", title, row.difficulty.label())
-            }, cols[1], y, name_w - 8.0, TXT_SMALL, col, false);
-        let mut vals: Vec<String> = vec![
-            song.map(|s| s.level(row.difficulty).to_string()).unwrap_or_default(),
-            res.map(|r| r.score.to_string()).unwrap_or_default(),
-            res.map(|r| format!("{:.2}%", r.accuracy * 100.0)).unwrap_or_default(),
-            res.map(|r| r.max_combo.to_string()).unwrap_or_default(),
+    let start_row = app.results_scroll.min(total.saturating_sub(1));
+    let metrics = |r: Option<&crate::game::ResultState>| -> Vec<String> {
+        let mut v = vec![
+            r.map(|r| r.score.to_string()).unwrap_or_default(),
+            r.map(|r| format!("{:.2}%", r.accuracy * 100.0)).unwrap_or_default(),
+            r.map(|r| r.max_combo.to_string()).unwrap_or_default(),
         ];
         match mode {
             JudgeMode::O2Jam => {
                 for g in [3u32, 2, 1] {
-                    vals.push(res.map(|r| r.counts[g as usize].to_string()).unwrap_or_default());
+                    v.push(r.map(|r| r.counts[g as usize].to_string()).unwrap_or_default());
                 }
             }
             JudgeMode::Mania => {
-                vals.push(res.map(|r| r.counts[10].to_string()).unwrap_or_default());
-                vals.push(
-                    res.map(|r| r.counts[5..=9].iter().sum::<u32>().to_string())
-                        .unwrap_or_default(),
-                );
-                vals.push(
-                    res.map(|r| r.counts[1..=4].iter().sum::<u32>().to_string())
-                        .unwrap_or_default(),
-                );
+                v.push(r.map(|r| r.counts[10].to_string()).unwrap_or_default());
+                v.push(r.map(|r| r.counts[5..=9].iter().sum::<u32>().to_string())
+                        .unwrap_or_default());
+                v.push(r.map(|r| r.counts[1..=4].iter().sum::<u32>().to_string())
+                        .unwrap_or_default());
             }
         }
-        vals.push(res.map(|r| r.misses.to_string()).unwrap_or_default());
-        for (j, v) in vals.iter().enumerate() {
-            let txt = if v.is_empty() { "—" } else { v.as_str() };
-            if j == 1 {
-                // 分数在本列内居中，其余数值列保持左对齐。
-                center_in(out, txt, [cols[j + 2], y - 12.0, widths[1] * scale, 18.0], TXT_SMALL, col);
+        v.push(r.map(|r| r.misses.to_string()).unwrap_or_default());
+        v
+    };
+    for i in start_row..(start_row + max_rows).min(total) {
+        let y = first_y + (i - start_row) as f32 * step + 14.0;
+        let (row, _) = app.set_list[i];
+        let song = app.songs.get(row.song);
+        let title = song.map(|s| s.title.as_str()).unwrap_or("");
+        let res = app.set_results.get(i).and_then(|o| o.as_ref());
+        let res2 = if double { app.set_results_2p.get(i).and_then(|o| o.as_ref()) }
+                   else { None };
+        let col = if res.is_some() { skin.text } else { skin.dim };
+        label(out, &format!("{}", i + 1), c0, y, TXT_SMALL, col);
+        row_line(out, &if song.is_some_and(|s| s.format.is_single_chart()) {
+                title.to_string()
             } else {
-                label(out, txt, cols[j + 2], y, TXT_SMALL, col);
+                format!("{} [{}]", title, row.difficulty.label())
+            }, c1, y, name_w - 8.0, TXT_SMALL, col, false);
+        let level = song.map(|s| s.level(row.difficulty).to_string()).unwrap_or_default();
+        label(out, &if level.is_empty() { "—".to_string() } else { level },
+              level_x, y, TXT_SMALL, col);
+        let a = metrics(res);
+        let b = if double { metrics(res2) } else { Vec::new() };
+        for j in 0..metric_cols {
+            let v = if double {
+                if j % 2 == 0 { &a[j / 2] } else { &b[j / 2] }
+            } else { &a[j] };
+            let txt = if v.is_empty() { "—" } else { v.as_str() };
+            let r = [cols[j], y - 12.0, col_w[j], 18.0];
+            if double || j == 0 {
+                // 双打列窄，全部居中才整齐；单打沿用得分列居中。
+                center_in(out, txt, r, TXT_SMALL, col);
+            } else {
+                label(out, txt, cols[j], y, TXT_SMALL, col);
             }
         }
     }
-    center(out, &format!("{} - {} / {}", start + 1, (start + max_rows).min(total), total), vp.h - 118.0, TXT_SMALL, skin.dim);
+    center(out, &format!("{} - {} / {}", start_row + 1, (start_row + max_rows).min(total), total),
+           vp.h - 118.0, TXT_SMALL, skin.dim);
 }
 
-/// 单曲结算右侧并列的 2P 成绩（双打时才有）。
-fn draw_2p_result(out: &mut Frame, r: &crate::game::ResultState,
-                  skin: &Skin, vp: Viewport) {
-    let x = (vp.w - 210.0).max(24.0);
-    label(out, "2P 成绩", x, 124.0, TXT_LARGE, skin.accent);
-    label(out, &format!("{:>9}", r.score), x, 168.0, TXT_LARGE, skin.text);
-    label(out, &format!("准确率 {:.2}%", r.accuracy * 100.0), x, 198.0, TXT_SMALL, skin.dim);
-    label(out, &format!("最大连击 {}", r.max_combo), x, 222.0, TXT_SMALL, skin.dim);
-    label(out, &format!("失误 {}", r.misses), x, 246.0, TXT_SMALL, skin.dim);
+/// 单曲双打结算：中间标签列，左右分别是 1P / 2P 的对应数值。
+/// 行集合与播放页得分明细区一致（得分 / 准确率 / 最大连击 / 各档位 /
+/// 失误），两列用同一颜色与行距，因此天然对齐。
+fn draw_double_results(out: &mut Frame, r1: &crate::game::ResultState,
+                       r2: &crate::game::ResultState, skin: &Skin, vp: Viewport) {
+    center(out, &r1.title, 124.0, TXT_LARGE, skin.text);
+    center(out, &if r1.format.is_single_chart() {
+            format!("等级 {}", r1.level)
+        } else {
+            format!("谱面 {}   等级 {}", r1.difficulty.label(), r1.level)
+        }, 152.0, TXT_SMALL, skin.dim);
+    center(out, &format!("{} 判定   /   {}", r1.judge_mode.label(), r1.judge_difficulty.label()),
+           178.0, TXT_SMALL, skin.dim);
+
+    const LABEL_W: f32 = 120.0;
+    const VAL_W: f32 = 160.0;
+    const GAP: f32 = 16.0;
+    const STEP: f32 = 30.0;
+    let cx = vp.w * 0.5;
+    let label_x = cx - LABEL_W * 0.5;
+    let left_x = label_x - GAP - VAL_W;
+    let right_x = label_x + LABEL_W + GAP;
+    let y0 = 224.0;
+    center_in(out, "1P", [left_x, y0, VAL_W, 22.0], TXT_SMALL, skin.accent);
+    center_in(out, "2P", [right_x, y0, VAL_W, 22.0], TXT_SMALL, skin.accent);
+
+    let metrics = |r: &crate::game::ResultState| -> Vec<String> {
+        let mut v = vec![
+            r.score.to_string(),
+            format!("{:.2}%", r.accuracy * 100.0),
+            r.max_combo.to_string(),
+        ];
+        match r.judge_mode {
+            JudgeMode::O2Jam => {
+                for g in [3u32, 2, 1] { v.push(r.counts[g as usize].to_string()); }
+            }
+            JudgeMode::Mania => {
+                v.push(r.counts[10].to_string());
+                v.push(r.counts[5..=9].iter().sum::<u32>().to_string());
+                v.push(r.counts[1..=4].iter().sum::<u32>().to_string());
+            }
+        }
+        v.push(r.misses.to_string());
+        v
+    };
+    let rule = JudgeRule::new(r1.judge_mode, r1.judge_difficulty);
+    let mut names: Vec<String> = vec!["得分".into(), "准确率".into(), "最大连击".into()];
+    match r1.judge_mode {
+        JudgeMode::O2Jam => {
+            for g in [3u32, 2, 1] { names.push(rule.grade_label(g).to_string()); }
+        }
+        JudgeMode::Mania => {
+            names.push("MAX100%".into());
+            names.push("MAX90~50".into());
+            names.push("MAX40%~10%".into());
+        }
+    }
+    names.push(rule.grade_label(MISS).to_string());
+    let a = metrics(r1);
+    let b = metrics(r2);
+    for (i, name) in names.iter().enumerate() {
+        let y = y0 + 30.0 + i as f32 * STEP;
+        let g = match r1.judge_mode {
+            JudgeMode::O2Jam if i >= 3 && i < 6 => 6 - i as u32,
+            JudgeMode::Mania if i == 3 => 10,
+            JudgeMode::Mania if i == 4 => 7,
+            JudgeMode::Mania if i == 5 => 3,
+            _ => 0,
+        };
+        let color = if i == names.len() - 1 { skin.miss }
+            else if i >= 3 { skin.judge_color(rule.display_judgement(g)) }
+            else { skin.text };
+        center_in(out, name, [label_x, y, LABEL_W, STEP], TXT_SMALL, skin.dim);
+        right_text(out, &a[i], [left_x, y, VAL_W, STEP], TXT_SMALL, color);
+        label(out, &b[i], right_x, y, TXT_SMALL, color);
+    }
 }
 
 fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin) {
