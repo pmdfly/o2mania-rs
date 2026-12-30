@@ -6,7 +6,7 @@
 //! EX/NM/HD note section of an OJN.
 
 use o2mania_rs::judge::{JudgeDifficulty, JudgeMode};
-use o2mania_rs::keys::{KeyBindings, SLOT_COUNT};
+use o2mania_rs::keys::{KeyBindings, SLOT_2P, SLOT_COUNT};
 use o2mania_rs::settings::{
     parse, serialize, FieldPosition, MAX_SPEED, MIN_SPEED, SPEED_STEP, Settings,
 };
@@ -216,14 +216,17 @@ fn custom_keybinds_survive_a_restart() {
 
 #[test]
 fn duplicate_bindings_never_drive_two_actions() {
-    let kb = parse("[设置]\nkey_lane_0 = KeyA\nkey_lane_1 = KeyA\n").keybinds;
-    let mut names: Vec<String> = (0..SLOT_COUNT)
-        .map(|s| kb.name_at(s as u8).to_string())
-        .collect();
-    names.sort();
-    let count = names.len();
-    names.dedup();
-    assert_eq!(names.len(), count);
+    // 1P lanes + shortcuts share one swap domain; 2P lanes have their own,
+    // so the two players may bind the same physical key on purpose.
+    let kb = parse("[设置]\nkey_lane_0 = KeyA\nkey_lane_1 = KeyA\n\
+                    key_lane2_0 = KeyA\nkey_lane2_1 = KeyA\n").keybinds;
+    for (lo, hi) in [(0, SLOT_2P), (SLOT_2P, SLOT_COUNT)] {
+        let mut names: Vec<String> = (lo..hi).map(|s| kb.name_at(s as u8).to_string()).collect();
+        names.sort();
+        let count = names.len();
+        names.dedup();
+        assert_eq!(names.len(), count);
+    }
 }
 
 #[test]

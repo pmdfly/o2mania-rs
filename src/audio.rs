@@ -81,9 +81,10 @@ pub struct AudioEngine {
     key_volume: f32,
     /// `BGSnd` group volume (auto-play / BGM, FMOD channels 48..255).
     bg_volume: f32,
-    /// Three rotating voice slots per playable lane (0..6).
-    lane_slots: RefCell<[Vec<Option<Arc<Voice>>>; 7]>,
-    lane_next: RefCell<[usize; 7]>,
+    /// Three rotating voice slots per absolute lane (0..7 = 1P, 7..14 = 2P)
+    /// so one zone's keysound cannot cut off the other's.
+    lane_slots: RefCell<[Vec<Option<Arc<Voice>>>; crate::game::ZONE_LANES]>,
+    lane_next: RefCell<[usize; crate::game::ZONE_LANES]>,
     /// 播放→速度的倍率，按 f32 位模式共享给所有在响的 Source。
     rate_bits: RateBits,
     /// VOS: 倍率只作用于谱面时钟（事件时刻），合成器输出的 PCM 不重采样。
@@ -369,7 +370,7 @@ impl AudioEngine {
             key_volume: 1.0,
             bg_volume: 1.0,
             lane_slots: RefCell::new(std::array::from_fn(|_| Vec::with_capacity(3))),
-            lane_next: RefCell::new([0usize; 7]),
+            lane_next: RefCell::new([0usize; crate::game::ZONE_LANES]),
             rate_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             pitch_locked: Cell::new(false),
             silent: Arc::new(AtomicBool::new(false)),
@@ -659,7 +660,7 @@ impl AudioEngine {
             sample, Arc::clone(&voice), gain, pan, self.rate(), self.silent_flag(), 0.0,
         ));
 
-        let lane = lane.min(6);
+        let lane = lane.min(crate::game::ZONE_LANES - 1);
         let idx = {
             let mut next = self.lane_next.borrow_mut();
             let i = next[lane] % 3;

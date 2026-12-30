@@ -248,6 +248,50 @@ def hash32(k, s):
     return h & 0xffff
 
 
+def rust_diff_style(path):
+    """Read DIFF_STYLE from src/chartgen.rs so the replay mirrors Rust."""
+    import re
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    block = text[text.index("pub const DIFF_STYLE"):]
+    block = block[:block.index("];")]
+    out = []
+    for body in re.findall(r"DiffStyle \{(.*?)\}", block, re.S):
+        def arr(name, n):
+            m = re.search(name + r":\s*\[([^\]]+)\]", body)
+            return [float(x.strip()) for x in m.group(1).split(",")]
+        num = lambda name: float(re.search(name + r":\s*([\d.]+)", body).group(1))
+        out.append(dict(chord_mul=arr("chord_mul", 2), hold_mul=num("hold_mul"),
+                        sym_chord=num("sym_chord"), sym_run=num("sym_run"),
+                        chord_step_w=arr("chord_step_w", 6),
+                        lane_delta_w=arr("lane_delta_w", 7)))
+    assert len(out) == 3
+    return out
+
+
+DIFF_STYLE = rust_diff_style(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                          "..", "src", "chartgen.rs"))
+DEFAULT_STYLE = DIFF_STYLE[1]  # 普通: matches generate()'s default slot
+
+def neutral_style():
+    """Whole-corpus baseline: no slot factor, global symmetric rates."""
+    return dict(chord_mul=[1.0, 1.0], hold_mul=1.0,
+                sym_chord=0.2633, sym_run=0.0527,
+                chord_step_w=[175, 312, 180, 185, 74, 75],
+                lane_delta_w=[120, 180, 140, 115, 120, 130, 195])
+
+NEUTRAL_STYLE = neutral_style()
+
+
+def slot_style(st, ds):
+    """Replay chartgen::slot_style: only chords / holds get slot factors."""
+    q = dict(st)
+    q["p2"] = min(0.70, q["p2"] * ds["chord_mul"][0])
+    q["p3"] = min(0.30, q["p3"] * ds["chord_mul"][1])
+    q["hold"] = min(0.12, q["hold"] * ds["hold_mul"])
+    return q
+
+
 def weighted_pick(h, w):
     r = h % sum(w)
     for i, x in enumerate(w):
@@ -359,7 +403,7 @@ def note_count(v):
     return sum(len(x[2]) for x in v)
 
 
-def notes_from(chosen, hits, lane_of, st, co_hits):
+def notes_from(chosen, hits, lane_of, st, co_hits, ds=None, seed=0):
     """Build note times for a set of chosen instrument streams."""
     buckets = defaultdict(list)
     for k in chosen:
@@ -373,7 +417,8 @@ def notes_from(chosen, hits, lane_of, st, co_hits):
     for key in sorted(buckets):
         group = sorted(buckets[key], key=lambda x: (-x[1], x[0]))
         t, s = group[0][0], group[0][1]
-        h = hash32(key, s)
+        ds = ds or DEFAULT_STYLE
+        h = hash32(key + seed * 1_000_003, s)
         want_full = 1 if s < 0.42 else chord_size(h, st)
         want = min(len(group), want_full)
         lanes = []
@@ -385,10 +430,16 @@ def notes_from(chosen, hits, lane_of, st, co_hits):
         if not lanes:
             continue
         if want >= 2:
-            h = (hash32(key, s) * 7189936) & 0xFFFFFFFF
-            rate = 0.6 if want_full >= 4 else min(0.6, SYM_CHORD_RATE * PATTERN_EMPHASIS)
+            h = (hash32(key + seed * 1_000_003, s) * 7189936) & 0xFFFFFFFF
+            rate = 0.6 if want_full >= 4 else min(0.6, ds["sym_chord"] * PATTERN_EMPHASIS)
             if (h % 10000) / 10000.0 < rate:
                 lanes = mirror_chord_lanes(h, lanes[0], min(5, want_full))
+            elif len(lanes) >= 2:
+                rot7 = ((h >> 7) | ((h << 25) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                step = 1 + weighted_pick(rot7, ds["chord_step_w"])
+                second = (lanes[0] + step) % 7
+                if second not in lanes:
+                    lanes[1] = second
 
         out.append((t, s, lanes))
     return out
@@ -397,7 +448,7 @@ def notes_from(chosen, hits, lane_of, st, co_hits):
 LAST_CHOSEN = []
 
 
-def plan_streams(onsets, streams, st, bpm, end_ms, scale):
+def plan_streams(onsets, streams, st, bpm, end_ms, scale, ds=None, seed=0):
     """Replay of chartgen::plan_streams: instrument streams -> keypresses.
 
     One chosen stream owns one lane for the whole song, every trigger of it
@@ -453,7 +504,7 @@ def plan_streams(onsets, streams, st, bpm, end_ms, scale):
     taken = [False] * STREAM_K
     usable = {k: [] for k in range(STREAM_K)}
     while True:
-        nf = notes_from(chosen, usable, lane_of, st, co_hits)
+        nf = notes_from(chosen, usable, lane_of, st, co_hits, ds, seed)
         lanes_cnt = [0.0] * 7
         for x in nf:
             for l in x[2]:
@@ -487,8 +538,8 @@ def plan_streams(onsets, streams, st, bpm, end_ms, scale):
         usable[k] = v
     if not chosen:
         return []
-    while note_count(notes_from(chosen, usable, lane_of, st, co_hits)) > target_notes * 1.02:
-        nf = notes_from(chosen, usable, lane_of, st, co_hits)
+    while note_count(notes_from(chosen, usable, lane_of, st, co_hits, ds, seed)) > target_notes * 1.02:
+        nf = notes_from(chosen, usable, lane_of, st, co_hits, ds, seed)
         seg = Counter()
         for x in nf:
             seg[int(x[0] // SEG_MS)] += len(x[2])
@@ -511,7 +562,7 @@ def plan_streams(onsets, streams, st, bpm, end_ms, scale):
         if pick is None:
             break
         usable[pick[0]].pop(pick[1])
-    out = notes_from(chosen, usable, lane_of, st, co_hits)
+    out = notes_from(chosen, usable, lane_of, st, co_hits, ds, seed)
     run = 0
     for i, x in enumerate(out):
         if len(x[2]) >= 2:
@@ -521,14 +572,15 @@ def plan_streams(onsets, streams, st, bpm, end_ms, scale):
                 run = 1
         else:
             run = 0
-    apply_patterns(out, grid)
+    apply_patterns(out, grid, ds, seed)
     global LAST_CHOSEN
     LAST_CHOSEN = chosen[:]
     return out
 
 
-def apply_patterns(out, grid):
+def apply_patterns(out, grid, ds=None, seed=0):
     """Replay of chartgen::apply_patterns (stair / mirror / equal-gap runs)."""
+    ds = ds or DEFAULT_STYLE
     eps = grid * 0.05
     qt = lambda t: round(t / grid) * grid
     motifs = {}
@@ -548,12 +600,12 @@ def apply_patterns(out, grid):
             j += 1
         length = j - k + 1
         if length >= 3:
-            h = (hash32(run_id, gap) * 2654435761) & 0xFFFFFFFF
+            h = (hash32(run_id + seed * 1_000_003, gap) * 2654435761) & 0xFFFFFFFF
             run_id += 1
             r = (h % 10000) / 10000.0
             rot = ((h >> 5) | ((h << 27) & 0xFFFFFFFF)) & 0xFFFFFFFF
             stair_rate = min(0.35, STAIR_RATE * PATTERN_EMPHASIS)
-            sym_rate = min(0.15, SYM_RUN_RATE * PATTERN_EMPHASIS)
+            sym_rate = min(0.15, ds["sym_run"] * PATTERN_EMPHASIS)
             if r < stair_rate:
                 step = 1 + weighted_pick(rot, STAIR_STEP_W)
                 key = (length, step)
@@ -576,9 +628,12 @@ def apply_patterns(out, grid):
                 seq = [out[i][2][0] for i in range(k, j + 1)]
                 dl = [(seq[i] + 7 - seq[i - 1]) % 7 for i in range(1, len(seq))]
                 if dl and all(x == dl[0] for x in dl) and dl[0] != 0:
-                    mid = length // 2
-                    out[k + mid] = (out[k + mid][0], out[k + mid][1],
-                                    [(seq[mid] + 1) % 7])
+                    rot13 = ((h >> 13) | ((h << 19) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                    d = weighted_pick(rot13, ds["lane_delta_w"])
+                    if d != 0:
+                        mid = length // 2
+                        out[k + mid] = (out[k + mid][0], out[k + mid][1],
+                                        [(seq[mid] + d) % 7])
             k = j + 1
         else:
             k += 1
@@ -635,8 +690,11 @@ def add_holds(out, cands, energy, st, slot_ms, hold_slots):
 
 
 
-def plan_notes_once(onsets, streams, st, bpm, energy, end_ms, slot_ms, scale):
-    times = plan_streams(onsets, streams, st, bpm, end_ms, scale)
+def plan_notes_once(onsets, streams, st, bpm, energy, end_ms, slot_ms, scale,
+                    ds=None, seed=0):
+    ds = ds or DEFAULT_STYLE
+    st = slot_style(st, ds)
+    times = plan_streams(onsets, streams, st, bpm, end_ms, scale, ds, seed)
     hold_slots = max(2, round(st["hold_ms"] / max(0.1, slot_ms)))
     out = []
     cands = []
@@ -678,13 +736,14 @@ def plan_notes_once(onsets, streams, st, bpm, energy, end_ms, slot_ms, scale):
     return out
 
 
-def plan_notes(onsets, streams, st, bpm, energy, end_ms, slot_ms):
+def plan_notes(onsets, streams, st, bpm, energy, end_ms, slot_ms,
+               ds=None, seed=0):
     target = max(8.0, st["d"] * end_ms / 1000.0)
     scale = 1.0
     result = []
     for _ in range(4):
         notes = plan_notes_once(onsets, streams, st, bpm, energy,
-                               end_ms, slot_ms, scale)
+                               end_ms, slot_ms, scale, ds, seed)
         n = len(notes)
         result = notes
         if n >= target * 0.97 or n >= target:

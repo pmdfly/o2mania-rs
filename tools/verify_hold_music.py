@@ -88,7 +88,8 @@ def level_report(lv, rows, gap, hold):
     slot_ms = (V.MS_PER_MEASURE_NUM / bpm) / V.SLOTS
     onsets, streams = V.synthetic_onsets(lv * 17 + 3, end_ms)
     energy = V.section_energy(onsets, end_ms)
-    notes = V.plan_notes(onsets, streams, st, bpm, energy, end_ms, slot_ms)
+    notes = V.plan_notes(onsets, streams, st, bpm, energy, end_ms, slot_ms,
+                        V.NEUTRAL_STYLE)
     ts = sorted(t for t, _ in onsets)
     holds = [n for n in notes if n[2] is not None]
     taps = [n for n in notes if n[2] is None]

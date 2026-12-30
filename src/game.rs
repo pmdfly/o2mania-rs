@@ -13,6 +13,26 @@ use crate::bms::{BgaTimeline, BmsFile};
 use crate::bms::VIDEOFILE_ID;
 use crate::bmson::BmsonFile;
 use crate::chart::{AutoSample, Chart, NoteKind, LANE_COUNT, LEAD_IN_MS};
+/// Absolute lane space for double play: zone 0 owns 0..7, zone 1 owns 7..14.
+/// `LANE_COUNT` stays the per-zone / on-disk semantic in chart.rs.
+pub const ZONE_LANES: usize = LANE_COUNT * crate::replay::MAX_ZONES;
+/// Which zone an absolute lane belongs to; single play is always zone 0.
+pub fn zone_of(lane: usize) -> usize { (lane / LANE_COUNT).min(crate::replay::MAX_ZONES - 1) }
+
+/// Role of one side in a double-play session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneRole { Player, Auto, Replay }
+/// The four double-play shapes derived from the two roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoubleMode { Versus, VsAuto, Challenge, Ensemble }
+/// Frozen per-run double-play setup handed to Play::new.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayDouble {
+    pub zone_count: u8,
+    pub mode: DoubleMode,
+    pub roles: [ZoneRole; 2],
+}
+
 use crate::config::Config;
 use crate::djmax::{djmax_paks, DjmaxSong, PtFile};
 use crate::djmax_bga;
@@ -96,7 +116,7 @@ pub mod diag {
 pub struct Input {
     /// Held snapshot, read every frame. Alone it loses a press that goes down
     /// and up between two frames (fast tapping), so `lane_events` carries edges.
-    pub lane_down: [bool; LANE_COUNT],
+    pub lane_down: [bool; ZONE_LANES],
     /// Every lane key edge in arrival order: (lane, down, chart-time ms).
     /// The original dispatches each keyboard event with its own timestamp
     /// (0x458440 -> 0x44236f), so judgement never waits for a frame.
@@ -108,8 +128,9 @@ pub struct Input {
     pub escape: bool,
     pub backspace: bool,
     /// 游玩界面 `-` / `=` 调整音符下落倍率（每次按下一步，不动时间轴）。
-    pub slower: bool,
-    pub faster: bool,
+    /// 双打时按发出按键的键盘分区；两个玩家共用同一对快捷键。
+    pub slower: [bool; crate::replay::MAX_ZONES],
+    pub faster: [bool; crate::replay::MAX_ZONES],
     /// 播放→速度：方向键左 / 右 / 下（减速 / 加速 / 正常）。
     pub rate_down: bool,
     pub rate_up: bool,
@@ -1234,6 +1255,11 @@ pub struct ChartPrompt {
     pub row: Row,
     pub text: String,
     pub export_after: Option<ExportAfter>,
+    /// Difficulty-slot style (0=简单 / 1=普通 / 2=困难), chosen in the
+    /// prompt independently of the typed levels.
+    pub diff_style: u8,
+    /// Also write the BMS 2P channels for 合奏 mode.
+    pub with_2p: bool,
 }
 
 /// Chart generation runs off the UI thread: the worker decodes each song
@@ -1249,6 +1275,8 @@ pub struct ChartJob {
     pub done: Arc<AtomicUsize>,
     pub finishing: bool,
     pub export_after: Option<ExportAfter>,
+    pub diff_style: u8,
+    pub with_2p: bool,
 }
 
 impl ChartJob {
@@ -1518,11 +1546,10 @@ pub struct App {
     pub drop_hint: bool,
     /// 回放管理页状态；只在打开该页时填列表。
     pub replay_ui: ReplayUi,
-    /// Replay files saved by the current PLAY set, in play order (an AUTO set
-    /// saves none). A multi-select set saves one file per finished song; the
-    /// results-screen "save replay" button opens the naming window for the
-    /// newest of them and never switches to the replay manager.
-    pub saved_replays: Vec<PathBuf>,
+    /// Recorded replays of the current PLAY set, in play order, not yet on
+    /// disk (an AUTO set records none). Only the results-screen "save replay"
+    /// button writes them; leaving the results screen discards them silently.
+    pub pending_replays: Vec<crate::replay::ReplayFile>,
     /// Frozen replay for each slot of a replay set; multi-select replay play
     /// is a real set, so 联播 and 上一首/下一首 reuse the normal queue paths.
     pub replay_set: Vec<Option<crate::replay::ReplayFile>>,
@@ -1535,6 +1562,12 @@ pub struct App {
     /// Ordered fallback chain; `gfx.rs` picks the first font with the glyph.
     pub font: Vec<FontBytes>,
     pub skin: Skin,
+    /// 双打角色选择窗口（选曲页红色「双打」按钮 / 回放管理页「挑战」）。
+    pub double_prompt: Option<DoublePrompt>,
+    /// 当前连播组的双打设置；None 表示普通单区游玩。
+    pub double: Option<DoubleSetup>,
+    /// 单曲结算时并列的 2P 成绩。
+    pub double_result: Option<ResultState>,
 }
 
 /// 收藏列表：一行一个 .ojn 路径，UTF-8，写坏的行忽略。
@@ -1701,7 +1734,10 @@ impl App {
             screen: Screen::Select,
             drop_hint: false,
             replay_ui: ReplayUi::default(),
-            saved_replays: Vec::new(),
+            double_prompt: None,
+            double: None,
+            double_result: None,
+            pending_replays: Vec::new(),
             replay_set: Vec::new(),
             replay_viewing: false,
             import_job: None,
@@ -2667,20 +2703,30 @@ enum Step {
     Input(u8, bool),
 }
 
-impl Step {
-    fn rank(&self) -> u8 {
-        match self {
-            Step::Input(..) => RANK_INPUT,
-            Step::Point(k) => match k {
-                PointKind::Auto(_) => RANK_AUTO,
-                PointKind::AutoEvent(_) => RANK_AUTO_EVENT,
-                PointKind::HoldTail(_) => RANK_HOLD_TAIL,
-                PointKind::Expire(_) => RANK_EXPIRE,
-                PointKind::SegmentEnd => RANK_SEGMENT_END,
-                PointKind::Duration => RANK_DURATION,
-            },
-        }
-    }
+/// Role-selection window for double play. Songs are frozen when it opens,
+/// so the per-song replay pairing cannot drift while the modal is up.
+#[derive(Debug, Clone)]
+pub struct DoublePrompt {
+    pub roles: [ZoneRole; 2],
+    /// Frozen `playback_targets` at open time.
+    pub songs: Vec<Row>,
+    /// Replay scan rows (snapshot), and the indices available for each song.
+    pub rows: Vec<crate::replay_ui::ReplayRow>,
+    pub candidates: Vec<Vec<usize>>,
+    pub picks: Vec<Option<usize>>,
+    pub ensemble: bool,
+    /// 1 = waiting for the 1P keyboard, then 2, ...; > player count = done.
+    /// Never 0: device_event only accepts a device when `device_step > 0`.
+    pub device_step: u8,
+}
+
+/// Frozen setup for a whole double-play set; `challenge` is per-song and
+/// stays aligned with `set_list` (including after random-order shuffle).
+#[derive(Debug, Clone)]
+pub struct DoubleSetup {
+    pub mode: DoubleMode,
+    pub roles: [ZoneRole; 2],
+    pub challenge: Vec<Option<crate::replay::ReplayFile>>,
 }
 
 /// Frozen chart-level randomisation for one run. `seed == 0` means the
@@ -2708,12 +2754,16 @@ impl PlayRandom {
     }
 }
 
-/// Replay input source. `zone` follows BMS channel groups 11..17 / 21..27;
-/// single play is always zone 0. Double play lands here without a new path.
+/// Replay input source. `zone` matches the two absolute-lane halves: 0 owns
+/// 0..7, 1 owns 7..14 (BMS 11..19 / 21..29 in 合奏). Single play is zone 0;
+/// double play lands here without a new path.
 #[derive(Debug, Clone)]
 pub struct ReplayState {
     pub file: crate::replay::ReplayFile,
     pub cursor: usize,
+    /// Absolute-lane offset for a challenged replay used as the 2P opponent.
+    /// 0 for normal replay viewing; 1 puts its events into zone 1.
+    pub zone_offset: u8,
 }
 
 impl ReplayState {
@@ -2721,17 +2771,15 @@ impl ReplayState {
     pub fn lane(&self, zone: u8, lane: u8) -> usize {
         let z = self.file.env.get(zone as usize);
         let first = z.map_or(0, |e| e.lane_first as usize);
-        first + lane as usize
+        first + lane as usize + self.zone_offset as usize * LANE_COUNT
     }
 }
 
 /// Records this run's input edges. Injected replay edges take the same
-/// `Step::Input` path, so a challenge run can reuse the recorder; the zone id
-/// comes from the frozen env snapshots.
+/// `Step::Input` path, so a challenge run can reuse the recorder.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayRecorder {
     pub events: Vec<crate::replay::ReplayEvent>,
-    pub snapshots: Vec<crate::replay::LaneSnapshot>,
     pub zone_count: u8,
 }
 
@@ -2740,15 +2788,16 @@ pub struct Play {
     pub chart: Chart,
     pub clock: Clock,
     pub notes: Vec<PlayNote>,
-    pub lane_index: [Vec<usize>; LANE_COUNT],
-    pub lane_cursor: [usize; LANE_COUNT],
+    pub lane_index: [Vec<usize>; ZONE_LANES],
+    pub lane_cursor: [usize; ZONE_LANES],
     /// 31-39 隐藏音：不进 `notes`，只在按下时按触发窗口取一次 keysound。
-    invisible_index: [Vec<usize>; LANE_COUNT],
-    invisible_cursor: [usize; LANE_COUNT],
+    invisible_index: [Vec<usize>; ZONE_LANES],
+    invisible_cursor: [usize; ZONE_LANES],
     invisible_done: Vec<bool>,
-    pub holding: [Option<usize>; LANE_COUNT],
-    pub down: [bool; LANE_COUNT],
-    pub score: ScoreBoard,
+    pub holding: [Option<usize>; ZONE_LANES],
+    pub down: [bool; ZONE_LANES],
+    /// One scoreboard per zone; single play only ever uses [0].
+    pub scores: [ScoreBoard; crate::replay::MAX_ZONES],
     /// Life at the START of this run. The survival-mode threshold and the
     /// result screen need the opening value, not `score.life` after the run.
     pub start_life: i32,
@@ -2775,17 +2824,20 @@ pub struct Play {
     /// Replay input source (every zone's events are injected by `update`), or
     /// None for live play. Re-simulated through the same judgement path.
     pub replay: Option<ReplayState>,
+    /// 回放挑战: the challenged replay drives the non-player zone while the
+    /// live keyboard still drives the player's zone.
+    pub opponent: Option<ReplayState>,
     /// Present for a recorded live / challenge run; absent for AUTO and for a
     /// plain replay viewing (which must not record a replay of itself).
     pub recorder: Option<ReplayRecorder>,
     /// 原版 -1 哨兵持有的长键尾（按轨道存音符索引）。
-    auto_holding: [Option<usize>; LANE_COUNT],
+    auto_holding: [Option<usize>; ZONE_LANES],
     /// Per-lane feedback: when the key was last pressed / released, and when
     /// / with what grade the lane was last judged. `-10_000` means "never this
     /// run"; `release_ms < press_ms` means the key is still down.
-    pub press_ms: [f64; LANE_COUNT],
-    pub release_ms: [f64; LANE_COUNT],
-    pub hit_fx: [(f64, u32); LANE_COUNT],
+    pub press_ms: [f64; ZONE_LANES],
+    pub release_ms: [f64; ZONE_LANES],
+    pub hit_fx: [(f64, u32); ZONE_LANES],
     pub done: bool,
     pub abort: bool,
     /// 生存模式下血量归零：终止整组播放并直接进结算页。
@@ -2796,7 +2848,19 @@ pub struct Play {
     /// approach = 275000 / (BPM × speed) 毫秒，v(s)/v(1) = s）。
     /// 游玩中按 `-` / `=` 修改；不影响 now_ms，因此音乐、自动音轨、判定、
     /// 进度和歌曲时长都不随它变化。
-    pub speed: f32,
+    /// Per-zone note-fall multiplier; both zones share one shortcut pair.
+    pub speeds: [f32; crate::replay::MAX_ZONES],
+    /// 1 for single play, 2 for every double-play mode.
+    pub zone_count: u8,
+    /// 合奏: one shared life bar mirrored into both scoreboards.
+    pub shared_life: Option<i32>,
+    /// Zones played by AUTO (as opposed to a challenged replay's events).
+    pub zone_auto: [bool; crate::replay::MAX_ZONES],
+    /// Non-player zones (AUTO / challenged replay) stay silent; the player
+    /// zone keeps its keysounds. BGM / auto track is never muted.
+    pub zone_silent: [bool; crate::replay::MAX_ZONES],
+    /// 合奏: 1P plays the 1P chart, 2P the 2P channels of the same BMS.
+    pub ensemble: bool,
     pub offset_ms: f64,
     pub now_ms: f64,
     /// Position in a multi-song PLAY / AUTO set (1-based); 0 means single song.
@@ -2815,7 +2879,7 @@ pub struct Play {
     /// 选曲页特效：0 正常 / 1 4D Notes / 2 Speed Bat。
     pub note_fx: u8,
     /// 4D Notes：7 条轨各自的随机下落倍率（0.5..1.5），开局定死。
-    pub fx_lane_factor: [f32; LANE_COUNT],
+    pub fx_lane_factor: [f32; ZONE_LANES],
     /// Speed Bat：按谱面时间解析求值的第二乘数（1.0..0.1）。
     pub bat_factor: f32,
     /// 分段练习：谱面时刻（毫秒）的起点 / 终点。
@@ -2839,7 +2903,7 @@ pub struct Play {
     /// 原版 `0x45e2d0` 的 `+0xa1d0/+0xa1d4` 槽表就是这 8 字节一对
     /// (float 结束时刻 + note-off 消息)，`0x45e560` 每 tick 按结束时刻
     /// 自动发 note-off。
-    vos_keys: [Option<(u32, f64)>; LANE_COUNT],
+    vos_keys: [Option<(u32, f64)>; ZONE_LANES],
 }
 
 impl Play {
@@ -2858,10 +2922,17 @@ impl Play {
         music_gear: u8,
         note_fx: u8,
         random: Option<PlayRandom>,
+        double: Option<PlayDouble>,
     ) -> Result<Self> {
         // A replay carries the exact branch seed and lane permutation; a live
         // run rolls them once, here, and keeps them for replay_from_play.
         let random = random.unwrap_or_else(|| PlayRandom::fresh(random_chart, &song.path));
+        // Frozen double-play setup must exist before the chart is built:
+        // build_ex needs to know whether to emit the BMS 2P channels.
+        let dbl = double.unwrap_or(PlayDouble {
+            zone_count: 1, mode: DoubleMode::Versus,
+            roles: [ZoneRole::Player; crate::replay::MAX_ZONES],
+        });
         let mode = M30Mode::Auto;
         // 与原版 `0x455670 -> 0x45d880` 一样，倍率在开局就作用于音频对象；
         // 已在响的声道也通过共享的 rate_bits 立即跟上。VOS 例外：原版只把
@@ -2871,7 +2942,7 @@ impl Play {
         audio.set_muted(false);
         // 4D Notes：载入时给 7 条轨各摇一个 0.5..1.5 的固定倍率，整曲不变。
         let mut seed = crate::chart::fresh_seed();
-        let mut fx_lane_factor = [1.0f32; LANE_COUNT];
+        let mut fx_lane_factor = [1.0f32; ZONE_LANES];
         if note_fx == 1 {
             for f in &mut fx_lane_factor {
                 seed ^= seed << 13;
@@ -2977,7 +3048,8 @@ impl Play {
                 } else {
                     None
                 };
-                let (chart, timeline) = bms.build(difficulty)?;
+                let (chart, timeline) = bms.build_ex(difficulty,
+                    dbl.mode == DoubleMode::Ensemble)?;
                 let dir = song.path.parent().unwrap_or_else(|| Path::new("."));
                 let track = BgaTrack::from_timeline(&timeline, dir);
                 // Without any BGA/video event, use the same #STAGEFILE /
@@ -3112,12 +3184,24 @@ impl Play {
             return Err(Error::Parse("该难度没有可演奏的音符".into()));
         }
 
-        let notes: Vec<PlayNote> = chart
+        let mut notes: Vec<PlayNote> = chart
             .notes
             .iter()
             .cloned()
             .map(|note| PlayNote { note, state: NoteState::Pending })
             .collect();
+        // Double play runs ONE clock and ONE chart's auto track, but two
+        // independent note copies. Zone 1's absolute lanes are +LANE_COUNT,
+        // matching replay::ZoneEnv's lane_first and ReplayState::lane.
+        // 合奏 instead keeps the BMS 2P channels (bms.rs puts them there).
+        if dbl.zone_count == 2 && dbl.mode != DoubleMode::Ensemble {
+            let n = notes.len();
+            for i in 0..n {
+                let mut pn = notes[i].clone();
+                pn.note.lane += LANE_COUNT;
+                notes.push(pn);
+            }
+        }
         // The chart's derived indices / auto-play event queue (pure reads of
         // `notes` and `chart`) and the cover image decode are independent.
         // `AudioEngine` has RefCell/Cell and cannot cross threads, but its
@@ -3128,24 +3212,31 @@ impl Play {
         // 多选连播在不同曲目间继承血量；开局由 start_playback 设为满血。
         score.life = life.clamp(0, score.life_max);
         let (lane_first, lane_count) = lane_range(key_count);
-        let mut auto_lanes = [false; LANE_COUNT];
-        for lane in 0..LANE_COUNT {
-            auto_lanes[lane] = !autoplay && (lane < lane_first || lane >= lane_first + lane_count);
+        let mut auto_lanes = [false; ZONE_LANES];
+        // A non-player zone is played by the same AUTO path as hidden lanes,
+        // but through the full judgement path (never the -1 sentinel).
+        let mut zone_auto = [false; crate::replay::MAX_ZONES];
+        for z in 0..dbl.zone_count as usize {
+            zone_auto[z] = dbl.roles[z] == ZoneRole::Auto;
+        }
+        for lane in 0..ZONE_LANES {
+            let local = lane % LANE_COUNT;
+            auto_lanes[lane] = !autoplay && (local < lane_first || local >= lane_first + lane_count);
         }
         let (lane_index, invisible_index, invisible_done, auto_events, cover) =
             std::thread::scope(|scope| {
                 let derived = scope.spawn(|| {
-                    let mut lane_index: [Vec<usize>; LANE_COUNT] =
+                    let mut lane_index: [Vec<usize>; ZONE_LANES] =
                         std::array::from_fn(|_| Vec::new());
                     for (i, n) in notes.iter().enumerate() {
-                        if n.note.lane < LANE_COUNT {
+                        if n.note.lane < ZONE_LANES {
                             lane_index[n.note.lane].push(i);
                         }
                     }
-                    let mut invisible_index: [Vec<usize>; LANE_COUNT] =
+                    let mut invisible_index: [Vec<usize>; ZONE_LANES] =
                         std::array::from_fn(|_| Vec::new());
                     for (i, n) in chart.invisible.iter().enumerate() {
-                        if n.lane < LANE_COUNT {
+                        if n.lane < ZONE_LANES {
                             invisible_index[n.lane].push(i);
                         }
                     }
@@ -3157,10 +3248,11 @@ impl Play {
                     let mut auto_events: Vec<(f64, usize, bool, bool)> = Vec::new();
                     for (i, pn) in notes.iter().enumerate() {
                         let lane = pn.note.lane;
-                        if lane >= LANE_COUNT || !(autoplay || auto_lanes[lane]) {
+                        if lane >= ZONE_LANES || !(autoplay || auto_lanes[lane]
+                            || zone_auto[zone_of(lane)]) {
                             continue;
                         }
-                        let sentinel = auto_lanes[lane];
+                        let sentinel = auto_lanes[lane] && !zone_auto[zone_of(lane)];
                         let t = pn.note.time_ms;
                         let release = match pn.note.kind {
                             NoteKind::Tap => t + 66.0,
@@ -3197,6 +3289,7 @@ impl Play {
         let bga = Some(bga.unwrap_or_else(|| cover.clone()));
 
         let start_life = score.life;
+    let score_2 = score.clone();
         let mut play = Play {
             song,
             chart,
@@ -3204,13 +3297,13 @@ impl Play {
             clock: Clock::new(config.offset_ms, music_rate(music_gear)),
             notes,
             lane_index,
-            lane_cursor: [0; LANE_COUNT],
+            lane_cursor: [0; ZONE_LANES],
             invisible_index,
-            invisible_cursor: [0; LANE_COUNT],
+            invisible_cursor: [0; ZONE_LANES],
             invisible_done,
-            holding: [None; LANE_COUNT],
-            down: [false; LANE_COUNT],
-            score,
+            holding: [None; ZONE_LANES],
+            down: [false; ZONE_LANES],
+            scores: [score, score_2],
             start_life,
             rule,
             last_judge: None,
@@ -3223,17 +3316,23 @@ impl Play {
             point_cursor: 0,
             last_advanced_t: 0.0,
             replay: None,
+            opponent: None,
             recorder: None,
-            auto_holding: [None; LANE_COUNT],
-            press_ms: [-10_000.0; LANE_COUNT],
-            release_ms: [-10_000.0; LANE_COUNT],
-            hit_fx: [(-10_000.0, 0); LANE_COUNT],
+            auto_holding: [None; ZONE_LANES],
+            press_ms: [-10_000.0; ZONE_LANES],
+            release_ms: [-10_000.0; ZONE_LANES],
+            hit_fx: [(-10_000.0, 0); ZONE_LANES],
             done: false,
             abort: false,
             failed: false,
             survival,
             warning,
-            speed: config.scroll_speed,
+            speeds: [config.scroll_speed; crate::replay::MAX_ZONES],
+            zone_count: dbl.zone_count,
+            shared_life: if dbl.mode == DoubleMode::Ensemble { Some(start_life) } else { None },
+            zone_auto: zone_auto,
+            zone_silent: [0usize, 1].map(|z| dbl.roles[z] != ZoneRole::Player),
+            ensemble: dbl.mode == DoubleMode::Ensemble,
             offset_ms: config.offset_ms,
             now_ms: 0.0,
             set_index,
@@ -3253,7 +3352,7 @@ impl Play {
             sel_once: false,
             paused: false,
             midi: midi_player,
-            vos_keys: [None; LANE_COUNT],
+            vos_keys: [None; ZONE_LANES],
         };
         play.rebuild_points();
         Ok(play)
@@ -3262,6 +3361,28 @@ impl Play {
     /// Build the deterministic point queue once. Judgement windows are in
     /// chart measures, so their deadline is `time_at_measure(measure_at(t)+w)`
     /// instead of "the frame where chart_delta(t, now) first exceeds w".
+    /// Survival ends the whole set when either zone runs out (合奏 shares
+    /// one life bar, mirrored into both boards).
+    fn life_gone(&self) -> bool {
+        if let Some(v) = self.shared_life { return v <= 0; }
+        self.scores.iter().take(self.zone_count as usize).any(|b| b.life <= 0)
+    }
+
+    /// Every grade goes through here so 合奏's single life bar stays the
+    /// source of truth for both boards. Judgement and scoring are untouched.
+    fn apply_grade(&mut self, zone: usize, grade: u32) {
+        if let Some(v) = self.shared_life {
+            let before = self.scores[zone].life;
+            self.scores[zone].apply(grade);
+            let max = self.scores[zone].life_max;
+            let v = (v + self.scores[zone].life - before).clamp(0, max);
+            self.shared_life = Some(v);
+            for b in self.scores.iter_mut() { b.life = v; }
+        } else {
+            self.scores[zone].apply(grade);
+        }
+    }
+
     fn rebuild_points(&mut self) {
         let mut pts = Vec::with_capacity(
             self.chart.auto.len() + self.auto_events.len() + self.notes.len() * 2 + 2,
@@ -3274,11 +3395,11 @@ impl Play {
         }
         let w = self.rule.outer_window() as f64;
         let chart = &self.chart;
-        // `lane_index` (and therefore the original MISS / tail loops) only
-        // contains notes with lane < LANE_COUNT. BMS 2P / PMS channels carry
-        // larger lane ids; giving them expire points would both score phantom
-        // MISSes and index `holding` / `lane_cursor` out of bounds.
-        for lane in 0..LANE_COUNT {
+        // `lane_index` only contains notes with lane < ZONE_LANES (both zones).
+        // Any lane outside the 14-track absolute space must not get expire
+        // points: they would score phantom MISSes and index `holding` /
+        // `lane_cursor` out of bounds.
+        for lane in 0..ZONE_LANES {
             for &idx in &self.lane_index[lane] {
                 let pn = &self.notes[idx];
                 let t = pn.note.time_ms;
@@ -3324,7 +3445,7 @@ impl Play {
         }
         self.last_judge = Some(grade);
         self.last_judge_ms = t;
-        if lane < LANE_COUNT {
+        if lane < ZONE_LANES {
             self.hit_fx[lane] = (t, grade);
         }
     }
@@ -3354,7 +3475,7 @@ impl Play {
             } else {
                 NoteState::Missed
             };
-            self.score.apply(grade);
+            self.apply_grade(zone_of(lane), grade);
             self.flash(grade, lane, now);
             self.advance_lane_cursor(lane);
         }
@@ -3375,7 +3496,7 @@ impl Play {
         self.vos_key_off(lane);
         let on = r & !VOS_KEY_REF;
         let same = on & 0x0000_ff0f; // channel (status low nibble) + pitch
-        for other in 0..LANE_COUNT {
+        for other in 0..ZONE_LANES {
             if other == lane { continue; }
             if let Some((off, _)) = self.vos_keys[other] {
                 if off & 0x0000_ff0f == same {
@@ -3402,7 +3523,7 @@ impl Play {
     /// the note-off once the slot's chart-time stamp has passed. A VOS
     /// keysound ends with the note's length, not only with a key release.
     fn vos_expire(&mut self, now: f64) {
-        for lane in 0..LANE_COUNT {
+        for lane in 0..ZONE_LANES {
             if self.vos_keys[lane].is_some_and(|(_, end)| end <= now) {
                 self.vos_key_off(lane);
             }
@@ -3434,7 +3555,7 @@ impl Play {
     /// 与判定最外层窗口同口径的触发窗口时取一次 keysound 并消费。
     /// 过期的隐藏音在这里静默丢弃，不产生任何 ScoreBoard 事件。
     fn take_invisible(&mut self, lane: usize, now: f64) -> Option<(u32, f32, f32)> {
-        if lane >= LANE_COUNT {
+        if lane >= ZONE_LANES {
             return None;
         }
         let w = self.rule.outer_window() as f64;
@@ -3469,7 +3590,10 @@ impl Play {
     fn on_press(&mut self, lane: usize, now: f64, audio: &AudioEngine) {
         // 隐藏音只由真人按下触发，完全不进入判定路径。AUTO 演奏、
         // 3/5 键隐藏轨道的 -1 哨兵都不触发，因此自动代打时隐藏音保持静默。
-        if !self.autoplay {
+        // Only the player's zone sounds; 玩家对自动播放 / 回放挑战 keep
+        // the opponent's keysounds silent while its judgement stays exact.
+        let audible = !self.zone_silent[zone_of(lane)];
+        if audible && !self.autoplay {
             if let Some((r, v, p)) = self.take_invisible(lane, now) {
                 audio.play_key(lane, r, v, p);
             }
@@ -3477,11 +3601,13 @@ impl Play {
         // 发声与判定彻底解耦：按下即响，且每次按下都响（多按多音）；
         // 不按就没有任何自动触发（漏键少音）。keysound 由玩家手速决定，
         // 倍率只改音符下落，不改变按键音之间的间隔。
-        if let Some((r, v, p, length)) = self.current_keysound(lane) {
-            if r & VOS_KEY_REF != 0 {
-                self.vos_key_on(lane, r, now + length);
-            } else {
-                audio.play_key(lane, r, v, p);
+        if audible {
+            if let Some((r, v, p, length)) = self.current_keysound(lane) {
+                if r & VOS_KEY_REF != 0 {
+                    self.vos_key_on(lane, r, now + length);
+                } else {
+                    audio.play_key(lane, r, v, p);
+                }
             }
         }
 
@@ -3516,7 +3642,7 @@ impl Play {
             // Original grade 0: no score, no display, note NOT consumed.
             return;
         }
-        self.score.apply(grade);
+        self.apply_grade(zone_of(lane), grade);
         self.flash(grade, lane, now);
         let n = self.notes[idx].note.clone();
         match n.kind {
@@ -3593,18 +3719,20 @@ impl Play {
 
     /// 重建自动演奏队列；切换玩家 / 自动演奏时需要它。
     fn rebuild_auto_events(&mut self) {
-        let mut auto_lanes = [false; LANE_COUNT];
-        for lane in 0..LANE_COUNT {
+        let mut auto_lanes = [false; ZONE_LANES];
+        for lane in 0..ZONE_LANES {
+            let local = lane % LANE_COUNT;
             auto_lanes[lane] = !self.autoplay
-                && (lane < self.lane_first || lane >= self.lane_first + self.lane_count);
+                && (local < self.lane_first || local >= self.lane_first + self.lane_count);
         }
         let mut events: Vec<(f64, usize, bool, bool)> = Vec::new();
         for (i, pn) in self.notes.iter().enumerate() {
             let lane = pn.note.lane;
-            if lane >= LANE_COUNT || !(self.autoplay || auto_lanes[lane]) {
+            if lane >= ZONE_LANES || !(self.autoplay || auto_lanes[lane]
+                || self.zone_auto[zone_of(lane)]) {
                 continue;
             }
-            let sentinel = auto_lanes[lane];
+            let sentinel = auto_lanes[lane] && !self.zone_auto[zone_of(lane)];
             let t = pn.note.time_ms;
             let release = match pn.note.kind {
                 NoteKind::Tap => t + 66.0,
@@ -3619,7 +3747,7 @@ impl Play {
                 .then_with(|| u8::from(!a.2).cmp(&u8::from(!b.2)))
         });
         self.auto_events = events;
-        self.auto_holding = [None; LANE_COUNT];
+        self.auto_holding = [None; ZONE_LANES];
         self.rebuild_points();
     }
 
@@ -3642,7 +3770,7 @@ impl Play {
                 self.invisible_done[i] = true;
             }
         }
-        for lane in 0..LANE_COUNT {
+        for lane in 0..ZONE_LANES {
             let c = self.lane_index[lane]
                 .partition_point(|&i| self.notes[i].note.time_ms < t);
             self.lane_cursor[lane] = c;
@@ -3658,7 +3786,7 @@ impl Play {
         }
         // midi.seek() sends All Notes Off, so the key-driven notes are gone
         // too; drop their note-off bookkeeping rather than sending stale ones.
-        self.vos_keys = [None; LANE_COUNT];
+        self.vos_keys = [None; ZONE_LANES];
         if let Some(midi) = &mut self.midi {
             midi.seek(t);
         }
@@ -3666,10 +3794,12 @@ impl Play {
         self.last_judge_ms = -10_000.0;
         let rule = self.rule;
         let total = self.chart.total_judgement_points;
-        let life = self.score.life;
-        self.score = ScoreBoard::with_rule(rule);
-        self.score.total_points = total;
-        self.score.life = life;
+        let lives = [0, 1].map(|z| self.scores[z].life);
+        for (z, b) in self.scores.iter_mut().enumerate() {
+            *b = ScoreBoard::with_rule(rule);
+            b.total_points = total;
+            b.life = lives[z];
+        }
         self.done = false;
         self.failed = false;
     }
@@ -3689,9 +3819,11 @@ impl Play {
         // `-` / `=` change the falling speed only: the render layer's approach
         // time, never the chart clock, judgement, auto track or duration.
         // game::update skips the config write-back while replay is Some.
-        if input.slower || input.faster {
-            let step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
-            self.speed = (self.speed + step).clamp(MIN_SPEED, MAX_SPEED);
+        for z in 0..self.zone_count as usize {
+            if input.slower[z] || input.faster[z] {
+                let step = if input.slower[z] { -SPEED_STEP } else { SPEED_STEP };
+                self.speeds[z] = (self.speeds[z] + step).clamp(MIN_SPEED, MAX_SPEED);
+            }
         }
         // F7 pause: the clock loses real time instead of advancing, and the
         // shared mute flag freezes samples already sounding. A window drag is
@@ -3721,6 +3853,18 @@ impl Play {
             }
         } else {
             edges.extend_from_slice(&input.lane_events);
+        }
+        // A challenge injects the opponent's events alongside live input.
+        // Both go through the same timed Step::Input path, so the resulting
+        // replay of the whole match is recordable.
+        if let Some(opp) = &mut self.opponent {
+            while opp.cursor < opp.file.events.len() {
+                let e = opp.file.events[opp.cursor];
+                let t = crate::replay::event_time_ms(&e);
+                if t > now { break; }
+                opp.cursor += 1;
+                edges.push((opp.lane(e.zone, e.lane) as u8, e.down, t));
+            }
         }
         self.advance_to(now, audio, input, &edges);
     }
@@ -3762,14 +3906,14 @@ impl Play {
             if self.note_fx == 2 {
                 self.bat_factor = Self::bat_factor_at(t, self.music_gear);
             }
-            if self.survival && self.score.life <= 0 {
+            if self.survival && self.life_gone() {
                 // Original 0x4611a0 terminates the whole set when life hits 0
                 // outside AUTO; the check is attached to a state change here.
                 self.failed = true;
                 self.done = true;
             }
         }
-        if self.survival && self.score.life <= 0 && !self.done {
+        if self.survival && self.life_gone() && !self.done {
             self.failed = true;
             self.done = true;
         }
@@ -3777,28 +3921,16 @@ impl Play {
         // the synthetic release is an explicit timed edge, not `now`.
         if self.replay.is_none() {
             if let Some(ft) = input.focus_lost_at {
-                for lane in self.lane_first..self.lane_first + self.lane_count {
-                    let held = input.lane_down[lane];
-                    if self.down[lane] && !held && self.holding[lane].is_some() {
-                        self.on_release(lane, ft);
+                for z in 0..self.zone_count as usize {
+                    let base = z * LANE_COUNT;
+                    for lane in base + self.lane_first..base + self.lane_first + self.lane_count {
+                        let held = input.lane_down[lane];
+                        if self.down[lane] && !held && self.holding[lane].is_some() {
+                            self.on_release(lane, ft);
+                        }
+                        self.down[lane] = held;
                     }
-                    self.down[lane] = held;
                 }
-            }
-        }
-        // Record down-mask changes for the lane-snapshot segment. Playback
-        // does not consume them yet; they are kept for the format contract.
-        if let Some(rec) = &mut self.recorder {
-            let mut mask = 0u8;
-            for lane in 0..LANE_COUNT {
-                if self.down[lane] { mask |= 1 << lane; }
-            }
-            if rec.snapshots.last().map_or(true, |x| x.mask != mask) {
-                rec.snapshots.push(crate::replay::LaneSnapshot {
-                    t_us: (now.max(0.0) * 1000.0).round() as u64,
-                    zone: 0,
-                    mask,
-                });
             }
         }
     }
@@ -3815,16 +3947,10 @@ impl Play {
         lf.exp().clamp(0.1, 1.0) as f32
     }
 
-    /// Which zone an absolute lane belongs to (double play: two lane ranges).
-    fn zone_for(&self, lane: usize) -> u8 {
-        if let Some(rs) = &self.replay {
-            for (z, e) in rs.file.env.iter().enumerate() {
-                let a = e.lane_first as usize;
-                if lane >= a && lane < a + e.lane_count as usize { return z as u8; }
-            }
-        }
-        0
-    }
+    /// Which zone an absolute lane belongs to. Replay env lane_first values
+    /// for zone 1 already include the +LANE_COUNT offset, so the same
+    /// division serves live play, replay injection and recording.
+    fn zone_for(&self, lane: usize) -> u8 { zone_of(lane) as u8 }
 
     /// Apply ONE deterministic step. Returns true when the frame must stop
     /// consuming (segment loop / single-shot selection ended).
@@ -3842,17 +3968,19 @@ impl Play {
             Step::Point(PointKind::AutoEvent(i)) => {
                 let (et, idx, down, sentinel) = self.auto_events[i];
                 let lane = self.notes[idx].note.lane;
-                if lane >= LANE_COUNT { return false; }
+                if lane >= ZONE_LANES { return false; }
                 if sentinel {
                     if down {
                         if self.notes[idx].state != NoteState::Pending { return false; }
                         let n = self.notes[idx].note.clone();
-                        if n.sample_ref & VOS_KEY_REF != 0 {
-                            self.vos_key_on(lane, n.sample_ref, et + n.end_ms() - n.time_ms);
-                        } else {
-                            audio.play_key(lane, n.sample_ref, n.volume, n.pan);
+                        if !self.zone_silent[zone_of(lane)] {
+                            if n.sample_ref & VOS_KEY_REF != 0 {
+                                self.vos_key_on(lane, n.sample_ref, et + n.end_ms() - n.time_ms);
+                            } else {
+                                audio.play_key(lane, n.sample_ref, n.volume, n.pan);
+                            }
                         }
-                        self.score.apply(self.rule.max_grade());
+                        self.apply_grade(zone_of(lane), self.rule.max_grade());
                         match n.kind {
                             NoteKind::Tap => self.notes[idx].state = NoteState::Done,
                             NoteKind::Hold { .. } => {
@@ -3866,7 +3994,7 @@ impl Play {
                         self.auto_holding[lane] = None;
                         self.notes[idx].state = NoteState::Done;
                         self.advance_lane_cursor(lane);
-                        self.score.apply(self.rule.max_grade());
+                        self.apply_grade(zone_of(lane), self.rule.max_grade());
                     } else {
                         self.vos_key_off(lane);
                     }
@@ -3889,12 +4017,13 @@ impl Play {
             Step::Input(lane8, down) => {
                 if self.autoplay { return false; }
                 let lane = lane8 as usize;
-                if lane >= LANE_COUNT { return false; }
+                if lane >= ZONE_LANES { return false; }
                 // 3/5 key hidden lanes are played by the original AUTO path
                 // during LIVE play. Replay events carry an explicit zone id,
                 // so each zone's own lane range is authoritative (double play).
+                let local = lane % LANE_COUNT;
                 if self.replay.is_none()
-                    && (lane < self.lane_first || lane >= self.lane_first + self.lane_count) {
+                    && (local < self.lane_first || local >= self.lane_first + self.lane_count) {
                     return false;
                 }
                 if down {
@@ -3912,7 +4041,8 @@ impl Play {
                 let zone = self.zone_for(lane);
                 let base = self.replay.as_ref()
                     .and_then(|rs| rs.file.env.get(zone as usize))
-                    .map_or(self.lane_first, |e| e.lane_first as usize);
+                    .map_or(zone as usize * LANE_COUNT + self.lane_first,
+                            |e| e.lane_first as usize);
                 let lane_in_zone = lane.saturating_sub(base).min(6) as u8;
                 if let Some(rec) = &mut self.recorder {
                     rec.events.push(crate::replay::ReplayEvent {
@@ -3925,14 +4055,14 @@ impl Play {
                 // Held past the outer window: close with the deadline's own
                 // chart time, so dc == -tail_w and the tail scores MISS.
                 let lane = self.notes[idx].note.lane;
-                if lane < LANE_COUNT && self.holding[lane] == Some(idx) {
+                if lane < ZONE_LANES && self.holding[lane] == Some(idx) {
                     self.finish_hold(lane, t, true);
                     self.release_ms[lane] = t;
                 }
             }
             Step::Point(PointKind::Expire(idx)) => {
                 let lane = self.notes[idx].note.lane;
-                if lane >= LANE_COUNT { return false; }
+                if lane >= ZONE_LANES { return false; }
                 // The deadline has passed for this note: skip every note in
                 // this lane that is no longer Pending, hit or missed alike.
                 self.advance_lane_cursor(lane);
@@ -3941,7 +4071,7 @@ impl Play {
                 }
                 let faded = matches!(self.notes[idx].note.kind, NoteKind::Hold { .. });
                 self.notes[idx].state = if faded { NoteState::Missed } else { NoteState::Done };
-                self.score.apply(MISS);
+                self.apply_grade(zone_of(lane), MISS);
                 if self.holding[lane] == Some(idx) { self.holding[lane] = None; }
                 self.flash(MISS, lane, t);
                 self.advance_lane_cursor(lane);
@@ -3967,18 +4097,37 @@ impl Play {
         false
     }
 
+    /// 2P's result for double-play settlement; mirrors `to_result`.
+    pub fn to_result_zone(&self, zone: usize) -> ResultState {
+        let b = &self.scores[zone.min(crate::replay::MAX_ZONES - 1)];
+        ResultState {
+            title: self.chart.title.clone(),
+            format: self.song.format,
+            difficulty: self.chart.difficulty,
+            level: self.chart.level,
+            score: b.score,
+            max_combo: b.max_combo,
+            counts: b.counts,
+            misses: b.misses,
+            accuracy: b.final_accuracy(),
+            total_points: b.total_points,
+            judge_mode: self.rule.mode,
+            judge_difficulty: self.rule.difficulty,
+        }
+    }
+
     pub fn to_result(&self) -> ResultState {
         ResultState {
             title: self.chart.title.clone(),
             format: self.song.format,
             difficulty: self.chart.difficulty,
             level: self.chart.level,
-            score: self.score.score,
-            max_combo: self.score.max_combo,
-            counts: self.score.counts,
-            misses: self.score.misses,
-            accuracy: self.score.final_accuracy(),
-            total_points: self.score.total_points,
+            score: self.scores[0].score,
+            max_combo: self.scores[0].max_combo,
+            counts: self.scores[0].counts,
+            misses: self.scores[0].misses,
+            accuracy: self.scores[0].final_accuracy(),
+            total_points: self.scores[0].total_points,
             judge_mode: self.rule.mode,
             judge_difficulty: self.rule.difficulty,
         }
@@ -5075,15 +5224,18 @@ fn maybe_lyrics(audio: &std::path::Path) -> Vec<(f64, String)> {
 
 /// Apply one zone's frozen environment to a freshly built `Play`, before the
 /// deterministic point queue is rebuilt: deadlines and the AUTO lane set both
-/// derive from these values. Shared by replay viewing and results-restart.
+/// derive from these values. Shared by replay viewing and every restart that
+/// keeps the frozen arrangement (button or play/auto-play shortcut).
 fn apply_replay_env(audio: &AudioEngine, p: &mut Play,
                     e: &crate::replay::ZoneEnv) {
     let mode = JudgeMode::from_index(e.judge_mode as usize);
     let jd = JudgeDifficulty::from_index(e.judge_difficulty as usize);
     p.rule = JudgeRule::new(mode, jd);
-    p.score = ScoreBoard::with_rule(p.rule);
-    p.score.total_points = p.chart.total_judgement_points;
-    p.score.life = e.start_life;
+    for b in p.scores.iter_mut() {
+        *b = ScoreBoard::with_rule(p.rule);
+        b.total_points = p.chart.total_judgement_points;
+        b.life = e.start_life;
+    }
     p.start_life = e.start_life;
     p.clock = Clock::new(e.offset_ms, music_rate(e.music_gear));
     audio.set_music_rate(music_rate(e.music_gear));
@@ -5091,9 +5243,13 @@ fn apply_replay_env(audio: &AudioEngine, p: &mut Play,
     p.music_gear = e.music_gear;
     p.lane_first = e.lane_first as usize;
     p.lane_count = e.lane_count as usize;
-    p.speed = e.scroll_speed;
+    p.speeds = [e.scroll_speed; crate::replay::MAX_ZONES];
     p.note_fx = e.note_fx;
-    p.fx_lane_factor = e.fx_lane_factor;
+    for (i, &v) in e.fx_lane_factor.iter().enumerate() {
+        for z in 0..crate::replay::MAX_ZONES {
+            p.fx_lane_factor[z * LANE_COUNT + i] = v;
+        }
+    }
     p.survival = e.survival;
     p.seg_start = (e.seg_start >= 0.0).then_some(e.seg_start);
     p.seg_end = (e.seg_end >= 0.0).then_some(e.seg_end);
@@ -5104,10 +5260,12 @@ fn apply_replay_env(audio: &AudioEngine, p: &mut Play,
 }
 
 /// `replay` carries a frozen environment: `(file, view)`. `view=true` plays
-/// the recorded input stream; `view=false` starts a LIVE run with the same
-/// chart arrangement (used by the results screen's restart after a replay).
+/// the recorded input stream (the results-screen "restart" button keeps it);
+/// `view=false` starts a LIVE run with the same chart arrangement, used by the
+/// play/auto-play shortcuts when a replay is being watched.
 fn start_song(app: &mut App, row: Row, autoplay: bool,
-              replay: Option<(&crate::replay::ReplayFile, bool)>) -> Option<Screen> {
+              replay: Option<(&crate::replay::ReplayFile, bool)>,
+              challenge: Option<crate::replay::ReplayFile>) -> Option<Screen> {
     let env = replay.and_then(|(f, _)| f.env.first().cloned());
     if row.song >= app.songs.len() {
         return None;
@@ -5119,6 +5277,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
         if charts.is_empty() {
             app.chart_prompt = Some(ChartPrompt {
                 row, text: String::new(), export_after: None,
+                diff_style: 1, with_2p: false,
             });
             app.edit = Some((EditField::ChartDiff, String::new()));
             return None;
@@ -5128,7 +5287,7 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
         if let Some(i) = idx {
             let mut r = row;
             r.song = i;
-            let mut screen = start_song(app, r, autoplay, replay);
+            let mut screen = start_song(app, r, autoplay, replay, challenge);
             if let Some(Screen::Playing(p)) = &mut screen {
                 p.lyrics = maybe_lyrics(&source.path);
             }
@@ -5169,24 +5328,43 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
         env.as_ref().map_or(app.music_gear, |e| e.music_gear),
         env.as_ref().map_or(app.note_fx, |e| e.note_fx),
         env.as_ref().map(|e| PlayRandom { seed: e.random_seed, perm: e.random_perm }),
+        app.double.as_ref().map(|d| PlayDouble {
+            zone_count: 2, mode: d.mode, roles: d.roles,
+        }).or_else(|| replay.and_then(|(f, _)| (f.zone_count == 2).then_some(
+            PlayDouble { zone_count: 2, mode: DoubleMode::Versus,
+                         roles: [ZoneRole::Player; crate::replay::MAX_ZONES] },
+        ))),
     ) {
         Ok(mut p) => {
             app.replay_viewing = replay.map_or(false, |(_, view)| view);
             // A live finish records a replay. AUTO skips this, and plain
             // replay viewing clears it again (do not record a replay of a
-            // replay). A results-screen restart keeps the recorder so the
-            // new live run is itself saveable.
+            // replay). A shortcut restart is a live run, so its new attempt
+            // is itself saveable.
             if !autoplay {
                 p.recorder = Some(ReplayRecorder {
-                    events: Vec::new(), snapshots: Vec::new(), zone_count: 1,
+                    events: Vec::new(), zone_count: p.zone_count,
+                });
+            }
+            // 回放挑战：对手事件驱动非真人区，玩家键盘仍走真人区。
+            if let Some(f) = challenge {
+                let z = app.double.as_ref()
+                    .and_then(|d| d.roles.iter().position(|&r| r == ZoneRole::Replay))
+                    .unwrap_or(1);
+                p.opponent = Some(ReplayState {
+                    file: f, cursor: 0, zone_offset: z as u8,
                 });
             }
             if let Some((f, view)) = replay {
                 if let Some(e) = &env {
                     apply_replay_env(&app.audio, &mut p, e);
                 }
+                if let Some(e2) = replay.and_then(|(f, _)| f.env.get(1)).copied() {
+                    p.speeds[1] = e2.scroll_speed;
+                    p.start_life = p.start_life.max(e2.start_life);
+                }
                 if view {
-                    p.replay = Some(ReplayState { file: f.clone(), cursor: 0 });
+                    p.replay = Some(ReplayState { file: f.clone(), cursor: 0, zone_offset: 0 });
                     p.recorder = None;
                 }
             }
@@ -5209,13 +5387,14 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
 }
 
 fn reset_set(app: &mut App) {
-    app.saved_replays.clear();
+    app.pending_replays.clear();
     app.replay_set.clear();
     app.replay_viewing = false;
     app.set_list.clear();
     app.set_index = 0;
     app.set_total = 0;
     app.set_results.clear();
+    app.double_result = None;
     app.results_scroll = 0;
 }
 
@@ -5232,7 +5411,7 @@ fn record_result(app: &mut App, r: ResultState) {
 
 /// Fisher-Yates with a time-seeded xorshift, so no extra dependency.
 /// Used only when a new set starts.
-fn shuffle_rows(rows: &mut [Row]) {
+fn shuffle_rows_with<T>(rows: &mut [Row], other: &mut [T]) {
     let mut state = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -5244,12 +5423,108 @@ fn shuffle_rows(rows: &mut [Row]) {
         state ^= state << 17;
         let j = (state % (i as u64 + 1)) as usize;
         rows.swap(i, j);
+        if i < other.len() && j < other.len() { other.swap(i, j); }
     }
+}
+
+fn shuffle_rows(rows: &mut [Row]) {
+    shuffle_rows_with::<()>(rows, &mut []);
+}
+
+/// 2P 通道是否存在：合奏的前置条件，只在角色窗口打开时读所选歌曲。
+pub fn song_has_2p(song: &SongEntry) -> bool {
+    if song.format != SongFormat::Bms { return false }
+    crate::bms::BmsFile::load_fixed(&song.path).map(|b| b.has_2p()).unwrap_or(false)
+}
+
+/// 左右角色唯一推导出的模式；合奏必须显式开启且两侧都是玩家。
+pub fn double_mode(roles: [ZoneRole; 2], ensemble: bool) -> Option<DoubleMode> {
+    if ensemble {
+        return (roles == [ZoneRole::Player, ZoneRole::Player])
+            .then_some(DoubleMode::Ensemble);
+    }
+    let non: Vec<ZoneRole> = roles.iter().copied()
+        .filter(|r| *r != ZoneRole::Player).collect();
+    if non.len() > 1 || roles.iter().all(|r| *r != ZoneRole::Player) { return None }
+    Some(match non.first() {
+        None => DoubleMode::Versus,
+        Some(ZoneRole::Auto) => DoubleMode::VsAuto,
+        Some(ZoneRole::Replay) => DoubleMode::Challenge,
+        _ => return None,
+    })
+}
+
+/// 每首歌都有回放时，回放角色才可用。
+pub fn replays_available(pr: &DoublePrompt) -> bool {
+    pr.candidates.iter().all(|c| !c.is_empty())
+}
+
+/// 打开角色选择窗口：冻结已选歌曲、回放候选与逐首配对。
+fn open_double_prompt(app: &mut App,
+                      prefill: Option<(Vec<Row>, Vec<Option<usize>>, [ZoneRole; 2])>)
+    -> Option<Screen> {
+    let (songs, picks0, roles) = prefill.unwrap_or_else(||
+        (playback_targets(app), Vec::new(), [ZoneRole::Player; 2]));
+    if songs.is_empty() {
+        set_notice(app, "没有选中的歌曲".into());
+        return None;
+    }
+    let rows = crate::replay_ui::scan(app);
+    let mut candidates = Vec::with_capacity(songs.len());
+    for r in &songs {
+        let mut c = Vec::new();
+        for (i, rr) in rows.iter().enumerate() {
+            if rr.missing { continue }
+            if replay_row(app, &rr.file) == Some(*r) { c.push(i); }
+        }
+        candidates.push(c);
+    }
+    let picks = if picks0.len() == songs.len() { picks0 }
+        else { candidates.iter().map(|c| c.first().copied()).collect() };
+    app.double_prompt = Some(DoublePrompt {
+        roles,
+        songs, candidates, picks, rows,
+        ensemble: false,
+        device_step: 1,
+    });
+    None
+}
+
+/// 从「开始」按钮落成一个连播组。
+fn confirm_double_prompt(app: &mut App) -> Option<Screen> {
+    let pr = match app.double_prompt.clone() {
+        Some(p) => p,
+        None => return None,
+    };
+    let Some(mode) = double_mode(pr.roles, pr.ensemble) else {
+        set_notice(app, "至少需要一名玩家，且自动播放 / 回放只能由一侧选择".into());
+        return None;
+    };
+    let players = pr.roles.iter().filter(|r| **r == ZoneRole::Player).count() as u8;
+    if pr.device_step <= players {
+        set_notice(app, "请先按提示依次按下玩家的键盘".into());
+        return None;
+    }
+    if mode == DoubleMode::Challenge
+        && (pr.picks.len() != pr.songs.len() || pr.picks.iter().any(|p| p.is_none())) {
+        set_notice(app, "请为每首歌选择对应的回放".into());
+        return None;
+    }
+    let mut challenge = Vec::with_capacity(pr.songs.len());
+    for p in pr.picks.iter() {
+        let f = if mode == DoubleMode::Challenge {
+            p.and_then(|k| pr.rows.get(k)).map(|r| r.file.clone())
+        } else { None };
+        challenge.push(f);
+    }
+    app.double_prompt = None;
+    app.double = Some(DoubleSetup { mode, roles: pr.roles, challenge });
+    start_playback(app, pr.songs.clone(), false)
 }
 
 /// Start a PLAY / AUTO set: first song now, the whole list kept for stepping.
 fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<Screen> {
-    app.saved_replays.clear();
+    app.pending_replays.clear();
     app.replay_set.clear();
     app.replay_viewing = false;
     if list.is_empty() {
@@ -5259,12 +5534,20 @@ fn start_playback(app: &mut App, mut list: Vec<Row>, autoplay: bool) -> Option<S
     // 随机顺序只在这里、即按下播放 / 自动播放的那一刻决定。上一首、下一首、
     // 连播自动推进与结算页重新开始都直接复用已洗好的 set_list，不再重洗。
     if app.random_order && list.len() > 1 {
-        shuffle_rows(&mut list);
+        // 每首挑战来源必须跟着同一份洗好的 set_list 重排。
+        let mut ch = app.double.as_ref().map(|d| d.challenge.clone()).unwrap_or_default();
+        if ch.len() == list.len() {
+            shuffle_rows_with(&mut list, &mut ch);
+        } else {
+            shuffle_rows(&mut list);
+        }
+        if let Some(d) = app.double.as_mut() { d.challenge = ch; }
     }
     app.set_list = list.into_iter().map(|r| (r, autoplay)).collect();
     app.set_total = app.set_list.len();
     app.set_index = 1;
     app.set_results.clear();
+    app.double_result = None;
     app.results_scroll = 0;
     // 新的一组从满血开始；血量上限按当前判定方式 / 判定难度决定。
     let max = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty).life_max();
@@ -5291,7 +5574,11 @@ fn start_at(app: &mut App, mut idx: usize) -> Option<Screen> {
         }
         let (row, autoplay) = app.set_list[idx - 1];
         let setup = rf.as_ref().map(|f| (f, true));
-        if let Some(s) = start_song(app, row, autoplay, setup) {
+        // 每首挑战来源与 set_list 同序；start_playback 洗牌时一起重排。
+        let opp = app.double.as_ref()
+            .and_then(|d| d.challenge.get(idx - 1))
+            .and_then(|x| x.clone());
+        if let Some(s) = start_song(app, row, autoplay, setup, opp) {
             return Some(s);
         }
         // A no-chart song opened the level prompt: hold the queue here
@@ -5314,7 +5601,7 @@ fn start_prev(app: &mut App) -> Option<Screen> {
         app.set_index = idx;
         let (row, autoplay) = app.set_list[idx - 1];
         let rf = replay_at(app, idx);
-        if let Some(s) = start_song(app, row, autoplay, rf.as_ref().map(|f| (f, true))) {
+        if let Some(s) = start_song(app, row, autoplay, rf.as_ref().map(|f| (f, true)), None) {
             return Some(s);
         }
         idx -= 1;
@@ -5322,17 +5609,18 @@ fn start_prev(app: &mut App) -> Option<Screen> {
     None
 }
 
-/// Replay the current song (play screen's button and single-song results).
+/// Restart the current song (play screen's button and single-song results).
 /// 单曲时 set_entry_life 是满血，所以血量回满；多选时回到进入该曲时的血量。
 fn restart_current(app: &mut App) -> Option<Screen> {
     let idx = app.set_index.max(1);
     let (row, autoplay) = *app.set_list.get(idx - 1)?;
     app.set_life = app.set_entry_life;
-    // Coming from a replay's results screen: re-open with the SAME frozen
-    // chart arrangement (branch seed / lane permutation / key count / env),
-    // but as a live run, so the new attempt can itself be saved.
+    // Playback/auto-play shortcuts use restart_with_autoplay instead: they
+    // keep the SAME frozen chart arrangement but open a live run. The button
+    // replays the replay itself when the current run is replay viewing.
     let rf = replay_at(app, idx);
-    start_song(app, row, autoplay, rf.as_ref().map(|f| (f, false)))
+    let view = app.replay_viewing;
+    start_song(app, row, autoplay, rf.as_ref().map(|f| (f, view)), None)
 }
 
 /// Frozen replay for a set slot; None for ordinary PLAY / AUTO slots.
@@ -5510,6 +5798,9 @@ fn toggle_favorite_path(app: &mut App, path: &Path) {
 }
 
 /// F5 / F6 在播放页且没有选区时：沿用当前连播槽位，只改演奏方式重开。
+/// F5 / F6 on the play or results screen: re-open the current song with the
+/// same frozen chart arrangement (env) but as a live PLAY / AUTO run, so the
+/// new attempt can itself be saved. Replay viewing keeps its own button path.
 fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
     let idx = app.set_index.max(1);
     let (row, auto) = {
@@ -5519,7 +5810,7 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
     };
     app.set_life = app.set_entry_life;
     let rf = replay_at(app, idx);
-    start_song(app, row, auto, rf.as_ref().map(|f| (f, false)))
+    start_song(app, row, auto, rf.as_ref().map(|f| (f, false)), None)
 }
 
 /// Copy every file a song uses into its own subdirectory of `dest`.
@@ -5636,6 +5927,8 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     let counter = Arc::clone(&done);
     let bg_songs = songs.clone();
     let bg_diffs = diffs.clone();
+    let bg_style = p.diff_style as usize;
+    let bg_2p = p.with_2p;
     std::thread::spawn(move || {
         let mut analyses = Vec::with_capacity(bg_songs.len());
         let mut jobs: Vec<(usize, u32)> = Vec::new();
@@ -5645,13 +5938,14 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
             for &d in &bg_diffs { jobs.push((i, d)); }
         }
         let _ = crate::songdb::parallel_jobs(jobs, |&(i, d)| {
-            let r = crate::chartgen::generate(&bg_songs[i], d, &analyses[i]);
+            let r = crate::chartgen::generate(&bg_songs[i], d, &analyses[i], bg_style, bg_2p);
             counter.fetch_add(1, Relaxed);
             r
         });
     });
     app.chart_job = Some(ChartJob {
         songs, diffs, done, finishing: false, export_after,
+        diff_style: p.diff_style, with_2p: p.with_2p,
     });
     None
 }
@@ -5860,7 +6154,6 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     let mut env = crate::replay::ZoneEnv::default();
     env.lane_first = p.lane_first as u8;
     env.lane_count = p.lane_count as u8;
-    env.key_count = p.lane_count as u8;
     env.judge_mode = r.judge_mode.index() as u8;
     env.judge_difficulty = r.judge_difficulty.index() as u8;
     env.difficulty = r.difficulty.index() as u8;
@@ -5868,11 +6161,11 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     env.format = r.format.index() as u8;
     env.offset_ms = p.offset_ms;
     env.music_gear = p.music_gear;
-    env.scroll_speed = p.speed;
+    env.scroll_speed = p.speeds[0];
     env.random_seed = p.random.seed;
     env.random_perm = p.random.perm;
     env.note_fx = p.note_fx;
-    env.fx_lane_factor = p.fx_lane_factor;
+    env.fx_lane_factor = p.fx_lane_factor[..LANE_COUNT].try_into().unwrap();
     env.survival = p.survival;
     env.start_life = p.start_life;
     env.set_index = p.set_index as u16;
@@ -5883,22 +6176,27 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     env.result = crate::replay::ReplayResult {
         score: r.score as u32, max_combo: r.max_combo, miss: r.misses,
         accuracy_e4: (r.accuracy * 10000.0).round() as u32,
-        judge_mode: r.judge_mode.index() as u8,
-        judge_difficulty: r.judge_difficulty.index() as u8,
     };
     f.env = vec![env];
+    // Zone 1's env shares every frozen option; only its absolute lane base
+    // moves by one zone so ReplayState::lane and zone_for agree.
+    if f.zone_count == 2 {
+        let mut e2 = env;
+        e2.lane_first = env.lane_first.saturating_add(LANE_COUNT as u8);
+        e2.scroll_speed = p.speeds[1];
+        e2.result = crate::replay::ReplayResult {
+            score: p.scores[1].score as u32,
+            max_combo: p.scores[1].max_combo,
+            miss: p.scores[1].misses,
+            accuracy_e4: (p.scores[1].final_accuracy() * 10000.0).round() as u32,
+        };
+        f.env.push(e2);
+    }
     f.chart.rel_path = identity_rel(libs, &p.song.path);
     if let Ok(md) = fs::metadata(&p.song.path) { f.chart.size = md.len() }
     f.chart.fingerprint = crate::replay_ui::partial_fingerprint(&p.song.path);
     f.events = rec.events.clone();
-    f.lane_snapshots = rec.snapshots.clone();
     Some(f)
-}
-
-fn save_current_replay(p: &Play, player: &str, libs: &[crate::library::Library])
-    -> std::result::Result<Option<PathBuf>, String> {
-    let Some(f) = replay_from_play(p, player, libs) else { return Ok(None) };
-    crate::replay_ui::save(&f).map(Some)
 }
 
 /// Open the folder picker for replay export (`lib_ui.replay_export`).
@@ -5945,7 +6243,7 @@ fn confirm_replay_import(app: &mut App) -> Option<Screen> {
             if kind == IMPORT_SONG && app.replay_ui.import_new_lib {
                 if crate::replay_ui::ensure_library(app, &d,
                                                     crate::library::LibraryKind::Song) {
-                    save_libraries(&app.libraries);
+                    let _ = save_libraries(&app.libraries);
                 }
             }
             let items = expand_zips(app, fs::read_dir(&d).ok().into_iter()
@@ -5999,8 +6297,9 @@ fn start_replay(app: &mut App) -> Option<Screen> {
     app.set_total = app.set_list.len();
     app.set_index = 1;
     app.set_results.clear();
+    app.double_result = None;
     app.results_scroll = 0;
-    app.saved_replays.clear();   // replay viewing must not record replays
+    app.pending_replays.clear();   // replay viewing must not record replays
     app.replay_set = set;
     app.replay_viewing = true;
     app.set_life = replay_at(app, 1).map_or(1000, |f| f.env[0].start_life);
@@ -6026,12 +6325,13 @@ fn replay_max_scroll(app: &App, hits: &[Hit]) -> usize {
 fn leave_results(app: &mut App) {
     app.replay_set.clear();
     app.replay_viewing = false;
-    app.saved_replays.clear();
+    app.pending_replays.clear();
     app.audio.clear_bank();
     app.set_list.clear();
     app.set_index = 0;
     app.set_total = 0;
     app.set_results.clear();
+    app.double_result = None;
     app.results_scroll = 0;
 }
 
@@ -6142,11 +6442,25 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
         }
         Action::ReplayNameCancel => { app.replay_ui.rename = None; app.edit = None; None }
         Action::SaveReplay => {
-            // Only the naming dialog opens; no jump to the replay manager.
-            // The current run's files were already written at p.done.
+            // The only write path: recorded files are kept in memory until
+            // this button is pressed, then the naming dialog opens (no jump
+            // to the replay manager). Leaving results without pressing it
+            // discards them silently.
+            let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+            let mut failed = Vec::new();
+            let mut err_text = String::new();
+            for f in std::mem::take(&mut app.pending_replays) {
+                match crate::replay_ui::save(&f) {
+                    Ok(path) => { paths.insert(path); }
+                    Err(e) => { err_text = e; failed.push(f); }
+                }
+            }
+            // Keep failures available for another press; successes are gone.
+            app.pending_replays = failed;
+            if !err_text.is_empty() {
+                set_notice(app, format!("回放保存失败: {err_text}"));
+            }
             app.replay_ui.rows = crate::replay_ui::scan(app);
-            let paths: std::collections::HashSet<PathBuf> =
-                app.saved_replays.iter().cloned().collect();
             app.replay_ui.selected = app.replay_ui.rows.iter().enumerate()
                 .filter(|(_, r)| paths.contains(&r.path))
                 .map(|(i, _)| i).collect();
@@ -6183,6 +6497,98 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
         Action::FocusPlayerName => { open_edit(app, EditField::PlayerName); None }
         Action::FocusReplayName => { open_edit(app, EditField::ReplayName); None }
         Action::FocusReplayPlayer => { open_edit(app, EditField::ReplayPlayer); None }
+        Action::ChartGenStyle(d) => {
+            if let Some(pr) = &mut app.chart_prompt { pr.diff_style = d.min(2); }
+            None
+        }
+        Action::ChartGenToggle2P => {
+            if let Some(pr) = &mut app.chart_prompt { pr.with_2p = !pr.with_2p; }
+            None
+        }
+        Action::OpenDouble => open_double_prompt(app, None),
+        Action::ReplayChallenge => {
+            // 把选中回放按歌曲顺序去重，预填成联播式挑战集。
+            let sel = app.replay_ui.selected.clone();
+            if sel.is_empty() {
+                set_notice(app, "请先选择回放".into());
+                return None;
+            }
+            let rows = app.replay_ui.rows.clone();
+            let mut songs: Vec<Row> = Vec::new();
+            let mut picks: Vec<Option<usize>> = Vec::new();
+            for idx in sel {
+                let Some(r) = rows.get(idx) else { continue };
+                if r.missing {
+                    set_notice(app, "谱面缺失，无法挑战".into());
+                    return None;
+                }
+                let Some(row) = replay_row(app, &r.file) else { continue };
+                if songs.iter().any(|x| *x == row) { continue }
+                songs.push(row);
+                picks.push(Some(idx));
+            }
+            if songs.is_empty() {
+                set_notice(app, "所选回放没有可用谱面".into());
+                return None;
+            }
+            // 管理页行号换成弹窗 scan 快照的行号（按路径匹配）。
+            let scan_rows = crate::replay_ui::scan(app);
+            for p in picks.iter_mut() {
+                if let Some(idx) = *p {
+                    let path = &rows[idx].path;
+                    *p = scan_rows.iter().position(|q| q.path == *path);
+                }
+            }
+            let _ = open_double_prompt(app,
+                Some((songs, picks, [ZoneRole::Player, ZoneRole::Replay])));
+            Some(Screen::Select)
+        }
+        Action::DoubleRole(z, r) => {
+            let z = (z as usize).min(1);
+            let role = match r { 1 => ZoneRole::Auto, 2 => ZoneRole::Replay, _ => ZoneRole::Player };
+            if let Some(pr) = app.double_prompt.as_mut() {
+                if pr.ensemble && role != ZoneRole::Player { return None }
+                if role == ZoneRole::Replay && !replays_available(pr) {
+                    set_notice(app, "所选歌曲并非全都有回放".into());
+                    return None;
+                }
+                // Auto / Replay 合计至多占一侧，另一侧必须是玩家。
+                if role != ZoneRole::Player { pr.roles[1 - z] = ZoneRole::Player; }
+                pr.roles[z] = role;
+                pr.device_step = 1;
+            }
+            None
+        }
+        Action::DoubleEnsemble => {
+            if let Some(pr) = app.double_prompt.as_mut() {
+                let all = pr.songs.iter().all(|r| app.songs.get(r.song)
+                    .map(song_has_2p).unwrap_or(false));
+                if !all || pr.roles != [ZoneRole::Player, ZoneRole::Player] {
+                    set_notice(app, "合奏需要所选歌曲均含 2P 轨道且两区都是玩家".into());
+                    return None;
+                }
+                pr.ensemble = !pr.ensemble;
+            }
+            None
+        }
+        Action::DoublePick(i) => {
+            if let Some(pr) = app.double_prompt.as_mut() {
+                let k = i as usize;
+                if let (Some(c), Some(p)) = (pr.candidates.get(k), pr.picks.get_mut(k)) {
+                    if !c.is_empty() {
+                        let at = p.and_then(|v| c.iter().position(|&x| x == v)).unwrap_or(0);
+                        *p = Some(c[(at + 1) % c.len()]);
+                    }
+                }
+            }
+            None
+        }
+        Action::DoubleRescanDevices => {
+            if let Some(pr) = app.double_prompt.as_mut() { pr.device_step = 1; }
+            None
+        }
+        Action::DoubleStart => confirm_double_prompt(app),
+        Action::DoubleCancel => { app.double_prompt = None; None }
         Action::ChartGenConfirm => confirm_chart_prompt(app),
         Action::ChartGenCancel => {
             // Also drops a pending `export_after`: cancelling the level
@@ -6200,6 +6606,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                 app.chart_prompt = Some(ChartPrompt {
                     row: Row { song: i, difficulty: app.select.difficulty },
                     text: String::new(), export_after: None,
+                    diff_style: 1, with_2p: false,
                 });
                 app.edit = Some((EditField::ChartDiff, String::new()));
             }
@@ -6249,6 +6656,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                         row: Row { song: idx[0], difficulty: app.select.difficulty },
                         text: String::new(),
                         export_after: Some(ExportAfter { dest: d, indices: idx }),
+                        diff_style: 1, with_2p: false,
                     });
                     app.edit = Some((EditField::ChartDiff, String::new()));
                 } else {
@@ -6327,7 +6735,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             }
             None
         }
-        Action::PlayRow(s, d) => start_playback(app, vec![row_from(s, d)], false),
+        Action::PlayRow(s, d) => { app.double = None; start_playback(app, vec![row_from(s, d)], false) },
         Action::SetSongDifficulty(s, d) => {
             if s < app.song_difficulty.len() {
                 let want = Difficulty::ALL[(d as usize).min(2)];
@@ -6494,8 +6902,8 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             }
             None
         }
-        Action::PlaySelected => start_playback(app, playback_targets(app), false),
-        Action::AutoSelected => start_playback(app, playback_targets(app), true),
+        Action::PlaySelected => { app.double = None; start_playback(app, playback_targets(app), false) },
+        Action::AutoSelected => { app.double = None; start_playback(app, playback_targets(app), true) },
         Action::ToggleDifficulty(i) => {
             let i = (i as usize).min(2);
             app.filter.difficulties[i] = !app.filter.difficulties[i];
@@ -6651,8 +7059,12 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             }
         },
         Action::RestartSong => {
-            // 多选结算页的「重新开始」= 从第一首重播整个连播；播放页按钮
-            // 和单曲结算页仍是重开当前曲。旧成绩保留在槽位里，逐首覆盖。
+            // 多选结算页的「重新开始」= 从第一首重播整个连播（回放集仍是
+            // 回放观看）；播放页按钮和单曲结算页重开当前曲，回放观看时
+            // 也重播该回放。旧成绩保留在槽位里，逐首覆盖。
+            // Restarting from results discards the unsaved recordings of the
+            // previous run; only an explicit "save replay" writes them.
+            if matches!(&app.screen, Screen::Results) { app.pending_replays.clear(); }
             if matches!(&app.screen, Screen::Results) && app.set_total > 1 {
                 app.results_scroll = 0;
                 app.set_life = JudgeRule::new(app.config.judge_mode, app.config.judge_difficulty).life_max();
@@ -6947,6 +7359,28 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         }
         return;
     }
+    // 角色选择窗口是模态：键盘识别走 device_event 的原始设备事件，这里
+    // 只放行弹窗自身的点击与 Escape，其它输入不穿透背板。
+    if app.double_prompt.is_some() {
+        if input.escape {
+            app.double_prompt = None;
+            return;
+        }
+        if let Some((x, y)) = input.click {
+            if let Some(a) = hit_at(hits, x, y) {
+                let ok = matches!(a,
+                    Action::DoubleRole(..) | Action::DoubleEnsemble
+                    | Action::DoublePick(..) | Action::DoubleStart
+                    | Action::DoubleCancel | Action::DoubleRescanDevices);
+                if ok {
+                    if let Some(s) = apply_action(app, a, hits) {
+                        app.screen = s;
+                    }
+                }
+            }
+        }
+        return;
+    }
     // Generation progress is modal: workers do the whole-song decode and
     // write the levels, no input leaks through the backdrop while they run.
     if app.chart_job.is_some() {
@@ -7010,7 +7444,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     // 切上一首 / 下一首在下面的点击分支就 early-return，走不到 Playing
     // 分支，所以先把本曲血量同步给 App，保证跨曲目继承。
     if let Screen::Playing(p) = &app.screen {
-        app.set_life = p.score.life;
+        app.set_life = p.scores[0].life;
     }
     let mut next: Option<Screen> = None;
     // 非选曲界面的右键仍等同 Esc（返回）；选曲界面交给下面的菜单逻辑。
@@ -7239,8 +7673,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     let mut select_play: Option<bool> = None;
     let mut restart_auto: Option<bool> = None;
     let mut favorite_path: Option<PathBuf> = None;
-    let mut replay_save_result: Option<std::result::Result<Option<PathBuf>, String>> = None;
-    // Replay saving happens inside the `&mut app.screen` arm; these
+    let mut recorded_replay: Option<crate::replay::ReplayFile> = None;
+    // Building the replay file happens inside the `&mut app.screen` arm; these
     // snapshots avoid a second borrow of App.
     let replay_player = app.config.player_name.clone();
     let replay_libs = app.libraries.clone();
@@ -7305,8 +7739,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 下落速度调节快捷键：等价于下方 - / + 按钮，按一次走一步。
                 // 放在编辑态分支之外，编辑速度框时 "-" 仍是输入字符。
                 // set_speed 需要 &mut App，记下步进等 match 借用结束后执行。
-                if input.slower || input.faster {
-                    speed_step = if input.slower { -SPEED_STEP } else { SPEED_STEP };
+                if input.slower[0] || input.faster[0] {
+                    speed_step = if input.slower[0] { -SPEED_STEP } else { SPEED_STEP };
                 }
                 // F5 自动播放 / F6 播放：等价于按下界面上那两个主按钮。
                 if input.auto_play {
@@ -7443,15 +7877,17 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 局内调速写回 config 并持久化：Play::new 每次都从
                 // config.scroll_speed 取初值，因此既对本组后续曲目生效，
                 // 也带回选曲界面。单曲与多选连播一致。
-                if (input.slower || input.faster) && p.replay.is_none() {
-                    app.config.scroll_speed = p.speed;
+                if (input.slower[0] || input.faster[0]) && p.replay.is_none()
+                    && p.zone_count == 1 {
+                    app.config.scroll_speed = p.speeds[0];
                     need_save_speed = true;
                 }
             }
             if p.done {
-                replay_save_result = Some(save_current_replay(p, &replay_player, &replay_libs));
+                recorded_replay = replay_from_play(p, &replay_player, &replay_libs);
                 recorded = Some(p.to_result());
-                app.set_life = p.score.life;
+                app.double_result = (p.zone_count == 2).then(|| p.to_result_zone(1));
+                app.set_life = p.scores[0].life;
                 if p.failed {
                     // 生存模式血量归零：终止整组，不再推进下一首。
                     app.audio.clear_bank();
@@ -7468,7 +7904,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 播放页点「退出」也交出当前局的成绩，进结算页；
                 // 结算页的返回按钮再清连播状态回选曲。
                 recorded = Some(p.to_result());
-                app.set_life = p.score.life;
+                app.double_result = (p.zone_count == 2).then(|| p.to_result_zone(1));
+                app.set_life = p.scores[0].life;
                 app.audio.clear_bank();
                 next = Some(Screen::Results);
             }
@@ -7501,20 +7938,15 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 属于结算页，重开前必须关掉，否则编辑焦点会带进播放页。
                 app.replay_ui.rename = None;
                 app.edit = None;
+                app.pending_replays.clear();
                 app.results_scroll = 0;
                 restart_auto = Some(input.auto_play);
             }
         }
     }
     // The match borrow has ended here. Each finished song of a multi-select
-    // set appends its own file, so the results screen can select the batch.
-    if let Some(res) = replay_save_result {
-        match res {
-            Ok(Some(path)) => app.saved_replays.push(path),
-            Ok(None) => {}
-            Err(e) => set_notice(app, format!("回放保存失败: {e}")),
-        }
-    }
+    // set appends its own recorded file; none of them touch the disk yet.
+    if let Some(f) = recorded_replay { app.pending_replays.push(f); }
     if speed_step != 0.0 {
         set_speed(app, app.config.scroll_speed + speed_step);
     }
@@ -7544,6 +7976,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
     }
     if let Some(auto) = select_play {
         let targets = playback_targets(app);
+        app.double = None;
         next = start_playback(app, targets, auto);
     }
     if let Some(auto) = restart_auto {

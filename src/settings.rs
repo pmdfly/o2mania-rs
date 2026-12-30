@@ -4,7 +4,7 @@
 //! an `[设置]` section and `[曲库.N]` sections.
 
 use crate::judge::{JudgeDifficulty, JudgeMode};
-use crate::keys::{KeyBindings, LANES, SHORTCUTS, SHORTCUT_KEYS};
+use crate::keys::{KeyBindings, LANES, SHORTCUTS, SHORTCUT_KEYS, SLOT_2P};
 use crate::library;
 use std::fs;
 use std::io;
@@ -88,8 +88,12 @@ pub struct Settings {
     pub midi_reverb: bool,
     /// 同一个对话框的「合唱(Chorus)」效果。
     pub midi_chorus: bool,
-    /// 7 个轨道键与 16 个界面快捷键的自定义绑定。
+    /// 1P 的 7 个轨道键、2P 的 7 个轨道键与 16 个界面快捷键。
     pub keybinds: KeyBindings,
+    /// 双打时两把键盘的持久设备接口名（RIDI_DEVICENAME），空串为未识别。
+    /// 用接口名而不是 DeviceId 数值：后者是会话相关的截断句柄。
+    pub p1_device: String,
+    pub p2_device: String,
     /// 回放的默认玩家名；设置页或回放命名时写回 settings.ini。
     pub player_name: String,
 }
@@ -117,6 +121,8 @@ impl Default for Settings {
             midi_reverb: true,
             midi_chorus: false,
             keybinds: KeyBindings::default(),
+            p1_device: String::new(),
+            p2_device: String::new(),
             player_name: String::new(),
         }
     }
@@ -232,7 +238,10 @@ pub fn serialize(s: &Settings) -> String {
     text.push_str("; 自定义按键：键名见设置页「按键设置」\n");
     for i in 0..LANES {
         text.push_str(&format!("key_lane_{i} = {}\n", s.keybinds.lanes[i]));
+        text.push_str(&format!("key_lane2_{i} = {}\n", s.keybinds.lanes_2p[i]));
     }
+    text.push_str(&format!("p1_device = {}\n", s.p1_device));
+    text.push_str(&format!("p2_device = {}\n", s.p2_device));
     for i in 0..SHORTCUTS {
         text.push_str(&format!("{} = {}\n", SHORTCUT_KEYS[i], s.keybinds.shortcuts[i]));
     }
@@ -300,6 +309,19 @@ pub fn parse(text: &str) -> Settings {
             "midi_reverb" => s.midi_reverb = flag(v, s.midi_reverb),
             "midi_chorus" => s.midi_chorus = flag(v, s.midi_chorus),
             "player_name" => s.player_name = v.trim().chars().take(32).collect(),
+            "p1_device" => s.p1_device = v.trim().chars().take(256).collect(),
+            "p2_device" => s.p2_device = v.trim().chars().take(256).collect(),
+            k if k.starts_with("key_lane2_") => {
+                if let Some(i) = k
+                    .strip_prefix("key_lane2_")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|&i| i < LANES)
+                {
+                    if KeyBindings::is_valid(v) {
+                        binds.push(((SLOT_2P + i) as u8, v.to_string()));
+                    }
+                }
+            }
             k if k.starts_with("key_lane_") => {
                 if let Some(i) = k
                     .strip_prefix("key_lane_")

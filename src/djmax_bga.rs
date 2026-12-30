@@ -217,13 +217,6 @@ impl BlendMode {
         (Self::factor(src, sc, a, dc), Self::factor(dest, sc, a, dc))
     }
 
-    /// True when neither factor depends on the channel's own colour, so
-    /// `factors` can be called once per pixel instead of once per channel.
-    pub fn channel_independent(self) -> bool {
-        let (src, dest) = self.effective();
-        !matches!(src, 3 | 4 | 9 | 10) && !matches!(dest, 3 | 4 | 9 | 10)
-    }
-
     fn effective(self) -> (u32, u32) {
         match self.src {
             12 => (5, 6),  // BOTHSRCALPHA

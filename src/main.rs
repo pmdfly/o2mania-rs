@@ -4,14 +4,15 @@
 use o2mania_rs::chart::LANE_COUNT;
 use o2mania_rs::config::Config;
 use o2mania_rs::draw::{BgaImage, Viewport};
-use o2mania_rs::game::{self, App, Input, Screen};
+use o2mania_rs::game::{self, App, Input, Screen, ZoneRole};
+use o2mania_rs::replay::MAX_ZONES;
 use o2mania_rs::gfx::Gfx;
 use o2mania_rs::render::{BASE_H, BASE_W};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -19,7 +20,16 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use o2mania_rs::keys::{self, KeyBindings};
 
 #[cfg(target_os = "windows")]
-use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+use winit::platform::windows::{DeviceIdExtWindows, IconExtWindows, WindowAttributesExtWindows};
+
+/// Windows raw-input exposes a durable device interface name; other winit
+/// backends have no equivalent, so identification stays session-only there.
+fn device_name(id: DeviceId) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    { id.persistent_identifier() }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = id; None }
+}
 
 /// Frame-rate measurement window. Short enough to follow changes, long enough
 /// that one scheduler jitter cannot swing the displayed number.
@@ -93,8 +103,10 @@ fn accumulate(pending: &mut Input, batch: Input) {
     pending.enter |= batch.enter;
     pending.escape |= batch.escape;
     pending.backspace |= batch.backspace;
-    pending.slower |= batch.slower;
-    pending.faster |= batch.faster;
+    for z in 0..o2mania_rs::replay::MAX_ZONES {
+        pending.slower[z] |= batch.slower[z];
+        pending.faster[z] |= batch.faster[z];
+    }
     pending.rate_down |= batch.rate_down;
     pending.rate_up |= batch.rate_up;
     pending.rate_normal |= batch.rate_normal;
@@ -128,6 +140,13 @@ struct State {
     window: Option<Arc<Window>>,
     app: App,
     held: HashSet<PhysicalKey>,
+    /// Raw-input edges are the only path that can tell two keyboards apart:
+    /// WindowEvent::KeyboardInput has a constant device id on winit 0.30's
+    /// Windows backend. The pair in the key makes same-key presses on two
+    /// keyboards independent (including auto-repeat filtering).
+    raw_held: HashSet<(DeviceId, PhysicalKey)>,
+    /// Cached device id -> player key index (0 / 1), -1 when unbound.
+    dev_zone: std::collections::HashMap<DeviceId, i8>,
     just: Vec<PhysicalKey>,
     typed: Vec<char>,
     /// Physical key names collected while a binding slot is being captured.
@@ -210,6 +229,8 @@ impl State {
             present_paces: true,
             app,
             held: HashSet::new(),
+            raw_held: HashSet::new(),
+            dev_zone: std::collections::HashMap::new(),
             just: Vec::new(),
             typed: Vec::new(),
             raw_keys: Vec::new(),
@@ -288,6 +309,41 @@ impl State {
 
     /// Play uses raw keyboard input: no IME may intercept or compose the lane
     /// keys. Capture mode needs the same treatment so any key can be bound.
+    /// Double play with live keyboards (not a replay viewing).
+    fn double_live(&self) -> bool {
+        self.app.double.is_some() && matches!(self.app.screen, Screen::Playing(_))
+            && !self.app.replay_viewing
+    }
+
+    /// Zones owned by a real player, in keyboard-identification order.
+    fn player_zones(&self) -> [Option<u8>; MAX_ZONES] {
+        let roles = self.app.double.as_ref().map(|d| d.roles)
+            .unwrap_or([ZoneRole::Player; MAX_ZONES]);
+        let mut out = [None; MAX_ZONES];
+        let mut k = 0usize;
+        for (z, r) in roles.iter().enumerate() {
+            if *r == ZoneRole::Player && k < MAX_ZONES { out[k] = Some(z as u8); k += 1; }
+        }
+        out
+    }
+
+    /// Persistent interface name -> which player's keyboard this is.
+    fn player_of(&mut self, id: DeviceId) -> Option<usize> {
+        if let Some(&v) = self.dev_zone.get(&id) {
+            return (v >= 0).then_some(v as usize);
+        }
+        let name = device_name(id);
+        let v = match name {
+            Some(n) if !self.app.config.p1_device.is_empty()
+                && n == self.app.config.p1_device => 0,
+            Some(n) if !self.app.config.p2_device.is_empty()
+                && n == self.app.config.p2_device => 1,
+            _ => -1,
+        };
+        self.dev_zone.insert(id, v);
+        (v >= 0).then_some(v as usize)
+    }
+
     fn direct_keys(&self) -> bool {
         matches!(self.app.screen, Screen::Playing(_)) || self.app.keybind_capture.is_some()
     }
@@ -481,7 +537,7 @@ impl ApplicationHandler for State {
         // cloning does not duplicate the resource. winit applies them while
         // creating the window, before it becomes visible.
         let icon = app_icon();
-        let mut attrs = WindowAttributes::default()
+        let attrs = WindowAttributes::default()
             .with_title("o2mania-rs")
             // render.rs 的 BASE_W/BASE_H 同时是默认尺寸、窗口下限
             // （WM_GETMINMAXINFO）与控件缩放的 1.0 基准，三处不能分叉。
@@ -490,10 +546,9 @@ impl ApplicationHandler for State {
             .with_inner_size(winit::dpi::LogicalSize::new(BASE_W as f64, BASE_H as f64))
             .with_min_inner_size(winit::dpi::LogicalSize::new(BASE_W as f64, BASE_H as f64))
             .with_window_icon(icon.clone());
+        // Shadow the base attributes on Windows only; no `mut` needed.
         #[cfg(target_os = "windows")]
-        {
-            attrs = attrs.with_taskbar_icon(icon);
-        }
+        let attrs = attrs.with_taskbar_icon(icon);
         let window = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(_) => {
@@ -554,9 +609,10 @@ impl ApplicationHandler for State {
                 // the stale entries in `held` suppress the next real edge.
                 if !self.focused {
                     self.held.clear();
+                    self.raw_held.clear();
                     self.left_held = false;
                     self.pending_input.mouse_held = false;
-                    for lane in 0..LANE_COUNT {
+                    for lane in 0..o2mania_rs::game::ZONE_LANES {
                         self.pending_input.lane_down[lane] = false;
                     }
                     // The release fallback is an explicit timed edge: stamp it
@@ -602,7 +658,7 @@ impl ApplicationHandler for State {
                 // Convert to chart milliseconds at arrival time, not at the
                 // next frame's Clock::tick(): the original Judge uses message
                 // timestamps.
-                if edge {
+                if edge && !self.double_live() {
                     if let Some(name) = key_name(pk) {
                         if self.app.keybind_capture.is_some() {
                             // Capture needs the untyped physical key, not text.
@@ -881,6 +937,107 @@ impl ApplicationHandler for State {
         }
     }
 
+    /// Raw keyboard events are the ONLY path that carries a real device id on
+    /// winit 0.30's Windows backend (WindowEvent::KeyboardInput always reports
+    /// the root device). Two identical keyboards therefore stay independent.
+    fn device_event(&mut self, _el: &ActiveEventLoop, device_id: DeviceId,
+                    event: DeviceEvent) {
+        match event {
+            DeviceEvent::Added => { self.dev_zone.remove(&device_id); }
+            DeviceEvent::Removed => {
+                // Added/Removed are emitted for every raw-input device, mice
+                // included: only a keyboard that was actually bound to a
+                // player restarts identification.
+                let was_bound = self.dev_zone.remove(&device_id).unwrap_or(-1) >= 0;
+                // Only clear this keyboard's held entries: the other player
+                // may still be holding the very same physical key.
+                self.raw_held.retain(|(id, _)| *id != device_id);
+                if was_bound {
+                    if let Some(p) = self.app.double_prompt.as_mut() {
+                        // Back to "waiting for the 1P keyboard". Setting 0
+                        // left the prompt showing "第 0 把键盘" while
+                        // device_event's `device_step > 0` guard rejected
+                        // every subsequent key press.
+                        p.device_step = 1;
+                    }
+                }
+                self.dirty = true;
+            }
+            DeviceEvent::Key(key) => {
+                let pk = key.physical_key;
+                let down = key.state == ElementState::Pressed;
+                // auto-repeat / duplicate filtering is per (device, key).
+                let real_edge = if down {
+                    self.raw_held.insert((device_id, pk))
+                } else {
+                    self.raw_held.remove(&(device_id, pk))
+                };
+                if !real_edge { return }
+                // 角色选择窗口的键盘识别：两区都是玩家时依次绑两把键盘。
+                // 先取整份角色表，避免在 &mut double_prompt 期间再借 &self。
+                let players_now = self.player_zones();
+                if let Some(pr) = self.app.double_prompt.as_mut() {
+                    let total = players_now.iter().filter(|z| z.is_some()).count() as u8;
+                    if pr.device_step > 0 && pr.device_step <= total {
+                        // The same keyboard must not bind to two players:
+                        // pressing the 1P keyboard again while waiting for 2P
+                        // would overwrite its dev_zone slot and leave 1P with
+                        // no device. Wait for a genuinely different device.
+                        let idx = pr.device_step - 1;
+                        if self.dev_zone.get(&device_id)
+                            .is_some_and(|&v| v >= 0 && (v as usize) < idx as usize) {
+                            self.app.notice = Some("请按另一把键盘".into());
+                            self.dirty = true;
+                            return;
+                        }
+                        if let Some(name) = device_name(device_id) {
+                            // p1_device / p2_device are PLAYER indices (0/1),
+                            // not zone numbers: player_zones maps them back to
+                            // the actual left/right zone at play time.
+                            if idx == 0 { self.app.config.p1_device = name; }
+                            else { self.app.config.p2_device = name; }
+                            self.dev_zone.insert(device_id, idx as i8);
+                            pr.device_step += 1;
+                        } else {
+                            // No durable interface name: keep the session-only
+                            // id and do not write settings.ini.
+                            self.dev_zone.insert(device_id,
+                                (pr.device_step - 1) as i8);
+                            pr.device_step += 1;
+                        }
+                        self.app.notice = Some(format!(
+                            "已识别 {} 的键盘", if pr.device_step <= total { "下一把" } else { "全部" }));
+                        self.dirty = true;
+                        let _ = self.app.config.save();
+                        return;
+                    }
+                }
+                if !self.double_live() || self.app.keybind_capture.is_some() { return }
+                let Some(p) = self.player_of(device_id) else { return };
+                let zones = self.player_zones();
+                let Some(zone) = zones[p] else { return };
+                let Some(name) = key_name(pk) else { return };
+                let kb = &self.app.config.keybinds;
+                // 两个玩家共用同一对下落速度快捷键，由区分键盘决定调谁。
+                if name == kb.shortcuts[keys::SH_SLOWER].as_str() {
+                    self.pending_input.slower[zone as usize] = true;
+                    return;
+                }
+                if name == kb.shortcuts[keys::SH_FASTER].as_str() {
+                    self.pending_input.faster[zone as usize] = true;
+                    return;
+                }
+                let table = if zone == 0 { &kb.lanes } else { &kb.lanes_2p };
+                let Some(i) = table.iter().position(|n| n.as_str() == name) else { return };
+                if let Some(t) = o2mania_rs::game::chart_time_at(&self.app, Instant::now()) {
+                    self.pending_input.lane_events.push(
+                        ((zone as usize * LANE_COUNT + i) as u8, down, t));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_none() || self.window.is_none() {
             return;
@@ -952,9 +1109,32 @@ impl ApplicationHandler for State {
         // Coordinates go to game.rs as-is: song rows open the context menu,
         // every other screen turns them into "back".
         input.right_click = self.right_click.take();
-        for (lane, name) in self.app.config.keybinds.lanes.iter().enumerate() {
-            if let Some(code) = key_code(name) {
-                input.lane_down[lane] = self.held.contains(&PhysicalKey::Code(code));
+        if self.double_live() {
+            // Resolve each held (device, key) through the SAME device -> player
+            // -> zone path as device_event. Matching only the physical key
+            // would let the other keyboard's identical key keep this zone's
+            // down mask set, so focus-loss / device-removal never releases
+            // this zone's hold.
+            let zones = self.player_zones();
+            // player_of also falls back to the persistent p1_device /
+            // p2_device names, so this mask and device_event cannot disagree
+            // after an Added event clears the session-only dev_zone slot.
+            let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();
+            for (id, pk) in held {
+                let Some(p) = self.player_of(id) else { continue };
+                let Some(z) = zones[p] else { continue };
+                let Some(name) = key_name(pk) else { continue };
+                let table = if z == 0 { &self.app.config.keybinds.lanes }
+                            else { &self.app.config.keybinds.lanes_2p };
+                if let Some(i) = table.iter().position(|n| n.as_str() == name) {
+                    input.lane_down[z as usize * LANE_COUNT + i] = true;
+                }
+            }
+        } else {
+            for (lane, name) in self.app.config.keybinds.lanes.iter().enumerate() {
+                if let Some(code) = key_code(name) {
+                    input.lane_down[lane] = self.held.contains(&PhysicalKey::Code(code));
+                }
             }
         }
         input.key_presses = std::mem::take(&mut self.raw_keys);
@@ -995,8 +1175,10 @@ impl ApplicationHandler for State {
                 n if n == kb.shortcuts[keys::SH_BACKSPACE].as_str() => input.backspace = true,
                 n if n == kb.shortcuts[keys::SH_ESCAPE].as_str() => input.escape = true,
                 // Play / select screen note-fall multiplier, one step per press.
-                n if n == kb.shortcuts[keys::SH_SLOWER].as_str() => input.slower = true,
-                n if n == kb.shortcuts[keys::SH_FASTER].as_str() => input.faster = true,
+                // 双打演奏局由 device_event 按键盘分区填这两项；这里只管
+                // 选曲页 / 其它界面，避免同一按键被调速两次。
+                n if n == kb.shortcuts[keys::SH_SLOWER].as_str() && !self.double_live() => input.slower[0] = true,
+                n if n == kb.shortcuts[keys::SH_FASTER].as_str() && !self.double_live() => input.faster[0] = true,
                 // 播放→速度：三档与原版一致（0.2 步进、0.2..4.0）。
                 n if n == kb.shortcuts[keys::SH_RATE_DOWN].as_str() => input.rate_down = true,
                 n if n == kb.shortcuts[keys::SH_RATE_UP].as_str() => input.rate_up = true,

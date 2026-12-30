@@ -42,7 +42,6 @@ use std::path::{Path, PathBuf};
 pub const OGG_RECORD: usize = 0x42;
 pub const SECTION_HEADER: usize = 0x4e;
 pub const EVENT_SIZE: usize = 0x0b;
-pub const TICKS_PER_MEASURE: f64 = 192.0;
 /// 192 ticks per 4/4 measure => 240000/BPM ms per measure => 1250/BPM per tick.
 pub const MS_PER_TICK_NUM: f64 = 1250.0;
 pub const DIFFS: [&str; 5] = ["ez", "nm", "hd", "mx", "sc"];

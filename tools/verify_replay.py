@@ -51,7 +51,7 @@ def check_wiring():
     assert "每帧" not in REPLAY or "no per-render-frame clock axis" in REPLAY
     assert "ULEB128" in REPLAY and "integer microseconds" in REPLAY
     assert "pub fn encode" in REPLAY and "pub fn decode" in REPLAY
-    assert "pub fn rename_replay" in REPLAY and "pub fn content_id" in REPLAY
+    assert "pub fn rename_replay" in REPLAY and "content_id" not in REPLAY
     assert "pub fn default_display_name" in REPLAY
     # Microsecond delta, not the millisecond delta used by .osr.
     assert "t_us" in REPLAY and "put_varint" in REPLAY
@@ -189,8 +189,10 @@ def check_format():
     assert table < hl, "header_len computed before the segment table"
     assert "if c.p != hl" in REPLAY
     # Every encoder has a matching decoder and vice versa.
-    for name in ["env", "chart", "events", "lanes", "resources"]:
+    for name in ["env", "chart", "events", "resources"]:
         assert "fn seg_%s" % name in REPLAY and "fn parse_%s" % name in REPLAY
+    assert "SEG_LANES" not in REPLAY and "LaneSnapshot" not in REPLAY
+    assert "lane_snapshots" not in GAME and "lane_snapshots" not in REPLAY
 
 
 # -------------------------------------------- deterministic judgement replay
@@ -439,9 +441,9 @@ def check_review_fixes():
     # Expire / tail points must mirror lane_index: BMS 2P / PMS lanes >= 7
     # would otherwise score phantom MISSes and index arrays out of bounds.
     rp = GAME[GAME.index("fn rebuild_points"):GAME.index("fn flash(")]
-    assert "for lane in 0..LANE_COUNT" in rp and "self.lane_index[lane]" in rp
+    assert "for lane in 0..ZONE_LANES" in rp and "self.lane_index[lane]" in rp
     assert "for (idx, pn) in self.notes.iter().enumerate()" not in rp
-    assert "lane >= LANE_COUNT ||" in GAME
+    assert "lane >= ZONE_LANES ||" in GAME
     # No usize underflow when a replay zone's lane base differs.
     assert "saturating_sub(base)" in GAME and ".min(6) as u8" in GAME
     # Settings' default-player-name box must actually receive typed text.
@@ -460,18 +462,23 @@ def check_review_fixes():
     ar = ar[:ar.index("\n}\n", ar.index("p.rebuild_points();"))]
     for token in ["Clock::new(e.offset_ms", "ScoreBoard::with_rule",
                   "p.lane_first = e.lane_first", "p.rebuild_auto_events()",
-                  "audio.set_music_rate", "p.fx_lane_factor = e.fx_lane_factor"]:
+                  "audio.set_music_rate", "e.fx_lane_factor.iter().enumerate()",
+                  "for b in p.scores.iter_mut()"]:
         assert token in ar, token
     # The compact result snapshot must be filled and displayed.
     assert "pub combo: u32" not in REPLAY and "pub cool: u32" not in REPLAY
     assert "e.result.max_combo" in RENDER
     # Dead helpers / fields are gone.
     for token in ["fn dedup_key", "fn chart_present_ctx", "fn clean_name",
-                  "pub import_target: Option<usize>", "pub challenge_source: [u8; 16];\n}" ]:
-        if token.startswith("pub challenge_source"):
-            continue
+                  "pub import_target: Option<usize>",
+                  "pub challenge_source", "pub key_count: u8", "pub mtime_ns: u64",
+                  "pub source_audio: String"]:
         assert token not in REPLAY_UI and token not in REPLAY, token
-    assert "pub challenge_source" in GAME or "pub challenge_source" in REPLAY
+    # The event stream keeps its own zone byte; the env snapshot dropped it.
+    assert REPLAY.count("pub zone: u8,") == 1
+    assert "pub challenge_source" not in GAME
+    assert "pub const VERSION: u32 = 1;" in REPLAY
+    assert "pub const MAX_SEGMENTS: usize = 4;" in REPLAY
     # Comments must not claim features that are not wired.
     assert "reuses `lib_ui.export`" not in GAME
     assert "so a selection replay can rebuild held keys" not in REPLAY
@@ -495,7 +502,7 @@ def check_key_counts():
     assert "p.lane_count = e.lane_count as usize" in GAME
     assert "first + lane as usize" in GAME                    # ReplayState::lane
     assert "saturating_sub(base)" in GAME                     # record-time base
-    assert "self.replay.is_none()" in GAME and "&& (lane < self.lane_first" in GAME
+    assert "self.replay.is_none()" in GAME and "&& (local < self.lane_first" in GAME
     assert "env.lane_first = p.lane_first as u8" in GAME
     assert "env.lane_count = p.lane_count as u8" in GAME
     # The opening life must be recorded, not the terminal life / the default.
@@ -600,13 +607,13 @@ def check_random_replay():
     assert "env.as_ref().map_or(app.key_count, |e| e.lane_count as u8)" in GAME
     assert "if view {" in GAME
     assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME  # replay set
-    assert "rf.as_ref().map(|f| (f, false))" in GAME     # restart paths
+    assert "rf.as_ref().map(|f| (f, false))" in GAME     # shortcut restart paths
     assert "app.replay_set = set;" in GAME
     assert "pub replay_set: Vec<Option<crate::replay::ReplayFile>>" in GAME
     assert "fn replay_at(app: &App, idx: usize)" in GAME
     # Fresh sets / returning to Select must drop the replay-derived state.
     assert "app.replay_set.clear();" in GAME
-    assert "fn reset_set(app: &mut App) {\n    app.saved_replays.clear();\n    app.replay_set.clear();" in GAME
+    assert "fn reset_set(app: &mut App) {\n    app.pending_replays.clear();\n    app.replay_set.clear();" in GAME
     assert "let rf = replay_at(app, idx);" in GAME
     assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME
     # Selected replays form a real set, so 联播 / 上一首 / 下一首 reuse it.
@@ -668,34 +675,46 @@ def check_random_replay():
 
 
 def check_multi_select_set():
-    """A multi-select PLAY set saves one replay per finished song; the
-    results-screen button opens the naming window for the newest one."""
+    """A multi-select PLAY set records one replay per finished song in
+    memory; only the results-screen button writes them to disk."""
     # --- static wiring ---
-    assert "pub saved_replays: Vec<PathBuf>" in GAME
-    assert "saved_replays: Vec::new()," in GAME
-    assert "-> std::result::Result<Option<PathBuf>, String>" in GAME
-    assert "app.saved_replays.push(path)" in GAME
-    assert "app.saved_replays.clear();" in GAME
-    assert "app.saved_replays.iter().cloned().collect()" in GAME
+    assert "pub pending_replays: Vec<crate::replay::ReplayFile>" in GAME
+    assert "pending_replays: Vec::new()," in GAME
+    assert "if let Some(f) = recorded_replay { app.pending_replays.push(f); }" in GAME
+    assert "app.pending_replays.clear();" in GAME
+    assert "std::mem::take(&mut app.pending_replays)" in GAME
     assert "paths.contains(&r.path)" in GAME
+    # The results button is the only disk write; p.done only builds the file.
+    assert GAME.count("crate::replay_ui::save(") == 1
+    save_arm = GAME[GAME.index("Action::SaveReplay => {"):]
+    save_arm = save_arm[:save_arm.index("Action::ImportDuplicatesContinue")]
+    assert "crate::replay_ui::save(&f)" in save_arm
+    # Restarting from results discards unsaved recordings (button and F5/F6).
+    assert 'if matches!(&app.screen, Screen::Results) { app.pending_replays.clear(); }' in GAME
+    rr = GAME[GAME.index("Action::RestartSong => {"):]
+    rr = rr[:rr.index("Action::PrevSong")]
+    assert "app.pending_replays.clear();" in rr
     # Results naming stays on the results page; no jump to the manager.
     assert "app.replay_ui.rename_player = true;" in GAME
     assert "fn leave_results(app: &mut App)" in GAME
     assert 'set_notice(app, format!("已跳过 {skipped} 份谱面缺失的回放"))' in GAME
-    # Every finished song is saved, including a survival-mode death; an abort
-    # must NOT produce a half-song replay.
+    # Every finished song is recorded, including a survival-mode death; an
+    # abort must NOT produce a half-song replay, and p.done never writes disk.
     done = GAME[GAME.index("if p.done {"):]
     done = done[:done.index("} else if p.abort {")]
-    assert "save_current_replay(" in done
+    assert "recorded_replay = replay_from_play(" in done
+    assert "replay_ui::save(" not in done
     abort = GAME[GAME.index("} else if p.abort {"):]
     abort = abort[:abort.index("        Screen::Results => {")]
-    assert "save_current_replay(" not in abort
+    assert "replay_from_play(" not in abort
     # AUTO sets and replay viewing do not record.
-    assert "app.saved_replays.clear();   // replay viewing must not record replays" in GAME
+    assert "app.pending_replays.clear();   // replay viewing must not record replays" in GAME
     assert "if !autoplay {\n                p.recorder = Some(ReplayRecorder {" in GAME
     # Filename carries a content id, so two different songs of one set differ.
     assert 'format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms)' in REPLAY_UI
-    assert "replay::crc32(&replay::encode(file)" in REPLAY_UI
+    assert "let bytes = replay::encode(file)" in REPLAY_UI
+    assert "let id = replay::crc32(&bytes);" in REPLAY_UI
+    assert REPLAY_UI.count("replay::encode(file)") == 1
     # The set position is recorded in the frozen env and shown in the detail.
     assert "env.set_index = p.set_index as u16;" in GAME
     assert "env.set_total = p.set_total as u16;" in GAME
@@ -715,7 +734,7 @@ def check_multi_select_set():
     assert filename(stems[0], 1_700_000_000_000, ids[0]) == names[0]
     # Same song but a different play (different content) -> separate file.
     assert filename(stems[0], 1_700_000_000_001, ids[0] ^ 1) != names[0]
-    # The batch selection is by saved path, not by "newest created_unix_ms".
+    # The batch selection is by written path, not by "newest created_unix_ms".
     saved = set(names)
     rows = list(reversed(names)) + ["other.omr"]
     picked = [i for i, r in enumerate(rows) if r in saved]
@@ -737,7 +756,11 @@ def check_extension_and_display_name():
         assert "o2replay" not in text, name
     assert ".omr / zip" in RENDER
     assert "eq_ignore_ascii_case(crate::replay_ui::EXT)" in GAME
-    assert "`.omr`" in README
+    # README is not a feature / operation manual: no run section, no replay
+    # how-to, no removed 道具 / 联机 claim.
+    assert "## 运行" not in README
+    assert "道具 / 联机" not in README
+    assert "按钮" not in README and "`.omr`" not in README
 
     # Rust test expectations for the formula.
     assert 'default_display_name("Radiant", Some("EX"), 25, 7, "COOL", "NORMAL", 987654, "P1")' in REPLAY
@@ -786,7 +809,7 @@ def check_extension_and_display_name():
 def check_no_difficulty_formats():
     """BMS / DJMAX / VOS / generated charts have no EX/NM/HD bracket."""
     # --- static wiring ---
-    assert "pub const VERSION: u32 = 2;" in REPLAY
+    assert "pub const VERSION: u32 = 1;" in REPLAY
     assert "pub format: u8," in REPLAY
     assert "format: 0," in REPLAY                        # ZoneEnv default = O2JAM
     assert "put_u8(v, z.difficulty); put_u8(v, z.level); put_u8(v, z.format);" in REPLAY
@@ -855,7 +878,7 @@ def check_review_manifest_and_labels():
     # Comment wording.
     assert "osu! `.osr` uses integer" in REPLAY
     assert "`difficulty` is `None` for formats with no EX/NM/HD sections" in REPLAY
-    assert "saves none" in GAME
+    assert "an AUTO set records none" in GAME
     assert "each exported replay" in REPLAY_UI
     # Dead wrapper removed; the two real pieces stay.
     assert "pub fn shuffle_lanes" in CHART
@@ -914,8 +937,8 @@ def check_review_labels_and_zip_caps():
     assert "crate::replay::judge_mode_label(r.judge_mode.index() as u8)" in GAME
     assert "crate::replay::judge_diff_label(r.judge_difficulty.index() as u8)" in GAME
     assert "then(|| replay::difficulty_label(f.env[0].difficulty))" in REPLAY_UI
-    assert "replay::judge_mode_label(f.env[0].result.judge_mode)" in REPLAY_UI
-    assert "replay::judge_diff_label(f.env[0].result.judge_difficulty)" in REPLAY_UI
+    assert "replay::judge_mode_label(f.env[0].judge_mode)" in REPLAY_UI
+    assert "replay::judge_diff_label(f.env[0].judge_difficulty)" in REPLAY_UI
     assert "crate::replay::judge_mode_label(e.judge_mode)" in RENDER
     assert "crate::replay::judge_diff_label(e.judge_difficulty)" in RENDER
     for stale in ['&format!("{:?}", r.judge_mode)', '&format!("{:?}", r.judge_difficulty)',
@@ -1291,7 +1314,7 @@ def check_review_results_dialog():
 
     # --- comments match the code ---
     assert "the difference still needs" not in GAME
-    assert "newest of them and never switches to the replay manager" in GAME
+    assert "button writes them; leaving the results screen discards them silently" in GAME
     assert "回放观看\n    // 时隐藏中间的「保存回放」" in RENDER
     assert "Resources accompanying a replay dedup silently" in REPLAY_UI
 
@@ -1327,6 +1350,47 @@ def check_review_results_dialog():
     assert writes_config("ReplayPlayer", True)
 
 
+def check_restart_entry_points():
+    """The button replays the replay; F5/F6 keep the frozen env but go live."""
+    rc = GAME[GAME.index("fn restart_current(app: &mut App)"):]
+    rc = rc[:rc.index("/// Frozen replay for a set slot")]
+    assert "let view = app.replay_viewing;" in rc
+    assert "rf.as_ref().map(|f| (f, view))" in rc
+    assert "(f, false)" not in rc
+    rw = GAME[GAME.index("fn restart_with_autoplay(app: &mut App"):]
+    rw = rw[:rw.index("/// Copy every file a song uses")]
+    assert "entry.1 = autoplay;" in rw
+    assert "rf.as_ref().map(|f| (f, false))" in rw
+    assert "start_song(app, row, auto," in rw
+    # Replay-set stepping and its results-screen restart stay in viewing mode.
+    sa = GAME[GAME.index("fn start_at(app: &mut App"):]
+    sa = sa[:sa.index("fn start_prev")]
+    assert "let setup = rf.as_ref().map(|f| (f, true));" in sa
+    assert "restart_auto = Some(auto);" in GAME       # play screen
+    assert "restart_auto = Some(input.auto_play);" in GAME  # results screen
+    rs = GAME[GAME.index("Action::RestartSong => {"):]
+    rs = rs[:rs.index("Action::PrevSong")]
+    assert "restart_current(app)" in rs and "start_at(app, 1)" in rs
+
+    # Equivalent simulation: (entry, viewing) -> (view, autoplay, frozen env)
+    def outcome(entry, viewing, shortcut_auto=None):
+        frozen = True                       # replay_at(idx) is Some in all paths
+        if entry == "button":
+            return (viewing, False, frozen)  # restart_current
+        if entry == "set_restart":
+            return (True, False, frozen)     # start_at(1) on a replay set
+        return (False, shortcut_auto, frozen)  # restart_with_autoplay
+    assert outcome("button", True) == (True, False, True)
+    assert outcome("button", False) == (False, False, True)
+    assert outcome("set_restart", True) == (True, False, True)
+    assert outcome("shortcut", True, True) == (False, True, True)
+    assert outcome("shortcut", True, False) == (False, False, True)
+    assert outcome("shortcut", False, True) == (False, True, True)
+    # A live run must not be silently turned into replay viewing again.
+    assert not outcome("shortcut", True, False)[0]
+    assert not outcome("button", False)[0]
+
+
 def main():
     checks = [check_wiring, check_format, check_frame_rates, check_drag_playback,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
@@ -1334,7 +1398,8 @@ def main():
               check_extension_and_display_name, check_no_difficulty_formats,
               check_review_manifest_and_labels, check_review_labels_and_zip_caps,
               check_no_phantom_miss, check_replay_scrollbar,
-              check_import_naming_and_replay_set, check_review_results_dialog]
+              check_import_naming_and_replay_set, check_review_results_dialog,
+              check_restart_entry_points]
     for c in checks:
         c()
         print("  ok", c.__name__)

@@ -63,8 +63,8 @@ pub fn scan(app: &App) -> Vec<ReplayRow> {
             replay::default_display_name(
                 &title, difficulty, level_of(&f),
                 f.env[0].lane_count as u32,
-                replay::judge_mode_label(f.env[0].result.judge_mode),
-                replay::judge_diff_label(f.env[0].result.judge_difficulty),
+                replay::judge_mode_label(f.env[0].judge_mode),
+                replay::judge_diff_label(f.env[0].judge_difficulty),
                 f.env[0].result.score, &f.player_name,
             )
         } else { f.display_name.clone() };
@@ -130,7 +130,7 @@ pub fn partial_fingerprint(p: &Path) -> [u8; 16] {
     out
 }
 
-/// Generated filename; the display name never touches it.
+/// Generated filename; renaming the replay never touches it.
 pub fn save(file: &ReplayFile) -> Result<PathBuf, String> {
     let dir = replay_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建回放目录: {e}"))?;
@@ -139,17 +139,18 @@ pub fn save(file: &ReplayFile) -> Result<PathBuf, String> {
     let safe: String = title.chars().map(|c| match c {
         '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_', _ => c,
     }).collect();
-    let id = replay::crc32(&replay::encode(file).map_err(|e| e.to_string())?);
+    // Encode once: the bytes are both the checksum source and the file body.
+    let bytes = replay::encode(file).map_err(|e| e.to_string())?;
+    let id = replay::crc32(&bytes);
     let name = format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms);
     let p = dir.join(name);
-    let bytes = replay::encode(file).map_err(|e| e.to_string())?;
     fs::write(&p, bytes).map_err(|e| format!("无法保存回放: {e}"))?;
     Ok(p)
 }
 
 pub fn rename(path: &Path, display: &str, player: &str) -> Result<(), String> {
     let b = fs::read(path).map_err(|e| e.to_string())?;
-    // Playback identity is unchanged: content_id excludes the two names.
+    // Only the two header names change; events and frozen env stay byte-identical.
     let fresh = replay::rename_replay(&b, display, player).map_err(|e| e.to_string())?;
     fs::write(path, fresh).map_err(|e| e.to_string())
 }
@@ -203,9 +204,10 @@ pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
     Ok(n)
 }
 
-/// Walk the song subdirectories under `root` and record every regular file as
-/// a path relative to `root`. Top-level files are the exported replay copies
-/// (and anything else the user already had there), not song resources.
+/// Walk the song subdirectories under `root` and record every regular file's
+/// relative path. Top-level files are the exported replay copies (and anything
+/// else the user already had there), not song resources. Import pairs by path
+/// and stats the files itself, so no size or mtime is stored here.
 fn collect_resources(root: &Path, dir: &Path, out: &mut Vec<ResourceEntry>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -215,14 +217,9 @@ fn collect_resources(root: &Path, dir: &Path, out: &mut Vec<ResourceEntry>) {
             continue;
         }
         if dir == root { continue; }
-        let Ok(md) = fs::metadata(&p) else { continue };
         let Ok(rel) = p.strip_prefix(root) else { continue };
-        let mtime_ns = md.modified().ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos().min(u64::MAX as u128) as u64);
         out.push(ResourceEntry {
             rel_path: rel.to_string_lossy().replace('\\', "/"),
-            size: md.len(), mtime_ns,
         });
     }
 }

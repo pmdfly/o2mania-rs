@@ -12,7 +12,7 @@ use crate::game::{
 use crate::judge::{JudgeMode, JudgeRule, Judgement, ScoreBoard, MISS};
 use crate::keys::{
     KeyBindings, LANES, SH_AUTO_PLAY, SH_ESCAPE, SH_FASTER, SH_FAVORITE, SH_NEXT_SONG, SH_PAUSE,
-    SH_PLAY_START, SH_PREV_SONG, SH_RATE_DOWN, SH_RATE_NORMAL, SH_RATE_UP, SH_SLOWER, SLOT_COUNT,
+    SH_PLAY_START, SH_PREV_SONG, SH_RATE_DOWN, SH_RATE_NORMAL, SH_RATE_UP, SH_SLOWER, SLOT_2P,
 };
 use crate::library::BrowseItem;
 use crate::ojn::{Difficulty, OjnHeader};
@@ -512,15 +512,111 @@ fn select_layout(w: f32, left_w: f32, sz: &SelectSizes) -> (f32, f32) {
     (gap, search_w)
 }
 
+/// 双打角色选择窗口：左右两区各选 玩家 / 自动播放 / 回放，回放需逐首配对，
+/// 合奏只在所有歌曲都含 2P 轨道且两区都是玩家时可选。
+fn draw_double_prompt(out: &mut Frame, hits: &mut Hits, app: &App,
+                      skin: &Skin, vp: Viewport, mouse: Mouse) {
+    let Some(pr) = &app.double_prompt else { return };
+    backdrop(hits, vp);
+    let w = 560.0;
+    let h = 330.0 + (pr.songs.len().min(5) as f32) * 30.0;
+    let x = (vp.w - w) * 0.5;
+    let y = (vp.h - h) * 0.5;
+    rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
+    rect(out, x, y, w, h, skin.key_cap);
+    label(out, "双打角色选择", x + 24.0, y + 36.0, TXT_LARGE, skin.accent);
+    // 左右两区各一组三选一；自动播放 / 回放合计至多占一侧。
+    for z in 0..2usize {
+        label(out, if z == 0 { "左区 (1P)" } else { "右区 (2P)" },
+              x + 24.0 + z as f32 * 270.0, y + 70.0, TXT_SMALL, skin.dim);
+        for (r, name) in [(0u8, "玩家"), (1u8, "自动播放"), (2u8, "回放")].iter() {
+            let role = match *r { 1 => crate::game::ZoneRole::Auto,
+                                 2 => crate::game::ZoneRole::Replay,
+                                 _ => crate::game::ZoneRole::Player };
+            let bx = x + 24.0 + z as f32 * 270.0 + *r as f32 * 84.0;
+            let disabled = (*r == 2 && !crate::game::replays_available(pr))
+                || (pr.ensemble && *r != 0);
+            if disabled {
+                disabled_button(out, *name, [bx, y + 82.0, 80.0, 30.0],
+                                TXT_SMALL, skin, vp.scale);
+            } else {
+                toggle_button(out, hits, *name, [bx, y + 82.0, 80.0, 30.0],
+                              TXT_SMALL, pr.roles[z] == role,
+                              Action::DoubleRole(z as u8, *r), skin, mouse);
+            }
+        }
+    }
+    // 合奏：所有歌曲都含 2P 轨道、两区都是玩家。
+    let ens_ok = pr.songs.iter().all(|r| app.songs.get(r.song)
+        .map(crate::game::song_has_2p).unwrap_or(false))
+        && pr.roles == [crate::game::ZoneRole::Player; 2];
+    if ens_ok {
+        toggle_button(out, hits, "合奏", [x + 24.0, y + 124.0, 120.0, 30.0],
+                      TXT_SMALL, pr.ensemble, Action::DoubleEnsemble, skin, mouse);
+    } else {
+        disabled_button(out, "合奏", [x + 24.0, y + 124.0, 120.0, 30.0],
+                        TXT_SMALL, skin, vp.scale);
+        label(out, "需所选歌曲均含 2P 轨道且两区都是玩家",
+              x + 156.0, y + 144.0, TXT_SMALL, skin.dim);
+    }
+    // 回放侧：逐首配对（每行 = 冻结歌曲 + 该首的回放轮选）。
+    if pr.roles.contains(&crate::game::ZoneRole::Replay) {
+        label(out, "为每首歌选择对应的回放", x + 24.0, y + 176.0, TXT_SMALL, skin.dim);
+        for (i, song) in pr.songs.iter().take(5).enumerate() {
+            let ry = y + 188.0 + i as f32 * 30.0;
+            let title = app.songs.get(song.song)
+                .map(|s| s.title.chars().take(22).collect::<String>())
+                .unwrap_or_default();
+            label(out, &title, x + 24.0, ry + 18.0, TXT_SMALL, skin.text);
+            let name = pr.picks.get(i).and_then(|p| *p)
+                .and_then(|k| pr.rows.get(k))
+                .map(|r| r.display_name.chars().take(24).collect::<String>())
+                .unwrap_or_else(|| "无可用回放".to_string());
+            button(out, hits, &name, [x + 250.0, ry, 270.0, 26.0],
+                   Action::DoublePick(i as u8), skin, mouse);
+        }
+        if pr.songs.len() > 5 {
+            label(out, &format!("… 另有 {} 首", pr.songs.len() - 5),
+                  x + 24.0, y + 188.0 + 5.0 * 30.0 + 18.0, TXT_SMALL, skin.dim);
+        }
+    }
+    // 键盘识别提示。
+    let players = pr.roles.iter().filter(|r| **r == crate::game::ZoneRole::Player).count() as u8;
+    let by = y + h - 62.0;
+    if pr.device_step <= players {
+        label(out, &format!("请按下第 {} 把键盘的任意键（区分设备）", pr.device_step),
+              x + 24.0, by - 24.0, TXT_SMALL, skin.accent);
+    } else {
+        label(out, &format!("已识别 {} 把键盘", players),
+              x + 24.0, by - 24.0, TXT_SMALL, skin.dim);
+    }
+    button(out, hits, "重新识别", [x + 24.0, by, 100.0, 34.0],
+           Action::DoubleRescanDevices, skin, mouse);
+    let can_start = crate::game::double_mode(pr.roles, pr.ensemble).is_some()
+        && pr.device_step > players
+        && (!pr.roles.contains(&crate::game::ZoneRole::Replay)
+            || (pr.picks.len() == pr.songs.len() && pr.picks.iter().all(|p| p.is_some())));
+    if can_start {
+        button(out, hits, "开始", [x + w - 224.0, by, 100.0, 34.0],
+               Action::DoubleStart, skin, mouse);
+    } else {
+        disabled_button(out, "开始", [x + w - 224.0, by, 100.0, 34.0],
+                        TXT_SMALL, skin, vp.scale);
+    }
+    button(out, hits, "取消", [x + w - 116.0, by, 92.0, 34.0],
+           Action::DoubleCancel, skin, mouse);
+}
+
 /// Modal level prompt before generating charts. The text box accepts
 /// comma-separated integers; confirming generates one chart per level. Also
 /// used by the exporter, whose pending copy resumes after generation, so the
-/// title names the batch instead of a single song in that case.
+/// title names the batch instead of a single song in that case. The three
+/// style toggles pick the chord/run profile, not the level.
 fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport, mouse: Mouse) {
     let Some(pr) = &app.chart_prompt else { return };
     backdrop(hits, vp);
     let w = 420.0;
-    let h = 190.0;
+    let h = 290.0;
     let x = (vp.w - w) * 0.5;
     let y = (vp.h - h) * 0.5;
     rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
@@ -542,9 +638,23 @@ fn draw_chart_prompt(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, v
     rect(out, box_r[0], box_r[1], box_r[2], box_r[3], skin.field);
     label(out, text, box_r[0] + 8.0, box_r[1] + 23.0, TXT_SMALL, skin.text);
     hits.push(Hit { rect: box_r, action: Action::Noop });
+    // Difficulty-slot style is chosen here, independently of the levels in
+    // the box above: it changes chord / run habits, not density.
+    label(out, "和弦与连打风格", x + 20.0, y + 122.0, TXT_SMALL, skin.dim);
+    let sw = (w - 40.0 - 2.0 * 8.0) / 3.0;
+    for (k, name) in ["简单", "普通", "困难"].iter().enumerate() {
+        toggle_button(out, hits, name,
+                      [x + 20.0 + k as f32 * (sw + 8.0), y + 134.0, sw, 32.0],
+                      TXT_SMALL, pr.diff_style == k as u8,
+                      Action::ChartGenStyle(k as u8), skin, mouse);
+    }
+    toggle_button(out, hits, "包含 2P 谱面",
+                  [x + 20.0, y + 178.0, w - 40.0, 32.0],
+                  TXT_SMALL, pr.with_2p, Action::ChartGenToggle2P, skin, mouse);
     button(out, hits, "生成谱面",
-           [x + 20.0, y + 130.0, 180.0, 38.0], Action::ChartGenConfirm, skin, mouse);
-    button(out, hits, "取消", [x + 220.0, y + 130.0, 180.0, 38.0], Action::ChartGenCancel, skin, mouse);
+           [x + 20.0, y + h - 56.0, 180.0, 38.0], Action::ChartGenConfirm, skin, mouse);
+    button(out, hits, "取消",
+           [x + 220.0, y + h - 56.0, 180.0, 38.0], Action::ChartGenCancel, skin, mouse);
 }
 
 /// Modal progress panel for the worker-driven chart-generation job. The
@@ -1281,8 +1391,9 @@ fn draw_select(
     let play_sub = shortcut_label(kb, SH_PLAY_START);
     button_colored(out, hits, "自动播放", [auto_x, by, main_w, main_h], TXT_LARGE, Action::AutoSelected, Color::new(0.18, 0.72, 0.38, 1.0), mouse, Some(&auto_sub));
     button_colored(out, hits, "播放", [play_x, by, main_w, main_h], TXT_LARGE, Action::PlaySelected, Color::new(0.20, 0.45, 0.92, 1.0), mouse, Some(&play_sub));
-    // 双打尚未实现，置灰且不注册命中区。
-    disabled_button(out, "双打", [double_x, by, main_w, main_h], TXT_LARGE, skin, vp.scale);
+    // 双打：红色主按钮，打开左右两区角色选择窗口。
+    button_colored(out, hits, "双打", [double_x, by, main_w, main_h], TXT_LARGE,
+                   Action::OpenDouble, Color::new(0.86, 0.20, 0.20, 1.0), mouse, None);
 
     if app.audio.is_silent() {
         label(out, "[静音：没有音频设备]", w - 200.0, 68.0, TXT_SMALL, skin.dim);
@@ -1325,6 +1436,9 @@ fn draw_select(
     // ---------- 生成等级输入（最上层模态，含导出前的等级输入） ----------
     if app.chart_prompt.is_some() {
         draw_chart_prompt(out, hits, app, skin, vp, mouse);
+    }
+    if app.double_prompt.is_some() {
+        draw_double_prompt(out, hits, app, skin, vp, mouse);
     }
     // ---------- 生成谱面进度（最上层模态） ----------
     if app.chart_job.is_some() {
@@ -1883,7 +1997,7 @@ fn draw_keybinds(
         backdrop(hits, vp);
     }
     let pw = 780.0;
-    let ph = 630.0;
+    let ph = 700.0;
     let px = (vp.w - pw) * 0.5;
     let py = ((vp.h - ph) * 0.5).max(20.0);
     rect(out, px, py, pw, ph, skin.key_cap);
@@ -1892,29 +2006,36 @@ fn draw_keybinds(
     line(out, px + 30.0, py + 88.0, px + pw - 30.0, py + 88.0, 1.0, skin.divider);
     // 轨道按键在上、快捷键在下；轨道按键横向排开，标签在上、输入框在下。
     // 两个分区标题与各行文字同用小字号。
-    label(out, "轨道按键", px + 30.0, py + 116.0, TXT_SMALL, skin.dim);
     let lane_bw = 84.0;
     let lane_gap = (pw - 60.0 - LANES as f32 * lane_bw) / (LANES as f32 - 1.0);
-    let lane_label_y = py + 132.0;
-    let lane_box_y = py + 156.0;
-    for i in 0..LANES {
-        let slot = i as u8;
-        let x = px + 30.0 + i as f32 * (lane_bw + lane_gap);
-        center_in(out, &KeyBindings::slot_label(slot), [x, lane_label_y, lane_bw, 20.0], TXT_SMALL, skin.text);
-        let capturing = app.keybind_capture == Some(slot);
-        let name = if capturing {
-            "请按键…".to_string()
-        } else {
-            KeyBindings::display(app.config.keybinds.name_at(slot))
-        };
-        let action = if capturing { Action::KeybindCaptureCancel } else { Action::KeybindSlot(slot) };
-        button(out, hits, &name, [x, lane_box_y, lane_bw, 32.0], action, skin, mouse);
+    // Two independent lane tables: 1P (slots 0..7) and 2P (SLOT_2P..).
+    // They may bind the same key; keyboards are told apart by device id.
+    for (row, (title, base)) in [("1P 轨道按键", 0usize), ("2P 轨道按键", SLOT_2P)]
+        .iter().enumerate()
+    {
+        let dy = row as f32 * 80.0;
+        label(out, title, px + 30.0, py + 116.0 + dy, TXT_SMALL, skin.dim);
+        let lane_label_y = py + 132.0 + dy;
+        let lane_box_y = py + 156.0 + dy;
+        for i in 0..LANES {
+            let slot = (base + i) as u8;
+            let x = px + 30.0 + i as f32 * (lane_bw + lane_gap);
+            center_in(out, &KeyBindings::slot_label(slot), [x, lane_label_y, lane_bw, 20.0], TXT_SMALL, skin.text);
+            let capturing = app.keybind_capture == Some(slot);
+            let name = if capturing {
+                "请按键…".to_string()
+            } else {
+                KeyBindings::display(app.config.keybinds.name_at(slot))
+            };
+            let action = if capturing { Action::KeybindCaptureCancel } else { Action::KeybindSlot(slot) };
+            button(out, hits, &name, [x, lane_box_y, lane_bw, 32.0], action, skin, mouse);
+        }
     }
-    label(out, "快捷键", px + 30.0, py + 214.0, TXT_SMALL, skin.dim);
-    // 16 个快捷键分两列，每列 8 行。
-    let rows = (SLOT_COUNT - LANES + 1) / 2;
-    let shortcut_y0 = py + 232.0;
-    for i in LANES..SLOT_COUNT {
+    label(out, "快捷键", px + 30.0, py + 270.0, TXT_SMALL, skin.dim);
+    // 16 个快捷键分两列，每列 8 行。2P 槽位不进入这一区。
+    let rows = (SLOT_2P - LANES + 1) / 2;
+    let shortcut_y0 = py + 288.0;
+    for i in LANES..SLOT_2P {
         let k = i - LANES;
         let x = px + 30.0 + (k / rows) as f32 * 380.0;
         let y = shortcut_y0 + (k % rows) as f32 * 40.0;
@@ -2367,6 +2488,15 @@ fn draw_play(
     mouse: Mouse,
 ) {
     out.push(Draw::Clear(skin.bg));
+    // 得分明细区几何的单一来源：双打拆成 1P 数值列 / 中央标签列 / 2P
+    // 数值列，单区仍是「标签左对齐 + 数值右对齐」共用一个 150px 盒。
+    const STATS_W: f32 = 150.0;
+    const STATS_VAL_W: f32 = 70.0;
+    const STATS_LABEL_W: f32 = 80.0;
+    const STATS_STEP: f32 = 21.0;
+    // 4 行固定信息 + 4 行档位（O2Jam 三档一失误；Mania 按结算表并成三组一失误）。
+    const STATS_ROWS: usize = 8;
+    const STATS_FS: f32 = TXT_SMALL;
     // skin.ini 的 show_bga 是皮肤级总开关，设置页开关是用户级开关。
     if play_bga && skin.show_bga {
         // An empty BMS track (no #BMPxx / video events) falls back to the
@@ -2426,9 +2556,47 @@ fn draw_play(
         // 把同一个 Arc 交给 gfx，ensure_bga 只在换曲时上传一次。
         out.push(Draw::Bga { alpha: skin.bga_alpha });
     }
-    let lane_first = play.lane_first;
+    // Double play draws the same scene twice, once per zone. Every zone has
+    // its own geometry (layout / fall speed / score), but the SONG, clock,
+    // auto track and judgement state change queue stay shared in Play.
+    for zone in 0..play.zone_count as usize {
+    let base = zone * LANE_COUNT;
+    let single = play.zone_count == 1;
+    let lane_first = base + play.lane_first;
     let lane_end = lane_first + play.lane_count;
-    let l = layout(skin, vp, field_pos, play.lane_count);
+    let bar_w = sw(BAR_W, vp);
+    // 9-段镜像布局: both zones keep the SINGLE-play field width (layout is
+    // called with the full viewport), so the two original-width track areas
+    // plus bars, combo bars and the three-column stat band fit side by side.
+    // Only x0 moves: 1P sits against the left margin, 2P is its mirror.
+    let mut l = layout(skin, vp, if single { field_pos } else { FieldPosition::Center },
+                       play.lane_count);
+    let gap = 12.0;
+    if !single {
+        // 极端自定义皮肤把 lane_w_ratio 拉到上限时，两套原宽轨道区会互相
+        // 压住；按「两套轨道 + 四条竖条 + 三列明细」的剩余空间钳一次。
+        // 默认与常规配置下 half_avail 远大于 field_w，不触发。
+        let band = 2.0 * STATS_VAL_W + STATS_LABEL_W + 2.0 * 12.0;
+        let half_avail = (vp.w - 48.0 - 4.0 * (bar_w + gap) - band) * 0.5;
+        if l.field_w > half_avail {
+            l.field_w = half_avail.max(1.0);
+            l.lane_w = l.field_w / play.lane_count.max(1) as f32;
+        }
+        l.x0 = if zone == 0 {
+            24.0 + bar_w + gap
+        } else {
+            vp.w - 24.0 - bar_w - gap - l.field_w
+        };
+    }
+    // 2P's lane order is mirrored, so the two center lanes face each other.
+    let mirrored = zone == 1;
+    let col = |lane: usize| -> f32 {
+        let i = lane - lane_first;
+        let k = if mirrored { play.lane_count - 1 - i } else { i };
+        l.x0 + k as f32 * l.lane_w
+    };
+    let tone = |lane: usize| skin.lane_color(lane % LANE_COUNT);
+    let score = &play.scores[zone];
     let now = play.now_ms;
     // 社区实测：BPM × speed × T(秒) ≈ 275，T 是音符从出现到判定线的耗时。
     // 原版按谱面坐标绘制：可见窗口恒为 (275/240)/speed 小节，即固定像素/
@@ -2438,7 +2606,7 @@ fn draw_play(
     // BMS SC 滚动倍率 × SP 间距倍率：visual_delta 按两类事件分段积分，
     // 判定仍用 chart_delta。
     const SCROLL_CONSTANT: f64 = 275.0;
-    let speed_f64 = play.speed.max(0.01) as f64;
+    let speed_f64 = play.speeds[zone].max(0.01) as f64;
     let window_measures = SCROLL_CONSTANT / 240.0 / speed_f64;
     // 音符高度、判定线高度为原尺寸的 66%，再随窗口高度线性放大（取整）；
     // 判定线仍以 judge_line 为中心，判定点 y_at(now) 也落在 judge_line，
@@ -2480,24 +2648,36 @@ fn draw_play(
     // 血条 / 连击条几何：分数明细区与它们的底端对齐，所以先算出来。
     let bar_h = track_h * 0.30;
     // 血条 / 连击条宽度与护盾方块边长共用同一个缩放后的值，三者恒相等。
-    let bar_w = sw(BAR_W, vp);
     let bar_bottom = l.judge_y + note_h * 0.5 - note_h;
     let bar_y = bar_bottom - bar_h;
     // 分数明细区（得分/准确率/最大连击/加成档位/各档位数量）：居左、居中
     // 时放在连击条右侧；居右时放在血条左侧。区域高度固定，底端与血条 /
     // 连击条底端对齐，所以只是整体上下平移。行距为上一版的 50%。
     // bar_w 是竖条宽，12px 是它与轨道的间距。
-    const STATS_W: f32 = 150.0;
-    const STATS_STEP: f32 = 21.0;
-    // 4 行固定信息 + 4 行档位（O2Jam 三档一失误；Mania 按结算表并成三组一失误）。
-    const STATS_ROWS: usize = 8;
-    const STATS_FS: f32 = TXT_SMALL;
-    let stats_x = if field_pos == FieldPosition::Right {
+    let label_x = vp.w * 0.5 - STATS_LABEL_W * 0.5;
+    // 9-段镜像：1P 血条在轨道左、连击条在右；2P 反过来。
+    let life_x = if single { l.x0 - bar_w - 12.0 }
+                 else if zone == 0 { 24.0 }
+                 else { l.x0 + l.field_w + gap };
+    let combo_x = if single { l.x0 + l.field_w + 12.0 }
+                  else if zone == 0 { l.x0 + l.field_w + gap }
+                  else { l.x0 - gap - bar_w };
+    let stats_x = if !single {
+        if zone == 0 { label_x - 12.0 - STATS_VAL_W }
+        else { label_x + STATS_LABEL_W + 12.0 }
+    } else if field_pos == FieldPosition::Right {
         l.x0 - bar_w - 12.0 - 16.0 - STATS_W
     } else {
         l.x0 + l.field_w + 12.0 + bar_w + 16.0
     };
+    let stats_w = if single { STATS_W } else { STATS_VAL_W };
     let stats_top = bar_bottom - STATS_ROWS as f32 * STATS_STEP;
+    // 上方信息区在双打时移到中央带、得分明细上方；宽度由两套轨道区之间
+    // 的实际空隙派生，极端自定义皮肤钳制后也不会压到轨道。
+    let center_l = 24.0 + bar_w + gap + l.field_w;
+    let center_r = vp.w - 24.0 - bar_w - gap - l.field_w;
+    let info_x = center_l;
+    let center_info_w = (center_r - center_l).max(1.0);
     // 顶部四个按钮与歌曲名同高（TXT_LARGE 墨迹盒），上边缘对齐、间距收紧。
     // 帧率盒共用 btn_y / btn_h，与按钮保持同高、墨迹垂直居中。
     let btn_y = 8.0;
@@ -2510,7 +2690,7 @@ fn draw_play(
     // 轨道背景与分隔线。按下不再铺整轨高亮：那会与 25% 高的按下光柱
     // 叠成两层，其中一层始终与轨道同高。
     for lane in lane_first..lane_end {
-        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
+        let x = col(lane);
         if lane > lane_first {
             line(out, x, l.top, x, l.judge_y, 1.0, skin.divider);
         }
@@ -2567,9 +2747,9 @@ fn draw_play(
         if head_y < l.top - 60.0 || tail_y > judge_line + 40.0 {
             continue;
         }
-        let x = l.x0 + (pn.note.lane - lane_first) as f32 * l.lane_w + 3.0;
+        let x = col(pn.note.lane) + 3.0;
         let w = l.lane_w - 6.0;
-        let c = skin.lane_color(pn.note.lane).with_alpha(base_a);
+        let c = tone(pn.note.lane).with_alpha(base_a);
         match pn.note.kind {
             NoteKind::Hold { .. } => {
                 let top = head_y.min(tail_y).max(l.top);
@@ -2606,12 +2786,13 @@ fn draw_play(
     // 居中，跟着键帽高度一起变化；字号本身不变。
     let cap_h = sh(17.0, vp);
     for lane in lane_first..lane_end {
-        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
-        let cap = skin.lane_color(lane);
+        let x = col(lane);
+        let cap = tone(lane);
         let r = [x + 2.0, l.judge_y + 8.0, l.lane_w - 4.0, cap_h];
         rect(out, r[0], r[1], r[2], r[3], if play.down[lane] { skin.accent } else { cap });
         // 与按键设置面板同源：改键后键帽立刻显示新键名。
-        center_in(out, &KeyBindings::display(kb.name_at(lane as u8)), r, TXT_SMALL, skin.bg);
+        let slot = if zone == 0 { lane - base } else { SLOT_2P + lane - base };
+        center_in(out, &KeyBindings::display(kb.name_at(slot as u8)), r, TXT_SMALL, skin.bg);
     }
 
     // 按下反馈：与触发反馈分开。按住时从 0 渐入，松开后从当时的亮度渐出，
@@ -2634,7 +2815,7 @@ fn draw_play(
             continue;
         }
         let a = a as f32;
-        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
+        let x = col(lane);
         let bh = press_h / PRESS_BANDS as f32;
         for b in 0..PRESS_BANDS {
             // b=0 是光柱顶端（全透明），b=last 是判定线一侧（最亮）。
@@ -2662,7 +2843,7 @@ fn draw_play(
         let fade = 1.0 - (age as f32) / 320.0;
         let grow = age as f32 / 320.0;
         let c = skin.judge_color(play.rule.display_judgement(grade));
-        let x = l.x0 + (lane - lane_first) as f32 * l.lane_w;
+        let x = col(lane);
         let h = 4.0 + 46.0 * grow;
         rect(out, x + 2.0, judge_line - h * 0.5, l.lane_w - 4.0, h,
              c.with_alpha(0.55 * fade));
@@ -2673,6 +2854,8 @@ fn draw_play(
              2.0, c.with_alpha(0.80 * fade));
     }
 
+    // 歌曲名 / 规则 / 帧率 / 警告是全屏共享 HUD，只在第一区绘制一次。
+    if zone == 0 {
     // HUD：歌曲名与准备 / 暂停提示用 TXT_LARGE，其余行 TXT_SMALL；字号
     // 不随窗口变化（弹奏区连击数 / 判定文字除外，它们只缩放位图）。
     label(out, &play.chart.title, 24.0, 30.0, TXT_LARGE, skin.text);
@@ -2680,7 +2863,7 @@ fn draw_play(
     // 规则、警告三行按原顺序移到右上按钮行下方，右端与退出按钮右端
     // （vp.w-24）对齐。right_text 自带 8px 内边距，所以盒右端取 vp.w-16。
     // 其余位置保持左上原布局。
-    let right_hud = field_pos == FieldPosition::Left;
+    let right_hud = single && field_pos == FieldPosition::Left;
     let rh_w = 460.0;
     let rh_x = vp.w - 16.0 - rh_w;
     // BMS 一张谱面一个等级，不套 OJN 的 EX/NM/HD 名称。
@@ -2697,7 +2880,9 @@ fn draw_play(
         dim_text,
         if play.autoplay { "  自动演奏" } else { "  玩家演奏" }
     );
-    if right_hud {
+    if !single {
+        center_in(out, &dim_text, [info_x, 48.0, center_info_w, 24.0], TXT_SMALL, skin.dim);
+    } else if right_hud {
         right_text(out, &dim_text, [rh_x, btn_y + btn_h + 10.0, rh_w, 28.0], TXT_SMALL, skin.dim);
     } else {
         label(out, &dim_text, 24.0, 56.0, TXT_SMALL, skin.dim);
@@ -2710,7 +2895,9 @@ fn draw_play(
         play.rule.difficulty.label(),
         crate::game::note_fx_label(play.note_fx)
     );
-    if right_hud {
+    if !single {
+        center_in(out, &rule_text, [info_x, 76.0, center_info_w, 24.0], TXT_SMALL, skin.dim);
+    } else if right_hud {
         right_text(out, &rule_text, [rh_x, btn_y + btn_h + 40.0, rh_w, 28.0], TXT_SMALL, skin.dim);
     } else {
         label(out, &rule_text, 24.0, 80.0, TXT_SMALL, skin.dim);
@@ -2723,32 +2910,41 @@ fn draw_play(
     // 警告固定显示：OJM 不可用、BMS 按键音未找到 / 解码失败，或 VOS 的
     // MIDI 端口打开失败；细节走诊断输出。
     if let Some(w) = &play.warning {
-        if right_hud {
+        if !single {
+            center_in(out, w, [info_x, 104.0, center_info_w, 24.0], TXT_SMALL, skin.warn);
+        } else if right_hud {
             right_text(out, w, [rh_x, btn_y + btn_h + 70.0, rh_w, 28.0], TXT_SMALL, skin.warn);
         } else {
             label(out, w, 24.0, 104.0, TXT_SMALL, skin.warn);
         }
     }
 
-    // 分数明细区：统一字号，标签左对齐、数值右对齐，逐行往下。
-    let (bonus_ratio, bonus_text) = play.score.combo_bonus();
+    }
+    // 分数明细区：单区是「标签左对齐 + 数值右对齐」共用一个盒；双打拆成
+    // 三列，中央标签列只由 1P 那一趟绘制，两个数值列各画各区的成绩。
+    let (bonus_ratio, bonus_text) = score.combo_bonus();
     let stat_row = |out: &mut Frame, i: usize, name: &str, value: &str, color: Color| {
-        let r = [stats_x, stats_top + i as f32 * STATS_STEP, STATS_W, STATS_STEP];
-        box_text(out, name, r, STATS_FS, color, false);
+        let r = [stats_x, stats_top + i as f32 * STATS_STEP, stats_w, STATS_STEP];
+        if single {
+            box_text(out, name, r, STATS_FS, color, false);
+        } else if zone == 0 {
+            center_in(out, name,
+                      [label_x, r[1], STATS_LABEL_W, STATS_STEP], STATS_FS, color);
+        }
         right_text(out, value, r, STATS_FS, color);
     };
-    stat_row(out, 0, "得分", &play.score.score.to_string(), skin.text);
-    stat_row(out, 1, "准确率", &format!("{:.2}%", play.score.accuracy() * 100.0), skin.text);
-    stat_row(out, 2, "最大连击", &play.score.max_combo.to_string(), skin.text);
+    stat_row(out, 0, "得分", &score.score.to_string(), skin.text);
+    stat_row(out, 1, "准确率", &format!("{:.2}%", score.accuracy() * 100.0), skin.text);
+    stat_row(out, 2, "最大连击", &score.max_combo.to_string(), skin.text);
     stat_row(out, 3, "加成档位", &bonus_text, skin.combo);
     // 各档位判定数量：Mania 参考多选结算表按 MAX100% / MAX90~50 /
     // MAX40%~10% 三组区间合并，O2Jam 逐档列出；失误行复用 grade_label。
     let mut n = 4;
     if play.rule.mode == JudgeMode::Mania {
         let groups: [(String, u32, u32); 3] = [
-            ("MAX100%".to_string(), play.score.counts[10], 10),
-            ("MAX90~50".to_string(), play.score.counts[5..=9].iter().sum::<u32>(), 7),
-            ("MAX40%~10%".to_string(), play.score.counts[1..=4].iter().sum::<u32>(), 3),
+            ("MAX100%".to_string(), score.counts[10], 10),
+            ("MAX90~50".to_string(), score.counts[5..=9].iter().sum::<u32>(), 7),
+            ("MAX40%~10%".to_string(), score.counts[1..=4].iter().sum::<u32>(), 3),
         ];
         for (name, count, g) in groups {
             stat_row(
@@ -2761,13 +2957,13 @@ fn draw_play(
         for g in (1..=play.rule.max_grade()).rev() {
             stat_row(
                 out, n, &play.rule.grade_label(g),
-                &play.score.counts[g as usize].to_string(),
+                &score.counts[g as usize].to_string(),
                 skin.judge_color(play.rule.display_judgement(g)),
             );
             n += 1;
         }
     }
-    stat_row(out, n, &play.rule.grade_label(MISS), &play.score.misses.to_string(), skin.miss);
+    stat_row(out, n, &play.rule.grade_label(MISS), &score.misses.to_string(), skin.miss);
 
     // 生命条（原版评分对象 +0x8 / +0xc）与 combo 加成条：直角竖条，
     // 宽 bar_w、高轨道区 30%，下端与判定线底端对齐（bar_bottom 即
@@ -2776,10 +2972,9 @@ fn draw_play(
     // 未填充区与轨道背景同色，描边/刻度与轨道分隔线同色。
     let bar_stroke = skin.divider.with_alpha(1.0);
     let bar_track = skin.field.with_alpha(1.0);
-    let life_x = l.x0 - bar_w - 12.0;
     life_bar(
         out, life_x, bar_y, bar_w, bar_h,
-        play.score.life_ratio(), bar_stroke, bar_track, vp.scale,
+        score.life_ratio(), bar_stroke, bar_track, vp.scale,
     );
     // 护盾填充取判定线颜色，沿用判定线的闪烁曲线，周期 2s。
     // 幅度相对上一版 0.175 加倍回 0.35，基准亮度保持 0.60。
@@ -2790,7 +2985,7 @@ fn draw_play(
     if play.rule.mode == JudgeMode::O2Jam {
         shield_dots(
             out, life_x, bar_y, bar_w,
-            (play.score.shield.max(0) as usize).min(ScoreBoard::SHIELD_MAX as usize),
+            (score.shield.max(0) as usize).min(ScoreBoard::SHIELD_MAX as usize),
             ScoreBoard::SHIELD_MAX as usize,
             bar_stroke, bar_track, shield_fill, vp.scale,
         );
@@ -2798,7 +2993,7 @@ fn draw_play(
     // 连击条不再随触发音符变色：填充恒定取明细区「加成档位」的文字色。
     let combo_fill = skin.combo;
     combo_bar(
-        out, l.x0 + l.field_w + 12.0, bar_y, bar_w, bar_h,
+        out, combo_x, bar_y, bar_w, bar_h,
         bonus_ratio, bar_stroke, bar_track, combo_fill, vp.scale,
     );
 
@@ -2806,7 +3001,7 @@ fn draw_play(
     // 它们属于弹奏区，跟随轨道水平位置居中。
     let field_cx = l.x0 + l.field_w * 0.5;
     let field_center = |out: &mut Frame, text: &str, y: f32, size: f32, color: Color| {
-        if field_pos == FieldPosition::Center {
+        if field_pos == FieldPosition::Center && single {
             center(out, text, y, size, color);
         } else {
             center_field(out, text, y, size, color, field_cx, l.field_w);
@@ -2830,11 +3025,11 @@ fn draw_play(
             );
         }
     }
-    if play.score.combo >= 3 {
+    if score.combo >= 3 {
         let bump = (1.0 - ((now - play.last_judge_ms) / 260.0) as f32).clamp(0.0, 1.0);
         let pulse = 0.5 + 0.5 * (now as f64 / 620.0 * std::f64::consts::TAU).sin() as f32;
         field_center(
-            out, &format!("{} COMBO", play.score.combo), fx_y - 104.0,
+            out, &format!("{} COMBO", score.combo), fx_y - 104.0,
             TXT_LARGE * (1.0 + 0.2 * bump + 0.067 * pulse) * field_scale, skin.combo,
         );
     }
@@ -2846,6 +3041,9 @@ fn draw_play(
     if play.paused {
         field_center(out, "已暂停 · F7 继续", l.judge_y - 280.0, TXT_LARGE, skin.warn);
     }
+    // 进度条 / 底部信息 / 顶部按钮也是全屏共享，只画一次；否则按钮
+    // 命中区会重复入栈，两个区的轨道也会各盖一层 HUD。
+    if zone == 0 {
     let prog = (now / play.chart.duration_ms).clamp(0.0, 1.0);
     rect(out, 24.0, vp.h - 20.0, vp.w - 48.0, 5.0, skin.progress_track);
     // 分段练习选区：在进度条上叠一段高亮，一眼能看出练的是哪一段。
@@ -2889,7 +3087,7 @@ fn draw_play(
     };
     let info = format!(
         "音符下落速度：{:.2}（按{}减速，按{}加速） 音乐播放速度：{:.1}（按{}减速，按{}加速，按{}恢复）{}",
-        play.speed,
+        play.speeds[zone],
         key(SH_SLOWER),
         key(SH_FASTER),
         crate::game::music_rate(play.music_gear),
@@ -2927,19 +3125,23 @@ fn draw_play(
     button_sized(out, hits, &fav_text, [top_x(1.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::TogglePlayFavorite, skin, mouse);
     button_sized(out, hits, "重新开始", [top_x(2.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::RestartSong, skin, mouse);
     button_sized(out, hits, "退出", [top_x(3.0), btn_y, TOP_BTN_W, btn_h], TXT_SMALL, Action::BackToSelect, skin, mouse);
+    }
     // 视频 BGA 不存在时的歌词回退，按弹奏区位置放在对侧，并避开血条、
     // 护盾指示、连击条和得分明细区。护盾方块竖排在血条上方，最上一个的
     // 顶端就是护盾区上界；明细区底端与两条竖条对齐。
+    if single {
     let shield_top = bar_y - 20.0
         - (ScoreBoard::SHIELD_MAX as usize - 1) as f32 * (bar_w + 10.0)
         - bar_w;
     let hud = [
         [life_x, bar_y, bar_w, bar_h],
         [life_x, shield_top, bar_w, bar_y - shield_top],
-        [l.x0 + l.field_w + 12.0, bar_y, bar_w, bar_h],
-        [stats_x, stats_top, STATS_W, STATS_ROWS as f32 * STATS_STEP],
+        [combo_x, bar_y, bar_w, bar_h],
+        [stats_x, stats_top, stats_w, STATS_ROWS as f32 * STATS_STEP],
     ];
     draw_lyrics(out, play, &l, field_pos, skin, vp, &hud);
+    }
+    } // zone
 
 }
 
@@ -2956,6 +3158,10 @@ fn draw_results(
         draw_set_results(out, app, skin, vp);
     } else if let Some(r) = app.set_results.iter().flatten().last() {
         draw_single_results(out, r, skin);
+    }
+    // 双打：结算页两区成绩并列，1P 居中、2P 在右侧。
+    if let Some(r2) = &app.double_result {
+        draw_2p_result(out, r2, skin, vp);
     }
     // 右上角：与选曲页顶栏同一规格（右端 28px、y=28、36 高、TXT_SMALL）。
     if app.config.show_fps {
@@ -3104,9 +3310,10 @@ fn draw_replays(
     let bw = 96.0;
     let gap = 8.0;
     let bx = 28.0;
-    let acts: [(&str, Action); 5] = [
+    let acts: [(&str, Action); 6] = [
         ("全选", Action::ReplaySelectAll),
         ("播放", Action::ReplayPlay),
+        ("挑战", Action::ReplayChallenge),
         ("导出", Action::ReplayExport),
         ("命名", Action::ReplayName),
         ("删除", Action::ReplayDelete),
@@ -3300,6 +3507,17 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
         }
     }
     center(out, &format!("{} - {} / {}", start + 1, (start + max_rows).min(total), total), vp.h - 118.0, TXT_SMALL, skin.dim);
+}
+
+/// 单曲结算右侧并列的 2P 成绩（双打时才有）。
+fn draw_2p_result(out: &mut Frame, r: &crate::game::ResultState,
+                  skin: &Skin, vp: Viewport) {
+    let x = (vp.w - 210.0).max(24.0);
+    label(out, "2P 成绩", x, 124.0, TXT_LARGE, skin.accent);
+    label(out, &format!("{:>9}", r.score), x, 168.0, TXT_LARGE, skin.text);
+    label(out, &format!("准确率 {:.2}%", r.accuracy * 100.0), x, 198.0, TXT_SMALL, skin.dim);
+    label(out, &format!("最大连击 {}", r.max_combo), x, 222.0, TXT_SMALL, skin.dim);
+    label(out, &format!("失误 {}", r.misses), x, 246.0, TXT_SMALL, skin.dim);
 }
 
 fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Skin) {

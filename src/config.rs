@@ -64,8 +64,11 @@ pub struct Config {
     /// 端口效果：余响 / 合唱，与原版设置对话框的复选框对应。
     pub midi_reverb: bool,
     pub midi_chorus: bool,
-    /// 7 个轨道键与 16 个界面快捷键；由设置页「按键设置」修改。
+    /// 1P / 2P 各 7 个轨道键与 16 个界面快捷键；设置页「按键设置」修改。
     pub keybinds: KeyBindings,
+    /// 双打键盘的持久设备接口名，空串表示尚未识别。
+    pub p1_device: String,
+    pub p2_device: String,
     /// 回放默认玩家名（设置页或回放命名时回写 settings.ini）。
     pub player_name: String,
 }
@@ -100,6 +103,8 @@ impl Config {
             midi_reverb: s.midi_reverb,
             midi_chorus: s.midi_chorus,
             keybinds: s.keybinds,
+            p1_device: s.p1_device,
+            p2_device: s.p2_device,
             player_name: s.player_name,
         }
     }
@@ -123,6 +128,8 @@ impl Config {
             midi_reverb: self.midi_reverb,
             midi_chorus: self.midi_chorus,
             player_name: self.player_name.clone(),
+            p1_device: self.p1_device.clone(),
+            p2_device: self.p2_device.clone(),
             keybinds: self.keybinds.clone(),
         })
     }

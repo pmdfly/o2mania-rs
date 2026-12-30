@@ -18,9 +18,8 @@
 use crate::error::{parse_err, Result};
 
 pub const MAGIC: &[u8; 8] = b"O2RPLY\0\0";
-/// v2: `ZoneEnv` carries the song format, so the default display name
-/// can omit the difficulty bracket for formats without EX/NM/HD.
-pub const VERSION: u32 = 2;
+/// First released format version; older versions are refused, never migrated.
+pub const VERSION: u32 = 1;
 /// Display-name and player-name limits are in characters, not bytes: they only
 /// protect the on-screen layout, so CJK counts the same as ASCII.
 pub const MAX_DISPLAY_NAME: usize = 64;
@@ -28,14 +27,13 @@ pub const MAX_PLAYER_NAME: usize = 32;
 /// Maximum number of zones (double play has two; BMS channels 11..17 / 21..27).
 pub const MAX_ZONES: usize = 2;
 pub const MAX_EVENTS: usize = 8_000_000;
-pub const MAX_SEGMENTS: usize = 8;
+pub const MAX_SEGMENTS: usize = 4;
 pub const MAX_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 
 const SEG_ENV: u8 = 1;
 const SEG_CHART: u8 = 2;
 const SEG_EVENTS: u8 = 3;
-const SEG_LANES: u8 = 4;
-const SEG_RESOURCES: u8 = 5;
+const SEG_RESOURCES: u8 = 4;
 
 const CRC32_TABLE: &[u8] = include_bytes!("../assets/xip2/crc32.bin");
 
@@ -65,21 +63,17 @@ pub struct ReplayResult {
     pub miss: u32,
     /// Accuracy in 1/10000 units, so integer comparison avoids f64 equality issues.
     pub accuracy_e4: u32,
-    pub judge_mode: u8,
-    pub judge_difficulty: u8,
 }
 
 /// One zone's frozen opening state. `random_seed` is the BMS `#RANDOM` /
 /// `#SWITCH` branch seed (0 = option off) and `random_perm` the actual OJN
 /// column permutation; `Play::new` consumes both instead of rolling fresh
-/// values. All fields are applied by `game::apply_replay_env` before the
-/// deterministic point queue is rebuilt.
-#[derive(Debug, Clone, PartialEq)]
+/// values. The playback-state fields are applied by `game::apply_replay_env`
+/// before the deterministic point queue is rebuilt.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZoneEnv {
-    pub zone: u8,
     pub lane_first: u8,
     pub lane_count: u8,
-    pub key_count: u8,
     pub judge_mode: u8,
     pub judge_difficulty: u8,
     /// Chart difficulty segment (0 easy / 1 normal / 2 hard) and its level,
@@ -110,7 +104,7 @@ pub struct ZoneEnv {
 impl Default for ZoneEnv {
     fn default() -> Self {
         Self {
-            zone: 0, lane_first: 0, lane_count: 7, key_count: 7,
+            lane_first: 0, lane_count: 7,
             judge_mode: 0, judge_difficulty: 0, difficulty: 0, level: 1,
             format: 0,
             offset_ms: 0.0,
@@ -128,18 +122,13 @@ pub struct ChartIdentity {
     /// Path relative to the resource-manifest root; never an absolute path.
     pub rel_path: String,
     pub size: u64,
-    pub mtime_ns: u64,
     /// 16-byte content fingerprint: size + CRC32 of the head and tail 4 KiB.
     pub fingerprint: [u8; 16],
-    /// Generated chart: the `#WAV01` source audio, relative to the same root.
-    pub source_audio: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceEntry {
     pub rel_path: String,
-    pub size: u64,
-    pub mtime_ns: u64,
 }
 
 /// One input edge. `t_us` is absolute chart microseconds; only the delta is
@@ -153,28 +142,16 @@ pub struct ReplayEvent {
     pub down: bool,
 }
 
-/// A per-zone `lane_down` snapshot change. Stored for the format contract;
-/// playback does not consume it yet (see `game::advance_to`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LaneSnapshot {
-    pub t_us: u64,
-    pub zone: u8,
-    pub mask: u8,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayFile {
     pub created_unix_ms: u64,
     pub duration_ms: f64,
     pub zone_count: u8,
-    /// Content identifier of the replay this run challenged, or all zeros.
-    pub challenge_source: [u8; 16],
     pub display_name: String,
     pub player_name: String,
     pub env: Vec<ZoneEnv>,
     pub chart: ChartIdentity,
     pub events: Vec<ReplayEvent>,
-    pub lane_snapshots: Vec<LaneSnapshot>,
     /// Optional: only present when exported with songs/charts included.
     pub resources: Vec<ResourceEntry>,
 }
@@ -183,10 +160,10 @@ impl Default for ReplayFile {
     fn default() -> Self {
         Self {
             created_unix_ms: 0, duration_ms: 0.0, zone_count: 1,
-            challenge_source: [0; 16], display_name: String::new(),
+            display_name: String::new(),
             player_name: String::new(), env: vec![ZoneEnv::default()],
             chart: ChartIdentity::default(), events: Vec::new(),
-            lane_snapshots: Vec::new(), resources: Vec::new(),
+            resources: Vec::new(),
         }
     }
 }
@@ -298,8 +275,8 @@ fn unpack(b: u8) -> (u8, u8, bool) {
 fn seg_env(v: &mut Vec<u8>, env: &[ZoneEnv]) {
     put_u8(v, env.len() as u8);
     for z in env {
-        put_u8(v, z.zone); put_u8(v, z.lane_first); put_u8(v, z.lane_count);
-        put_u8(v, z.key_count); put_u8(v, z.judge_mode); put_u8(v, z.judge_difficulty);
+        put_u8(v, z.lane_first); put_u8(v, z.lane_count);
+        put_u8(v, z.judge_mode); put_u8(v, z.judge_difficulty);
         put_u8(v, z.difficulty); put_u8(v, z.level); put_u8(v, z.format);
         put_f64(v, z.offset_ms); put_u8(v, z.music_gear); put_f32(v, z.scroll_speed);
         put_u64(v, z.random_seed);
@@ -314,7 +291,6 @@ fn seg_env(v: &mut Vec<u8>, env: &[ZoneEnv]) {
         let r = z.result;
         put_u32(v, r.score); put_u32(v, r.max_combo); put_u32(v, r.miss);
         put_u32(v, r.accuracy_e4);
-        put_u8(v, r.judge_mode); put_u8(v, r.judge_difficulty);
     }
 }
 
@@ -324,8 +300,8 @@ fn parse_env(c: &mut Cur<'_>) -> Result<Vec<ZoneEnv>> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let mut z = ZoneEnv::default();
-        z.zone = c.u8()?; z.lane_first = c.u8()?; z.lane_count = c.u8()?;
-        z.key_count = c.u8()?; z.judge_mode = c.u8()?; z.judge_difficulty = c.u8()?;
+        z.lane_first = c.u8()?; z.lane_count = c.u8()?;
+        z.judge_mode = c.u8()?; z.judge_difficulty = c.u8()?;
         z.difficulty = c.u8()?; z.level = c.u8()?; z.format = c.u8()?;
         z.offset_ms = c.f64()?; z.music_gear = c.u8()?; z.scroll_speed = c.f32()?;
         z.random_seed = c.u64()?;
@@ -340,22 +316,19 @@ fn parse_env(c: &mut Cur<'_>) -> Result<Vec<ZoneEnv>> {
         let r = &mut z.result;
         r.score = c.u32()?; r.max_combo = c.u32()?;
         r.miss = c.u32()?; r.accuracy_e4 = c.u32()?;
-        r.judge_mode = c.u8()?; r.judge_difficulty = c.u8()?;
         out.push(z);
     }
     Ok(out)
 }
 
 fn seg_chart(v: &mut Vec<u8>, ch: &ChartIdentity) {
-    put_str(v, &ch.rel_path); put_u64(v, ch.size); put_u64(v, ch.mtime_ns);
+    put_str(v, &ch.rel_path); put_u64(v, ch.size);
     v.extend_from_slice(&ch.fingerprint);
-    put_str(v, &ch.source_audio);
 }
 fn parse_chart(c: &mut Cur<'_>) -> Result<ChartIdentity> {
     let mut ch = ChartIdentity::default();
-    ch.rel_path = c.str()?; ch.size = c.u64()?; ch.mtime_ns = c.u64()?;
+    ch.rel_path = c.str()?; ch.size = c.u64()?;
     let f: [u8; 16] = c.take(16)?.try_into().unwrap(); ch.fingerprint = f;
-    ch.source_audio = c.str()?;
     Ok(ch)
 }
 
@@ -382,33 +355,9 @@ fn parse_events(c: &mut Cur<'_>) -> Result<Vec<ReplayEvent>> {
     Ok(out)
 }
 
-fn seg_lanes(v: &mut Vec<u8>, snaps: &[LaneSnapshot]) {
-    put_u32(v, snaps.len() as u32);
-    let mut prev = 0u64;
-    for s in snaps {
-        put_varint(v, s.t_us.saturating_sub(prev));
-        prev = s.t_us;
-        put_u8(v, ((s.zone & 0x3) << 7) | (s.mask & 0x7f));
-    }
-}
-fn parse_lanes(c: &mut Cur<'_>) -> Result<Vec<LaneSnapshot>> {
-    let n = c.u32()? as usize;
-    if n > MAX_EVENTS { return Err(parse_err("too many lane snapshots")); }
-    let mut out = Vec::with_capacity(n.min(65536));
-    let mut t = 0u64;
-    for _ in 0..n {
-        t = t.checked_add(c.varint()?).ok_or_else(|| parse_err("lane snapshot time overflow"))?;
-        let b = c.u8()?;
-        out.push(LaneSnapshot { t_us: t, zone: (b >> 7) & 0x3, mask: b & 0x7f });
-    }
-    Ok(out)
-}
-
 fn seg_resources(v: &mut Vec<u8>, r: &[ResourceEntry]) {
     put_u32(v, r.len() as u32);
-    for e in r {
-        put_str(v, &e.rel_path); put_u64(v, e.size); put_u64(v, e.mtime_ns);
-    }
+    for e in r { put_str(v, &e.rel_path); }
 }
 fn parse_resources(c: &mut Cur<'_>) -> Result<Vec<ResourceEntry>> {
     let n = c.u32()? as usize;
@@ -420,7 +369,7 @@ fn parse_resources(c: &mut Cur<'_>) -> Result<Vec<ResourceEntry>> {
             || rel_path.contains("..") || rel_path.contains(':') {
             return Err(parse_err("unsafe resource path in replay manifest"));
         }
-        out.push(ResourceEntry { rel_path, size: c.u64()?, mtime_ns: c.u64()? });
+        out.push(ResourceEntry { rel_path });
     }
     Ok(out)
 }
@@ -438,9 +387,7 @@ pub fn encode(r: &ReplayFile) -> Result<Vec<u8>> {
     put_u32(&mut h, 0); // header_len patched below
     put_u64(&mut h, r.created_unix_ms);
     put_f64(&mut h, r.duration_ms);
-    put_u32(&mut h, r.events.len() as u32);
     put_u8(&mut h, r.zone_count);
-    h.extend_from_slice(&r.challenge_source);
     put_str(&mut h, &r.display_name);
     put_str(&mut h, &r.player_name);
 
@@ -448,7 +395,6 @@ pub fn encode(r: &ReplayFile) -> Result<Vec<u8>> {
     let mut b = Vec::new(); seg_env(&mut b, &r.env); segs.push((SEG_ENV, b));
     let mut b = Vec::new(); seg_chart(&mut b, &r.chart); segs.push((SEG_CHART, b));
     let mut b = Vec::new(); seg_events(&mut b, &r.events); segs.push((SEG_EVENTS, b));
-    let mut b = Vec::new(); seg_lanes(&mut b, &r.lane_snapshots); segs.push((SEG_LANES, b));
     if !r.resources.is_empty() {
         let mut b = Vec::new(); seg_resources(&mut b, &r.resources);
         segs.push((SEG_RESOURCES, b));
@@ -487,13 +433,10 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
     let mut r = ReplayFile::default();
     r.created_unix_ms = c.u64()?;
     r.duration_ms = c.f64()?;
-    let ev_count = c.u32()? as usize;
-    if ev_count > MAX_EVENTS { return Err(parse_err("too many replay events")); }
     r.zone_count = c.u8()?;
     if r.zone_count == 0 || r.zone_count as usize > MAX_ZONES {
         return Err(parse_err("bad replay zone count"));
     }
-    let cs: [u8; 16] = c.take(16)?.try_into().unwrap(); r.challenge_source = cs;
     r.display_name = c.str()?;
     r.player_name = c.str()?;
     let nseg = c.u8()? as usize;
@@ -502,7 +445,7 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
     for _ in 0..nseg { table.push((c.u8()?, c.u32()? as usize)); }
     if c.p != hl { return Err(parse_err("replay header/segment table size mismatch")); }
     let mut payload = c.p;
-    let mut seen = [false; 8];
+    let mut seen = [false; 5];
     for (id, len) in table {
         if id as usize >= seen.len() || seen[id as usize] {
             return Err(parse_err("duplicate or unknown replay segment"));
@@ -515,7 +458,6 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
             SEG_ENV => r.env = parse_env(&mut s)?,
             SEG_CHART => r.chart = parse_chart(&mut s)?,
             SEG_EVENTS => r.events = parse_events(&mut s)?,
-            SEG_LANES => r.lane_snapshots = parse_lanes(&mut s)?,
             SEG_RESOURCES => r.resources = parse_resources(&mut s)?,
             _ => return Err(parse_err("unknown replay segment")),
         }
@@ -524,21 +466,17 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
     }
     if payload != body.len() { return Err(parse_err("replay payload size mismatch")); }
     if !seen[SEG_ENV as usize] || !seen[SEG_CHART as usize]
-        || !seen[SEG_EVENTS as usize] || !seen[SEG_LANES as usize] {
+        || !seen[SEG_EVENTS as usize] {
         return Err(parse_err("missing mandatory replay segment"));
     }
     if r.env.len() != r.zone_count as usize {
         return Err(parse_err("zone_count does not match environment snapshots"));
     }
-    if r.events.len() != ev_count { return Err(parse_err("event count mismatch")); }
     for e in &r.events {
         if e.zone >= r.zone_count { return Err(parse_err("event zone out of range")); }
         if (e.t_us as f64) / 1000.0 > r.duration_ms + 1000.0 {
             return Err(parse_err("event past declared song duration"));
         }
-    }
-    for s in &r.lane_snapshots {
-        if s.zone >= r.zone_count { return Err(parse_err("snapshot zone out of range")); }
     }
     Ok(r)
 }
@@ -555,21 +493,6 @@ pub fn rename_replay(data: &[u8], display: &str, player: &str) -> Result<Vec<u8>
     file.display_name = trim_name(display, MAX_DISPLAY_NAME);
     file.player_name = trim_name(player, MAX_PLAYER_NAME);
     encode(&file)
-}
-
-/// Short content identifier used by `challenge_source` and dedup: CRC32 of
-/// the re-encoded payload with the two mutable display fields cleared, plus
-/// the chart size and event count. Renaming does not change it.
-pub fn content_id(data: &[u8]) -> Result<[u8; 16]> {
-    let mut r = decode(data)?;
-    r.display_name.clear();
-    r.player_name.clear();
-    let mut out = [0u8; 16];
-    let c = crc32(&encode(&r)?);
-    out[..4].copy_from_slice(&c.to_le_bytes());
-    out[4..12].copy_from_slice(&r.chart.size.to_le_bytes());
-    out[12..16].copy_from_slice(&(r.events.len() as u32).to_le_bytes());
-    Ok(out)
 }
 
 /// Absolute chart microseconds -> chart milliseconds, for the replay
@@ -594,9 +517,8 @@ mod tests {
             ReplayEvent { t_us: 909, zone: 0, lane: 0, down: false }, // 1100 Hz frame
             ReplayEvent { t_us: 16_667, zone: 0, lane: 3, down: true },
         ];
-        r.lane_snapshots = vec![LaneSnapshot { t_us: 0, zone: 0, mask: 1 }];
         r.resources = vec![ResourceEntry {
-            rel_path: "Music/Radiant/o2ma100.ojm".into(), size: 999, mtime_ns: 1,
+            rel_path: "Music/Radiant/o2ma100.ojm".into(),
         }];
         r
     }
@@ -645,13 +567,12 @@ mod tests {
     #[test]
     fn rename_keeps_file_identity() {
         let b = encode(&sample()).unwrap();
-        let id_before = content_id(&b).unwrap();
         let renamed = rename_replay(&b, "我的回放", "玩家甲").unwrap();
         let r = decode(&renamed).unwrap();
         assert_eq!(r.display_name, "我的回放");
         assert_eq!(r.player_name, "玩家甲");
-        assert_eq!(content_id(&renamed).unwrap(), id_before);
         assert_eq!(r.events, sample().events);
+        assert_eq!(r.chart, sample().chart);
     }
 
     #[test]

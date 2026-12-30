@@ -28,7 +28,11 @@ pub const KEY_NAMES: &[&str] = &[
 
 pub const LANES: usize = 7;
 pub const SHORTCUTS: usize = 16;
-pub const SLOT_COUNT: usize = LANES + SHORTCUTS;
+/// Slots 0..7 = 1P lanes, 7..23 = shortcuts (their historic numbers),
+/// 23..30 = 2P lanes. 2P is its own swap domain so both players may bind
+/// the same physical key, as the original double-play setup allows.
+pub const SLOT_2P: usize = LANES + SHORTCUTS;
+pub const SLOT_COUNT: usize = SLOT_2P + LANES;
 
 /// Indices into the shortcuts half of `KeyBindings`.
 pub const SH_PAGE_UP: usize = 0;
@@ -76,6 +80,8 @@ pub const DEFAULT_SHORTCUTS: [&str; SHORTCUTS] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyBindings {
     pub lanes: [String; LANES],
+    /// 2P's seven lane keys: independent of `lanes`, defaults to the same.
+    pub lanes_2p: [String; LANES],
     pub shortcuts: [String; SHORTCUTS],
 }
 
@@ -83,6 +89,7 @@ impl Default for KeyBindings {
     fn default() -> Self {
         Self {
             lanes: DEFAULT_LANES.map(str::to_string),
+            lanes_2p: DEFAULT_LANES.map(str::to_string),
             shortcuts: DEFAULT_SHORTCUTS.map(str::to_string),
         }
     }
@@ -101,9 +108,11 @@ impl KeyBindings {
         Self::id_of(name).is_some()
     }
 
-    /// 某个物理键是否已经被轨道 / 快捷键槽占用。
+    /// 某个物理键是否已经被任一轨道 / 快捷键槽占用（两张轨道表都算）。
+    /// Digit1/2/3 的区间练习键靠它让位，2P 绑定也必须计入。
     pub fn name_in_use(&self, name: &str) -> bool {
-        self.lanes.iter().chain(self.shortcuts.iter()).any(|s| s.as_str() == name)
+        self.lanes.iter().chain(self.lanes_2p.iter()).chain(self.shortcuts.iter())
+            .any(|s| s.as_str() == name)
     }
 
     /// Short text shown in the settings panel.
@@ -161,8 +170,10 @@ impl KeyBindings {
         let s = slot as usize;
         if s < LANES {
             format!("轨道 {}", s + 1)
-        } else if s < SLOT_COUNT {
+        } else if s < SLOT_2P {
             SHORTCUT_LABELS[s - LANES].to_string()
+        } else if s < SLOT_COUNT {
+            format!("2P 轨道 {}", s - SLOT_2P + 1)
         } else {
             String::new()
         }
@@ -172,21 +183,26 @@ impl KeyBindings {
         let s = slot as usize;
         if s < LANES {
             &self.lanes[s]
-        } else if s < SLOT_COUNT {
+        } else if s < SLOT_2P {
             &self.shortcuts[s - LANES]
+        } else if s < SLOT_COUNT {
+            &self.lanes_2p[s - SLOT_2P]
         } else {
             ""
         }
     }
 
-    /// Assign a key to a slot. If another slot already owns it, the two slots
-    /// swap, so no binding is lost and no key can trigger two actions.
+    /// Assign a key to a slot. 1P lanes + shortcuts share one swap domain,
+    /// 2P lanes another; a key may therefore be bound in BOTH players' lane
+    /// tables (and two keyboards are told apart by their device id).
     pub fn assign(&mut self, slot: u8, name: &str) {
         if slot as usize >= SLOT_COUNT || !Self::is_valid(name) {
             return;
         }
+        let (lo, hi) = if slot as usize >= SLOT_2P { (SLOT_2P, SLOT_COUNT) }
+                       else { (0, SLOT_2P) };
         let old = self.name_at(slot).to_string();
-        for other in 0..SLOT_COUNT {
+        for other in lo..hi {
             if other != slot as usize && self.name_at(other as u8) == name {
                 self.set(other as u8, &old);
                 break;
@@ -199,8 +215,10 @@ impl KeyBindings {
         let s = slot as usize;
         if s < LANES {
             self.lanes[s] = name.to_string();
-        } else if s < SLOT_COUNT {
+        } else if s < SLOT_2P {
             self.shortcuts[s - LANES] = name.to_string();
+        } else if s < SLOT_COUNT {
+            self.lanes_2p[s - SLOT_2P] = name.to_string();
         }
     }
 }

@@ -299,6 +299,24 @@ pub enum Action {
     /// 歌曲导入重复项的一次性汇总确认。
     ImportDuplicatesContinue,
     ImportDuplicatesCancel,
+    /// 生成谱面窗口：难度档单选（0=简单 / 1=普通 / 2=困难），与等级输入框正交。
+    ChartGenStyle(u8),
+    /// 生成谱面窗口：「包含 2P 谱面」开关。
+    ChartGenToggle2P,
+    /// 选曲页红色「双打」按钮：打开双打角色选择窗口。
+    OpenDouble,
+    /// 双打角色选择窗口：左右两区角色 (zone, role 0=玩家 1=自动 2=回放)。
+    DoubleRole(u8, u8),
+    /// 合奏模式开关。
+    DoubleEnsemble,
+    /// 每首歌的对手回放轮选 (song index, 下一份候选)。
+    DoublePick(u8),
+    DoubleStart,
+    DoubleCancel,
+    /// 重新开始键盘识别。
+    DoubleRescanDevices,
+    /// 回放管理页「挑战」：把选中回放预填为双打挑战集。
+    ReplayChallenge,
     /// 设置页「默认玩家名」输入框。
     FocusPlayerName,
     /// 回放命名弹窗的两个输入框：只聚焦，不重开弹窗。

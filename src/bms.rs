@@ -935,7 +935,21 @@ impl BmsFile {
 
     /// Build the playable chart and its BGA timeline in one pass, so both see
     /// exactly the same tempo/stop progression.
+    /// True when the file carries a BMS 2P channel group (21..29 / 41..49 /
+    /// 61..69). 合奏 requires every selected song to have one; ordinary play
+    /// still ignores these channels.
+    pub fn has_2p(&self) -> bool {
+        self.events.iter().any(|e| matches!(e.channel, 21..=29 | 41..=49 | 61..=69))
+    }
+
     pub fn build(&self, difficulty: Difficulty) -> Result<(Chart, BgaTimeline)> {
+        self.build_ex(difficulty, false)
+    }
+
+    /// `ensemble` enables the 2P channel group: 1P plays 11..19 / 51..59,
+    /// 2P plays 21..29 / 61..69 on absolute lanes LANE_COUNT..2*LANE_COUNT.
+    /// Both share ONE chart (one clock, one auto/BGA timeline).
+    pub fn build_ex(&self, difficulty: Difficulty, ensemble: bool) -> Result<(Chart, BgaTimeline)> {
         // O2Mania 1.3.0+ 在解析完成后按 flags[9] 逐音符重映射内部通道，
         // 等价于「出现 19 或 59 就走 IIDX-like 七键布局」。
         let iidx = iidx_like(&self.events);
@@ -970,16 +984,19 @@ impl BmsFile {
         let mut invisible: Vec<InvisibleNote> = Vec::new();
         let mut auto: Vec<AutoSample> = Vec::new();
         // Ordinary 11..19 taps: one pending slot per playable lane.
-        let mut pending: [Option<Pending>; LANE_COUNT] = [None; LANE_COUNT];
+        // Second half of every state array belongs to the 2P channel group;
+        // ordinary play never touches it.
+        let mut pending: [Option<Pending>; LANE_COUNT * 2] =
+            [None; LANE_COUNT * 2];
         // Original 0x452703 keeps NINE independent long-note slots (51..59),
         // indexed by channel-51. Sharing one state per lane made an ordinary
         // note close/reopen a 51..59 hold (and vice versa), and made 57/58
         // collide because both map to internal channel 8.
-        let mut pending_ln: [Option<Pending>; LN_SLOTS] = [None; LN_SLOTS];
+        let mut pending_ln: [Option<Pending>; LN_SLOTS * 2] = [None; LN_SLOTS * 2];
         // MGQ (#LNTYPE 2): a run of consecutive non-00 objects in a 51..59
         // channel is one long note from the first to the last of the run.
-        let mut mgq: [Option<MgqPending>; LN_SLOTS] = [None; LN_SLOTS];
-        let mut mgq_step: [Option<(u32, usize)>; LN_SLOTS] = [None; LN_SLOTS];
+        let mut mgq: [Option<MgqPending>; LN_SLOTS * 2] = [None; LN_SLOTS * 2];
+        let mut mgq_step: [Option<(u32, usize)>; LN_SLOTS * 2] = [None; LN_SLOTS * 2];
 
         for (measure, pos, channel, ev) in flat {
             while measure > cur_measure {
@@ -1093,6 +1110,32 @@ impl BmsFile {
                     }),
                     None => continue,
                 },
+                // 2P 可见通道：减 10 还原成 11..19 的布局，再整体偏移到
+                // 第二区。仅合奏模式启用，普通 7 轨游玩保持忽略。
+                21..=29 if ensemble => match internal_channel(channel - 10)
+                    .map(|v| remapped(v, iidx)).and_then(dest) {
+                    Some(Dest::Lane(lane)) => lane_event(
+                        &mut pending, &mut notes,
+                        LANE_COUNT + lane, LANE_COUNT + lane,
+                        t, ev.value, false, self.ln_obj,
+                    ),
+                    Some(Dest::Auto) => auto.push(AutoSample {
+                        time_ms: t, sample_ref: ev.value as u32,
+                        volume: 1.0, pan: 0.0,
+                    }),
+                    None => continue,
+                },
+                // 41..49 是 2P 隐藏音通道，与 31..39 同构。
+                41..=49 if ensemble => {
+                    if let Some(Dest::Lane(lane)) = internal_channel(channel - 30)
+                        .map(|v| remapped(v, iidx)).and_then(dest) {
+                        invisible.push(InvisibleNote {
+                            time_ms: t, lane: LANE_COUNT + lane,
+                            sample_ref: ev.value as u32,
+                            volume: 1.0, pan: 0.0,
+                        });
+                    }
+                }
                 // 51..59 是九条 1P 长键通道；减 40 还原成可见通道后走同一套
                 // 内部通道 / 重映射（56 = scratch LN，57 = foot pedal）。
                 // #LNTYPE 1 (RDM) 成对、#LNTYPE 2 (MGQ) 连续链，二者都只
@@ -1128,6 +1171,37 @@ impl BmsFile {
                             sample_ref: ev.value as u32,
                             volume: 1.0,
                             pan: 0.0,
+                        }),
+                        None => continue,
+                    }
+                }
+                // 61..69 是 2P 长键通道；状态槽用后半段，与 1P 的
+                // 51..59 完全隔离，#LNTYPE 1/2 语义一致。
+                61..=69 if ensemble => {
+                    let slot = LN_SLOTS + (channel - 61) as usize;
+                    match internal_channel(channel - 50)
+                        .map(|v| remapped(v, iidx)).and_then(dest) {
+                        Some(Dest::Lane(lane)) => {
+                            let out_lane = LANE_COUNT + lane;
+                            if self.ln_type == 2 {
+                                let step = (measure, ev.index);
+                                if mgq_step[slot]
+                                    .is_some_and(|(m, i)| m != measure || i + 1 != ev.index)
+                                {
+                                    flush_mgq_lane(&mut mgq, &mut notes, slot);
+                                }
+                                mgq_step[slot] = Some(step);
+                                mgq_event(&mut mgq, slot, t, ev.value, out_lane);
+                            } else {
+                                lane_event(
+                                    &mut pending_ln, &mut notes,
+                                    slot, out_lane, t, ev.value, true, self.ln_obj,
+                                );
+                            }
+                        }
+                        Some(Dest::Auto) => auto.push(AutoSample {
+                            time_ms: t, sample_ref: ev.value as u32,
+                            volume: 1.0, pan: 0.0,
                         }),
                         None => continue,
                     }
@@ -1287,7 +1361,7 @@ fn lane_event(
     pair_channel: bool,
     ln_obj: Option<u16>,
 ) {
-    if slot >= pending.len() || lane >= LANE_COUNT {
+    if slot >= pending.len() || lane >= LANE_COUNT * 2 {
         return;
     }
     // A bare #LNOBJ object with no preceding note is a virtual marker, not a
