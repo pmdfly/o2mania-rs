@@ -309,8 +309,14 @@ pub enum Action {
     DoubleRole(u8, u8),
     /// 合奏模式开关。
     DoubleEnsemble,
-    /// 每首歌的对手回放轮选 (song index, 下一份候选)。
+    /// 每首歌的对手回放：打开 / 收起该行的下拉列表。
     DoublePick(u8),
+    /// 下拉列表里选中 (song index, candidate row index)。
+    DoublePickSelect(u8, u8),
+    /// 挑战双区回放时选挑战 1P / 2P。
+    DoubleChallengeSide(u8),
+    /// 逐首配对列表翻页 (0=上一页 / 1=下一页)。
+    DoublePickPage(u8),
     DoubleStart,
     DoubleCancel,
     /// 重新开始键盘识别。
@@ -322,6 +328,8 @@ pub enum Action {
     /// 回放命名弹窗的两个输入框：只聚焦，不重开弹窗。
     FocusReplayName,
     FocusReplayPlayer,
+    /// 回放命名弹窗的 2P 玩家名输入框。
+    FocusReplayPlayer2,
     /// Swallows a click on a modal backdrop so it cannot reach the UI below.
     Noop,
 }

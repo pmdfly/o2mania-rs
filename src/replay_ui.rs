@@ -148,10 +148,11 @@ pub fn save(file: &ReplayFile) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-pub fn rename(path: &Path, display: &str, player: &str) -> Result<(), String> {
+pub fn rename(path: &Path, display: &str, player: &str, player2: &str) -> Result<(), String> {
     let b = fs::read(path).map_err(|e| e.to_string())?;
-    // Only the two header names change; events and frozen env stay byte-identical.
-    let fresh = replay::rename_replay(&b, display, player).map_err(|e| e.to_string())?;
+    // Only three header names change; events, frozen env and the save
+    // timestamp stay byte-identical.
+    let fresh = replay::rename_replay(&b, display, player, player2).map_err(|e| e.to_string())?;
     fs::write(path, fresh).map_err(|e| e.to_string())
 }
 

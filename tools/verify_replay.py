@@ -604,18 +604,25 @@ def check_random_replay():
     # start_song takes the frozen env and distinguishes view / live restart.
     assert "replay: Option<(&crate::replay::ReplayFile, bool)>" in GAME
     assert "env.as_ref().map(|e| PlayRandom { seed: e.random_seed, perm: e.random_perm })" in GAME
-    assert "env.as_ref().map_or(app.key_count, |e| e.lane_count as u8)" in GAME
+    # A challenge freezes the challenged replay's key count, so Step::Input's
+    # hidden-lane filter cannot drop opponent edges recorded for 7 lanes.
+    assert "let challenge_env = challenge.as_ref().and_then(|f| {" in GAME
+    assert "let key_count = env.as_ref().or(challenge_env)" in GAME
+    assert "        key_count," in GAME
     assert "if view {" in GAME
     assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME  # replay set
     assert "rf.as_ref().map(|f| (f, false))" in GAME     # shortcut restart paths
     assert "app.replay_set = set;" in GAME
     assert "pub replay_set: Vec<Option<crate::replay::ReplayFile>>" in GAME
     assert "fn replay_at(app: &App, idx: usize)" in GAME
+    sp = GAME[GAME.index("fn start_prev(app: &mut App"):]
+    sp = sp[:sp.index("/// Restart the current song")]
+    assert "let opp = double_challenge_at(app, idx);" in sp
+    assert "app.set_life = f.env[0].start_life;" in sp
     # Fresh sets / returning to Select must drop the replay-derived state.
     assert "app.replay_set.clear();" in GAME
     assert "fn reset_set(app: &mut App) {\n    app.pending_replays.clear();\n    app.replay_set.clear();" in GAME
     assert "let rf = replay_at(app, idx);" in GAME
-    assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME
     # Selected replays form a real set, so 联播 / 上一首 / 下一首 reuse it.
     assert "app.set_list = list;" in GAME
     assert "fn replay_row(app: &App, f: &crate::replay::ReplayFile)" in GAME
@@ -809,7 +816,6 @@ def check_extension_and_display_name():
 def check_no_difficulty_formats():
     """BMS / DJMAX / VOS / generated charts have no EX/NM/HD bracket."""
     # --- static wiring ---
-    assert "pub const VERSION: u32 = 1;" in REPLAY
     assert "pub format: u8," in REPLAY
     assert "format: 0," in REPLAY                        # ZoneEnv default = O2JAM
     assert "put_u8(v, z.difficulty); put_u8(v, z.level); put_u8(v, z.format);" in REPLAY
@@ -1104,7 +1110,9 @@ def check_replay_scrollbar():
                   "app.replay_ui.scroll = replay_max_scroll(app, hits)",
                   "let vis = replay_visible_rows(hits).max(1);",
                   "let max_scroll = replay_max_scroll(app, hits);",
-                  "app.replay_ui.scroll = 0;"]:
+                  "app.replay_ui.scroll = 0;",
+                  "fn apply_wheel(app: &mut App, wheel: i32, hits: &[Hit])",
+                  "let max_scroll = replay_max_scroll(app, hits);\n        app.replay_ui.scroll"]:
         assert token in GAME, ("replay scrollbar game wiring", token)
     assert "const PAGE: usize = 12" not in GAME
     assert "n.saturating_sub(PAGE)" not in GAME
@@ -1185,11 +1193,11 @@ def check_import_naming_and_replay_set():
     rd = RENDER[RENDER.index("fn draw_rename_dialog("):]
     rd = rd[:rd.index("\n}\n\n/// 多选连播")]
     assert "命名回放" not in rd and "不改文件名" not in rd
-    assert 'label(out, "回放名"' in rd and 'label(out, "玩家名"' in rd
+    assert 'label(out, "回放名"' in rd and 'label(out, "1P 玩家名"' in rd
     assert "let bx = px + 96.0;" in rd and "px + 24.0, py + 70.0" in rd
     assert "let can_edit_player" not in rd and "ui.rename_player" in rd
-    assert '[px + 24.0, py + 160.0, 120.0, 36.0]' in rd
-    assert '[px + pw - 144.0, py + 160.0, 120.0, 36.0]' in rd
+    assert '[px + 24.0, by, 120.0, 36.0]' in rd
+    assert '[px + pw - 144.0, by, 120.0, 36.0]' in rd
     # Equivalent geometry: save-left gap == cancel-right gap.
     px, pw, bw = 100.0, 460.0, 120.0
     save_left = px + 24.0
@@ -1247,6 +1255,37 @@ def check_import_naming_and_replay_set():
     assert "let rf = replay_at(app, idx);" in GAME
     assert "Action::PrevSong if app.set_total > 1 => start_prev(app)," in GAME
     assert "Action::NextSong if app.set_total > 1 && app.set_index < app.set_total => {" in GAME
+    # A multi-song set saves default names; only a two-zone set opens the
+    # stripped 1P/2P-name dialog.
+    assert "if app.set_total > 1 {" in GAME
+    assert "app.replay_ui.rename_names_only = true;" in GAME
+    assert "let names_only = ui.rename_names_only;" in RENDER
+    assert "if !names_only {" in RENDER
+    assert "if err_text.is_empty() {" in GAME
+    # Rename keeps the header timestamp, so the info panel's save time is stable.
+    assert "file.player_name_2 = trim_name(player2, MAX_PLAYER_NAME);" in REPLAY
+    assert "// created_unix_ms is untouched: renaming must not change the save time." in REPLAY
+    # Save time follows the machine's local zone, and the ensemble flag tells
+    # a challenge whether the two zone charts differ.
+    assert "fn local_parts(ms: u64)" in RENDER
+    assert "libc::localtime_r" in RENDER
+    assert "SystemTimeToTzSpecificLocalTime" in RENDER
+    assert "put_u8(&mut h, r.ensemble);" in REPLAY
+    assert "r.ensemble = c.u8()?;" in REPLAY
+    assert "f.ensemble = u8::from(p.ensemble);" in GAME
+    assert "dbl.split_chart" in GAME
+    assert "dbl.mode == DoubleMode::Ensemble || dbl.split_chart" in GAME
+    # Manager rename hands the file's own player names back untouched.
+    assert "(r.file.player_name.clone(), r.file.player_name_2.clone())" in GAME
+    # The 2P edit field has its own slot: neither commit path may write its
+    # text into the 1P name or the default player-name setting.
+    assert "else if field == EditField::ReplayPlayer && can_edit_player {" in GAME
+    assert "if field == EditField::ReplayPlayer2 && can_edit_player {" in GAME
+    # Every dismissal of the stripped dialog clears its flag.
+    assert len(re.findall(r"rename_names_only = false;", GAME)) >= 6, "stripped-dialog dismissals"
+    # Save time is documented as local, not a fixed +8 offset.
+    assert "Local civil date of `created_unix_ms` (UTC) in the machine's own zone." in RENDER
+    assert "Local wall-clock (UTC+8)" not in RENDER
     assert "if advance && restart_auto.is_none() && select_play.is_none() {" in GAME
     assert "let idx = app.set_index + 1;" in GAME
 
@@ -1297,14 +1336,14 @@ def check_review_results_dialog():
     assert "leave_results(app);" in rs
     assert "app.replay_ui.rename = None;\n                    app.edit = None;" not in rs
     # F5 / F6 from Results must not carry the naming focus into Playing.
-    assert "app.replay_ui.rename = None;\n                app.edit = None;" in rs
+    assert "app.replay_ui.rename_names_only = false;\n                app.edit = None;" in rs
     assert "restart_auto = Some(input.auto_play);" in rs
 
     # --- commit_edit must honour the same player-name guard ---
     ce = GAME[GAME.index("fn commit_edit(app: &mut App)"):]
     ce = ce[:ce.index("\n}\n", ce.index("EditField::ReplayName | EditField::ReplayPlayer"))]
     assert "let can_edit_player = app.replay_ui.rename_player;" in ce
-    assert "} else if can_edit_player {" in ce
+    assert "} else if field == EditField::ReplayPlayer && can_edit_player {" in ce
     assert "if can_edit_player {\n                    app.config.player_name = p;" in GAME
 
     # --- cancel returns to the opener, not Select ---
@@ -1358,7 +1397,7 @@ def check_restart_entry_points():
     assert "rf.as_ref().map(|f| (f, view))" in rc
     assert "(f, false)" not in rc
     rw = GAME[GAME.index("fn restart_with_autoplay(app: &mut App"):]
-    rw = rw[:rw.index("/// Copy every file a song uses")]
+    rw = rw[:rw.index("pub fn export_folder_names")]
     assert "entry.1 = autoplay;" in rw
     assert "rf.as_ref().map(|f| (f, false))" in rw
     assert "start_song(app, row, auto," in rw

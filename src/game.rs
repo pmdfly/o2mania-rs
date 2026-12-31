@@ -31,6 +31,10 @@ pub struct PlayDouble {
     pub zone_count: u8,
     pub mode: DoubleMode,
     pub roles: [ZoneRole; 2],
+    /// Challenging an ensemble replay: its two zone charts differ.
+    pub split_chart: bool,
+    /// Which of those two charts (0 = 1P side, 1 = 2P side) the player uses.
+    pub side: u8,
 }
 
 use crate::config::Config;
@@ -532,7 +536,13 @@ fn common_name(names: &[String]) -> String {
         let mut local: HashSet<String> = HashSet::new();
         for len in 2..=n {
             for start in 0..=n - len {
-                local.insert(chars[start..start + len].iter().collect::<String>());
+                let sub: String = chars[start..start + len].iter().collect();
+                // Trim BEFORE counting: "[Title]" and "Title-" contribute
+                // the SAME shared name, so their coverage must be pooled.
+                // Trimming later would compare a pooled key against a
+                // single-substring count and miss a strict majority.
+                let t = trim(&sub);
+                if t.chars().count() >= 2 { local.insert(t.to_string()); }
             }
         }
         for sub in local {
@@ -540,12 +550,8 @@ fn common_name(names: &[String]) -> String {
         }
     }
     let mut best: Option<(String, usize)> = None;
-    for (sub, count) in counts {
+    for (t, count) in counts {
         if count < threshold {
-            continue;
-        }
-        let t = trim(&sub).to_string();
-        if t.chars().count() < 2 {
             continue;
         }
         let better = match &best {
@@ -987,6 +993,7 @@ pub enum EditField {
     PlayerName,
     ReplayName,
     ReplayPlayer,
+    ReplayPlayer2,
 }
 
 /// 等级输入框允许的字符：ASCII 数字，以及英文 / 中文逗号。中文输入法
@@ -1401,10 +1408,18 @@ pub struct ReplayUi {
     pub selected: HashSet<usize>,
     pub scroll: usize,
     pub confirm_delete: bool,
-    /// (row index, display name, player name) while the rename dialog is open.
+    /// (row index, display name, 1P player name) while the rename dialog is
+    /// open. The stripped multi-song dialog uses usize::MAX as its index.
     pub rename: Option<(usize, String, String)>,
     /// Only the results-screen naming window may edit the player name.
     pub rename_player: bool,
+    /// 2P name edited by the results-screen / stripped naming window.
+    pub rename_player2: String,
+    /// Whether that window should offer the 2P name field (two human zones).
+    pub rename_two: bool,
+    /// Multi-song double save: a stripped dialog with only the 1P / 2P names.
+    /// Must be cleared on EVERY dialog dismissal (Esc, cancel, F5/F6, close).
+    pub rename_names_only: bool,
     /// Export path picker's "also export songs and charts" switch (default off).
     pub export_with_resources: bool,
     /// Song import path picker's "new library" switch (default off).
@@ -1447,6 +1462,8 @@ pub struct App {
     /// OJN thumbnail while Large reads the full JPEG, so switching sizes must
     /// invalidate the cache instead of reusing the wrong image.
     pub cover_cache_size: CoverSize,
+    /// Whether the decoded cover cache used thumbnails (see ensure_covers).
+    pub cover_cache_thumb: bool,
     /// Cover cache, one slot per song index. Only the rows actually drawn are
     /// decoded; `cover_lru` bounds how many decoded RGBA images stay alive.
     pub covers: Vec<CoverState>,
@@ -1689,6 +1706,7 @@ impl App {
             favorites: load_favorites(),
             cover_size,
             cover_cache_size: cover_size,
+            cover_cache_thumb: cover_size.use_thumbnail(),
             midi_devices,
             covers,
             cover_lru: Vec::new(),
@@ -1780,12 +1798,16 @@ impl App {
     /// so its atlas upload is cached and it is never re-decoded. Returns true
     /// when a state changed and the frame must be drawn again for the cover.
     pub fn ensure_covers(&mut self, drawn_songs: &[usize]) -> bool {
-        if !matches!(self.screen, Screen::Select) {
+        let replays = matches!(self.screen, Screen::Replays);
+        if !matches!(self.screen, Screen::Select | Screen::Replays) {
             // Playing / results need only `Play::bga`. The decoded covers are
             // dropped once on leaving Select (see `drop_select_covers`), not
             // by an O(library size) scan on every render frame.
             return false;
         }
+        // The replay detail panel always shows the full (Large-size) cover,
+        // independent of the song list's current cover-size setting.
+        let want_thumb = !replays && self.cover_size.use_thumbnail();
         if self.covers.len() != self.songs.len() {
             self.covers = (0..self.songs.len()).map(|_| CoverState::Pending).collect();
             self.cover_lru.clear();
@@ -1793,7 +1815,8 @@ impl App {
         // Switching sizes also switches the source bytes (thumbnail vs full
         // JPEG), so already-decoded RGBA is the wrong image -- including the
         // bundled fallback, which has its own 80x80 and 800x600 variants.
-        if self.cover_cache_size != self.cover_size {
+        if self.cover_cache_size != self.cover_size
+            || self.cover_cache_thumb != want_thumb {
             for c in &mut self.covers {
                 if matches!(c, CoverState::Ready(_)) {
                     *c = CoverState::Pending;
@@ -1801,6 +1824,7 @@ impl App {
             }
             self.cover_lru.clear();
             self.cover_cache_size = self.cover_size;
+            self.cover_cache_thumb = want_thumb;
         }
         let mut want: Vec<usize> = drawn_songs.to_vec();
         want.sort_unstable();
@@ -1826,7 +1850,7 @@ impl App {
             .collect();
         let changed = !todo.is_empty();
         if changed {
-            let use_thumb = self.cover_size.use_thumbnail();
+            let use_thumb = want_thumb;
             let songs = &self.songs;
             let mut out: Vec<Option<Arc<BgaImage>>> = (0..todo.len()).map(|_| None).collect();
             std::thread::scope(|scope| {
@@ -2719,6 +2743,12 @@ pub struct DoublePrompt {
     pub candidates: Vec<Vec<usize>>,
     pub picks: Vec<Option<usize>>,
     pub ensemble: bool,
+    /// Side of a two-zone opponent replay to challenge (0 = 1P, 1 = 2P).
+    pub challenge_side: u8,
+    /// Open per-song replay dropdown, if any (global song index).
+    pub pick_open: Option<u8>,
+    /// Page of five songs shown by the per-song replay pairing list.
+    pub pick_page: u8,
     /// 1 = waiting for the 1P keyboard, then 2, ...; > player count = done.
     /// Never 0: device_event only accepts a device when `device_step > 0`.
     pub device_step: u8,
@@ -2731,6 +2761,8 @@ pub struct DoubleSetup {
     pub mode: DoubleMode,
     pub roles: [ZoneRole; 2],
     pub challenge: Vec<Option<crate::replay::ReplayFile>>,
+    /// Which side of a two-zone opponent replay to challenge (0 = 1P, 1 = 2P).
+    pub challenge_side: u8,
 }
 
 /// Frozen chart-level randomisation for one run. `seed == 0` means the
@@ -2765,9 +2797,13 @@ impl PlayRandom {
 pub struct ReplayState {
     pub file: crate::replay::ReplayFile,
     pub cursor: usize,
-    /// Absolute-lane offset for a challenged replay used as the 2P opponent.
-    /// 0 for normal replay viewing; 1 puts its events into zone 1.
+    /// Target zone for a challenged replay's injected events, in LANE_COUNT
+    /// units. 0 for normal replay viewing; a challenge uses the Replay side's
+    /// zone, which can be either the left or the right one.
     pub zone_offset: u8,
+    /// When challenging a two-zone replay, only events from this side are
+    /// injected, into `zone_offset`. None = every event keeps its own zone.
+    pub zone_filter: Option<u8>,
 }
 
 impl ReplayState {
@@ -2862,6 +2898,9 @@ pub struct Play {
     pub shared_life: Option<i32>,
     /// Zones played by AUTO (as opposed to a challenged replay's events).
     pub zone_auto: [bool; crate::replay::MAX_ZONES],
+    /// Identity shown above each zone's track: 玩家1 / 玩家2 / 玩家回放 /
+    /// 自动播放 / 自动回放. Frozen for the whole run, including replay viewing.
+    pub zone_labels: [&'static str; crate::replay::MAX_ZONES],
     /// Non-player zones (AUTO / challenged replay) stay silent; the player
     /// zone keeps its keysounds. BGM / auto track is never muted.
     pub zone_silent: [bool; crate::replay::MAX_ZONES],
@@ -2940,6 +2979,7 @@ impl Play {
         let dbl = double.unwrap_or(PlayDouble {
             zone_count: 1, mode: DoubleMode::Versus,
             roles: [ZoneRole::Player; crate::replay::MAX_ZONES],
+            split_chart: false, side: 0,
         });
         let mode = M30Mode::Auto;
         // 与原版 `0x455670 -> 0x45d880` 一样，倍率在开局就作用于音频对象；
@@ -2961,7 +3001,7 @@ impl Play {
             }
         }
         let mut midi_player: Option<MidiPlayer> = None;
-        let (chart, bga, bga_track, warning, bgm_ref): (
+        let (mut chart, bga, bga_track, warning, bgm_ref): (
             Chart,
             Option<Arc<BgaImage>>,
             Option<BgaTrack>,
@@ -3056,8 +3096,11 @@ impl Play {
                 } else {
                     None
                 };
+                // A challenge against an ensemble replay also needs
+                // the 2P channel group emitted, to pick the chosen side's
+                // chart before replicating it for both zones.
                 let (chart, timeline) = bms.build_ex(difficulty,
-                    dbl.mode == DoubleMode::Ensemble)?;
+                    dbl.mode == DoubleMode::Ensemble || dbl.split_chart)?;
                 let dir = song.path.parent().unwrap_or_else(|| Path::new("."));
                 let track = BgaTrack::from_timeline(&timeline, dir);
                 // Without any BGA/video event, use the same #STAGEFILE /
@@ -3203,6 +3246,17 @@ impl Play {
         // matching replay::ZoneEnv's lane_first and ReplayState::lane.
         // 合奏 instead keeps the BMS 2P channels (bms.rs puts them there).
         if dbl.zone_count == 2 && dbl.mode != DoubleMode::Ensemble {
+            if dbl.split_chart {
+                // The challenged ensemble replay had DIFFERENT charts per
+                // zone. Keep only the selected side's seven lanes, shift them
+                // back to 0..LANE_COUNT, then duplicate below so the player
+                // and the injected opponent run on the same chart.
+                let base = dbl.side as usize * LANE_COUNT;
+                notes.retain(|pn| (base..base + LANE_COUNT).contains(&pn.note.lane));
+                for pn in &mut notes { pn.note.lane -= base; }
+                chart.invisible.retain(|n| (base..base + LANE_COUNT).contains(&n.lane));
+                for n in &mut chart.invisible { n.lane -= base; }
+            }
             let n = notes.len();
             for i in 0..n {
                 let mut pn = notes[i].clone();
@@ -3345,6 +3399,15 @@ impl Play {
             zone_count: dbl.zone_count,
             shared_life: if dbl.mode == DoubleMode::Ensemble { Some(start_life) } else { None },
             zone_auto: zone_auto,
+            zone_labels: {
+                let pair = dbl.mode == DoubleMode::Versus || dbl.mode == DoubleMode::Ensemble;
+                [0usize, 1].map(|z| match dbl.roles[z] {
+                    ZoneRole::Auto => "自动播放",
+                    ZoneRole::Replay => "玩家回放",
+                    ZoneRole::Player if pair => if z == 0 { "玩家1" } else { "玩家2" },
+                    ZoneRole::Player => "玩家",
+                })
+            },
             zone_silent: [0usize, 1].map(|z| dbl.roles[z] != ZoneRole::Player),
             ensemble: dbl.mode == DoubleMode::Ensemble,
             double_mode: (dbl.zone_count == 2).then_some(dbl.mode),
@@ -3373,9 +3436,6 @@ impl Play {
         Ok(play)
     }
 
-    /// Build the deterministic point queue once. Judgement windows are in
-    /// chart measures, so their deadline is `time_at_measure(measure_at(t)+w)`
-    /// instead of "the frame where chart_delta(t, now) first exceeds w".
     /// Survival ends the whole set when either zone runs out (合奏 shares
     /// one life bar, mirrored into both boards).
     fn life_gone(&self) -> bool {
@@ -3398,6 +3458,9 @@ impl Play {
         }
     }
 
+    /// Build the deterministic point queue once. Judgement windows are in
+    /// chart measures, so their deadline is `time_at_measure(measure_at(t)+w)`
+    /// instead of "the frame where chart_delta(t, now) first exceeds w".
     fn rebuild_points(&mut self) {
         let mut pts = Vec::with_capacity(
             self.chart.auto.len() + self.auto_events.len() + self.notes.len() * 2 + 2,
@@ -3768,8 +3831,10 @@ impl Play {
     }
 
     /// 静音重放到 `t`：把 t 之前的音符 / 自动音 / 隐藏音游标标成已消费，
-    /// 分数与判定状态清零，再把时间轴直接设到 t。原版 0x456560 做的是
-    /// 同一件事（遍历 19 类事件槽静默重放），这里不重新解码音频。
+    /// 判定状态与各区分数清零、保留每区当前血量（连播继承），再把时间轴
+    /// 直接设到 t。合奏的共享血条同样保留，由 apply_grade 继续同步两板。
+    /// 原版 0x456560 做的是同一件事（遍历 19 类事件槽静默重放），
+    /// 这里不重新解码音频。
     pub fn seek(&mut self, t: f64, audio: &AudioEngine) {
         let t = t.clamp(0.0, self.chart.duration_ms);
         audio.resync(t);
@@ -3879,7 +3944,22 @@ impl Play {
                 let t = crate::replay::event_time_ms(&e);
                 if t > now { break; }
                 opp.cursor += 1;
-                edges.push((opp.lane(e.zone, e.lane) as u8, e.down, t));
+                if opp.zone_filter.is_some_and(|z| z != e.zone) { continue; }
+                // A two-zone opponent replay already has +LANE_COUNT in its
+                // env[1].lane_first. Reusing lane() here would add the target
+                // zone offset a second time and drop every opponent edge.
+                // Use the CHOSEN side's frozen lane_first, not this run's:
+                // recorded `e.lane` is relative to that visible-lane start,
+                // so a 3/5-key opponent must not be shifted by the current
+                // key-count setting.
+                let abs = if let Some(side) = opp.zone_filter {
+                    let first = opp.file.env.get(side as usize)
+                        .map_or(0, |e| e.lane_first as usize);
+                    opp.zone_offset as usize * LANE_COUNT + first + e.lane as usize
+                } else {
+                    opp.lane(e.zone, e.lane)
+                };
+                edges.push((abs as u8, e.down, t));
             }
         }
         self.advance_to(now, audio, input, &edges);
@@ -4060,6 +4140,10 @@ impl Play {
                     .map_or(zone as usize * LANE_COUNT + self.lane_first,
                             |e| e.lane_first as usize);
                 let lane_in_zone = lane.saturating_sub(base).min(6) as u8;
+                // An AUTO zone is re-simulated from the note queue at playback
+                // time; recording its edges would double-fire and, on a replay
+                // that has no auto events at all, leave the zone with MISSes.
+                if self.zone_auto[zone as usize] { return false }
                 if let Some(rec) = &mut self.recorder {
                     rec.events.push(crate::replay::ReplayEvent {
                         t_us: (t.max(0.0) * 1000.0).round() as u64,
@@ -4598,6 +4682,7 @@ fn open_edit(app: &mut App, field: EditField) {
         EditField::PlayerName => app.config.player_name.clone(),
         EditField::ReplayName => app.replay_ui.rename.as_ref().map(|x| x.1.clone()).unwrap_or_default(),
         EditField::ReplayPlayer => app.replay_ui.rename.as_ref().map(|x| x.2.clone()).unwrap_or_default(),
+        EditField::ReplayPlayer2 => app.replay_ui.rename_player2.clone(),
     };
     app.edit = Some((field, text));
     app.context = None;
@@ -4641,7 +4726,7 @@ fn commit_edit(app: &mut App) {
             app.config.player_name = crate::replay::trim_name(&text, 32);
             save_cfg(app);
         },
-        EditField::ReplayName | EditField::ReplayPlayer => {
+        EditField::ReplayName | EditField::ReplayPlayer | EditField::ReplayPlayer2 => {
             // Only the results-screen naming window may edit the player name.
             let can_edit_player = app.replay_ui.rename_player;
             // End the &mut borrow of `rename` before save_cfg(&mut App).
@@ -4649,10 +4734,17 @@ fn commit_edit(app: &mut App) {
             if let Some((_, d, p)) = &mut app.replay_ui.rename {
                 if field == EditField::ReplayName {
                     *d = crate::replay::trim_name(&text, crate::replay::MAX_DISPLAY_NAME);
-                } else if can_edit_player {
+                } else if field == EditField::ReplayPlayer && can_edit_player {
                     *p = crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
                     new_player = Some(p.clone());
                 }
+            }
+            // The 2P field has its own slot: writing it into `p` (as the
+            // ReplayPlayer branch does) would overwrite 1P's name AND the
+            // default player-name setting with the 2P text.
+            if field == EditField::ReplayPlayer2 && can_edit_player {
+                app.replay_ui.rename_player2 =
+                    crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
             }
             if let Some(p) = new_player {
                 app.config.player_name = p;
@@ -5329,6 +5421,18 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
     }
     let song = app.songs[row.song].clone();
     let (set_index, set_total) = (app.set_index, app.set_total);
+    // A challenge has no `replay` env, but its opponent events were recorded
+    // with the challenged run's own lane range. Freezing the key count to
+    // that env keeps `lane_first` in Step::Input's hidden-lane filter aligned
+    // with the injected events; otherwise a 3/5-key setting challenging a
+    // 7-key replay silently drops the opponent's edges into phantom MISSes.
+    let challenge_env = challenge.as_ref().and_then(|f| {
+        let side = app.double.as_ref()
+            .map(|d| d.challenge_side as usize).unwrap_or(0);
+        f.env.get(side.min(f.env.len().saturating_sub(1)))
+    });
+    let key_count = env.as_ref().or(challenge_env)
+        .map(|e| e.lane_count as u8).unwrap_or(app.key_count);
     match Play::new(
         song,
         row.difficulty,
@@ -5339,16 +5443,27 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
         set_total,
         app.set_life,
         app.survival,
-        env.as_ref().map_or(app.key_count, |e| e.lane_count as u8),
+        key_count,
         app.random_chart,
         env.as_ref().map_or(app.music_gear, |e| e.music_gear),
         env.as_ref().map_or(app.note_fx, |e| e.note_fx),
         env.as_ref().map(|e| PlayRandom { seed: e.random_seed, perm: e.random_perm }),
         app.double.as_ref().map(|d| PlayDouble {
             zone_count: 2, mode: d.mode, roles: d.roles,
-        }).or_else(|| replay.and_then(|(f, _)| (f.zone_count == 2).then_some(
-            PlayDouble { zone_count: 2, mode: DoubleMode::Versus,
-                         roles: [ZoneRole::Player; crate::replay::MAX_ZONES] },
+            split_chart: challenge.as_ref().is_some_and(|f| f.ensemble != 0),
+            side: if challenge.as_ref().is_some_and(|f| f.ensemble != 0) {
+                d.challenge_side
+            } else { 0 },
+        }).or_else(|| replay.and_then(|(f, view)| (f.zone_count == 2).then_some(
+            // A two-zone replay that recorded an Ensemble run must be viewed
+            // with the BMS 2P chart group and one shared life bar. Treating it
+            // as Versus would duplicate the 1P chart into zone 1. F5/F6
+            // restarts (view=false) keep the existing single-chart live run.
+            PlayDouble { zone_count: 2,
+                         mode: if f.ensemble != 0 && view { DoubleMode::Ensemble }
+                               else { DoubleMode::Versus },
+                         roles: [ZoneRole::Player; crate::replay::MAX_ZONES],
+                         split_chart: false, side: 0 },
         ))),
     ) {
         Ok(mut p) => {
@@ -5367,9 +5482,16 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
                 let z = app.double.as_ref()
                     .and_then(|d| d.roles.iter().position(|&r| r == ZoneRole::Replay))
                     .unwrap_or(1);
+                let side = app.double.as_ref().map(|d| d.challenge_side).unwrap_or(0);
+                let two = f.zone_count == 2;
                 p.opponent = Some(ReplayState {
                     file: f, cursor: 0, zone_offset: z as u8,
+                    zone_filter: two.then_some(side),
                 });
+                if two {
+                    p.zone_labels[z as usize] =
+                        if side == 0 { "玩家1回放" } else { "玩家2回放" };
+                }
             }
             if let Some((f, view)) = replay {
                 if let Some(e) = &env {
@@ -5380,8 +5502,19 @@ fn start_song(app: &mut App, row: Row, autoplay: bool,
                     p.start_life = p.start_life.max(e2.start_life);
                 }
                 if view {
-                    p.replay = Some(ReplayState { file: f.clone(), cursor: 0, zone_offset: 0 });
+                    p.replay = Some(ReplayState { file: f.clone(), cursor: 0, zone_offset: 0, zone_filter: None });
                     p.recorder = None;
+                    let pair = f.zone_count == 2;
+                    for z in 0..f.zone_count as usize {
+                        let auto = f.auto_zones & (1 << z) != 0;
+                        p.zone_auto[z] = auto;
+                        p.zone_silent[z] = auto;
+                        p.zone_labels[z] = if auto { "自动回放" }
+                            else if pair && z == 0 { "玩家1回放" }
+                            else if pair { "玩家2回放" }
+                            else { "玩家回放" };
+                    }
+                    if f.auto_zones != 0 { p.rebuild_auto_events(); }
                 }
             }
             // Lyrics are parsed for generated charts but only drawn once no
@@ -5429,7 +5562,9 @@ fn record_result(app: &mut App, r: ResultState, r2: Option<ResultState>) {
 }
 
 /// Fisher-Yates with a time-seeded xorshift, so no extra dependency.
-/// Used only when a new set starts.
+/// Used only when a new set starts. `other` MUST be as long as `rows`: every
+/// swap in `rows` is mirrored at the same indices. `start_playback` only
+/// calls this when the challenge vector matches the song list.
 fn shuffle_rows_with<T>(rows: &mut [Row], other: &mut [T]) {
     let mut state = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5512,6 +5647,9 @@ fn open_double_prompt(app: &mut App,
         roles,
         songs, candidates, picks, rows,
         ensemble: false,
+        challenge_side: 0,
+        pick_open: None,
+        pick_page: 0,
         device_step: double_device_step(roles),
     });
     None
@@ -5547,7 +5685,8 @@ fn confirm_double_prompt(app: &mut App) -> Option<Screen> {
         challenge.push(f);
     }
     app.double_prompt = None;
-    app.double = Some(DoubleSetup { mode, roles: pr.roles, challenge });
+    let challenge_side = pr.challenge_side;
+    app.double = Some(DoubleSetup { mode, roles: pr.roles, challenge, challenge_side });
     start_playback(app, pr.songs.clone(), false)
 }
 
@@ -5631,7 +5770,17 @@ fn start_prev(app: &mut App) -> Option<Screen> {
         app.set_index = idx;
         let (row, autoplay) = app.set_list[idx - 1];
         let rf = replay_at(app, idx);
-        if let Some(s) = start_song(app, row, autoplay, rf.as_ref().map(|f| (f, true)), None) {
+        // Same as start_at: a replay-slot entry inherits its frozen life, and
+        // a challenge slot must keep its opponent. Dropping `opp` here left
+        // the previous song of a challenge set with an unplayed Replay zone
+        // whose Expire queue produced nothing but MISSes.
+        if let Some(f) = &rf {
+            app.set_life = f.env[0].start_life;
+            app.set_entry_life = app.set_life;
+        }
+        let opp = double_challenge_at(app, idx);
+        if let Some(s) = start_song(app, row, autoplay,
+                                    rf.as_ref().map(|f| (f, true)), opp) {
             return Some(s);
         }
         idx -= 1;
@@ -5650,7 +5799,17 @@ fn restart_current(app: &mut App) -> Option<Screen> {
     // replays the replay itself when the current run is replay viewing.
     let rf = replay_at(app, idx);
     let view = app.replay_viewing;
-    start_song(app, row, autoplay, rf.as_ref().map(|f| (f, view)), None)
+    let challenge = double_challenge_at(app, idx);
+    start_song(app, row, autoplay, rf.as_ref().map(|f| (f, view)), challenge)
+}
+
+/// Opponent replay for a set slot, kept alive across restarts. Without it a
+/// challenge restart builds an unplayed Replay zone, which the Expire queue
+/// then turns into nothing but MISSes.
+fn double_challenge_at(app: &App, idx: usize) -> Option<crate::replay::ReplayFile> {
+    app.double.as_ref()
+        .and_then(|d| d.challenge.get(idx.saturating_sub(1)))
+        .cloned().flatten()
 }
 
 /// Frozen replay for a set slot; None for ordinary PLAY / AUTO slots.
@@ -5840,13 +5999,10 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
     };
     app.set_life = app.set_entry_life;
     let rf = replay_at(app, idx);
-    start_song(app, row, auto, rf.as_ref().map(|f| (f, false)), None)
+    let challenge = double_challenge_at(app, idx);
+    start_song(app, row, auto, rf.as_ref().map(|f| (f, false)), challenge)
 }
 
-/// Copy every file a song uses into its own subdirectory of `dest`.
-/// Missing files are skipped. Ungenerated no-chart songs are handled by the
-/// export flow's level prompt before this is called, so no chart is written
-/// here and no level is silently chosen on the user's behalf.
 /// Folder name for each distinct song index, in the exact order used by
 /// `export_songs`: safe title + `_2` avoidance. This is the single source of
 /// truth for export / replay-manifest pairing, so the two cannot drift.
@@ -5879,6 +6035,10 @@ pub fn export_folder_names(app: &App, indices: &[usize]) -> Vec<(usize, String)>
     out
 }
 
+/// Copy every file a song uses into its own subdirectory of `dest`.
+/// Missing files are skipped. Ungenerated no-chart songs are handled by the
+/// export flow's level prompt before this is called, so no chart is written
+/// here and no level is silently chosen on the user's behalf.
 pub fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String {
     let mut copied = 0usize;
     let mut dirs = 0usize;
@@ -6225,6 +6385,15 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     f.chart.rel_path = identity_rel(libs, &p.song.path);
     if let Ok(md) = fs::metadata(&p.song.path) { f.chart.size = md.len() }
     f.chart.fingerprint = crate::replay_ui::partial_fingerprint(&p.song.path);
+    f.auto_zones = (0..crate::replay::MAX_ZONES)
+        .fold(0u8, |m, z| m | ((p.zone_auto[z] as u8) << z));
+    // An Ensemble run is the only one where the two zones played different
+    // charts (BMS 2P channel group). Keep it so a challenge can pick the
+    // side's chart instead of silently reusing the 1P one.
+    f.ensemble = u8::from(p.ensemble);
+    // player_name_2 is left empty here: the results-screen naming dialog
+    // (or the stripped multi-song one) enters both names afterwards and
+    // rewrites only the header fields.
     f.events = rec.events.clone();
     Some(f)
 }
@@ -6434,8 +6603,10 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             let i = app.replay_ui.selected.iter().copied().next().unwrap_or(0);
             if let Some(r) = app.replay_ui.rows.get(i) {
                 app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
+                app.replay_ui.rename_player2 = r.file.player_name_2.clone();
                 // Renaming in the manager must not change the player name.
                 app.replay_ui.rename_player = false;
+                app.replay_ui.rename_two = false;
                 open_edit(app, EditField::ReplayName);
             }
             None
@@ -6454,10 +6625,44 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                         *p = crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
                     }
                 }
+                // A click on 保存 does not go through commit_edit: without
+                // this, typing in the 2P box and pressing 保存 loses the 2P
+                // name (the stripped multi-song dialog starts it empty).
+                if field == EditField::ReplayPlayer2 && can_edit_player {
+                    app.replay_ui.rename_player2 =
+                        crate::replay::trim_name(&text, crate::replay::MAX_PLAYER_NAME);
+                }
             }
             if let Some((i, d, p)) = app.replay_ui.rename.take() {
+                if app.replay_ui.rename_names_only {
+                    // The whole batch was saved under default display names;
+                    // only the two player names are rewritten here.
+                    let p2 = app.replay_ui.rename_player2.clone();
+                    let batch: Vec<(PathBuf, String)> = app.replay_ui.selected.iter()
+                        .filter_map(|&i| app.replay_ui.rows.get(i)
+                            .map(|r| (r.path.clone(), r.file.display_name.clone())))
+                        .collect();
+                    for (path, d) in batch {
+                        let _ = crate::replay_ui::rename(&path, &d, &p, &p2);
+                    }
+                    app.config.player_name = p;
+                    save_cfg(app);
+                    app.replay_ui.rows = crate::replay_ui::scan(app);
+                    app.replay_ui.rename_names_only = false;
+                    app.edit = None;
+                    if from_results { leave_results(app); return Some(Screen::Select) }
+                    return None;
+                }
                 if let Some(r) = app.replay_ui.rows.get(i) {
-                    match crate::replay_ui::rename(&r.path, &d, &p) {
+                    // Manager rename touches ONLY the display name: pass the
+                    // file's own 1P / 2P names back unchanged, rather than the
+                    // dialog's edit buffers (which could hold stale text).
+                    let (p1, p2) = if can_edit_player {
+                        (p.clone(), app.replay_ui.rename_player2.clone())
+                    } else {
+                        (r.file.player_name.clone(), r.file.player_name_2.clone())
+                    };
+                    match crate::replay_ui::rename(&r.path, &d, &p1, &p2) {
                         Ok(()) => set_notice(app, "回放名称已保存".into()),
                         Err(e) => set_notice(app, e),
                     }
@@ -6468,6 +6673,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                 }
                 app.replay_ui.rows = crate::replay_ui::scan(app);
             }
+            app.replay_ui.rename_names_only = false;
             app.edit = None;
             if from_results {
                 leave_results(app);
@@ -6476,12 +6682,19 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                 None
             }
         }
-        Action::ReplayNameCancel => { app.replay_ui.rename = None; app.edit = None; None }
+        Action::ReplayNameCancel => {
+            app.replay_ui.rename = None;
+            app.replay_ui.rename_names_only = false;
+            app.edit = None;
+            None
+        }
         Action::SaveReplay => {
             // The only write path: recorded files are kept in memory until
-            // this button is pressed, then the naming dialog opens (no jump
-            // to the replay manager). Leaving results without pressing it
-            // discards them silently.
+            // this button is pressed. Single-song runs open the full naming
+            // dialog; multi-song sets keep default display names, with a
+            // stripped 1P/2P-name dialog only when a two-zone run was saved.
+            // There is no jump to the replay manager, and leaving results
+            // without pressing it discards them silently.
             let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
             let mut failed = Vec::new();
             let mut err_text = String::new();
@@ -6503,12 +6716,45 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             let newest = app.replay_ui.selected.iter().copied()
                 .max_by_key(|&i| app.replay_ui.rows[i].file.created_unix_ms);
             let Some(i) = newest else {
-                set_notice(app, "本局没有生成回放（自动演奏不录制或设置过区间练习）".into());
+                // Keep a real write error; "no replay was produced" applies
+                // only when there was nothing to write in the first place.
+                if err_text.is_empty() {
+                    set_notice(app, "本局没有生成回放（自动演奏不录制或设置过区间练习）".into());
+                }
                 return None;
             };
+            // Multi-song sets keep the default display name. A two-zone set
+            // still needs both player names, so ask for them (and ONLY them)
+            // in a stripped dialog applied to the whole batch.
+            if app.set_total > 1 {
+                // Only the files that actually landed need the two names.
+                let two_zone_saved = app.replay_ui.selected.iter()
+                    .any(|&i| app.replay_ui.rows[i].file.zone_count == 2);
+                if two_zone_saved {
+                    app.replay_ui.rename_names_only = true;
+                    app.replay_ui.rename = Some((
+                        usize::MAX, String::new(), app.config.player_name.clone()));
+                    app.replay_ui.rename_player = true;
+                    app.replay_ui.rename_two = true;
+                    app.replay_ui.rename_player2.clear();
+                    open_edit(app, EditField::ReplayPlayer);
+                }
+                return None
+            }
             let r = &app.replay_ui.rows[i];
             app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
+            // The settings default feeds 1P only; 2P is entered separately.
+            app.replay_ui.rename_player2 = String::new();
             app.replay_ui.rename_player = true;
+            // `app.double` is cleared when entering replay viewing, so also
+            // recognise a two-zone run restarted from a replay by F5/F6:
+            // PlayDouble then uses two Player roles and the recording is 2-zone.
+            app.replay_ui.rename_two = if let Some(d) = app.double.as_ref() {
+                matches!(d.mode, DoubleMode::Versus | DoubleMode::Ensemble)
+            } else {
+                replay_at(app, app.set_index.max(1))
+                    .map_or(false, |f| f.zone_count == 2 && f.auto_zones == 0)
+            };
             open_edit(app, EditField::ReplayName);
             None
         }
@@ -6533,6 +6779,37 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
         Action::FocusPlayerName => { open_edit(app, EditField::PlayerName); None }
         Action::FocusReplayName => { open_edit(app, EditField::ReplayName); None }
         Action::FocusReplayPlayer => { open_edit(app, EditField::ReplayPlayer); None }
+        Action::FocusReplayPlayer2 => { open_edit(app, EditField::ReplayPlayer2); None }
+        Action::DoublePick(i) => {
+            if let Some(pr) = &mut app.double_prompt {
+                pr.pick_open = (pr.pick_open != Some(i)).then_some(i);
+            }
+            None
+        }
+        Action::DoublePickSelect(i, k) => {
+            if let Some(pr) = &mut app.double_prompt {
+                let row = pr.candidates.get(i as usize)
+                    .and_then(|c| c.get(k as usize)).copied();
+                if let Some(r) = row {
+                    if let Some(p) = pr.picks.get_mut(i as usize) { *p = Some(r); }
+                }
+                pr.pick_open = None;
+            }
+            None
+        }
+        Action::DoubleChallengeSide(z) => {
+            if let Some(pr) = &mut app.double_prompt { pr.challenge_side = z.min(1); }
+            None
+        }
+        Action::DoublePickPage(dir) => {
+            if let Some(pr) = &mut app.double_prompt {
+                let pages = pr.songs.len().div_ceil(5).max(1);
+                pr.pick_page = if dir == 0 { pr.pick_page.saturating_sub(1) }
+                    else { (pr.pick_page + 1).min(pages as u8 - 1) };
+                pr.pick_open = None;
+            }
+            None
+        }
         Action::ChartGenStyle(d) => {
             if let Some(pr) = &mut app.chart_prompt { pr.diff_style = d.min(2); }
             None
@@ -6552,7 +6829,11 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             let rows = app.replay_ui.rows.clone();
             let mut songs: Vec<Row> = Vec::new();
             let mut picks: Vec<Option<usize>> = Vec::new();
-            for idx in sel {
+            // HashSet iteration order would reshuffle the challenge set on
+            // every press; the manager's row order is the visible order.
+            let mut order: Vec<usize> = sel.iter().copied().collect();
+            order.sort_unstable();
+            for idx in order {
                 let Some(r) = rows.get(idx) else { continue };
                 if r.missing {
                     set_notice(app, "谱面缺失，无法挑战".into());
@@ -6591,6 +6872,13 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                 // Auto / Replay 合计至多占一侧，另一侧必须是玩家。
                 if role != ZoneRole::Player { pr.roles[1 - z] = ZoneRole::Player; }
                 pr.roles[z] = role;
+                // The dropdown outlives the role block in draw_double_prompt;
+                // leaving it open after the Replay side disappears would draw
+                // a floating list over an unrelated modal.
+                if !pr.roles.contains(&ZoneRole::Replay) {
+                    pr.pick_open = None;
+                    pr.pick_page = 0;
+                }
                 pr.device_step = double_device_step(pr.roles);
             }
             None
@@ -6604,18 +6892,6 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                     return None;
                 }
                 pr.ensemble = !pr.ensemble;
-            }
-            None
-        }
-        Action::DoublePick(i) => {
-            if let Some(pr) = app.double_prompt.as_mut() {
-                let k = i as usize;
-                if let (Some(c), Some(p)) = (pr.candidates.get(k), pr.picks.get_mut(k)) {
-                    if !c.is_empty() {
-                        let at = p.and_then(|v| c.iter().position(|&x| x == v)).unwrap_or(0);
-                        *p = Some(c[(at + 1) % c.len()]);
-                    }
-                }
             }
             None
         }
@@ -7334,7 +7610,16 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
     }
 }
 
-fn apply_wheel(app: &mut App, wheel: i32) {
+fn apply_wheel(app: &mut App, wheel: i32, hits: &[Hit]) {
+    // Replay-manager wheel uses the SAME "start row that still fills the
+    // list" bound as its scrollbar, ▲▼ and track dragging. Without this
+    // branch the wheel did nothing at all on the replay page.
+    if matches!(&app.screen, Screen::Replays) {
+        let max_scroll = replay_max_scroll(app, hits);
+        app.replay_ui.scroll = (app.replay_ui.scroll as i32 + wheel)
+            .clamp(0, max_scroll as i32) as usize;
+        return;
+    }
     if matches!(&app.screen, Screen::Select) {
         let v = display_repr(app);
         if !v.is_empty() {
@@ -7600,6 +7885,10 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 | Action::FocusSpeed
                 | Action::FocusPlayerName
                 | Action::FocusReplayName
+                | Action::FocusReplayPlayer2
+                | Action::DoublePick(..)
+                | Action::DoublePickSelect(..)
+                | Action::DoubleChallengeSide(..)
                 | Action::FocusReplayPlayer
         ) || (app.chart_prompt.is_some()
             && !matches!(a, Action::ChartGenConfirm | Action::ChartGenCancel))
@@ -7682,7 +7971,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             app.select.jump_scroll = (app.select.jump_scroll as i32 + input.wheel)
                 .clamp(0, max_j as i32) as usize;
         } else {
-            apply_wheel(app, input.wheel);
+            apply_wheel(app, input.wheel, hits);
         }
     }
     if next.is_some() {
@@ -7857,6 +8146,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                     app.replay_ui.confirm_delete = false;
                 } else if app.replay_ui.rename.is_some() {
                     app.replay_ui.rename = None;
+                    app.replay_ui.rename_names_only = false;
                 } else {
                     next = Some(Screen::Select);
                 }
@@ -7970,6 +8260,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             if input.escape && !had_edit {
                 if app.replay_ui.rename.is_some() {
                     app.replay_ui.rename = None;
+                    app.replay_ui.rename_names_only = false;
                 } else {
                     // Esc / 右键返回；回车不再返回选曲。
                     leave_results(app);
@@ -7980,6 +8271,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
                 // 当前曲；连播队列与槽位成绩都保留，逐首覆盖。命名弹窗
                 // 属于结算页，重开前必须关掉，否则编辑焦点会带进播放页。
                 app.replay_ui.rename = None;
+                app.replay_ui.rename_names_only = false;
                 app.edit = None;
                 app.pending_replays.clear();
                 app.results_scroll = 0;
@@ -8095,6 +8387,10 @@ mod group_name_tests {
             "∞ Fields"
         );
         assert_eq!(common_name(&strings(&["Only One"])), "Only One");
+        // Same title with different difficulty decorations still pools to a
+        // strict majority once the separators are trimmed.
+        assert_eq!(common_name(&strings(&["Aragami [B]", "Aragami -N", "Aragami_H"])),
+                   "Aragami");
         // 只有单字符交集或完全不交集时退回第一首的标题。
         assert_eq!(common_name(&strings(&["Alpha", "Beta"])), "Alpha");
         assert_eq!(common_name(&strings(&["Alpha", "XYZ"])), "Alpha");

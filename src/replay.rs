@@ -149,6 +149,16 @@ pub struct ReplayFile {
     pub zone_count: u8,
     pub display_name: String,
     pub player_name: String,
+    /// Second player's name for a two-zone player-vs-player run; empty for
+    /// every other shape. The default player-name setting feeds 1P.
+    pub player_name_2: String,
+    /// Bit mask of zones driven by AUTO rather than recorded input. Such a
+    /// zone has no events in SEG_EVENTS; playback re-runs its auto queue.
+    pub auto_zones: u8,
+    /// 1 when this run used the BMS 2P channel group, so the two zones had
+    /// DIFFERENT note charts. A two-zone run without it copied one chart.
+    /// Read when challenging such a replay: the chosen side's chart is used.
+    pub ensemble: u8,
     pub env: Vec<ZoneEnv>,
     pub chart: ChartIdentity,
     pub events: Vec<ReplayEvent>,
@@ -161,7 +171,8 @@ impl Default for ReplayFile {
         Self {
             created_unix_ms: 0, duration_ms: 0.0, zone_count: 1,
             display_name: String::new(),
-            player_name: String::new(), env: vec![ZoneEnv::default()],
+            player_name: String::new(), player_name_2: String::new(),
+            auto_zones: 0, ensemble: 0, env: vec![ZoneEnv::default()],
             chart: ChartIdentity::default(), events: Vec::new(),
             resources: Vec::new(),
         }
@@ -390,6 +401,9 @@ pub fn encode(r: &ReplayFile) -> Result<Vec<u8>> {
     put_u8(&mut h, r.zone_count);
     put_str(&mut h, &r.display_name);
     put_str(&mut h, &r.player_name);
+    put_str(&mut h, &r.player_name_2);
+    put_u8(&mut h, r.auto_zones);
+    put_u8(&mut h, r.ensemble);
 
     let mut segs: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut b = Vec::new(); seg_env(&mut b, &r.env); segs.push((SEG_ENV, b));
@@ -439,6 +453,9 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
     }
     r.display_name = c.str()?;
     r.player_name = c.str()?;
+    r.player_name_2 = c.str()?;
+    r.auto_zones = c.u8()?;
+    r.ensemble = c.u8()?;
     let nseg = c.u8()? as usize;
     if nseg == 0 || nseg > MAX_SEGMENTS { return Err(parse_err("bad segment count")); }
     let mut table = Vec::with_capacity(nseg);
@@ -485,13 +502,18 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
 /// display name / player name in the header and recomputes the checksum.
 /// Filenames are never touched; the caller writes the returned bytes back to
 /// the SAME path (the header strings may change the file's byte length).
-pub fn rename_replay(data: &[u8], display: &str, player: &str) -> Result<Vec<u8>> {
+pub fn rename_replay(data: &[u8], display: &str, player: &str, player2: &str)
+    -> Result<Vec<u8>> {
     let mut file = decode(data)?;
-    if display.chars().count() > MAX_DISPLAY_NAME || player.chars().count() > MAX_PLAYER_NAME {
+    if display.chars().count() > MAX_DISPLAY_NAME
+        || player.chars().count() > MAX_PLAYER_NAME
+        || player2.chars().count() > MAX_PLAYER_NAME {
         return Err(parse_err("replay name too long"));
     }
+    // created_unix_ms is untouched: renaming must not change the save time.
     file.display_name = trim_name(display, MAX_DISPLAY_NAME);
     file.player_name = trim_name(player, MAX_PLAYER_NAME);
+    file.player_name_2 = trim_name(player2, MAX_PLAYER_NAME);
     encode(&file)
 }
 
@@ -567,10 +589,13 @@ mod tests {
     #[test]
     fn rename_keeps_file_identity() {
         let b = encode(&sample()).unwrap();
-        let renamed = rename_replay(&b, "我的回放", "玩家甲").unwrap();
+        let renamed = rename_replay(&b, "我的回放", "玩家甲", "玩家乙").unwrap();
         let r = decode(&renamed).unwrap();
         assert_eq!(r.display_name, "我的回放");
         assert_eq!(r.player_name, "玩家甲");
+        assert_eq!(r.player_name_2, "玩家乙");
+        // Renaming must not change the save time shown in the info panel.
+        assert_eq!(r.created_unix_ms, sample().created_unix_ms);
         assert_eq!(r.events, sample().events);
         assert_eq!(r.chart, sample().chart);
     }

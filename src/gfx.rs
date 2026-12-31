@@ -79,20 +79,13 @@ pub struct PerfCounters {
     pub video_tex_w: u32,
     pub video_tex_h: u32,
 }
-/// Parsed `fontdue::Font`s are kept for the lifetime of the renderer. They
-/// expand every outline in a CJK face, so both parsing and dropping them are
-/// multi-megabyte jobs; a timed idle eviction showed up as periodic frame drops
-/// during long O2Jam songs even though audio playback was unaffected.
+/// UV of the single opaque white atlas pixel, used by every solid-colour quad.
 const WHITE_UV: [f32; 4] = {
     let u = 0.5 / ATLAS_W as f32;
     let v = 0.5 / ATLAS_H as f32;
     [u, v, u, v]
 };
 
-/// One glyph bitmap per character, rasterised once at `TXT_LARGE` in physical
-/// pixels (`TXT_LARGE * scale`). `TXT_SMALL` draws the same UVs with logically
-/// scaled metrics, so the cache key is just `char`: no per-size bitmaps, no
-/// 4px quantisation, and no multi-size replay stall when the atlas fills.
 /// Choose a concrete present mode from the surface capabilities. Auto*
 /// modes are deliberately absent: wgpu resolves them to whatever it likes,
 /// so the main loop could not know whether present() paces the frame.
@@ -387,6 +380,14 @@ struct Quad {
 }
 
 #[derive(Clone, Copy)]
+/// Parsed `fontdue::Font`s are kept for the lifetime of the renderer. They
+/// expand every outline in a CJK face, so both parsing and dropping them are
+/// multi-megabyte jobs; a timed idle eviction showed up as periodic frame drops
+/// during long O2Jam songs even though audio playback was unaffected.
+/// One glyph bitmap per character, rasterised once at `TXT_LARGE` in physical
+/// pixels (`TXT_LARGE * scale`). `TXT_SMALL` draws the same UVs with logically
+/// scaled metrics, so the cache key is just `char`: no per-size bitmaps, no
+/// 4px quantisation, and no multi-size replay stall when the atlas fills.
 struct Glyph {
     uv: [f32; 4],
     w: f32,

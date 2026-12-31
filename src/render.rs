@@ -80,6 +80,22 @@ fn box_text(out: &mut Frame, text: &str, r: [f32; 4], size: f32, color: Color, c
     });
 }
 
+/// 2P 数值列：与 1P 的 right_text 共用同一盒高与垂直居中，仅左右对齐镜像，
+/// 这样两列与中间标签行的基线逐行一致。
+fn left_text(out: &mut Frame, text: &str, r: [f32; 4], size: f32, color: Color) {
+    out.push(Draw::BoxText {
+        text: text.to_string(),
+        x: r[0],
+        y: r[1],
+        w: r[2],
+        h: r[3],
+        size,
+        color,
+        centered: false,
+        right: false,
+    });
+}
+
 /// 分数明细区的数值列：与同一行的标签共用盒高，水平右对齐、垂直墨迹居中。
 fn right_text(out: &mut Frame, text: &str, r: [f32; 4], size: f32, color: Color) {
     out.push(Draw::BoxText {
@@ -519,7 +535,11 @@ fn draw_double_prompt(out: &mut Frame, hits: &mut Hits, app: &App,
     let Some(pr) = &app.double_prompt else { return };
     backdrop(hits, vp);
     let w = 560.0;
-    let h = 330.0 + (pr.songs.len().min(5) as f32) * 30.0;
+    // Reserve the dropdown height whenever a Replay side exists, not only
+    // while a dropdown is open: otherwise opening one would change `h`, which
+    // changes `y` and makes the WHOLE modal jump under the user's cursor.
+    let h = 380.0 + (pr.songs.len().min(5) as f32) * 30.0
+        + if pr.roles.contains(&crate::game::ZoneRole::Replay) { 160.0 } else { 0.0 };
     let x = (vp.w - w) * 0.5;
     let y = (vp.h - h) * 0.5;
     rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
@@ -562,22 +582,74 @@ fn draw_double_prompt(out: &mut Frame, hits: &mut Hits, app: &App,
     // 回放侧：逐首配对（每行 = 冻结歌曲 + 该首的回放轮选）。
     if pr.roles.contains(&crate::game::ZoneRole::Replay) {
         label(out, "为每首歌选择对应的回放", x + 24.0, y + 176.0, TXT_SMALL, skin.dim);
-        for (i, song) in pr.songs.iter().take(5).enumerate() {
-            let ry = y + 188.0 + i as f32 * 30.0;
+        let page = pr.pick_page as usize;
+        let pages = pr.songs.len().div_ceil(5).max(1);
+        // Every song must be pairable, not just the first five: page through
+        // the frozen list while `picks` / `candidates` stay indexed globally.
+        for (vi, song) in pr.songs.iter().enumerate().skip(page * 5).take(5) {
+            let i = page * 5 + vi;
+            let ry = y + 188.0 + vi as f32 * 30.0;
             let title = app.songs.get(song.song)
                 .map(|s| s.title.chars().take(22).collect::<String>())
                 .unwrap_or_default();
             label(out, &title, x + 24.0, ry + 18.0, TXT_SMALL, skin.text);
             let name = pr.picks.get(i).and_then(|p| *p)
                 .and_then(|k| pr.rows.get(k))
-                .map(|r| r.display_name.chars().take(24).collect::<String>())
+                .map(|r| r.display_name.chars().take(22).collect::<String>())
                 .unwrap_or_else(|| "无可用回放".to_string());
-            button(out, hits, &name, [x + 250.0, ry, 270.0, 26.0],
+            button(out, hits, &format!("{}  ▾", name), [x + 250.0, ry, 270.0, 26.0],
                    Action::DoublePick(i as u8), skin, mouse);
         }
-        if pr.songs.len() > 5 {
-            label(out, &format!("… 另有 {} 首", pr.songs.len() - 5),
-                  x + 24.0, y + 188.0 + 5.0 * 30.0 + 18.0, TXT_SMALL, skin.dim);
+        let fy = y + 188.0 + 5.0 * 30.0;
+        if pages > 1 {
+            label(out, &format!("{} / {}", page + 1, pages),
+                  x + 24.0, fy + 20.0, TXT_SMALL, skin.dim);
+            button(out, hits, "◀", [x + 96.0, fy, 44.0, 26.0],
+                   Action::DoublePickPage(0), skin, mouse);
+            button(out, hits, "▶", [x + 148.0, fy, 44.0, 26.0],
+                   Action::DoublePickPage(1), skin, mouse);
+        }
+    }
+    // 挑战双区玩家对战 / 合奏回放时，选挑战哪一侧。
+    let two_zone_opponent = pr.roles.contains(&crate::game::ZoneRole::Replay)
+        && pr.picks.iter().flatten().any(|&k| pr.rows.get(k)
+            .map(|r| r.file.zone_count == 2).unwrap_or(false));
+    if two_zone_opponent {
+        // Below the five pairing rows and the pager, so the three control
+        // groups never share a hit rectangle (the dropdown is after them all).
+        let sy = y + 188.0 + 5.0 * 30.0 + 34.0;
+        label(out, "挑战", x + 24.0, sy + 20.0, TXT_SMALL, skin.dim);
+        for (z, t) in [(0u8, "1P"), (1u8, "2P")].iter() {
+            toggle_button(out, hits, *t,
+                          [x + 84.0 + *z as f32 * 84.0, sy, 80.0, 30.0], TXT_SMALL,
+                          pr.challenge_side == *z,
+                          Action::DoubleChallengeSide(*z), skin, mouse);
+        }
+    }
+    // The dropdown is drawn AFTER every row (and after the side selector):
+    // hit_at walks hits in reverse, so an earlier hit would otherwise let the
+    // next rows' buttons steal clicks on the dropdown's overlapping rectangle.
+    let page = pr.pick_page as usize;
+    if let Some(i) = pr.pick_open.map(|v| v as usize)
+        .filter(|&i| i >= page * 5 && i < page * 5 + 5) {
+        let ry = y + 188.0 + (i - page * 5) as f32 * 30.0;
+        let list_y = ry + 28.0;
+        let cands: Vec<usize> = pr.candidates.get(i)
+            .map(|c| c.iter().take(6).copied().collect()).unwrap_or_default();
+        rect(out, x + 250.0, list_y, 270.0, cands.len() as f32 * 26.0 + 4.0, skin.key_cap);
+        for (k, &row) in cands.iter().enumerate() {
+            let text = pr.rows.get(row)
+                .map(|r| r.display_name.chars().take(24).collect::<String>())
+                .unwrap_or_default();
+            let on = pr.picks.get(i).copied().flatten() == Some(row);
+            let r = [x + 252.0, list_y + 2.0 + k as f32 * 26.0, 266.0, 25.0];
+            if on {
+                toggle_button(out, hits, &text, r, TXT_SMALL, true,
+                              Action::DoublePickSelect(i as u8, k as u8), skin, mouse);
+            } else {
+                button(out, hits, &text, r,
+                       Action::DoublePickSelect(i as u8, k as u8), skin, mouse);
+            }
         }
     }
     // 键盘识别提示。
@@ -2690,6 +2762,11 @@ fn draw_play(
     let fps_w = 90.0;
 
     rect(out, l.x0, l.top, l.field_w, l.judge_y - l.top, skin.field);
+    // 双打与双打回放：在轨道区内上方标出这一区是谁。
+    if !single {
+        center_in(out, play.zone_labels[zone],
+                  [l.x0, l.top + 6.0, l.field_w, 26.0], TXT_SMALL, skin.accent);
+    }
 
     // 轨道背景与分隔线。按下不再铺整轨高亮：那会与 25% 高的按下光柱
     // 叠成两层，其中一层始终与轨道同高。
@@ -3190,10 +3267,73 @@ fn draw_results(
     draw_rename_dialog(out, hits, app, skin, vp, mouse);
 }
 
+/// Local civil date of `created_unix_ms` (UTC) in the machine's own zone.
+/// The offset and DST come from the OS; the value lives in the replay header,
+/// so renaming rewrites the file without changing this string.
+#[cfg(windows)]
+fn local_parts(ms: u64) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let (y, m, d, hh, mm, ss) = utc_parts(ms);
+    let st = SYSTEMTIME {
+        wYear: y as u16, wMonth: m as u16, wDayOfWeek: 0, wDay: d as u16,
+        wHour: hh as u16, wMinute: mm as u16, wSecond: ss as u16,
+        wMilliseconds: (ms % 1000) as u16,
+    };
+    let mut local = SYSTEMTIME::default();
+    // NULL timezone = the machine's current zone; the OS applies DST for the
+    // timestamp being converted, which GetTimeZoneInformation alone cannot.
+    if unsafe { SystemTimeToTzSpecificLocalTime(None, &st, &mut local) }.is_ok() {
+        Some((local.wYear as i32, local.wMonth as i32, local.wDay as i32,
+              local.wHour as i32, local.wMinute as i32, local.wSecond as i32))
+    } else { None }
+}
+
+#[cfg(unix)]
+fn local_parts(ms: u64) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let t = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() { return None }
+    Some((tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+          tm.tm_hour, tm.tm_min, tm.tm_sec))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_parts(ms: u64) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    Some(utc_parts(ms))
+}
+
+/// UTC civil date, also used as the fallback when no local zone is available.
+fn utc_parts(ms: u64) -> (i32, i32, i32, i32, i32, i32) {
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days, proleptic Gregorian.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    (y as i32, m as i32, d as i32,
+     (sod / 3600) as i32, ((sod / 60) % 60) as i32, (sod % 60) as i32)
+}
+
+fn saved_at(ms: u64) -> String {
+    if ms == 0 { return "未知".into() }
+    let (y, m, d, hh, mm, ss) = local_parts(ms).unwrap_or_else(|| utc_parts(ms));
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, hh, mm, ss)
+}
+
 /// 回放管理：列表（可多选）、详情、批量导入进度与各类二次确认。
 fn draw_replays(
     out: &mut Frame,
     hits: &mut Hits,
+    cover_songs: &mut Vec<usize>,
     app: &App,
     skin: &Skin,
     vp: Viewport,
@@ -3204,7 +3344,7 @@ fn draw_replays(
     let h = vp.h;
     let ui = &app.replay_ui;
     label(out, "回放管理", 28.0, 52.0, TXT_LARGE, skin.accent);
-    label(out, "记录输入事件、回放时重算判定；可多选、导出、导入、命名与删除。", 30.0, 78.0, TXT_SMALL, skin.dim);
+    label(out, "记录输入事件、回放时重算判定；可多选、导出、导入、重命名与删除。", 30.0, 78.0, TXT_SMALL, skin.dim);
     line(out, 28.0, 90.0, w - 28.0, 90.0, 1.0, skin.divider);
     // 右上与标题同行：导入回放 / 返回；帧率显示紧随其左。
     button(out, hits, "导入回放", [w - 276.0, 28.0, 128.0, 36.0],
@@ -3278,10 +3418,15 @@ fn draw_replays(
     if let Some(i) = detail {
         if let Some(r) = ui.rows.get(i) {
             let e = &r.file.env[0];
-            let mut ly = y0 + 28.0;
+            // The display name is the heading: larger, and without a label.
+            label(out, &r.display_name, dx + 12.0, y0 + 30.0, TXT_LARGE, skin.accent);
+            let mut ly = y0 + 62.0;
             for line_text in [
-                format!("显示名：{}", r.display_name),
                 format!("玩家名：{}", r.player_name),
+                if r.file.zone_count == 2 {
+                    format!("2P 玩家名：{}", r.file.player_name_2)
+                } else { "单区回放".into() },
+                format!("保存时间：{}", saved_at(r.file.created_unix_ms)),
                 format!("谱面：{}", r.file.chart.rel_path),
                 if e.format == 0 {
                     let d = match e.difficulty { 0 => "简单", 1 => "普通", _ => "困难" };
@@ -3309,6 +3454,15 @@ fn draw_replays(
                 label(out, &line_text, dx + 12.0, ly, TXT_SMALL, skin.text);
                 ly += 24.0;
             }
+            // Cover sits right under the max-combo line, using the full cover
+            // (the same image the Large cover-size setting uses), with no label.
+            let rel = std::path::Path::new(&r.file.chart.rel_path);
+            if let Some(si) = app.songs.iter().position(|s| s.path.ends_with(rel)) {
+                if matches!(app.covers.get(si), Some(CoverState::Ready(_))) {
+                    out.push(Draw::Cover { song: si, x: dx + 12.0, y: ly, w: 160.0, h: 120.0 });
+                }
+                cover_songs.push(si);
+            }
         }
     } else {
         label(out, "选中回放后显示信息。", dx + 12.0, y0 + 28.0, TXT_SMALL, skin.dim);
@@ -3324,7 +3478,7 @@ fn draw_replays(
         ("播放", Action::ReplayPlay),
         ("挑战", Action::ReplayChallenge),
         ("导出", Action::ReplayExport),
-        ("命名", Action::ReplayName),
+        ("重命名", Action::ReplayName),
         ("删除", Action::ReplayDelete),
     ];
     for (k, (t, a)) in acts.iter().enumerate() {
@@ -3398,26 +3552,44 @@ fn draw_rename_dialog(
     let Some((_, d, p)) = &ui.rename else { return };
     backdrop(hits, vp);
     let pw = 460.0;
+    // Frozen at save time: two human zones may come from a double setup OR
+    // from a two-zone replay restarted as a live run by the play shortcuts.
+    let two = ui.rename_player && ui.rename_two;
+    let names_only = ui.rename_names_only;
+    let ph = if names_only { 200.0 } else if two { 272.0 } else { 220.0 };
     let px = (vp.w - pw) * 0.5;
-    let py = (vp.h - 220.0) * 0.5;
-    rect(out, px, py, pw, 220.0, skin.key_cap);
+    let py = (vp.h - ph) * 0.5;
+    rect(out, px, py, pw, ph, skin.key_cap);
     let bx = px + 96.0;
     let bw = pw - 120.0;
-    label(out, "回放名", px + 24.0, py + 70.0, TXT_SMALL, skin.text);
-    edit_box(out, hits, [bx, py + 44.0, bw, 36.0],
-             edit_text(app, EditField::ReplayName).unwrap_or(d), "显示名",
-             matches!(app.edit, Some((EditField::ReplayName, _))),
-             Action::FocusReplayName, skin, None);
+    if !names_only {
+        label(out, "回放名", px + 24.0, py + 70.0, TXT_SMALL, skin.text);
+        edit_box(out, hits, [bx, py + 44.0, bw, 36.0],
+                 edit_text(app, EditField::ReplayName).unwrap_or(d), "显示名",
+                 matches!(app.edit, Some((EditField::ReplayName, _))),
+                 Action::FocusReplayName, skin, None);
+    }
     if ui.rename_player {
-        label(out, "玩家名", px + 24.0, py + 122.0, TXT_SMALL, skin.text);
-        edit_box(out, hits, [bx, py + 96.0, bw, 36.0],
-                 edit_text(app, EditField::ReplayPlayer).unwrap_or(p), "玩家名",
+        let y1 = py + if names_only { 44.0 } else { 96.0 };
+        label(out, "1P 玩家名", px + 24.0, y1 + 26.0, TXT_SMALL, skin.text);
+        edit_box(out, hits, [bx, y1, bw, 36.0],
+                 edit_text(app, EditField::ReplayPlayer).unwrap_or(p), "1P 玩家名",
                  matches!(app.edit, Some((EditField::ReplayPlayer, _))),
                  Action::FocusReplayPlayer, skin, None);
+        if two {
+            let y2 = py + if names_only { 96.0 } else { 148.0 };
+            label(out, "2P 玩家名", px + 24.0, y2 + 26.0, TXT_SMALL, skin.text);
+            edit_box(out, hits, [bx, y2, bw, 36.0],
+                     edit_text(app, EditField::ReplayPlayer2)
+                        .unwrap_or(&app.replay_ui.rename_player2), "2P 玩家名",
+                     matches!(app.edit, Some((EditField::ReplayPlayer2, _))),
+                     Action::FocusReplayPlayer2, skin, None);
+        }
     }
-    button(out, hits, "保存", [px + 24.0, py + 160.0, 120.0, 36.0],
+    let by = py + ph - 60.0;
+    button(out, hits, "保存", [px + 24.0, by, 120.0, 36.0],
            Action::ReplayNameConfirm, skin, mouse);
-    button(out, hits, "取消", [px + pw - 144.0, py + 160.0, 120.0, 36.0],
+    button(out, hits, "取消", [px + pw - 144.0, by, 120.0, 36.0],
            Action::ReplayNameCancel, skin, mouse);
 }
 
@@ -3448,7 +3620,11 @@ fn draw_set_results(out: &mut Frame, app: &App, skin: &Skin, vp: Viewport) {
             vec!["得分", "准确率", "最大连击", "MAX100%", "MAX90~50", "MAX40%~10%", "BREAK"],
     };
     // 双打把除「歌曲」「等级」外的每一项拆成 1P / 2P 两列。
-    let double = app.double.is_some();
+    // `app.double` is cleared for replay viewing, but a multi-song replay SET
+    // of two-zone replays still fills `set_results_2p`; use the data, not the
+    // setup flag, or those 2P columns silently disappear from the table.
+    let double = app.double.is_some()
+        || app.set_results_2p.iter().any(|o| o.is_some());
     let per = if double { 2 } else { 1 };
     let metric_cols = metric_heads.len() * per;
     let (cols, col_w): (Vec<f32>, Vec<f32>) = if double {
@@ -3633,7 +3809,7 @@ fn draw_double_results(out: &mut Frame, r1: &crate::game::ResultState,
             else { skin.text };
         center_in(out, name, [label_x, y, LABEL_W, STEP], TXT_SMALL, skin.dim);
         right_text(out, &a[i], [left_x, y, VAL_W, STEP], TXT_SMALL, color);
-        label(out, &b[i], right_x, y, TXT_SMALL, color);
+        left_text(out, &b[i], [right_x, y, VAL_W, STEP], TXT_SMALL, color);
     }
 }
 
@@ -3691,7 +3867,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
         }
         Screen::Libraries => draw_libraries(&mut draws, &mut hits, app, skin, vp, mouse),
         Screen::Settings => draw_settings(&mut draws, &mut hits, app, skin, vp, mouse),
-        Screen::Replays => draw_replays(&mut draws, &mut hits, app, skin, vp, mouse),
+        Screen::Replays => draw_replays(&mut draws, &mut hits, &mut cover_songs, app, skin, vp, mouse),
         Screen::Playing(p) => {
             // 剩余未播曲目 = 当前连播列表里当前这首之后的所有歌的曲长之和。
             let remaining_s: u32 = app

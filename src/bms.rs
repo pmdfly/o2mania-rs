@@ -933,8 +933,6 @@ impl BmsFile {
         self.build(difficulty).map(|(c, _)| c)
     }
 
-    /// Build the playable chart and its BGA timeline in one pass, so both see
-    /// exactly the same tempo/stop progression.
     /// True when the file carries a BMS 2P channel group (21..29 / 41..49 /
     /// 61..69). 合奏 requires every selected song to have one; ordinary play
     /// still ignores these channels.

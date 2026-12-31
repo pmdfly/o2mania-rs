@@ -23,6 +23,7 @@ GAME = src("game.rs")
 RENDER = src("render.rs")
 MAIN = src("main.rs")
 BMS = src("bms.rs")
+REPLAY = src("replay.rs")
 DRAW = src("draw.rs")
 KEYS = src("keys.rs")
 SETTINGS = src("settings.rs")
@@ -102,11 +103,12 @@ def check_ui_wiring():
     m = re.search(r"let acts: \[\(&str, Action\); 6\] = \[(.*?)\];", RENDER, re.S)
     assert m
     order = re.findall(r'\("([^"]+)", Action::(\w+)\)', m.group(1))
-    assert [x[0] for x in order] == ["全选", "播放", "挑战", "导出", "命名", "删除"], order
+    assert [x[0] for x in order] == ["全选", "播放", "挑战", "导出", "重命名", "删除"], order
     assert "ReplayChallenge" in DRAW and "OpenDouble" in DRAW
     # Generation prompt: three style radios + 2P switch, levels independent.
     for t in ["ChartGenStyle(u8)", "ChartGenToggle2P", "DoubleStart",
               "DoubleCancel", "DoubleEnsemble", "DoublePick(u8)",
+              "DoublePickSelect(u8, u8)", "DoubleChallengeSide(u8)",
               "DoubleRole(u8, u8)", "DoubleRescanDevices"]:
         assert t in DRAW, t
     assert "pub diff_style: u8" in GAME and "pub with_2p: bool" in GAME
@@ -138,7 +140,17 @@ def check_ui_wiring():
     assert "let opp = app.double.as_ref()" in GAME
     # Results show both zones.
     assert "fn draw_double_results(" in RENDER
-    assert "let double = app.double.is_some();" in RENDER
+    assert "app.set_results_2p.iter().any(|o| o.is_some())" in RENDER
+    assert "let two = ui.rename_player && ui.rename_two;" in RENDER
+    assert "pub rename_two: bool," in GAME
+    assert "if !pr.roles.contains(&ZoneRole::Replay) {" in GAME
+    assert "pr.pick_page = 0;" in GAME
+    assert "DoublePickPage(u8)" in DRAW
+    assert "Action::DoublePickPage(dir)" in GAME
+    assert "pub pick_page: u8," in GAME
+    assert "let page = pr.pick_page as usize;" in RENDER
+    assert "Action::DoublePickPage(0)" in RENDER
+    assert "pr.pick_open.map(|v| v as usize)" in RENDER
     assert "app.double_result = (p.zone_count == 2)" in GAME
     # Per-zone rendering geometry and two keyboard tables on the key caps.
     assert "for zone in 0..play.zone_count as usize {" in RENDER
@@ -244,7 +256,9 @@ def check_review_layout_and_devices():
     """Static locks + equivalent geometry/device simulation for review fixes."""
     # Device removal: only a bound keyboard restarts identification, and it
     # goes back to step 1 (never 0, which the prompt could not recover from).
-    assert "let was_bound = self.dev_zone.remove(&device_id).unwrap_or(-1) >= 0;" in MAIN
+    assert "let prev = self.dev_zone.remove(&device_id).unwrap_or(-1);" in MAIN
+    assert "let was_bound = prev >= 0;" in MAIN
+    assert "self.filled.retain(|(fz, _), _| *fz != z);" in MAIN
     assert "p.device_step = o2mania_rs::game::double_device_step(p.roles);" in MAIN
     assert "p.device_step = 0;" not in MAIN
     assert "Never 0: device_event only accepts" in GAME
@@ -333,9 +347,9 @@ def check_review_layout_and_devices():
 
     # Held-state mask must resolve through the device, not the physical key.
     assert "let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();" in MAIN
-    assert "for (id, pk) in held {" in MAIN
-    assert "let Some(z) = self.zone_for_device(id) else { continue };" in MAIN
-    assert "let Some(name) = key_name(pk) else { continue };" in MAIN
+    assert "let resolved: Vec<(u8, String)> = held.into_iter()" in MAIN
+    assert "let z = self.zone_for_device(id)?;" in MAIN
+    assert "let name = key_name(pk)?;" in MAIN
     assert "input.lane_down[z as usize * LANE_COUNT + i] = true;" in MAIN
     assert ".iter().any(|(_, pk)|" not in MAIN
 
@@ -468,13 +482,12 @@ def check_play_screen_fixes():
     assert "pub set_results_2p: Vec<Option<ResultState>>" in G
     assert "fn record_result(app: &mut App, r: ResultState, r2: Option<ResultState>)" in G
     # 8) multi-song header splits every metric into 1P / 2P.
-    assert "let double = app.double.is_some();" in R
+    assert "app.set_results_2p.iter().any(|o| o.is_some())" in R
     assert "let per = if double { 2 } else { 1 };" in R
     assert "center_in(out, \"1P\", [x, hy - 22.0" in R
     assert "center_in(out, \"2P\", [cols[k * 2 + 1]" in R
     assert "label(out, \"等级\", level_x" in R
     # 9) last song's NextSong shortcut is a no-op, not a return to Select.
-    assert "Action::NextSong if app.set_total > 1 && app.set_index < app.set_total => {" in G
 
     # Equivalent simulation: why 1P notes vanish after playing for a while.
     # An ordered vec of n notes, then the 2P copies appended (time restarts
@@ -514,59 +527,93 @@ def check_play_screen_fixes():
 
 def check_nkro_seventh_key():
     """A raw keyboard TLC reports only six key codes; the keyboard class
-    driver's WM_KEYDOWN stream carries the full NKRO chord. Prove the two
-    streams pair up without double-firing, and that a filled press keeps its
-    zone when the two keyboards interleave."""
+    driver's WM_KEYDOWN stream carries the full NKRO chord. Both keyboards may
+    bind the SAME seven keys, so prove each gets its own filled seventh key and
+    that the paired release cannot cross zones."""
     M = MAIN
     G = GAME
+    R = RENDER
     assert "raw_edges: VecDeque<(Instant, PhysicalKey, bool, u8)>" in M
-    assert "filled: HashMap<PhysicalKey, (u8, usize)>" in M
-    assert "fn fill_lane(&mut self, name: &str) -> Option<(u8, usize)>" in M
-    assert "fn fill_window_edge(&mut self, pk: PhysicalKey, down: bool, edge: bool)" in M
-    assert "if self.double_live() && self.app.keybind_capture.is_none() {\n                    self.fill_window_edge(" in M
+    assert "filled: HashMap<(u8, PhysicalKey), usize>" in M
+    assert "fn fill_lane(&mut self, pk: PhysicalKey, name: &str) -> Option<(u8, usize)>" in M
+    assert "fn fill_window_edge(&mut self, pk: PhysicalKey, down: bool, edge: bool, repeat: bool)" in M
+    assert "self.fill_window_edge(pk, key.state == ElementState::Pressed, edge, key.repeat);" in M
+    assert "if repeat { return }" in M
     assert "self.raw_edges.push_back((Instant::now(), pk, down, zone));" in M
     assert "self.raw_edges.clear();" in M
     assert "self.filled.clear();" in M
-    assert "if !edge { return }" in M
+    assert "let second = self.filled.keys().any(|(_, k)| *k == pk);" in M
+    assert "if !edge && !second { return }" in M
     assert "candidates.sort_by_key(|(z, _)| (" in M
-    assert "self.filled.insert(pk, l);" in M
-    assert "match self.filled.remove(&pk)" in M
-    assert "for (_, (z, i)) in self.filled.iter()" in M
-    # The window path no longer picks a zone straight from the last raw edge.
-    assert "let Some(z) = self.last_raw_zone else { return };" not in M
-    # Replay viewing must not inherit the previous match's double setup.
-    assert "app.double = None;\n    app.set_list = list;" in G
+    assert "self.filled.insert((l.0, pk), l.1);" in M
+    assert "for (&(z, _), &i) in self.filled.iter()" in M
+    assert "repeat_backspace: bool," in M
+    assert "if std::mem::take(&mut self.repeat_backspace)" in M
+    # Engine / format / UI wiring for this round.
+    assert "pub auto_zones: u8," in REPLAY
+    assert "pub player_name_2: String," in REPLAY
+    assert "pub zone_labels: [&'static str; crate::replay::MAX_ZONES]" in G
+    assert "fn double_challenge_at(app: &App, idx: usize)" in G
+    assert "let challenge = double_challenge_at(app, idx);" in G
+    assert "if f.auto_zones != 0 { p.rebuild_auto_events(); }" in G
+    assert "if self.zone_auto[zone as usize] { return false }" in G
+    assert "zone_filter: two.then_some(side)," in G
+    assert "pub challenge_side: u8," in G
+    assert "pub pick_open: Option<u8>," in G
+    assert "Action::DoublePickSelect(i, k)" in G and "Action::DoubleChallengeSide(z)" in G
+    assert "fn saved_at(ms: u64) -> String" in R
+    # Dropdown hits must be registered after every row's button, and the
+    # modal must not resize when a dropdown opens.
+    assert "The dropdown is drawn AFTER every row" in R
+    assert "pr.pick_open.map(|v| v as usize)" in R
+    assert "if pr.roles.contains(&crate::game::ZoneRole::Replay) { 160.0 } else { 0.0 }" in R
+    assert '("重命名", Action::ReplayName)' in R
+    assert "left_text(out, &b[i]" in R
+    assert "if f.ensemble != 0 && view { DoubleMode::Ensemble }" in G
+    # Lane tables follow PLAYER identity, not the left/right zone, and the
+    # synthetic seventh key may only be handed to a Player zone.
+    assert "let table = Self::lane_table_for(&zones, zone, kb);" in M
+    assert "for z in zones.iter().flatten().copied() {" in M
+    # Challenging a two-zone replay uses the CHOSEN side's frozen lane_first,
+    # not the current key-count setting, for opponent edge injection.
+    assert "opp.file.env.get(side as usize)" in G
+    # Synthetic seventh keys belong to one play only.
+    assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in M
+    assert "center_in(out, play.zone_labels[zone]" in R
+    assert "2P 玩家名" in R
+    assert "Draw::Cover { song: si, x: dx + 12.0" in R
+    assert "let use_thumb = want_thumb;" in G
 
-    # Equivalent simulation of the two event streams.
+    # Equivalent simulation of both keyboards' two event streams.
     tables = {0: [f"K{i}" for i in range(7)],
               1: [f"K{i}" for i in range(7)]}   # identical bindings are allowed
 
-    def fill_lane(name, raw_held, last_zone):
+    def fill_lane(pk, name, raw_held, last_zone, filled):
         counts = [0, 0]
         for z in raw_held.values():
-            # raw_held holds (device, key) -> zone; keys are lane names here
             counts[z] += 1
-        cand = [(z, tables[z].index(name)) for z in (0, 1) if name in tables[z]]
+        cand = [(z, tables[z].index(name)) for z in (0, 1)
+                if name in tables[z] and (z, pk) not in filled]
         cand.sort(key=lambda ci: (-counts[ci[0]], -int(ci[0] == last_zone), ci[0]))
         return cand[0] if cand else None
 
     def simulate(events):
         raw_held = {}      # (device, key) -> zone
         q = []             # raw edges awaiting a window partner
-        filled = {}        # synthetic press -> (zone, lane)
-        emitted = []       # (zone, lane, down)
+        filled = {}        # (zone, key) -> lane index
+        emitted = []
         held = set()       # window path is device-oblivious
         last_zone = None
         for e in events:
+            if e[0] == "rep":
+                continue                  # key.repeat: never pairs or fills
             if e[0] == "raw":
                 _, dev, k, down, z = e
                 if down:
-                    if (dev, k) in raw_held:
-                        continue
+                    if (dev, k) in raw_held: continue
                     raw_held[(dev, k)] = z
                 else:
-                    if raw_held.pop((dev, k), None) is None:
-                        continue
+                    if raw_held.pop((dev, k), None) is None: continue
                 emitted.append((z, tables[z].index(k), down))
                 last_zone = z
                 q.append((k, down, z))
@@ -583,70 +630,58 @@ def check_nkro_seventh_key():
             if pos is not None:
                 _, _, z = q.pop(pos)
                 last_zone = z
-                continue                 # raw already emitted this edge
-            if not edge:
-                continue                 # auto-repeat / 2nd keyboard same key
+                continue
+            second = any(fk == k for _, fk in filled)
+            if not edge and not second: continue
             if down:
-                lane = fill_lane(k, raw_held, last_zone)
+                lane = fill_lane(k, k, raw_held, last_zone, filled)
                 if lane is None: continue
-                filled[k] = lane
+                filled[(lane[0], k)] = lane[1]
             else:
-                lane = filled.pop(k, None)
-                if lane is None:
-                    lane = fill_lane(k, raw_held, last_zone)
+                key = next((fk for fk in filled if fk[1] == k), None)
+                if key is not None:
+                    lane = (key[0], filled.pop(key))
+                else:
+                    lane = fill_lane(k, k, raw_held, last_zone, filled)
                     if lane is None: continue
             emitted.append((lane[0], lane[1], down))
         return emitted, filled
 
     keys = [f"K{i}" for i in range(7)]
-    # One keyboard, 7 simultaneous lane keys: raw gets 6, window gets 7.
+    # Two keyboards, identical bindings, interleaved: each sends six raw edges
+    # and seven window edges. The window stream has no device id, so the
+    # second keyboard's identical keys report edge=false.
     ev = [("raw", "A", k, True, 0) for k in keys[:6]]
+    ev += [("raw", "B", k, True, 1) for k in keys[:6]]
     ev += [("win", k, True, True) for k in keys]
-    out1, filled1 = simulate(ev)
-    assert len(out1) == 7 and len({(z, i) for z, i, _ in out1}) == 7
-    assert all(z == 0 for z, _, _ in out1) and filled1.get("K6") == (0, 6)
-
-    # The real failure: 1P plays a 7-key chord while 2P interleaves two keys,
-    # so the most recent raw edge belongs to zone 1. Ranking by the full 6-slot
-    # report keeps the missing key in zone 0 (the old "last raw zone" gave 1).
-    ev = [("raw", "A", k, True, 0) for k in keys[:6]]
-    ev += [("raw", "B", "K0", True, 1), ("raw", "B", "K1", True, 1)]
-    ev += [("win", "K0", True, True), ("win", "K1", True, True)]
-    ev += [("win", "K0", True, False), ("win", "K1", True, False)]
-    ev += [("win", k, True, True) for k in keys[2:]]
+    ev += [("win", k, True, False) for k in keys]   # 2nd keyboard, same keys
     out, filled = simulate(ev)
-    assert ("win", "K6", True, True) in ev
-    last = [x for x in out if x == (0, 6, True)]
-    assert len(last) == 1, out
-    assert (1, 6, True) not in out
-    assert filled.get("K6") == (0, 6)
-    # Old behaviour for contrast: last raw zone was 1.
-    assert fill_lane("K6", {"A": 0}, 1)[0] == 0   # full report wins over tie-break
+    assert (0, 6, True) in out and (1, 6, True) in out, out
+    assert filled == {(0, "K6"): 6, (1, "K6"): 6}, filled
+    assert len(out) == 14, out
 
-    # Releases: the filled press keeps its zone even after the other six keys
-    # are up and the raw-held counts have dropped to zero.
+    # Releases: each filled press keeps its own zone even after every raw
+    # report is empty and the held counts have dropped to zero.
     rel = [("raw", "A", k, False, 0) for k in keys[:6]]
-    rel += [("raw", "B", "K0", False, 1), ("raw", "B", "K1", False, 1)]
-    rel += [("win", k, False, True) for k in keys[:6]]
-    rel += [("win", "K0", False, False), ("win", "K1", False, False)]
-    rel += [("win", "K6", False, True)]
+    rel += [("raw", "B", k, False, 1) for k in keys[:6]]
+    rel += [("win", k, False, True) for k in keys]
+    rel += [("win", k, False, False) for k in keys]
     out2, filled2 = simulate(ev + rel)
-    assert (0, 6, False) in out2 and (1, 6, False) not in out2
-    assert "K6" not in filled2
+    assert (0, 6, False) in out2 and (1, 6, False) in out2
+    assert filled2 == {}
+    # Auto-repeat while BOTH seventh keys are held is the real trap: without
+    # the key.repeat check, `second` is true and the other zone would get a
+    # phantom lane press. The explicit repeat marker is ignored outright.
+    assert simulate(ev + [("rep", "K6", True, False)])[0] == out
+    assert simulate(ev + [("win", "K6", True, False)])[0] == out
+    # Ordinary auto-repeat with no filled entry must not synthesise a lane.
+    assert simulate(ev + [("win", "K0", True, False)])[0] == out
 
-    # Two keyboards pressing the SAME key: two raw edges, two window events,
-    # no synthetic edge, each zone kept independent.
-    ev3 = [("raw", "A", "K0", True, 0), ("raw", "B", "K0", True, 1),
-           ("win", "K0", True, True), ("win", "K0", True, False)]
-    out3, filled3 = simulate(ev3)
-    assert [z for z, _, _ in out3] == [0, 1] and filled3 == {}
-
-    # Held mask: the synthetic press is paired, so its lane_down bit is set
-    # without re-guessing a zone every frame.
-    mask = {(z, i) for z, i, down in out1 if down}
-    mask |= set(filled1.values())
-    assert len(mask) == 7 and (0, 6) in mask
-    print("  ok 7-key NKRO chord: full-report zone + paired release; interleaved 2P kept")
+    # Held mask: both synthetic presses appear, keyed by zone as well.
+    mask = {(z, i) for z, i, _ in out}
+    mask |= {(z, i) for (z, _), i in filled.items()}
+    assert (0, 6) in mask and (1, 6) in mask
+    print("  ok 7th key on BOTH keyboards; paired releases; auto-repeat ignored")
 
 def main():
     checks = [check_engine_wiring, check_input_wiring, check_ui_wiring,

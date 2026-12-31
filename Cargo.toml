@@ -22,6 +22,7 @@ game = [
     "dep:arboard",
     "dep:windows",
     "dep:zip",
+    "dep:libc",
 ]
 
 [dependencies]
@@ -54,7 +55,13 @@ windows = { version = "0.101", optional = true, features = [
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio",
     "Win32_System_Com",
+    "Win32_System_Time",
+    "Win32_System_Diagnostics_Debug",
 ] }
+
+# Local-time conversion for the replay save timestamp on non-Windows hosts.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dependencies.rodio]
 version = "0.23"

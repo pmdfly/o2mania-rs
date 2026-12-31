@@ -36,6 +36,20 @@ jobs:
         shell: pwsh
         run: cargo build --release --no-default-features --bin ojninfo
 
+      - name: Verify embedded icon
+        shell: pwsh
+        run: |
+          $exe = 'target\release\o2mania-rs.exe'
+          Add-Type -Namespace Win32 -Name Shell -MemberDefinition @'
+          [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+          public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+          '@
+          # -1 returns the number of icon groups. A missing RT_GROUP_ICON (or
+          # an rc.exe that never ran) means Icon::from_resource fails at runtime
+          # and the portable zip ships an unbranded window and taskbar entry.
+          if ([Win32.Shell]::ExtractIconEx($exe, -1, $null, $null, 0) -lt 1) { throw "$exe has no icon" }
+          if ((Get-Item $exe).VersionInfo.ProductName -ne 'o2mania-rs') { throw "$exe has no version details" }
+
       - name: Package portable zip
         shell: pwsh
         run: |
