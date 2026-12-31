@@ -189,7 +189,7 @@ def check_format():
     assert table < hl, "header_len computed before the segment table"
     assert "if c.p != hl" in REPLAY
     # Every encoder has a matching decoder and vice versa.
-    for name in ["env", "chart", "events", "resources"]:
+    for name in ["env", "chart", "events"]:
         assert "fn seg_%s" % name in REPLAY and "fn parse_%s" % name in REPLAY
     assert "SEG_LANES" not in REPLAY and "LaneSnapshot" not in REPLAY
     assert "lane_snapshots" not in GAME and "lane_snapshots" not in REPLAY
@@ -413,7 +413,7 @@ def check_dedup_and_zip():
     assert "pub fn ensure_library" in REPLAY_UI
     assert "relative_declarations" in REPLAY_UI
     # Replay import dedups silently; song duplicates come back as one prompt.
-    assert "start_import(app, picked, d.clone(), false);" in GAME
+    assert "request_import(app, picked, kind);" in GAME
     assert "let target = default_import_target(app);" in GAME
     assert "let picked = if kind == IMPORT_REPLAY { replays } else { songs };" in GAME
     assert "if kind == IMPORT_SONG && app.replay_ui.import_new_lib" in GAME
@@ -429,11 +429,12 @@ def check_batch_and_ui():
     assert '"同时导出歌曲与谱面"' in RENDER
     assert "with_resources" in REPLAY_UI and "export_with_resources" in RENDER
     assert "pub fn export_replays" in REPLAY_UI
-    # Exporting with resources must actually write the manifest, or an import
-    # cannot pair the copied song files back with the replay.
-    assert "f.resources = entries.iter().filter(" in REPLAY_UI
-    assert "fn collect_resources" in REPLAY_UI
-    assert "if dir == root { continue; }" in REPLAY_UI
+    # Exporting with songs places a replay copy inside its own song folder,
+    # so import can find the chart beside the .omr without a manifest.
+    assert "for (target, folder) in &targets {" in REPLAY_UI
+    assert "unique_path(&dest.join(folder).join(name))" in REPLAY_UI
+    assert "pub fn beside_song_files" in REPLAY_UI
+    assert "pub fn song_present" in REPLAY_UI
 
 
 def check_review_fixes():
@@ -478,7 +479,7 @@ def check_review_fixes():
     assert REPLAY.count("pub zone: u8,") == 1
     assert "pub challenge_source" not in GAME
     assert "pub const VERSION: u32 = 1;" in REPLAY
-    assert "pub const MAX_SEGMENTS: usize = 4;" in REPLAY
+    assert "pub const MAX_SEGMENTS: usize = 3;" in REPLAY
     # Comments must not claim features that are not wired.
     assert "reuses `lib_ui.export`" not in GAME
     assert "so a selection replay can rebuild held keys" not in REPLAY
@@ -722,10 +723,12 @@ def check_multi_select_set():
     assert "let bytes = replay::encode(file)" in REPLAY_UI
     assert "let id = replay::crc32(&bytes);" in REPLAY_UI
     assert REPLAY_UI.count("replay::encode(file)") == 1
-    # The set position is recorded in the frozen env and shown in the detail.
-    assert "env.set_index = p.set_index as u16;" in GAME
-    assert "env.set_total = p.set_total as u16;" in GAME
-    assert 'format!("连播 {} / {}", e.set_index, e.set_total)' in RENDER
+    # The set position is NOT frozen into the replay: the detail panel no
+    # longer reports 单曲 / 连播, and the format keeps no set fields.
+    assert "env.set_index" not in GAME and "env.set_total" not in GAME
+    assert "pub set_index: u16" not in REPLAY and "pub set_total: u16" not in REPLAY
+    assert "连播 {} / {}" not in RENDER
+    assert "随附文件" not in RENDER and "资源 {}" not in RENDER
 
     # --- equivalent simulation: one file per song, no collisions ---
     EXT = "omr"
@@ -753,10 +756,13 @@ def check_extension_and_display_name():
     """`.omr` extension; default name has [key count] between level and judge."""
     # --- extension: one constant drives scan / save / import / export ---
     assert 'pub const EXT: &str = "omr";' in REPLAY_UI
-    assert "if p.extension().and_then(|x| x.to_str()) != Some(EXT)" in REPLAY_UI
+    # Every `.omr` test is case-insensitive, including the scan / collect /
+    # copy-tree filters that used to compare against the exact lowercase EXT.
+    assert REPLAY_UI.count("eq_ignore_ascii_case(EXT)") >= 3
+    assert '!= Some(EXT)' not in REPLAY_UI
     assert 'format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms)' in REPLAY_UI
     assert "if ext == EXT {" in REPLAY_UI
-    assert 'use crate::replay::{self, ReplayFile, ResourceEntry};' in REPLAY_UI
+    assert 'use crate::replay::{self, ReplayFile};' in REPLAY_UI
     for text, name in [(REPLAY_UI, "replay_ui.rs"), (REPLAY, "replay.rs"),
                        (GAME, "game.rs"), (RENDER, "render.rs"),
                        (MAIN, "main.rs")]:
@@ -870,9 +876,8 @@ def check_review_manifest_and_labels():
     assert "let folders = game::export_folder_names(" in REPLAY_UI
     assert "let folder_of = |i: usize| folders.iter().find(|(k, _)| *k == i)" in REPLAY_UI
     assert "targets.push((target, (*idx).and_then(folder_of)));" in REPLAY_UI
-    assert "let prefix = folder.as_ref().map(|x| format!(\"{x}/\"));" in REPLAY_UI
-    assert 'map_or(false, |p| e.rel_path.starts_with(p.as_str()))' in REPLAY_UI
-    assert "f.resources = entries.iter().filter(" in REPLAY_UI
+    assert "if with_resources {" in REPLAY_UI
+    assert "pub fn song_present" in REPLAY_UI
     # The two paths share ONE naming function; no duplicated safe-name logic.
     assert GAME.count("while !used.insert(folder.clone())") == 1
     assert "while !used.insert(folder.clone())" not in REPLAY_UI
@@ -885,7 +890,7 @@ def check_review_manifest_and_labels():
     assert "osu! `.osr` uses integer" in REPLAY
     assert "`difficulty` is `None` for formats with no EX/NM/HD sections" in REPLAY
     assert "an AUTO set records none" in GAME
-    assert "each exported replay" in REPLAY_UI
+    assert "each replay copy" in REPLAY_UI
     # Dead wrapper removed; the two real pieces stay.
     assert "pub fn shuffle_lanes" in CHART
     assert "pub fn lane_permutation" in CHART and "pub fn apply_lane_perm" in CHART
@@ -958,9 +963,8 @@ def check_review_labels_and_zip_caps():
     assert "(e.size() as usize).min(8 * 1024 * 1024)" in REPLAY_UI
     assert "if buf.len() as u64 > MAX_ZIP_BYTES" in REPLAY_UI
     assert "if unpacked.is_err() { let _ = fs::remove_dir_all(&dest); }" in REPLAY_UI
-    # Dead retain removed: collect_resources already skips top-level files.
+    # No resource manifest to trim; the old dead retain is gone.
     assert "entries.retain(" not in REPLAY_UI and "target_paths" not in REPLAY_UI
-    assert 'if dir == root { continue; }' in REPLAY_UI
 
     # --- equivalent simulation of the u64 cap wrap this fix removes ---
     sizes = [2**64 - 1, 1]   # u64 sum wraps to 0
@@ -1355,7 +1359,7 @@ def check_review_results_dialog():
     assert "the difference still needs" not in GAME
     assert "button writes them; leaving the results screen discards them silently" in GAME
     assert "回放观看\n    // 时隐藏中间的「保存回放」" in RENDER
-    assert "Resources accompanying a replay dedup silently" in REPLAY_UI
+    assert "Companion song folders were already classified and grouped" in REPLAY_UI
 
     # Equivalent simulation: three Esc presses close focus, dialog, screen.
     def esc(state):
@@ -1430,6 +1434,113 @@ def check_restart_entry_points():
     assert not outcome("button", False)[0]
 
 
+def check_per_kind_library_pick():
+    """A mixed batch asks once per song kind; a kind with no library of its
+    own is refused instead of being redirected into the other kind's."""
+    assert "pub struct LibPickGroup" in GAME
+    assert "pub groups: Vec<LibPickGroup>," in GAME
+    assert "pub folder_targets: HashMap<PathBuf, PathBuf>," in REPLAY_UI
+    assert "app.import_targets = targets;" in GAME
+    assert "Action::LibPickConfirm =>" in GAME
+    assert "Action::LibPick(g, i) =>" in GAME
+    assert ".is_none_or(|p| p.groups.iter().any(|g| g.choice.is_none()))" in GAME
+    assert "let options = enabled_libs_of(app, want);" in GAME
+    assert "缺少{}曲库，{} 首歌曲、{} 个回放未导入" in GAME
+    assert "谱面歌曲与无谱面歌曲分别选择各自的曲库。" in RENDER
+    assert "Action::LibPick(gi as u8, i as u8)" in RENDER
+    assert "ctx.folder_targets.get(dir)" in REPLAY_UI
+    assert "未选择{}曲库：{}" in REPLAY_UI
+    # No silent cross-kind redirect remains.
+    assert "ctx.libraries.iter().find(|l| l.enabled && l.kind == want)" not in REPLAY_UI
+    assert "fn target_kind" not in REPLAY_UI
+
+    # Equivalent simulation: two kinds, one library each, plus a kind with no
+    # library. Only the covered kinds reach the worker; each folder carries
+    # the root chosen for its OWN kind.
+    kinds = ["谱面歌曲", "谱面歌曲", "无谱面歌曲", "无谱面歌曲"]
+    libs = {"谱面歌曲": ["Songs"], "无谱面歌曲": ["Audio"]}
+    groups = {}
+    for k in kinds:
+        groups.setdefault(k, []).append(k[:2] + str(len(groups.get(k, []))))
+    items, targets, notices = [], {}, []
+    for want, folders in groups.items():
+        options = libs.get(want, [])
+        if not options:
+            notices.append("缺少%s曲库，%d 首歌曲及其回放未导入" % (want, len(folders)))
+            continue
+        items.extend(folders)
+        for f in folders:
+            targets[f] = options[0]
+    assert set(targets.values()) == {"Songs", "Audio"}
+    assert all(targets[f] == libs[k][0] for k, fs in groups.items()
+               for f in fs if k in libs)
+    # A third kind with no library contributes nothing at all.
+    groups["未知"] = ["x"]
+    for want, folders in groups.items():
+        if not libs.get(want):
+            notices.append("缺少%s曲库" % want)
+    assert len([n for n in notices if n.startswith("缺少未知")]) == 1
+    assert "x" not in items
+    print("  ok 分别询问曲库；缺曲库的类型不导入")
+
+
+def check_import_entry_points():
+    """Both import buttons and drag-and-drop go through the same per-kind
+    picker; no silent state loss on an early confirm or a cancelled duplicate."""
+    assert "request_import(app, picked, kind);" in GAME
+    assert "request_import(app, all, 0);" in GAME
+    assert "start_import(app, picked, d.clone(), false);" not in GAME
+    # No enabled library at all: refuse the batch with the "add a library"
+    # notice (the earlier single-target picker dropped this).
+    assert "请先添加曲库再导入歌曲" in GAME
+    assert "请先添加曲库，再导入含歌曲的回放" in GAME
+    assert "if !by_kind.is_empty() && !app.libraries.iter().any(|l| l.enabled)" in GAME
+    # Confirm must not take the picker before checking every group.
+    assert ".is_none_or(|p| p.groups.iter().any(|g| g.choice.is_none()))" in GAME
+    assert "let Some(pick) = app.lib_pick.take()" in GAME
+    # Cancelling the duplicate prompt clears the still-pending choices.
+    assert "app.import_targets.clear();" in GAME
+    assert "app.import_warnings.clear();" in GAME
+    assert GAME.count("app.import_warnings.clear();") >= 4
+    # Picker geometry stays inside a small viewport.
+    assert ".take(6).map(|l| crate::library::resolve(&l.path))" in GAME
+    assert "let ph = (150.0 + rows as f32 * 36.0).min(vp.h - 40.0);" in RENDER
+    # Dead fields / parameters from the previous picker.
+    assert "pub kind: u8," not in GAME[GAME.index("pub struct LibPick"):][:400]
+    assert "pub replays: Vec<PathBuf>," not in GAME
+    assert "fn import_song_folder(ctx: &ImportCtx, dir: &Path, files: &[PathBuf]," in REPLAY_UI
+    assert "pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], force: bool," in REPLAY_UI
+    assert "import_batch(&ctx, &items, force, Some(&d))" in GAME
+
+    # Equivalent simulation: a mixed folder picked through the SONG button.
+    # Both kinds enter the picker and neither is copied back into its parent.
+    groups = {"谱面歌曲": ["charts/a"], "无谱面歌曲": ["audio/b"]}
+    src = "/pick"
+    libs = {"谱面歌曲": ["/charts_lib"], "无谱面歌曲": ["/audio_lib"]}
+    picker_groups, targets = [], {}
+    for want, folders in groups.items():
+        options = libs.get(want, [])
+        if not options:
+            continue
+        picker_groups.append((want, folders, options))
+        for f in folders:
+            targets[f] = options[0]
+    assert len(picker_groups) == 2
+    assert all(t != src for t in targets.values())
+    assert targets["charts/a"] == "/charts_lib"
+    assert targets["audio/b"] == "/audio_lib"
+    # An early confirm on an unchosen group leaves the picker intact.
+    choices = [None, None]
+    def confirm(groups, choices):
+        if any(c is None for g, c in zip(groups, choices)):
+            return "picker-still-open", {}
+        return "started", {f: g[2][c] for g, c in zip(groups, choices)
+                           for f in g[1]}
+    assert confirm(picker_groups, choices)[0] == "picker-still-open"
+    assert confirm(picker_groups, [0, 0]) == ("started", targets)
+    print("  ok 按钮导入走同一分组询问；提前确定不丢弹窗")
+
+
 def main():
     checks = [check_wiring, check_format, check_frame_rates, check_drag_playback,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
@@ -1438,7 +1549,8 @@ def main():
               check_review_manifest_and_labels, check_review_labels_and_zip_caps,
               check_no_phantom_miss, check_replay_scrollbar,
               check_import_naming_and_replay_set, check_review_results_dialog,
-              check_restart_entry_points]
+              check_restart_entry_points, check_per_kind_library_pick,
+              check_import_entry_points]
     for c in checks:
         c()
         print("  ok", c.__name__)

@@ -9,9 +9,10 @@
 
 use crate::game::{self, App};
 use crate::library::{exe_dir, Library, LibraryKind};
-use crate::replay::{self, ReplayFile, ResourceEntry};
+use crate::replay::{self, ReplayFile};
 use crate::songdb::SongEntry;
 use crate::tags::song_files;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,18 +21,26 @@ pub const EXT: &str = "omr";
 pub const MAX_ZIP_ENTRIES: usize = 100_000;
 pub const MAX_ZIP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-pub fn replay_dir() -> PathBuf { exe_dir().join("replay") }
+pub fn replay_dir() -> PathBuf { exe_dir().join("assets").join("replay") }
 
 /// Sendable snapshot for the import worker: dedup needs the song list and the
-/// enabled libraries, but never the audio device or the whole `App`.
+/// enabled libraries, and each song folder needs its chosen destination;
+/// never the audio device or the whole `App`.
 #[derive(Clone, Default)]
 pub struct ImportCtx {
     pub songs: Vec<SongEntry>,
     pub libraries: Vec<Library>,
+    /// Destination library root chosen for each song folder. A mixed batch
+    /// asks once per song kind, so the worker needs per-folder targets rather
+    /// than a single directory for the whole batch.
+    pub folder_targets: HashMap<PathBuf, PathBuf>,
 }
 
 pub fn ctx(app: &App) -> ImportCtx {
-    ImportCtx { songs: app.songs.clone(), libraries: app.libraries.clone() }
+    ImportCtx {
+        songs: app.songs.clone(), libraries: app.libraries.clone(),
+        folder_targets: app.import_targets.clone(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,7 +61,8 @@ pub fn scan(app: &App) -> Vec<ReplayRow> {
     let mut out: Vec<ReplayRow> = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some(EXT) { continue; }
+        if !p.extension().and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case(EXT)) { continue; }
         let Ok(bytes) = fs::read(&p) else { continue };
         // A modified / unsupported file is refused with a notice, not shown.
         let Ok(f) = replay::decode(&bytes) else { continue };
@@ -161,9 +171,9 @@ pub fn delete(paths: &[PathBuf]) {
 }
 
 /// Export selected replays. With `with_resources` the songs' files are copied
-/// via `export_songs` (safe names + `_2` avoidance) and each exported replay
-/// gets ONLY its own song's resources in its manifest, so importing a single
-/// replay never drags in the other songs of the same export batch.
+/// via `export_songs` (safe names + `_2` avoidance), and each replay copy is
+/// ALSO placed inside its own song's folder. Import then finds the chart and
+/// song files next to the replay without any manifest in the file itself.
 pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
                       with_resources: bool) -> Result<usize, String> {
     fs::create_dir_all(dest).map_err(|e| format!("无法创建导出目录: {e}"))?;
@@ -188,41 +198,51 @@ pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
     if with_resources {
         let indices: Vec<usize> = row_idx.iter().flatten().copied().collect();
         let _ = game::export_songs(app, dest, &indices);
-        let mut entries: Vec<ResourceEntry> = Vec::new();
-        collect_resources(dest, dest, &mut entries);
-        // The program is the only writer of a replay; rewriting the exported
-        // copy refreshes its CRC and leaves the installed filename untouched.
         for (target, folder) in &targets {
-            let bytes = fs::read(target).map_err(|e| e.to_string())?;
-            let Ok(mut f) = replay::decode(&bytes) else { continue };
-            let prefix = folder.as_ref().map(|x| format!("{x}/"));
-            f.resources = entries.iter().filter(|e| prefix.as_ref()
-                .map_or(false, |p| e.rel_path.starts_with(p.as_str()))).cloned().collect();
-            let fresh = replay::encode(&f).map_err(|e| e.to_string())?;
-            fs::write(target, fresh).map_err(|e| e.to_string())?;
+            let Some(folder) = folder else { continue };
+            let Some(name) = target.file_name() else { continue };
+            let _ = fs::copy(target, unique_path(&dest.join(folder).join(name)));
         }
     }
     Ok(n)
 }
 
-/// Walk the song subdirectories under `root` and record every regular file's
-/// relative path. Top-level files are the exported replay copies (and anything
-/// else the user already had there), not song resources. Import pairs by path
-/// and stats the files itself, so no size or mtime is stored here.
-fn collect_resources(root: &Path, dir: &Path, out: &mut Vec<ResourceEntry>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            collect_resources(root, &p, out);
-            continue;
+/// The chart and its song files are already in an enabled library: byte
+/// identity decides, never a guessed name or the replay's own manifest.
+pub fn song_present(ctx: &ImportCtx, f: &ReplayFile) -> bool {
+    let rel = Path::new(&f.chart.rel_path);
+    if rel.is_absolute() || f.chart.rel_path.contains("..") { return false }
+    for lib in ctx.libraries.iter().filter(|l| l.enabled) {
+        let p = crate::library::resolve(&lib.path).join(rel);
+        if let Ok(md) = fs::metadata(&p) {
+            if md.len() == f.chart.size && partial_fingerprint(&p) == f.chart.fingerprint {
+                // When the song table knows this chart, its companion files
+                // (OJM / keysounds / eyecatch / ...) must all be present too.
+                return ctx.songs.iter().find(|s| s.path == p)
+                    .map_or(true, |s| song_files(s).iter().all(|q| q.is_file()));
+            }
         }
-        if dir == root { continue; }
-        let Ok(rel) = p.strip_prefix(root) else { continue };
-        out.push(ResourceEntry {
-            rel_path: rel.to_string_lossy().replace('\\', "/"),
-        });
     }
+    false
+}
+
+/// Files beside the replay that belong to its song: the chart named by the
+/// recorded identity plus any other regular file in the same folder. Replay
+/// exports place a copy of the .omr inside the exported song folder, so this
+/// is the only transport shape that needs to be recognised.
+pub fn beside_song_files(f: &ReplayFile, dir: &Path) -> Option<Vec<PathBuf>> {
+    let rel = Path::new(&f.chart.rel_path);
+    if rel.is_absolute() || f.chart.rel_path.contains("..") { return None }
+    let chart = dir.join(rel.file_name()?);
+    if !chart.is_file() { return None }
+    if fs::metadata(&chart).ok()?.len() != f.chart.size
+        || partial_fingerprint(&chart) != f.chart.fingerprint { return None }
+    let files: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten()
+        .map(|e| e.path()).filter(|q| q.is_file()
+            && !q.extension().and_then(|x| x.to_str())
+                .map_or(false, |e| e.eq_ignore_ascii_case(EXT))).collect();
+    if files.is_empty() { return None }
+    Some(files)
 }
 
 fn unique_path(p: &Path) -> PathBuf {
@@ -343,9 +363,10 @@ pub struct ImportOutcome {
 
 /// `force=true` imports duplicate song folders under the `_2` rule (the
 /// "continue" answer); `force=false` skips them. Replay files themselves are
-/// always deduplicated by content, independent of `force`.
-pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], target: &Path,
-                    force: bool, counter: Option<&std::sync::Arc<std::sync::atomic::AtomicUsize>>)
+/// always deduplicated by content, independent of `force`. Song destinations
+/// come from `ctx.folder_targets`, chosen per song kind before the worker.
+pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], force: bool,
+                    counter: Option<&std::sync::Arc<std::sync::atomic::AtomicUsize>>)
     -> ImportOutcome {
     use std::sync::atomic::Ordering::Relaxed;
     let mut out = ImportOutcome::default();
@@ -375,10 +396,13 @@ pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], target: &Path,
             };
             // Verify structure + checksum before any copy, then dedup by
             // content (an identical replay is never duplicated).
-            let f = match replay::decode(&bytes) {
-                Ok(f) => f,
-                Err(e) => { out.errors.push(format!("回放导入失败: {e}")); continue }
-            };
+            if let Err(e) = replay::decode(&bytes) {
+                out.errors.push(format!("回放导入失败: {e}"));
+                continue;
+            }
+            // Companion song folders were already classified and grouped by
+            // `request_import`; importing them here a second time would copy
+            // the same folder twice under different names.
             let rd = replay_dir();
             let _ = fs::create_dir_all(&rd);
             let already = fs::read_dir(&rd).ok().into_iter().flatten().flatten()
@@ -390,19 +414,6 @@ pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], target: &Path,
                     continue;
                 }
             }
-            // Resource manifest pairs by relative path, never by guessed name.
-            // Resources accompanying a replay dedup silently; song folders
-            // themselves are offered the one aggregated prompt afterwards.
-            if !f.resources.is_empty() {
-                let root = p.parent().unwrap_or(target);
-                for r in &f.resources {
-                    let rp = root.join(&r.rel_path);
-                    if !rp.is_file() || find_duplicate(ctx, &[rp.clone()]).is_some() { continue }
-                    let dst = target.join(&r.rel_path);
-                    if let Some(par) = dst.parent() { let _ = fs::create_dir_all(par); }
-                    let _ = fs::copy(&rp, &dst);
-                }
-            }
             out.replays += 1;
             continue;
         }
@@ -410,33 +421,69 @@ pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], target: &Path,
             let Ok(rd) = fs::read_dir(&p) else { continue };
             let files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|x| x.is_file()).collect();
             if files.is_empty() { continue }
-            let dup = find_duplicate(ctx, &files);
-            if dup.is_some() && !force {
-                out.duplicates.push(p.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                out.duplicate_items.push(p.clone());
-                continue;
-            }
-            let name = p.file_name().unwrap_or_default();
-            let dst = unique_path(&target.join(name));
-            if let Err(e) = copy_tree(&p, &dst) {
-                out.errors.push(format!("歌曲导入失败: {e}"));
-                continue;
-            }
-            // Absolute declarations in generated charts must be relativised.
-            relativise_generated(&dst);
-            out.songs += 1;
+            import_song_folder(ctx, &p, &files, force, &mut out);
         }
     }
     out
 }
 
+/// Chart formats and no-chart audio songs must not be mixed into one library.
+pub fn folder_kind(files: &[PathBuf]) -> Option<LibraryKind> {
+    let has_chart = files.iter().any(|p| {
+        let e = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+        ["ojn", "bms", "bme", "bml", "bmson", "pt", "vos", "vow"]
+            .iter().any(|x| e.eq_ignore_ascii_case(x))
+    });
+    if has_chart { Some(LibraryKind::Chart) }
+    else if files.iter().any(|p| crate::tags::is_song_audio(p)) {
+        Some(LibraryKind::Song)
+    } else { None }
+}
+
+fn import_song_folder(ctx: &ImportCtx, dir: &Path, files: &[PathBuf],
+                      force: bool, out: &mut ImportOutcome) {
+    // A mixed batch asks once per song kind; each folder carries the library
+    // the user chose for its own kind. Never redirect to another library:
+    // `request_import` already refused the whole kind when none matched.
+    let want = folder_kind(files);
+    let dst_root = match ctx.folder_targets.get(dir) {
+        Some(p) => p.clone(),
+        None => {
+            out.errors.push(format!("未选择{}曲库：{}",
+                if want == Some(LibraryKind::Song) { "无谱面歌曲" } else { "谱面" },
+                dir.display()));
+            return;
+        }
+    };
+    let dup = find_duplicate(ctx, files);
+    if dup.is_some() && !force {
+        out.duplicates.push(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        out.duplicate_items.push(dir.to_path_buf());
+        return;
+    }
+    let name = dir.file_name().unwrap_or_default();
+    let dst = unique_path(&dst_root.join(name));
+    if let Err(e) = copy_tree(dir, &dst) {
+        out.errors.push(format!("歌曲导入失败: {e}"));
+        return;
+    }
+    // Absolute declarations in generated charts must be relativised.
+    relativise_generated(&dst);
+    out.songs += 1;
+}
+
+/// A song folder exported together with its replay also holds a copy of the
+/// `.omr`; do not drag replay files into the library when importing it.
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for e in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
         let p = e.path();
         let q = dst.join(e.file_name());
         if p.is_dir() { copy_tree(&p, &q)?; }
-        else { fs::copy(&p, &q).map_err(|e| e.to_string())?; }
+        else if !p.extension().and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case(EXT)) {
+            fs::copy(&p, &q).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

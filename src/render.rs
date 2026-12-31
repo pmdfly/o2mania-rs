@@ -1686,9 +1686,9 @@ fn draw_libraries(
             let text = if app.lib_ui.replay_export {
                 "导出到此文件夹"
             } else if app.lib_ui.import_kind == crate::game::IMPORT_SONG {
-                "导入歌曲到此文件夹"
+                "从此文件夹导入歌曲"
             } else {
-                "导入回放到此文件夹"
+                "从此文件夹导入回放"
             };
             button(out, hits, text, [w - 288.0, 98.0, 160.0, 36.0], Action::ReplayImportConfirm, skin, mouse);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
@@ -2089,7 +2089,9 @@ fn draw_keybinds(
     for (row, (title, base)) in [("1P 轨道按键", 0usize), ("2P 轨道按键", SLOT_2P)]
         .iter().enumerate()
     {
-        let dy = row as f32 * 80.0;
+        // 行距按「标题墨迹顶 → 上一行输入框底」留白：字号墨迹向上伸约
+        // 一个字号，80px 行距会让 2P 标题压进 1P 的输入槽。
+        let dy = row as f32 * 100.0;
         label(out, title, px + 30.0, py + 116.0 + dy, TXT_SMALL, skin.dim);
         let lane_label_y = py + 132.0 + dy;
         let lane_box_y = py + 156.0 + dy;
@@ -2107,11 +2109,11 @@ fn draw_keybinds(
             button(out, hits, &name, [x, lane_box_y, lane_bw, 32.0], action, skin, mouse);
         }
     }
-    // 2P 轨道行结束于 py+268，标题下移留出与上行相同的呼吸空间。
-    label(out, "快捷键", px + 30.0, py + 292.0, TXT_SMALL, skin.dim);
+    // 2P 轨道行结束于 py+288，标题与两行之间留出同样的呼吸空间。
+    label(out, "快捷键", px + 30.0, py + 332.0, TXT_SMALL, skin.dim);
     // 16 个快捷键分两列，每列 8 行。2P 槽位不进入这一区。
     let rows = (SLOT_2P - LANES + 1) / 2;
-    let shortcut_y0 = py + 310.0;
+    let shortcut_y0 = py + 350.0;
     for i in LANES..SLOT_2P {
         let k = i - LANES;
         let x = px + 30.0 + (k / rows) as f32 * 380.0;
@@ -2962,6 +2964,7 @@ fn draw_play(
         Some(DoubleMode::VsAuto) => "  自动挑战",
         Some(DoubleMode::Challenge) => "  回放挑战",
         Some(DoubleMode::Ensemble) => "  玩家合奏",
+        None if play.replay.is_some() => "  回放",
         None if play.autoplay => "  自动演奏",
         None => "  玩家演奏",
     });
@@ -3379,8 +3382,9 @@ fn draw_replays(
         let flag = if r.missing { " [谱面缺失]" } else { "" };
         label(out, &format!("{mark}{}{flag}", r.display_name), 36.0, y + 22.0, TXT_SMALL,
               if on { skin.accent } else { skin.text });
-        label(out, &format!("{} · {} 分 · {} 区", r.player_name, r.file.env[0].result.score,
-                           r.file.zone_count), rw - 170.0, y + 22.0, TXT_SMALL, skin.dim);
+        label(out, &format!("{} · {} 分 · {}", r.player_name, r.file.env[0].result.score,
+                           if r.file.zone_count == 2 { "双区" } else { "单区" }),
+              rw - 170.0, y + 22.0, TXT_SMALL, skin.dim);
         hits.push(Hit { rect: [28.0, y, rw, ROWH - 2.0], action: Action::ReplayToggleRow(i) });
     }
     // 详情：环境快照与资源条目数，来自回放的各段，不改播放状态。
@@ -3418,13 +3422,36 @@ fn draw_replays(
     if let Some(i) = detail {
         if let Some(r) = ui.rows.get(i) {
             let e = &r.file.env[0];
-            // The display name is the heading: larger, and without a label.
-            label(out, &r.display_name, dx + 12.0, y0 + 30.0, TXT_LARGE, skin.accent);
+            // Heading: no label, large, and scrolling when too long for the
+            // panel (the same clipped-text path the song list uses).
+            let panel_w = w - dx - 28.0;
+            out.push(Draw::TextClip {
+                text: r.display_name.clone(), x: dx + 12.0, y: y0 + 30.0,
+                w: panel_w - 24.0, size: TXT_LARGE, color: skin.accent, scroll: true,
+            });
+            let speed = (0.2 * e.music_gear as f64).max(0.3);
+            let lanes = format!("{} 键（第 {}–{} 轨）", e.lane_count,
+                                e.lane_first + 1, e.lane_first + e.lane_count);
+            // Grade counts follow the results table's grouping, so one glance
+            // at the panel says the same thing as the end-of-song metrics.
+            let grade_line = if e.judge_mode == 0 {
+                format!("COOL {} · GOOD {} · BAD {} · 失误 {}",
+                        e.result.counts[3], e.result.counts[2],
+                        e.result.counts[1], e.result.miss)
+            } else {
+                format!("MAX100% {} · MAX90~50 {} · MAX40%~10% {} · BREAK {}",
+                        e.result.counts[10],
+                        e.result.counts[5..=9].iter().sum::<u32>(),
+                        e.result.counts[1..=4].iter().sum::<u32>(),
+                        e.result.miss)
+            };
             let mut ly = y0 + 62.0;
             for line_text in [
                 format!("玩家名：{}", r.player_name),
-                if r.file.zone_count == 2 {
-                    format!("2P 玩家名：{}", r.file.player_name_2)
+                if r.file.zone_count == 2 && r.file.pvp != 0 {
+                    format!("双区回放 · 2P 玩家名：{}", r.file.player_name_2)
+                } else if r.file.zone_count == 2 {
+                    "双区回放".into()
                 } else { "单区回放".into() },
                 format!("保存时间：{}", saved_at(r.file.created_unix_ms)),
                 format!("谱面：{}", r.file.chart.rel_path),
@@ -3438,23 +3465,18 @@ fn draw_replays(
                 format!("判定：{} / {}",
                         crate::replay::judge_mode_label(e.judge_mode),
                         crate::replay::judge_diff_label(e.judge_difficulty)),
-                format!("下落 {} / 播放档 {} / 轨道 {}..{}", e.scroll_speed,
-                        e.music_gear, e.lane_first, e.lane_count + e.lane_first),
-                format!("事件 {} / 资源 {} / 区 {}", r.file.events.len(),
-                        r.file.resources.len(), r.file.zone_count),
-                if e.set_total > 1 {
-                    format!("连播 {} / {}", e.set_index, e.set_total)
-                } else {
-                    "单曲".into()
-                },
-                format!("最大连击 {} / MISS {} / 准确率 {:.2}%",
-                        e.result.max_combo, e.result.miss,
-                        e.result.accuracy_e4 as f64 / 100.0),
+                format!("下落速度 {:.2} · 音乐速度 {:.1} 倍 · {}",
+                        e.scroll_speed, speed, lanes),
+                format!("得分 {} · 准确率 {:.2}% · 最大连击 {}",
+                        e.result.score, e.result.accuracy_e4 as f64 / 100.0,
+                        e.result.max_combo),
+                grade_line,
+                format!("输入记录 {} 条", r.file.events.len()),
             ] {
                 label(out, &line_text, dx + 12.0, ly, TXT_SMALL, skin.text);
                 ly += 24.0;
             }
-            // Cover sits right under the max-combo line, using the full cover
+            // Cover sits right under the last line, using the full cover
             // (the same image the Large cover-size setting uses), with no label.
             let rel = std::path::Path::new(&r.file.chart.rel_path);
             if let Some(si) = app.songs.iter().position(|s| s.path.ends_with(rel)) {
@@ -3855,6 +3877,50 @@ fn draw_single_results(out: &mut Frame, r: &crate::game::ResultState, skin: &Ski
     }
 }
 
+/// Destination-library picker shared by song import and replay import with
+/// companion songs. One independent choice per song KIND, so a mixed batch
+/// asks twice and each kind only lists enabled libraries of its own kind.
+fn draw_lib_pick(out: &mut Frame, hits: &mut Hits, app: &App,
+                 skin: &Skin, vp: Viewport, mouse: Mouse) {
+    let Some(pick) = app.lib_pick.as_ref() else { return };
+    backdrop(hits, vp);
+    let rows: usize = pick.groups.iter().map(|g| 1 + g.options.len()).sum();
+    let pw = 480.0;
+    // Two kinds with six libraries each still fit a 768-high window; clamp
+    // anyway so a small viewport cannot push the buttons off screen.
+    let ph = (150.0 + rows as f32 * 36.0).min(vp.h - 40.0);
+    let px = (vp.w - pw) * 0.5;
+    let py = (vp.h - ph) * 0.5;
+    rect(out, px, py, pw, ph, skin.key_cap);
+    label(out, "选择要保存到的曲库", px + 24.0, py + 40.0, TXT_LARGE, skin.accent);
+    label(out, "谱面歌曲与无谱面歌曲分别选择各自的曲库。",
+          px + 24.0, py + 70.0, TXT_SMALL, skin.dim);
+    let mut y = py + 88.0;
+    for (gi, g) in pick.groups.iter().enumerate() {
+        let name = if g.want == crate::library::LibraryKind::Song {
+            "无谱面歌曲"
+        } else { "谱面歌曲" };
+        label(out, &format!("{}（{} 首）", name, g.folders.len()),
+              px + 24.0, y + 16.0, TXT_SMALL, skin.text);
+        y += 30.0;
+        for (i, root) in g.options.iter().enumerate() {
+            let label_name = root.file_name().unwrap_or_default().to_string_lossy();
+            let on = g.choice == Some(i);
+            toggle_button(out, hits, &format!("{}{}", if on { "● " } else { "○ " }, label_name),
+                          [px + 40.0, y, pw - 64.0, 32.0], TXT_SMALL, on,
+                          Action::LibPick(gi as u8, i as u8), skin, mouse);
+            y += 36.0;
+        }
+    }
+    let ready = pick.groups.iter().all(|g| g.choice.is_some());
+    if ready {
+        button(out, hits, "确定", [px + pw - 144.0, py + ph - 48.0, 120.0, 36.0],
+               Action::LibPickConfirm, skin, mouse);
+    }
+    button(out, hits, "取消", [px + 24.0, py + ph - 48.0, 120.0, 36.0],
+           Action::LibPickCancel, skin, mouse);
+}
+
 pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene {
     let mut draws = Frame::new();
     let mut hits = Vec::new();
@@ -3892,5 +3958,6 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
         }
         Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
     }
+    draw_lib_pick(&mut draws, &mut hits, app, skin, vp, mouse);
     Scene { draws, hits, cover_songs, list_visible }
 }

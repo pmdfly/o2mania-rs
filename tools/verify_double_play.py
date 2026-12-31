@@ -470,10 +470,18 @@ def check_play_screen_fixes():
     assert "if players.len() == 1 { return Some(players[0]); }" in MAIN
     assert "单玩家无需识别键盘" in R
     assert "if players > 1 {\n        button(out, hits, \"重新识别\"" in R
-    # 6) keybind panel: 2P lane row must not invade the shortcut heading.
+    # 6) keybind panel: the 2P heading must not invade the 1P input slots.
+    # Glyph ink reaches about one TXT_SMALL above the baseline (16px here).
     assert "let ph = 724.0;" in R
-    assert "label(out, \"快捷键\", px + 30.0, py + 292.0" in R
-    assert "let shortcut_y0 = py + 310.0;" in R
+    assert "let dy = row as f32 * 100.0;" in R
+    assert "label(out, \"快捷键\", px + 30.0, py + 332.0" in R
+    assert "let shortcut_y0 = py + 350.0;" in R
+    row_gap = 100.0
+    p1_slot_bottom = 156.0 + 32.0
+    p2_label_ink_top = 116.0 + row_gap - 16.0
+    assert p2_label_ink_top - p1_slot_bottom >= 8.0, "2P heading overlaps 1P slots"
+    p2_slot_bottom = 156.0 + row_gap + 32.0
+    assert 332.0 - 16.0 - p2_slot_bottom >= 8.0, "shortcut heading overlaps 2P slots"
     # 7) single-song double results: label in the middle, 1P / 2P either side.
     assert "fn draw_double_results(" in R
     assert "center_in(out, \"1P\", [left_x" in R and "center_in(out, \"2P\", [right_x" in R
@@ -542,8 +550,16 @@ def check_nkro_seventh_key():
     assert "self.raw_edges.push_back((Instant::now(), pk, down, zone));" in M
     assert "self.raw_edges.clear();" in M
     assert "self.filled.clear();" in M
-    assert "let second = self.filled.keys().any(|(_, k)| *k == pk);" in M
-    assert "if !edge && !second { return }" in M
+    # A zone whose raw report already holds this key cannot own its NKRO
+    # overflow; and edge=false must not be gated on an existing `filled`
+    # entry (that silently dropped 2P's seventh key).
+    assert "let mut has_key = [false; MAX_ZONES];" in M
+    assert "if n == name { has_key[*z as usize] = true; }" in M
+    assert "|| has_key[z as usize] { continue; }" in M
+    assert "std::cmp::Reverse(self.last_raw_at[*z as usize])," in M
+    assert "last_raw_at: [Option<Instant>; MAX_ZONES]," in M
+    assert "let _ = edge;" in M
+    assert "let second = self.filled.keys().any" not in M
     assert "candidates.sort_by_key(|(z, _)| (" in M
     assert "self.filled.insert((l.0, pk), l.1);" in M
     assert "for (&(z, _), &i) in self.filled.iter()" in M
@@ -588,13 +604,17 @@ def check_nkro_seventh_key():
     tables = {0: [f"K{i}" for i in range(7)],
               1: [f"K{i}" for i in range(7)]}   # identical bindings are allowed
 
-    def fill_lane(pk, name, raw_held, last_zone, filled):
+    def fill_lane(pk, name, raw_held, last_zone, last_at, filled):
         counts = [0, 0]
-        for z in raw_held.values():
+        present = [set(), set()]
+        for (dev, k), z in raw_held.items():
             counts[z] += 1
+            present[z].add(k)
         cand = [(z, tables[z].index(name)) for z in (0, 1)
-                if name in tables[z] and (z, pk) not in filled]
-        cand.sort(key=lambda ci: (-counts[ci[0]], -int(ci[0] == last_zone), ci[0]))
+                if name in tables[z] and (z, pk) not in filled
+                and name not in present[z]]
+        cand.sort(key=lambda ci: (-counts[ci[0]], -last_at[ci[0]],
+                                  -int(ci[0] == last_zone), ci[0]))
         return cand[0] if cand else None
 
     def simulate(events):
@@ -604,7 +624,10 @@ def check_nkro_seventh_key():
         emitted = []
         held = set()       # window path is device-oblivious
         last_zone = None
+        last_at = [0, 0]   # per-zone recency, not one global last zone
+        tick = 0
         for e in events:
+            tick += 1
             if e[0] == "rep":
                 continue                  # key.repeat: never pairs or fills
             if e[0] == "raw":
@@ -616,6 +639,7 @@ def check_nkro_seventh_key():
                     if raw_held.pop((dev, k), None) is None: continue
                 emitted.append((z, tables[z].index(k), down))
                 last_zone = z
+                last_at[z] = tick
                 q.append((k, down, z))
                 continue
             _, k, down, edge = e
@@ -630,19 +654,20 @@ def check_nkro_seventh_key():
             if pos is not None:
                 _, _, z = q.pop(pos)
                 last_zone = z
+                last_at[z] = tick
                 continue
-            second = any(fk == k for _, fk in filled)
-            if not edge and not second: continue
             if down:
-                lane = fill_lane(k, k, raw_held, last_zone, filled)
+                lane = fill_lane(k, k, raw_held, last_zone, last_at, filled)
                 if lane is None: continue
                 filled[(lane[0], k)] = lane[1]
+                last_at[lane[0]] = tick
             else:
-                key = next((fk for fk in filled if fk[1] == k), None)
+                key = min((fk for fk in filled if fk[1] == k),
+                          key=lambda fk: (-last_at[fk[0]], fk[0]), default=None)
                 if key is not None:
                     lane = (key[0], filled.pop(key))
                 else:
-                    lane = fill_lane(k, k, raw_held, last_zone, filled)
+                    lane = fill_lane(k, k, raw_held, last_zone, last_at, filled)
                     if lane is None: continue
             emitted.append((lane[0], lane[1], down))
         return emitted, filled
@@ -676,6 +701,20 @@ def check_nkro_seventh_key():
     assert simulate(ev + [("win", "K6", True, False)])[0] == out
     # Ordinary auto-repeat with no filled entry must not synthesise a lane.
     assert simulate(ev + [("win", "K0", True, False)])[0] == out
+
+    # Only 1P plays a 7-key chord while 2P holds two keys and its raw edges
+    # arrive LAST: the seventh key must still land in 1P, not be stolen by the
+    # most recent raw zone. The other zone's raw report contains this key, so
+    # it is excluded outright.
+    one = [("raw", "A", k, True, 0) for k in keys[:6]]
+    one += [("raw", "B", k, True, 1) for k in keys[:2]]
+    one += [("win", k, True, True) for k in keys[:6]]
+    one += [("win", k, True, False) for k in keys[:2]]
+    one += [("win", "K6", True, True)]
+    o1, f1 = simulate(one)
+    assert (0, 6, True) in o1 and (1, 6, True) not in o1, o1
+    assert f1 == {(0, "K6"): 6}, f1
+    print("  ok interleave: 1P 7-key chord keeps its seventh key")
 
     # Held mask: both synthetic presses appear, keyed by zone as well.
     mask = {(z, i) for z, i, _ in out}

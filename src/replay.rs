@@ -27,13 +27,12 @@ pub const MAX_PLAYER_NAME: usize = 32;
 /// Maximum number of zones (double play has two; BMS channels 11..17 / 21..27).
 pub const MAX_ZONES: usize = 2;
 pub const MAX_EVENTS: usize = 8_000_000;
-pub const MAX_SEGMENTS: usize = 4;
+pub const MAX_SEGMENTS: usize = 3;
 pub const MAX_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 
 const SEG_ENV: u8 = 1;
 const SEG_CHART: u8 = 2;
 const SEG_EVENTS: u8 = 3;
-const SEG_RESOURCES: u8 = 4;
 
 const CRC32_TABLE: &[u8] = include_bytes!("../assets/xip2/crc32.bin");
 
@@ -54,15 +53,23 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// A compact snapshot of the original run's result. Shown in the replay
 /// detail panel and available for the end-to-end result check; it never
 /// drives playback, since the judge recomputes every judgement from the event
-/// stream. O2Jam has three grades and Mania ten, so only grade-independent
-/// counters are stored here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// stream. O2Jam has three grades and Mania ten, so raw counts (index 1..10)
+/// are stored and grouped for display by the active judge mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayResult {
     pub score: u32,
     pub max_combo: u32,
     pub miss: u32,
     /// Accuracy in 1/10000 units, so integer comparison avoids f64 equality issues.
     pub accuracy_e4: u32,
+    /// Exact raw-grade counts (index 1..10); MISS is separate.
+    pub counts: [u32; 11],
+}
+
+impl Default for ReplayResult {
+    fn default() -> Self {
+        Self { score: 0, max_combo: 0, miss: 0, accuracy_e4: 0, counts: [0; 11] }
+    }
 }
 
 /// One zone's frozen opening state. `random_seed` is the BMS `#RANDOM` /
@@ -93,8 +100,6 @@ pub struct ZoneEnv {
     pub fx_lane_factor: [f32; 7],
     pub survival: bool,
     pub start_life: i32,
-    pub set_index: u16,
-    pub set_total: u16,
     pub seg_start: f64,
     pub seg_end: f64,
     pub sel_once: bool,
@@ -111,7 +116,7 @@ impl Default for ZoneEnv {
             music_gear: 10, scroll_speed: 1.0, random_seed: 0,
             random_perm: [0, 1, 2, 3, 4, 5, 6], note_fx: 0,
             fx_lane_factor: [1.0; 7], survival: false, start_life: 1000,
-            set_index: 0, set_total: 0, seg_start: -1.0, seg_end: -1.0,
+            seg_start: -1.0, seg_end: -1.0,
             sel_once: false, result: ReplayResult::default(),
         }
     }
@@ -124,11 +129,6 @@ pub struct ChartIdentity {
     pub size: u64,
     /// 16-byte content fingerprint: size + CRC32 of the head and tail 4 KiB.
     pub fingerprint: [u8; 16],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ResourceEntry {
-    pub rel_path: String,
 }
 
 /// One input edge. `t_us` is absolute chart microseconds; only the delta is
@@ -159,11 +159,12 @@ pub struct ReplayFile {
     /// DIFFERENT note charts. A two-zone run without it copied one chart.
     /// Read when challenging such a replay: the chosen side's chart is used.
     pub ensemble: u8,
+    /// 1 when both zones were human players (玩家对战 / 玩家合奏). With a
+    /// Replay or AUTO opponent no second player name was ever entered.
+    pub pvp: u8,
     pub env: Vec<ZoneEnv>,
     pub chart: ChartIdentity,
     pub events: Vec<ReplayEvent>,
-    /// Optional: only present when exported with songs/charts included.
-    pub resources: Vec<ResourceEntry>,
 }
 
 impl Default for ReplayFile {
@@ -172,9 +173,8 @@ impl Default for ReplayFile {
             created_unix_ms: 0, duration_ms: 0.0, zone_count: 1,
             display_name: String::new(),
             player_name: String::new(), player_name_2: String::new(),
-            auto_zones: 0, ensemble: 0, env: vec![ZoneEnv::default()],
+            auto_zones: 0, ensemble: 0, pvp: 0, env: vec![ZoneEnv::default()],
             chart: ChartIdentity::default(), events: Vec::new(),
-            resources: Vec::new(),
         }
     }
 }
@@ -296,12 +296,12 @@ fn seg_env(v: &mut Vec<u8>, env: &[ZoneEnv]) {
         for &x in &z.fx_lane_factor { put_f32(v, x); }
         put_u8(v, u8::from(z.survival));
         put_u32(v, z.start_life as u32);
-        put_u32(v, z.set_index as u32); put_u32(v, z.set_total as u32);
         put_f64(v, z.seg_start); put_f64(v, z.seg_end);
         put_u8(v, u8::from(z.sel_once));
         let r = z.result;
         put_u32(v, r.score); put_u32(v, r.max_combo); put_u32(v, r.miss);
         put_u32(v, r.accuracy_e4);
+        for &x in &r.counts { put_u32(v, x); }
     }
 }
 
@@ -321,12 +321,12 @@ fn parse_env(c: &mut Cur<'_>) -> Result<Vec<ZoneEnv>> {
         for x in &mut z.fx_lane_factor { *x = c.f32()?; }
         z.survival = c.u8()? != 0;
         z.start_life = c.u32()? as i32;
-        z.set_index = c.u32()? as u16; z.set_total = c.u32()? as u16;
         z.seg_start = c.f64()?; z.seg_end = c.f64()?;
         z.sel_once = c.u8()? != 0;
         let r = &mut z.result;
         r.score = c.u32()?; r.max_combo = c.u32()?;
         r.miss = c.u32()?; r.accuracy_e4 = c.u32()?;
+        for x in &mut r.counts { *x = c.u32()?; }
         out.push(z);
     }
     Ok(out)
@@ -366,25 +366,6 @@ fn parse_events(c: &mut Cur<'_>) -> Result<Vec<ReplayEvent>> {
     Ok(out)
 }
 
-fn seg_resources(v: &mut Vec<u8>, r: &[ResourceEntry]) {
-    put_u32(v, r.len() as u32);
-    for e in r { put_str(v, &e.rel_path); }
-}
-fn parse_resources(c: &mut Cur<'_>) -> Result<Vec<ResourceEntry>> {
-    let n = c.u32()? as usize;
-    if n > 100_000 { return Err(parse_err("too many resource entries")); }
-    let mut out = Vec::with_capacity(n.min(4096));
-    for _ in 0..n {
-        let rel_path = c.str()?;
-        if rel_path.starts_with('/') || rel_path.starts_with('\\')
-            || rel_path.contains("..") || rel_path.contains(':') {
-            return Err(parse_err("unsafe resource path in replay manifest"));
-        }
-        out.push(ResourceEntry { rel_path });
-    }
-    Ok(out)
-}
-
 /// Build the header + segment table + payload, then append CRC32 of all of it.
 pub fn encode(r: &ReplayFile) -> Result<Vec<u8>> {
     if r.env.len() != r.zone_count as usize || r.zone_count == 0
@@ -404,15 +385,12 @@ pub fn encode(r: &ReplayFile) -> Result<Vec<u8>> {
     put_str(&mut h, &r.player_name_2);
     put_u8(&mut h, r.auto_zones);
     put_u8(&mut h, r.ensemble);
+    put_u8(&mut h, r.pvp);
 
     let mut segs: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut b = Vec::new(); seg_env(&mut b, &r.env); segs.push((SEG_ENV, b));
     let mut b = Vec::new(); seg_chart(&mut b, &r.chart); segs.push((SEG_CHART, b));
     let mut b = Vec::new(); seg_events(&mut b, &r.events); segs.push((SEG_EVENTS, b));
-    if !r.resources.is_empty() {
-        let mut b = Vec::new(); seg_resources(&mut b, &r.resources);
-        segs.push((SEG_RESOURCES, b));
-    }
     put_u8(&mut h, segs.len() as u8);
     for (id, body) in &segs {
         put_u8(&mut h, *id);
@@ -456,13 +434,14 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
     r.player_name_2 = c.str()?;
     r.auto_zones = c.u8()?;
     r.ensemble = c.u8()?;
+    r.pvp = c.u8()?;
     let nseg = c.u8()? as usize;
     if nseg == 0 || nseg > MAX_SEGMENTS { return Err(parse_err("bad segment count")); }
     let mut table = Vec::with_capacity(nseg);
     for _ in 0..nseg { table.push((c.u8()?, c.u32()? as usize)); }
     if c.p != hl { return Err(parse_err("replay header/segment table size mismatch")); }
     let mut payload = c.p;
-    let mut seen = [false; 5];
+    let mut seen = [false; 4];
     for (id, len) in table {
         if id as usize >= seen.len() || seen[id as usize] {
             return Err(parse_err("duplicate or unknown replay segment"));
@@ -475,7 +454,6 @@ pub fn decode(data: &[u8]) -> Result<ReplayFile> {
             SEG_ENV => r.env = parse_env(&mut s)?,
             SEG_CHART => r.chart = parse_chart(&mut s)?,
             SEG_EVENTS => r.events = parse_events(&mut s)?,
-            SEG_RESOURCES => r.resources = parse_resources(&mut s)?,
             _ => return Err(parse_err("unknown replay segment")),
         }
         if s.p != s.d.len() { return Err(parse_err("trailing bytes in replay segment")); }
@@ -539,9 +517,6 @@ mod tests {
             ReplayEvent { t_us: 909, zone: 0, lane: 0, down: false }, // 1100 Hz frame
             ReplayEvent { t_us: 16_667, zone: 0, lane: 3, down: true },
         ];
-        r.resources = vec![ResourceEntry {
-            rel_path: "Music/Radiant/o2ma100.ojm".into(),
-        }];
         r
     }
 

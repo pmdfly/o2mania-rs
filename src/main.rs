@@ -20,7 +20,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use o2mania_rs::keys::{self, KeyBindings};
 
 #[cfg(target_os = "windows")]
-use winit::platform::windows::{DeviceIdExtWindows, IconExtWindows, WindowAttributesExtWindows};
+use winit::platform::windows::{DeviceIdExtWindows, WindowAttributesExtWindows};
 
 /// Windows raw-input exposes a durable device interface name; other winit
 /// backends have no equivalent, so identification stays session-only there.
@@ -76,26 +76,31 @@ fn key_code(name: &str) -> Option<KeyCode> {
     KEY_CODES.get(id).copied()
 }
 
-/// The exe's `RT_GROUP_ICON` with ordinal 1, written by build.rs. winit 0.30
-/// loads it through `LoadImageW`. `with_taskbar_icon` sets ICON_BIG, whose
-/// documented ceiling is 256x256: asking for it picks the .ico's largest frame
-/// instead of `None`'s LR_DEFAULTSIZE (SM_CXICON, 32x32) scaled up for the
-/// taskbar and Alt-Tab.
+/// The exe resource (build.rs) only serves Explorer / Start menu. The window
+/// and taskbar icon is built at runtime from the bundled 256x256 PNG, so the
+/// two slots do not depend on the resource ID that `LoadImageW` resolves:
+/// `with_taskbar_icon` sets ICON_BIG and winit turns this RGBA into its own
+/// HICON at the full 256x256 size.
 #[cfg(target_os = "windows")]
 fn app_icon() -> Option<winit::window::Icon> {
-    let icon = winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(256, 256)));
-    if let Err(ref e) = icon {
+    let decode = (|| {
+        use image::ImageFormat;
+        let img = image::load_from_memory_with_format(
+            include_bytes!("../assets/icon_256.png"), ImageFormat::Png)
+            .map_err(|e| e.to_string())?.into_rgba8();
+        let (w, h) = img.dimensions();
+        winit::window::Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
+    })();
+    if let Err(ref e) = decode {
         // windows_subsystem = "windows" hides stderr. OutputDebugStringW is
-        // the only visible channel that needs neither a console nor a dialog;
-        // without it a missing resource silently drops both icon slots.
+        // the only visible channel that needs neither a console nor a dialog.
         use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-        let mut msg = format!("o2mania-rs: icon resource 1 failed: {e}")
-            .encode_utf16()
-            .collect::<Vec<u16>>();
+        let mut msg = format!("o2mania-rs: window icon failed: {e}")
+            .encode_utf16().collect::<Vec<u16>>();
         msg.push(0);
         unsafe { OutputDebugStringW(windows::core::PCWSTR(msg.as_ptr())) };
     }
-    icon.ok()
+    decode.ok()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -174,6 +179,9 @@ struct State {
     /// when two zones have the same raw-held lane count and both bind this key;
     /// the window event itself carries no device information.
     last_raw_zone: Option<u8>,
+    /// Per-zone timestamp of the most recent raw edge, used instead of one
+    /// global "last zone" when the two keyboards interleave.
+    last_raw_at: [Option<Instant>; MAX_ZONES],
     /// Synthetic (NKRO) lane presses and the zone they were emitted for, so
     /// the paired release cannot be attributed to the other zone. Keyed by
     /// zone as well: both keyboards may bind the SAME physical key, and each
@@ -269,6 +277,7 @@ impl State {
             dev_zone: std::collections::HashMap::new(),
             raw_edges: VecDeque::new(),
             last_raw_zone: None,
+            last_raw_at: [None; MAX_ZONES],
             filled: HashMap::new(),
             repeat_backspace: false,
             just: Vec::new(),
@@ -380,7 +389,15 @@ impl State {
     /// Persistent interface name -> which player's keyboard this is.
     fn player_of(&mut self, id: DeviceId) -> Option<usize> {
         if let Some(&v) = self.dev_zone.get(&id) {
-            return (v >= 0).then_some(v as usize);
+            if v >= 0 { return Some(v as usize); }
+        }
+        // Two identical keyboards report the same durable interface name.
+        // Matching it would bound BOTH to player 0; refuse until the
+        // identification window assigns session ids instead.
+        if !self.app.config.p1_device.is_empty()
+            && self.app.config.p1_device == self.app.config.p2_device {
+            self.dev_zone.insert(id, -1);
+            return None;
         }
         let name = device_name(id);
         let v = match name {
@@ -406,10 +423,11 @@ impl State {
     }
 
     /// Which zone owns a lane key that the 6-slot standard keyboard HID report
-    /// left out. A full report (six raw-held lane keys) is the strongest signal;
-    /// on release the other keys may already be up, so rank by the raw-held lane
-    /// count and only then by the most recent raw zone. Guessing purely from
-    /// the most recent raw edge mis-attributes the key whenever the two
+    /// left out. The decisive signal is the OTHER keyboard's report: a zone
+    /// whose raw report already contains this key cannot own its NKRO overflow,
+    /// since that key arrived through the normal 6-slot report there. Counting
+    /// raw-held lane keys and the per-zone last raw edge only break ties; a
+    /// single global "last raw zone" mis-attributes the key whenever the two
     /// keyboards interleave -- the common shape in a 2P run.
     fn fill_lane(&mut self, pk: PhysicalKey, name: &str) -> Option<(u8, usize)> {
         let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();
@@ -419,23 +437,26 @@ impl State {
         let kb = &self.app.config.keybinds;
         let zones = self.player_zones();
         let mut counts = [0usize; MAX_ZONES];
-        for (z, pk) in resolved {
-            let Some(n) = key_name(pk) else { continue };
-            let table = Self::lane_table_for(&zones, z, kb);
-            if table.iter().any(|s| s.as_str() == n) { counts[z as usize] += 1; }
+        let mut has_key = [false; MAX_ZONES];
+        for (z, pk) in &resolved {
+            let Some(n) = key_name(*pk) else { continue };
+            let table = Self::lane_table_for(&zones, *z, kb);
+            if table.iter().any(|s| s.as_str() == n) { counts[*z as usize] += 1; }
+            if n == name { has_key[*z as usize] = true; }
         }
         let mut candidates: Vec<(u8, usize)> = Vec::new();
         // Only Player zones own a keyboard; synthesising into an AUTO / Replay
         // zone would inject unrecorded input into the opponent's judgement.
         for z in zones.iter().flatten().copied() {
             let table = Self::lane_table_for(&zones, z, kb);
-            if self.filled.contains_key(&(z, pk)) { continue; }
+            if self.filled.contains_key(&(z, pk)) || has_key[z as usize] { continue; }
             if let Some(i) = table.iter().position(|s| s.as_str() == name) {
                 candidates.push((z, i));
             }
         }
         candidates.sort_by_key(|(z, _)| (
             std::cmp::Reverse(counts[*z as usize]),
+            std::cmp::Reverse(self.last_raw_at[*z as usize]),
             std::cmp::Reverse(usize::from(Some(*z) == self.last_raw_zone)),
             *z,
         ));
@@ -459,15 +480,16 @@ impl State {
             .position(|(_, k, d, _)| *k == pk && *d == down) {
             let (_, _, _, z) = self.raw_edges.remove(pos).unwrap();
             self.last_raw_zone = Some(z);
+            self.last_raw_at[z as usize] = Some(now);
             return;
         }
-        // `held` is device-oblivious, so the second keyboard pressing the SAME
-        // key reports edge=false. Only allow that when another zone already
-        // filled this key: that is exactly the second NKRO seventh key.
-        // Auto-repeat also reports edge=false and must NEVER be mistaken for
-        // it, even when a filled entry for this key exists in the other zone.
-        let second = self.filled.keys().any(|(_, k)| *k == pk);
-        if !edge && !second { return }
+        // `held` is device-oblivious: a key already down on the OTHER keyboard
+        // reports edge=false too. That is exactly the second NKRO seventh key
+        // when both players play the same binding. Gating edge=false on an
+        // existing `filled` entry silently dropped 2P's seventh key; instead
+        // let `fill_lane` decide by the raw reports, and keep `repeat` as the
+        // sole guard against auto-repeat (which never carries a raw edge).
+        let _ = edge;
         let Some(name) = key_name(pk) else { return };
         // A filled press records its zone; the release reuses it so the pair
         // cannot straddle two zones. Ranking by raw-held count is only needed
@@ -477,7 +499,8 @@ impl State {
             self.filled.insert((l.0, pk), l.1);
             l
         } else {
-            let key = self.filled.keys().find(|(_, k)| *k == pk).copied();
+            let key = self.filled.keys().filter(|(_, k)| *k == pk).copied()
+                .min_by_key(|(z, _)| (std::cmp::Reverse(self.last_raw_at[*z as usize]), *z));
             match key.and_then(|k| self.filled.remove(&k).map(|i| (k.0, i))) {
                 Some(l) => l,
                 None => { let Some(l) = self.fill_lane(pk, name) else { return }; l },
@@ -758,6 +781,8 @@ impl ApplicationHandler for State {
                     self.raw_held.clear();
                     self.raw_edges.clear();
                     self.filled.clear();
+                    self.last_raw_zone = None;
+                    self.last_raw_at = [None; MAX_ZONES];
                     self.left_held = false;
                     self.pending_input.mouse_held = false;
                     for lane in 0..o2mania_rs::game::ZONE_LANES {
@@ -1016,6 +1041,7 @@ impl ApplicationHandler for State {
                     self.filled.clear();
                     self.raw_edges.clear();
                     self.last_raw_zone = None;
+                    self.last_raw_at = [None; MAX_ZONES];
                 }
                 let upd_done = Instant::now();
                 self.sync_ime(&window);
@@ -1113,7 +1139,14 @@ impl ApplicationHandler for State {
     fn device_event(&mut self, _el: &ActiveEventLoop, device_id: DeviceId,
                     event: DeviceEvent) {
         match event {
-            DeviceEvent::Added => { self.dev_zone.remove(&device_id); }
+            DeviceEvent::Added => {
+                // An Added event is emitted for every raw-input device. Keep
+                // an identification already made in this session; an unknown
+                // device is marked -1 so `player_of` can still try the durable
+                // interface name. Clearing unconditionally used to drop the
+                // session mapping and fall back to the name on every hotplug.
+                self.dev_zone.entry(device_id).or_insert(-1);
+            }
             DeviceEvent::Removed => {
                 // Added/Removed are emitted for every raw-input device, mice
                 // included: only a keyboard that was actually bound to a
@@ -1217,6 +1250,7 @@ impl ApplicationHandler for State {
                 // zone also feeds the tie-break in `fill_lane` when two zones
                 // have an equally full raw report.
                 self.last_raw_zone = Some(zone);
+                self.last_raw_at[zone as usize] = Some(Instant::now());
                 self.raw_edges.push_back((Instant::now(), pk, down, zone));
                 if self.raw_edges.len() > 256 { self.raw_edges.pop_front(); }
             }

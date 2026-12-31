@@ -1437,9 +1437,33 @@ pub struct ReplayUi {
 
 /// Batch import runs on a worker with a shared completion counter, the same
 /// shape as `ChartJob`; the progress panel mirrors `done / total`.
+/// One song kind's share of a batch: the library is asked for separately for
+/// each kind, so a mixed import never silently lands one kind in the other's
+/// library. `options` holds the resolved roots of enabled libraries of this
+/// kind only.
+#[derive(Debug, Clone)]
+pub struct LibPickGroup {
+    pub want: crate::library::LibraryKind,
+    pub folders: Vec<PathBuf>,
+    pub options: Vec<PathBuf>,
+    pub choice: Option<usize>,
+}
+
+/// Pending import awaiting one destination library per song kind. Both import
+/// buttons and drag-and-drop go through this one picker; replay files always
+/// land in `assets/replay`, independently of these choices.
+#[derive(Debug, Clone)]
+pub struct LibPick {
+    pub items: Vec<PathBuf>,
+    pub groups: Vec<LibPickGroup>,
+}
+
 pub struct ImportJob {
     pub done: Arc<AtomicUsize>,
     pub total: usize,
+    /// Kept only for the aggregated duplicate "continue" answer, which
+    /// restarts the worker with the same path; song destinations live in
+    /// `import_targets` now.
     pub target: PathBuf,
     pub outcome: Arc<std::sync::Mutex<Option<crate::replay_ui::ImportOutcome>>>,
 }
@@ -1578,6 +1602,14 @@ pub struct App {
     pub replay_viewing: bool,
     /// 批量导入后台任务；Some 时显示进度面板并吞掉输入。
     pub import_job: Option<ImportJob>,
+    /// Destination-library picker shared by song and companion-replay import.
+    pub lib_pick: Option<LibPick>,
+    /// Per-song-folder library roots chosen in that picker; consumed by the
+    /// import worker through `ImportCtx`.
+    pub import_targets: HashMap<PathBuf, PathBuf>,
+    /// Refusals from the per-kind library check, folded into the completion
+    /// notice so a later "import finished" message cannot hide them.
+    pub import_warnings: Vec<String>,
     pub audio: AudioEngine,
     /// Ordered fallback chain; `gfx.rs` picks the first font with the glyph.
     pub font: Vec<FontBytes>,
@@ -1763,6 +1795,9 @@ impl App {
             replay_set: Vec::new(),
             replay_viewing: false,
             import_job: None,
+            lib_pick: None,
+            import_targets: HashMap::new(),
+            import_warnings: Vec::new(),
             audio,
             font,
             skin,
@@ -6241,19 +6276,143 @@ fn expand_zips(app: &mut App, items: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// Automatic classification for drag-and-drop: `.omr` files are replays,
-/// directories are song folders. The two import buttons pick just one side.
+/// Automatic classification for every import path. A picked or dropped
+/// directory may be a PARENT of several song folders, a single song folder
+/// that also holds replay exports, or any mix of those; walk its tree once
+/// and collect `.omr` files and song folders independently. A folder under a
+/// chart song's own tree is not a second song folder (BMS keysound folders
+/// contain audio files too).
 fn split_import(items: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn walk(dir: &Path, depth: usize, under_chart: bool,
+            replays: &mut Vec<PathBuf>, songs: &mut Vec<PathBuf>) {
+        if depth > 8 { return }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut files = Vec::new();
+        let mut subs = Vec::new();
+        for e in rd.flatten() {
+            if e.path().is_dir() { subs.push(e.path()) } else { files.push(e.path()) }
+        }
+        for p in &files {
+            if p.extension().and_then(|x| x.to_str())
+                .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)) {
+                replays.push(p.clone());
+            }
+        }
+        let rest: Vec<PathBuf> = files.iter().filter(|p| !p.extension()
+            .and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)))
+            .cloned().collect();
+        let kind = crate::replay_ui::folder_kind(&rest);
+        let chart = !under_chart && kind == Some(crate::library::LibraryKind::Chart);
+        if !under_chart && kind.is_some() { songs.push(dir.to_path_buf()); }
+        for s in subs { walk(&s, depth + 1, under_chart || chart, replays, songs); }
+    }
     let mut replays = Vec::new();
     let mut songs = Vec::new();
     for p in items {
-        if p.is_dir() { songs.push(p); }
+        if p.is_dir() { walk(&p, 0, false, &mut replays, &mut songs); }
         else if p.extension().and_then(|x| x.to_str())
             .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)) {
             replays.push(p);
         }
     }
     (replays, songs)
+}
+
+/// Resolved roots of enabled libraries of one kind. The picker shows at most
+/// six per kind so two kinds still fit inside a 768-high window.
+fn enabled_libs_of(app: &App, want: crate::library::LibraryKind) -> Vec<PathBuf> {
+    app.libraries.iter().filter(|l| l.enabled && l.kind == want)
+        .take(6).map(|l| crate::library::resolve(&l.path)).collect()
+}
+
+fn kind_name(want: crate::library::LibraryKind) -> &'static str {
+    if want == crate::library::LibraryKind::Song { "无谱面歌曲" } else { "谱面歌曲" }
+}
+
+/// Single entry for every import path. Song folders are grouped by their kind
+/// (chart formats vs no-chart audio songs) and each group gets its OWN library
+/// question. A kind with no enabled library of that kind is refused with a
+/// notice and contributes nothing -- neither its folders nor the replay files
+/// that would need its companion songs.
+fn request_import(app: &mut App, items: Vec<PathBuf>, kind: u8) {
+    if items.is_empty() { return }
+    let ctx = crate::replay_ui::ctx(app);
+    let mut plain: Vec<PathBuf> = Vec::new();
+    let mut by_kind: std::collections::HashMap<
+        crate::library::LibraryKind, (Vec<PathBuf>, Vec<PathBuf>)> =
+        std::collections::HashMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let mut add_folder = |dir: PathBuf, files: Vec<PathBuf>,
+                          replay: Option<PathBuf>| {
+        let Some(want) = crate::replay_ui::folder_kind(&files) else {
+            warnings.push(format!("无可识别的谱面或歌曲：{}", dir.display()));
+            return;
+        };
+        let (folders, replays) = by_kind.entry(want).or_default();
+        if !folders.contains(&dir) { folders.push(dir); }
+        if let Some(r) = replay { if !replays.contains(&r) { replays.push(r); } }
+    };
+
+    for p in items {
+        if p.is_dir() {
+            let files: Vec<PathBuf> = fs::read_dir(&p).ok().into_iter().flatten().flatten()
+                .map(|e| e.path()).filter(|q| q.is_file()
+                    && !q.extension().and_then(|x| x.to_str())
+                        .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)))
+                .collect();
+            add_folder(p, files, None);
+        } else if p.extension().and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)) {
+            let f = fs::read(&p).ok().and_then(|b| crate::replay::decode(&b).ok());
+            let companion = f.as_ref().filter(|f| !crate::replay_ui::song_present(&ctx, f))
+                .and_then(|f| p.parent()
+                    .and_then(|d| crate::replay_ui::beside_song_files(f, d))
+                    .map(|files| (p.parent().unwrap().to_path_buf(), files)));
+            match companion {
+                Some((dir, files)) => add_folder(dir, files, Some(p)),
+                None => plain.push(p),
+            }
+        }
+    }
+
+    // Without any enabled library a song import has nowhere to go at all;
+    // do not let a later "missing <kind> library" notice stand in for this.
+    if !by_kind.is_empty() && !app.libraries.iter().any(|l| l.enabled) {
+        set_notice(app, if kind == IMPORT_SONG {
+            "请先添加曲库再导入歌曲".into()
+        } else { "请先添加曲库，再导入含歌曲的回放".into() });
+        return;
+    }
+    let mut groups: Vec<LibPickGroup> = Vec::new();
+    let mut all: Vec<PathBuf> = plain;
+    // Stable order: chart formats first, then no-chart audio songs.
+    for want in [crate::library::LibraryKind::Chart,
+                 crate::library::LibraryKind::Song] {
+        let Some((folders, replays)) = by_kind.remove(&want) else { continue };
+        let options = enabled_libs_of(app, want);
+        if options.is_empty() {
+            warnings.push(format!("缺少{}曲库，{} 首歌曲、{} 个回放未导入",
+                kind_name(want), folders.len(), replays.len()));
+            continue;
+        }
+        all.extend(replays.iter().cloned());
+        all.extend(folders.iter().cloned());
+        groups.push(LibPickGroup { want, folders, options, choice: None });
+    }
+    if !warnings.is_empty() {
+        app.import_warnings.extend(warnings.iter().cloned());
+        // The picker is modal; fold refusals into the completion notice
+        // instead of showing a toast that the dialog would cover.
+        if groups.is_empty() { set_notice(app, warnings.join("；")); }
+    }
+    if !groups.is_empty() {
+        app.lib_pick = Some(LibPick { items: all, groups });
+    } else if !all.is_empty() {
+        let target = default_import_target(app);
+        start_import(app, all, target, false);
+    }
 }
 
 /// Start a worker-driven batch import; the progress panel mirrors `done/total`.
@@ -6265,9 +6424,8 @@ pub fn start_import(app: &mut App, items: Vec<PathBuf>, target: PathBuf, force: 
     let outcome = Arc::new(std::sync::Mutex::new(None));
     let d = done.clone();
     let o = outcome.clone();
-    let worker_target = target.clone();
     std::thread::spawn(move || {
-        let r = crate::replay_ui::import_batch(&ctx, &items, &worker_target, force, Some(&d));
+        let r = crate::replay_ui::import_batch(&ctx, &items, force, Some(&d));
         if let Ok(mut g) = o.lock() { *g = Some(r); }
         d.store(total, Relaxed);
     });
@@ -6289,12 +6447,23 @@ fn pump_import_job(app: &mut App) {
         app.replay_ui.duplicate_items = out.duplicate_items.clone();
         app.replay_ui.import_target_dir = job.target.clone();
     }
-    if !out.errors.is_empty() {
-        set_notice(app, format!("导入完成：回放 {} / 歌曲 {}，{} 条错误",
-            out.replays, out.songs, out.errors.len()));
+    let mut msg = if !out.errors.is_empty() {
+        format!("导入完成：回放 {} / 歌曲 {}，{} 条错误",
+            out.replays, out.songs, out.errors.len())
     } else {
-        set_notice(app, format!("导入完成：回放 {} / 歌曲 {}", out.replays, out.songs));
+        format!("导入完成：回放 {} / 歌曲 {}", out.replays, out.songs)
+    };
+    if out.duplicates.is_empty() {
+        // The duplicate "continue" answer starts another worker that needs
+        // these choices, so only clear them when the batch is really done.
+        if !app.import_warnings.is_empty() {
+            msg.push_str("；");
+            msg.push_str(&app.import_warnings.join("；"));
+            app.import_warnings.clear();
+        }
+        app.import_targets.clear();
     }
+    set_notice(app, msg);
     rescan(app);
     app.replay_ui.rows = crate::replay_ui::scan(app);
     app.replay_ui.selected.clear();
@@ -6358,14 +6527,13 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     env.fx_lane_factor = p.fx_lane_factor[..LANE_COUNT].try_into().unwrap();
     env.survival = p.survival;
     env.start_life = p.start_life;
-    env.set_index = p.set_index as u16;
-    env.set_total = p.set_total as u16;
     env.seg_start = p.seg_start.unwrap_or(-1.0);
     env.seg_end = p.seg_end.unwrap_or(-1.0);
     env.sel_once = p.sel_once;
     env.result = crate::replay::ReplayResult {
         score: r.score as u32, max_combo: r.max_combo, miss: r.misses,
         accuracy_e4: (r.accuracy * 10000.0).round() as u32,
+        counts: r.counts,
     };
     f.env = vec![env];
     // Zone 1's env shares every frozen option; only its absolute lane base
@@ -6379,6 +6547,7 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
             max_combo: p.scores[1].max_combo,
             miss: p.scores[1].misses,
             accuracy_e4: (p.scores[1].final_accuracy() * 10000.0).round() as u32,
+            counts: p.scores[1].counts,
         };
         f.env.push(e2);
     }
@@ -6391,6 +6560,10 @@ fn replay_from_play(p: &Play, player: &str, libs: &[crate::library::Library])
     // charts (BMS 2P channel group). Keep it so a challenge can pick the
     // side's chart instead of silently reusing the 1P one.
     f.ensemble = u8::from(p.ensemble);
+    // Only a player-vs-player / ensemble run has a second human name to show;
+    // AUTO and Replay opponents never fill `player_name_2`.
+    f.pvp = u8::from(matches!(p.double_mode,
+        Some(DoubleMode::Versus) | Some(DoubleMode::Ensemble)));
     // player_name_2 is left empty here: the results-screen naming dialog
     // (or the stripped multi-song one) enters both names afterwards and
     // rewrites only the header fields.
@@ -6449,7 +6622,10 @@ fn confirm_replay_import(app: &mut App) -> Option<Screen> {
                 .flatten().flatten().map(|e| e.path()).collect::<Vec<_>>());
             let (replays, songs) = split_import(items);
             let picked = if kind == IMPORT_REPLAY { replays } else { songs };
-            start_import(app, picked, d.clone(), false);
+            // Same entry as drag-and-drop: song folders need a destination
+            // library of their own kind. Passing the picked folder as the
+            // target would copy each song folder back into its own parent.
+            request_import(app, picked, kind);
         }
     }
     if kind == IMPORT_SONG { Some(Screen::Libraries) } else { Some(Screen::Replays) }
@@ -6599,6 +6775,36 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             None
         }
         Action::ReplayImportConfirm => confirm_replay_import(app),
+        Action::LibPick(g, i) => {
+            if let Some(pick) = app.lib_pick.as_mut() {
+                if let Some(group) = pick.groups.get_mut(g as usize) {
+                    if (i as usize) < group.options.len() { group.choice = Some(i as usize); }
+                }
+            }
+            None
+        }
+        Action::LibPickConfirm => {
+            // Check before taking: a confirm arriving with a group still
+            // unchosen must leave the picker open, not silently drop it.
+            if app.lib_pick.as_ref()
+                .is_none_or(|p| p.groups.iter().any(|g| g.choice.is_none())) { return None }
+            let Some(pick) = app.lib_pick.take() else { return None };
+            let mut targets = HashMap::new();
+            for g in &pick.groups {
+                let root = g.options[g.choice.unwrap()].clone();
+                for f in &g.folders { targets.insert(f.clone(), root.clone()); }
+            }
+            app.import_targets = targets;
+            let target = default_import_target(app);
+            start_import(app, pick.items, target, false);
+            None
+        }
+        Action::LibPickCancel => {
+            app.lib_pick = None;
+            app.import_targets.clear();
+            app.import_warnings.clear();
+            None
+        }
         Action::ReplayName => {
             let i = app.replay_ui.selected.iter().copied().next().unwrap_or(0);
             if let Some(r) = app.replay_ui.rows.get(i) {
@@ -6773,6 +6979,8 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             app.replay_ui.duplicate_paths.clear();
             app.replay_ui.duplicate_items.clear();
             app.replay_ui.import_target_dir = PathBuf::new();
+            app.import_targets.clear();
+            app.import_warnings.clear();
             set_notice(app, format!("已跳过 {skipped} 首重复歌曲"));
             None
         }
@@ -7671,6 +7879,25 @@ fn context_song_at(app: &App, hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 }
 
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
+    // 目标曲库选择是模态：除弹窗自身按钮与 Escape 外吞掉所有输入，
+    // 避免点击穿透到下面的曲库管理 / 回放管理页。
+    if app.lib_pick.is_some() {
+        if input.escape {
+            app.lib_pick = None;
+            app.import_targets.clear();
+            app.import_warnings.clear();
+            return;
+        }
+        if let Some((x, y)) = input.click {
+            if let Some(a) = hit_at(hits, x, y) {
+                if matches!(a, Action::LibPick(..) | Action::LibPickConfirm
+                            | Action::LibPickCancel) {
+                    apply_action(app, a, hits);
+                }
+            }
+        }
+        return;
+    }
     // 封面大图是模态：除关闭外吞掉所有输入。滚轮、滚动条拖动、方向键
     // 和右键菜单不走 hit_at 的常规分支，不早退就会穿透背板生效。
     if app.cover_big.is_some() {
@@ -7786,10 +8013,8 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             let mut all = replays;
             all.extend(songs);
             // The worker dispatches `.omr` to replay import and directories to
-            // song import by file type; replay dedup is silent, song duplicates
-            // come back as one aggregated prompt.
-            let target = default_import_target(app);
-            start_import(app, all, target, false);
+            // song import by file type; a parent folder may contain both.
+            request_import(app, all, 0);
         }
     }
     let right = input.right_click.take();

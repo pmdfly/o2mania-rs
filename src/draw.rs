@@ -296,6 +296,10 @@ pub enum Action {
     ReplayName,
     ReplayNameConfirm,
     ReplayNameCancel,
+    /// 目标曲库选择弹窗：(歌曲类型组序号, 该类型启用曲库序号) / 确定 / 取消。
+    LibPick(u8, u8),
+    LibPickConfirm,
+    LibPickCancel,
     /// 歌曲导入重复项的一次性汇总确认。
     ImportDuplicatesContinue,
     ImportDuplicatesCancel,

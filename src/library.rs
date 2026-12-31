@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// A "song library" scans audio files recursively and treats each one as a
 /// song; charts are generated on demand. Its display name gains the
 /// `[无谱面歌曲]` suffix and its enabled bar is green instead of blue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LibraryKind {
     Chart,
     Song,
