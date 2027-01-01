@@ -596,10 +596,20 @@ def check_nkro_seventh_key():
     assert "HID_DATA_OFF" in N
     assert "got as usize >= std::mem::size_of::<RAWINPUT>()" not in N
     assert "(!down || full[e.player])" in N
-    assert "preferred.or_else" in M
+    assert "preferred.or(unique_held)" in M
     assert "DeleteObject(HGDIOBJ(info.hbmColor.0))" in M
     assert "while buf.last() == Some(&0) { buf.pop(); }" in N
     assert "spawned.is_err()" in N
+    # Registering extra collections cannot wait for identification to finish;
+    # ownership is resolved per report. Diagnostics show where it breaks.
+    assert "if player_of(d.hDevice).is_none() { continue; }" not in N
+    assert "SEEN_HID.store(hid, Relaxed);" in N and "BOUND_HID.store(bound, Relaxed);" in N
+    assert "nkro_hid=" in N and "nkro_bound=" in N
+    # Fallback when no NKRO collection was registered: only ONE full boot
+    # report is a deterministic identity, never a time/order guess.
+    assert "let unique_full = match full {" in M
+    assert "hardware.or(unique_full)" in M
+    assert "let unique_held = {" in M
     # Debug log includes everything the taskbar icon needs.
     assert "fn write_icon_diag(window: &Window)" in M
     assert "write_icon_diag(w);" in M
@@ -653,7 +663,7 @@ def check_nkro_seventh_key():
             return None
         return edges.pop(idx)[0]
 
-    def simulate(events):
+    def simulate(events, with_nkro=True):
         raw_held = {}      # (device, key) -> player
         raw_edges = []     # (device, key, down)
         nkro_edges = []    # (player, usage, down)
@@ -671,11 +681,13 @@ def check_nkro_seventh_key():
                     if raw_held.pop((dev, k), None) is None: continue
                 emitted.append((zones[p], tables[p].index(k), down))
                 raw_edges.append((dev, k, down))
-                nkro_edges.append((p, usage[k], down))  # bitmap covers all keys
+                if with_nkro:
+                    nkro_edges.append((p, usage[k], down))  # bitmap covers all keys
                 continue
             if e[0] == "hw":
                 _, p, k, down = e
-                nkro_edges.append((p, usage[k], down))
+                if with_nkro:
+                    nkro_edges.append((p, usage[k], down))
                 continue
             _, k, down = e              # merged window edge
             pos = next((i for i, (dev, rk, rd) in enumerate(raw_edges)
@@ -692,8 +704,14 @@ def check_nkro_seventh_key():
             blocked = {(p, usage[kk]) for (_, kk), p in raw_held.items()}
             hardware = claim(nkro_edges, usage[k], down, full, blocked)
             if down:
-                if hardware is None: continue
-                p = hardware
+                # Only one full boot report is a deterministic identity when
+                # the NKRO collection registered nothing.
+                unique_full = 0 if full == [True, False] else \
+                              1 if full == [False, True] else None
+                if unique_full is not None and (unique_full, usage[k]) in blocked:
+                    unique_full = None
+                p = hardware if hardware is not None else unique_full
+                if p is None: continue
                 nkro_held.add((p, k))
             else:
                 # The NKRO report says which keyboard let go; searching the
@@ -701,8 +719,9 @@ def check_nkro_seventh_key():
                 # keyboards hold the same overflow key.
                 preferred = hardware if hardware is not None \
                     and (hardware, k) in nkro_held else None
-                p = preferred if preferred is not None else \
-                    next((q for (q, kk) in nkro_held if kk == k), None)
+                matches = [q for (q, kk) in nkro_held if kk == k]
+                unique_held = matches[0] if len(matches) == 1 else None
+                p = preferred if preferred is not None else unique_held
                 if p is None: continue
                 nkro_held.discard((p, k))
             emitted.append((zones[p], tables[p].index(k), down))
@@ -784,7 +803,18 @@ def check_nkro_seventh_key():
     # The other keyboard's release then pairs with its own hDevice.
     o4, h4 = simulate(ev + one_rel + [("hw", 1, "K6", False), ("win", "K6", False)])
     assert (1, 6, False) in o4 and h4 == set(), (o4, h4)
-    print("  ok 7th key: hardware identity on BOTH keyboards; same-key releases paired")
+
+    # No NKRO collection was registered (the log's nkro_usages=0 shape). Only
+    # ONE full boot report is still a deterministic identity: 1P's seventh key
+    # must not be injected into 2P. When BOTH are full, both overflow keys are
+    # dropped rather than guessed.
+    o5, h5 = simulate(one, with_nkro=False)
+    assert (0, 6, True) in o5 and (1, 6, True) not in o5, o5
+    assert h5 == {(0, "K6")}, h5
+    o6, h6 = simulate(no_hw, with_nkro=False)
+    assert (0, 6, True) not in o6 and (1, 6, True) not in o6, o6
+    assert h6 == set()
+    print("  ok 7th key: hardware identity on BOTH keyboards; same-key releases paired; no-channel fallback")
 
 def check_identification_counts_devices():
     """Seven keys pressed on the first keyboard still identify ONE keyboard.

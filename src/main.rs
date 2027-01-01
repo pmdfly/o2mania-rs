@@ -101,11 +101,28 @@ mod icon_state {
     pub fn note_resource(ok: bool) { RES_OK.store(i32::from(ok), Relaxed); }
 }
 
-/// The bundled 256x256 PNG becomes winit's `CreateIcon` HICON for ICON_SMALL
-/// (the title bar). `resumed` also passes it as the initial ICON_BIG, then
-/// replaces that slot with `resource_taskbar_icon()`'s `LoadImageW` HICON
-/// from the exe's icon group ID 1 (build.rs), so the taskbar button DOES
-/// depend on the embedded resource being present and loadable.
+/// (big cx, big cy, small cx, small cy) as the system currently expects them.
+/// WM_SETICON slots are sized by these metrics, not by the largest frame in
+/// the .ico: handing ICON_BIG a 256x256 HICON on a 150%-DPI display (where
+/// SM_CXICON is 48) leaves the taskbar button with the generic icon.
+#[cfg(target_os = "windows")]
+fn icon_sizes() -> (u32, u32, u32, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    };
+    let metric = |m: windows::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX| unsafe {
+        let v = GetSystemMetrics(m);
+        if v > 0 { v as u32 } else { 32 }
+    };
+    (metric(SM_CXICON), metric(SM_CYICON), metric(SM_CXSMICON), metric(SM_CYSMICON))
+}
+
+/// The bundled 256x256 PNG is downscaled to the system small-icon size and
+/// becomes winit's `CreateIcon` HICON for ICON_SMALL (the title bar).
+/// `resumed` also passes it as the initial ICON_BIG, then replaces that slot
+/// with `resource_taskbar_icon()`'s `LoadImageW` HICON from the exe's icon
+/// group ID 1 (build.rs), so the taskbar button DOES depend on the embedded
+/// resource being present and loadable.
 #[cfg(target_os = "windows")]
 fn app_icon() -> Option<winit::window::Icon> {
     let decode = (|| {
@@ -113,6 +130,14 @@ fn app_icon() -> Option<winit::window::Icon> {
         let img = image::load_from_memory_with_format(
             include_bytes!("../assets/icon_256.png"), ImageFormat::Png)
             .map_err(|e| e.to_string())?.into_rgba8();
+        let (_, _, scx, scy) = icon_sizes();
+        let img = if img.dimensions() == (scx, scy) {
+            img
+        } else {
+            image::DynamicImage::ImageRgba8(img)
+                .resize(scx, scy, image::imageops::FilterType::Lanczos3)
+                .into_rgba8()
+        };
         let (w, h) = img.dimensions();
         icon_state::note_png(w, h);
         winit::window::Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
@@ -129,15 +154,17 @@ fn app_icon() -> Option<winit::window::Icon> {
     decode.ok()
 }
 
-/// Taskbar / Alt-Tab wants the BIG window icon. A `CreateIcon` HICON made from
-/// raw RGBA is what the title bar uses, but the shell does not always render
-/// it for the taskbar button. Load the 256x256 frame of the exe's own icon
-/// resource instead: this is a real resource-backed HICON, so ICON_BIG can be
-/// shown on its own without changing the title bar icon.
+/// Taskbar / Alt-Tab wants the BIG window icon at SM_CXICON x SM_CYICON. A
+/// `CreateIcon` HICON made from raw RGBA is what the title bar uses, but the
+/// shell does not always render it for the taskbar button. Load that frame of
+/// the exe's own icon resource instead: this is a real resource-backed HICON
+/// at the size the slot expects, so ICON_BIG can be shown on its own without
+/// changing the title bar icon.
 #[cfg(target_os = "windows")]
 fn resource_taskbar_icon() -> Option<winit::window::Icon> {
+    let (bcx, bcy, _, _) = icon_sizes();
     let icon = winit::window::Icon::from_resource(
-        1, Some(winit::dpi::PhysicalSize::new(256, 256)));
+        1, Some(winit::dpi::PhysicalSize::new(bcx, bcy)));
     icon_state::note_resource(icon.is_ok());
     if let Err(ref e) = icon {
         use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
@@ -192,15 +219,16 @@ fn write_icon_diag(window: &Window) {
     use windows::Win32::Foundation::{HWND, WPARAM};
     use windows::Win32::UI::Shell::ExtractIconExW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SendMessageW, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CYICON,
-        WM_GETICON,
+        GetSystemMetrics, SendMessageW, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON,
+        SM_CYICON, SM_CYSMICON, WM_GETICON,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let hwnd = match window.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(w)) => HWND(w.hwnd.get() as *mut core::ffi::c_void),
         _ => HWND(std::ptr::null_mut()),
     };
-    let (big_set, big_w, big_h, small_set, small_w, small_h, sys_cx, sys_cy, groups) = unsafe {
+    let (big_set, big_w, big_h, small_set, small_w, small_h,
+         sys_cx, sys_cy, sys_sx, sys_sy, groups) = unsafe {
         let big = HICON(SendMessageW(hwnd, WM_GETICON,
             Some(WPARAM(ICON_BIG as usize)), None).0 as *mut core::ffi::c_void);
         let small = HICON(SendMessageW(hwnd, WM_GETICON,
@@ -213,15 +241,16 @@ fn write_icon_diag(window: &Window) {
         let g = ExtractIconExW(windows::core::PCWSTR(name.as_ptr()),
             -1, None, None, 0);
         (u8::from(bs), bw, bh, u8::from(ss), sw, sh,
-         GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), g)
+         GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), g)
     };
     let line = format!(
-        "icon png={}x{} res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} sys={}x{} groups={} {}",
+        "icon png={}x{} res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} sys={}x{} sys_small={}x{} groups={} {}",
         icon_state::PNG_W.load(std::sync::atomic::Ordering::Relaxed),
         icon_state::PNG_H.load(std::sync::atomic::Ordering::Relaxed),
         icon_state::RES_OK.load(std::sync::atomic::Ordering::Relaxed),
         big_set, big_w, big_h, small_set, small_w, small_h,
-        sys_cx, sys_cy, groups, nkro::diag());
+        sys_cx, sys_cy, sys_sx, sys_sy, groups, nkro::diag());
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(o2mania_rs::settings::log_path()) {
         let _ = writeln!(f, "{line}");
@@ -373,6 +402,8 @@ struct State {
     /// Absolute deadline of the next paced frame (not reset after each draw).
     next_frame: Instant,
     pending_input: Input,
+    /// True while the background queue was non-empty on the previous frame.
+    bg_was_active: bool,
     dirty: bool,
     animating: bool,
     focused: bool,
@@ -438,6 +469,7 @@ impl State {
             hover: None,
             next_frame: Instant::now(),
             pending_input: Input::default(),
+            bg_was_active: false,
             dirty: true,
             animating: false,
             focused: true,
@@ -596,19 +628,35 @@ impl State {
             // cannot accumulate stale identities.
             let hardware = nkro::claim(usage, down, &full, &blocked);
             let player = if down {
-                let Some(p) = hardware else { return };
+                // When the NKRO collection could not be registered there is a
+                // second, still deterministic signal: only ONE keyboard has a
+                // full six-slot report, so its overflow key cannot belong to
+                // the other one. Never fall back to time/order heuristics --
+                // those were what put 1P's seventh key into 2P's zone.
+                let unique_full = match full {
+                    [true, false] => Some(0usize),
+                    [false, true] => Some(1usize),
+                    _ => None,
+                }.filter(|p| !blocked.contains(&(*p, usage)));
+                let Some(p) = hardware.or(unique_full) else { return };
                 p
             } else {
                 // Two keyboards may hold the SAME seventh key, so searching
                 // `nkro_held` by name alone picks a random one and leaves the
                 // other zone's hold stuck. The NKRO report carries hDevice,
-                // so its release says exactly which keyboard let go; only
-                // fall back to the recorded press if that edge already expired.
+                // so its release says exactly which keyboard let go. Without
+                // that edge, accept only an unambiguous recorded press.
                 let preferred = hardware.filter(|p| {
                     self.nkro_held.contains(&(*p, name.to_string()))
                 });
-                let Some(p) = preferred.or_else(|| self.nkro_held.iter()
-                    .find(|(_, n)| n == name).map(|(p, _)| *p)) else { return };
+                let unique_held = {
+                    let mut it = self.nkro_held.iter().filter(|(_, n)| n == name);
+                    match (it.next(), it.next()) {
+                        (Some((p, _)), None) => Some(*p),
+                        _ => None,
+                    }
+                };
+                let Some(p) = preferred.or(unique_held) else { return };
                 p
             };
             let zones = self.player_zones();
@@ -631,7 +679,11 @@ impl State {
     }
 
     fn direct_keys(&self) -> bool {
-        matches!(self.app.screen, Screen::Playing(_)) || self.app.keybind_capture.is_some()
+        // The keyboard-identification prompt reads raw device events like a
+        // play session: IME must not compose or swallow any of those keys.
+        matches!(self.app.screen, Screen::Playing(_))
+            || self.app.keybind_capture.is_some()
+            || self.app.double_prompt.is_some()
     }
 
     fn sync_ime(&mut self, window: &Window) {
@@ -1417,6 +1469,11 @@ impl ApplicationHandler for State {
         if self.gfx.is_none() || self.window.is_none() {
             return;
         }
+        // A background queue that just drained changed App state in this
+        // frame's update; owe one more redraw so the new rows / table show.
+        let bg_active = !self.app.bg_jobs.is_empty();
+        if self.bg_was_active && !bg_active { self.dirty = true; }
+        self.bg_was_active = bg_active;
         // The renderer's counters accumulate from Gfx::new. Discard that
         // backlog when logging is switched on, so the first logged window
         // contains only its own 0.5 s of compose / upload / quad counts.
@@ -1601,10 +1658,10 @@ impl ApplicationHandler for State {
         // Play needs a steady clock; Select only needs frames while a clipped
         // line is scrolling. request_redraw belongs here: winit emits
         // RedrawRequested right after the event batch for a requested redraw.
-        // A chart-generation job runs on workers; keep requesting redraws
-        // so the panel can mirror their completed steps.
-        // Both worker-driven modals need frames to mirror their progress.
-        if self.app.chart_job.is_some() || self.app.import_job.is_some() { self.dirty = true; }
+        // Worker-driven modals (generation, import and the background queue)
+        // need frames to mirror their progress and apply their results.
+        if self.app.chart_job.is_some() || self.app.import_job.is_some()
+            || !self.app.bg_jobs.is_empty() { self.dirty = true; }
         let playing = matches!(self.app.screen, Screen::Playing(_));
         let animate = playing || (self.animating && self.focused);
         let frame = self.frame_interval();
@@ -1659,9 +1716,10 @@ impl ApplicationHandler for State {
             el.set_control_flow(ControlFlow::Poll);
         } else {
             // Worker-driven modals have no input events while they run; keep
-            // requesting frames so pump_import_job / pump_chart_job can run
-            // to completion instead of stalling until the next mouse move.
-            if self.app.chart_job.is_some() || self.app.import_job.is_some() {
+            // requesting frames so pump_import_job / pump_chart_job / pump_bg
+            // can run to completion instead of stalling until the next mouse move.
+            if self.app.chart_job.is_some() || self.app.import_job.is_some()
+                || !self.app.bg_jobs.is_empty() {
                 self.dirty = true;
             }
             // Static screens: on-demand draws. The gate only suppresses the

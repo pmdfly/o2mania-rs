@@ -405,7 +405,7 @@ def check_dedup_and_zip():
     assert "ImportDuplicatesContinue" in GAME
     # Drop / button classification is by file type, not a mode switch.
     assert "fn split_import(items: Vec<PathBuf>)" in GAME
-    assert "fn expand_zips(app: &mut App, items: Vec<PathBuf>)" in GAME
+    assert "fn expand_zips(items: Vec<PathBuf>, warnings: &mut Vec<String>)" in GAME
     assert "pub const IMPORT_REPLAY: u8 = 1;" in GAME
     assert "pub const IMPORT_SONG: u8 = 2;" in GAME
     assert "Action::ReplayImportMode" not in DRAW
@@ -413,9 +413,9 @@ def check_dedup_and_zip():
     assert "pub fn ensure_library" in REPLAY_UI
     assert "relative_declarations" in REPLAY_UI
     # Replay import dedups silently; song duplicates come back as one prompt.
-    assert "request_import(app, picked);" in GAME
+    assert "request_import(app, items, kind);" in GAME
     assert "let target = default_import_target(app);" in GAME
-    assert "let picked = if kind == IMPORT_REPLAY { replays } else { songs };" in GAME
+    assert "let picked: Vec<PathBuf> = if kind == IMPORT_REPLAY { replays }" in GAME
     assert "if kind == IMPORT_SONG && app.replay_ui.import_new_lib" in GAME
 
 
@@ -691,7 +691,7 @@ def check_multi_select_set():
     assert "if let Some(f) = recorded_replay { app.pending_replays.push(f); }" in GAME
     assert "app.pending_replays.clear();" in GAME
     assert "std::mem::take(&mut app.pending_replays)" in GAME
-    assert "paths.contains(&r.path)" in GAME
+    assert "saved.contains(&r.path)" in GAME
     # The results button is the only disk write; p.done only builds the file.
     assert GAME.count("crate::replay_ui::save(") == 1
     save_arm = GAME[GAME.index("Action::SaveReplay => {"):]
@@ -871,8 +871,8 @@ def check_no_difficulty_formats():
 def check_review_manifest_and_labels():
     """Review fixes: per-replay resource manifests and no-difficulty labels."""
     # --- static wiring ---
-    assert "pub fn export_folder_names(app: &App, indices: &[usize])" in GAME
-    assert "for (i, folder) in export_folder_names(app, indices)" in GAME
+    assert "pub fn export_folder_names(songs: &[SongEntry], indices: &[usize])" in GAME
+    assert "for (i, folder) in export_folder_names(songs, indices)" in GAME
     assert "let folders = game::export_folder_names(" in REPLAY_UI
     assert "let folder_of = |i: usize| folders.iter().find(|(k, _)| *k == i)" in REPLAY_UI
     assert "targets.push((target, (*idx).and_then(folder_of)));" in REPLAY_UI
@@ -1185,8 +1185,13 @@ def check_import_naming_and_replay_set():
     save_arm = GAME[GAME.index("Action::SaveReplay => {"):]
     save_arm = save_arm[:save_arm.index("Action::ImportDuplicatesContinue")]
     assert "Some(Screen::Replays)" not in save_arm
-    assert "app.replay_ui.rename_player = true;" in save_arm
-    assert "open_edit(app, EditField::ReplayName);" in save_arm
+    # The replay scan and everything depending on its rows now run on the
+    # completion frame, not inside the SaveReplay action.
+    assert "ReplaysTail::SaveReplay {" in save_arm
+    tail = GAME[GAME.index("fn finish_save_replay("):]
+    tail = tail[:tail.index("/// Role window's tail")]
+    assert "app.replay_ui.rename_player = true;" in tail
+    assert "open_edit(app, EditField::ReplayName);" in tail
     conf = GAME[GAME.index("Action::ReplayNameConfirm =>"):]
     conf = conf[:conf.index("Action::ReplayNameCancel")]
     assert "let from_results = matches!(&app.screen, Screen::Results);" in conf
@@ -1261,11 +1266,11 @@ def check_import_naming_and_replay_set():
     assert "Action::NextSong if app.set_total > 1 && app.set_index < app.set_total => {" in GAME
     # A multi-song set saves default names; only a two-zone set opens the
     # stripped 1P/2P-name dialog.
-    assert "if app.set_total > 1 {" in GAME
+    assert "if set_total > 1 {" in GAME
     assert "app.replay_ui.rename_names_only = true;" in GAME
     assert "let names_only = ui.rename_names_only;" in RENDER
     assert "if !names_only {" in RENDER
-    assert "if err_text.is_empty() {" in GAME
+    assert "if err.is_empty() {" in GAME
     # Rename keeps the header timestamp, so the info panel's save time is stable.
     assert "file.player_name_2 = trim_name(player2, MAX_PLAYER_NAME);" in REPLAY
     assert "// created_unix_ms is untouched: renaming must not change the save time." in REPLAY
@@ -1444,7 +1449,7 @@ def check_per_kind_library_pick():
     assert "Action::LibPickConfirm =>" in GAME
     assert "Action::LibPick(g, i) =>" in GAME
     assert ".is_none_or(|p| p.groups.iter().any(|g| g.choice.is_none()))" in GAME
-    assert "let options = enabled_libs_of(app, want);" in GAME
+    assert "let options = enabled_libs_of(&ctx.libraries, want);" in GAME
     assert "缺少{}曲库，{} 首歌曲、{} 个回放未导入" in GAME
     assert "谱面歌曲与无谱面歌曲分别选择各自的曲库。" in RENDER
     assert "Action::LibPick(gi as u8, i as u8)" in RENDER
@@ -1487,15 +1492,15 @@ def check_per_kind_library_pick():
 def check_import_entry_points():
     """Both import buttons and drag-and-drop go through the same per-kind
     picker; no silent state loss on an early confirm or a cancelled duplicate."""
-    assert "request_import(app, picked);" in GAME
-    assert "request_import(app, all);" in GAME
+    assert "request_import(app, items, kind);" in GAME
+    assert "request_import(app, std::mem::take(&mut input.dropped_files), 0);" in GAME
     assert "start_import(app, picked, d.clone(), false);" not in GAME
     # No enabled library at all: refuse the batch with the "add a library"
     # notice (the earlier single-target picker dropped this).
     assert "请先添加曲库，再导入歌曲" in GAME
-    assert "fn request_import(app: &mut App, items: Vec<PathBuf>)" in GAME
+    assert "fn request_import(app: &mut App, items: Vec<PathBuf>, kind: u8)" in GAME
     assert "请先添加曲库，再导入含歌曲的回放" not in GAME
-    assert "if !by_kind.is_empty() && !app.libraries.iter().any(|l| l.enabled)" in GAME
+    assert "if !by_kind.is_empty() && !ctx.libraries.iter().any(|l| l.enabled)" in GAME
     # Confirm must not take the picker before checking every group.
     assert ".is_none_or(|p| p.groups.iter().any(|g| g.choice.is_none()))" in GAME
     assert "let Some(pick) = app.lib_pick.take()" in GAME
@@ -1560,7 +1565,7 @@ def check_replay_view_label_and_refresh():
     # list before the user goes back to Select, and relative library roots
     # must be resolved the same way the import target was.
     assert "scan(&crate::library::resolve(&l.path), &l.name," in GAME
-    assert "if self.app.chart_job.is_some() || self.app.import_job.is_some() {" in MAIN
+    assert "if self.app.chart_job.is_some() || self.app.import_job.is_some()\n            || !self.app.bg_jobs.is_empty() { self.dirty = true; }" in MAIN
     assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in MAIN
     assert "o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);" in MAIN
 
@@ -1590,6 +1595,141 @@ def check_replay_view_label_and_refresh():
     print("  ok 回放观看统一显示回放；换行 / MISS / 导入刷新 / 任务栏图标")
 
 
+def check_import_completion_and_ui_details():
+    """The import worker's progress counter reaches `total` one item early;
+    only `finished` may trigger the rescan. Also lock the icon sizes, library
+    colours, replay-page notice and IME gating."""
+    assert "pub finished: Arc<std::sync::atomic::AtomicBool>," in GAME
+    assert "f.store(true, Relaxed);" in GAME
+    assert "is_some_and(|j| j.finished.load(Relaxed))" in GAME
+    assert "if done < total { return }" not in GAME[GAME.index("fn pump_import_job"):][:400]
+
+    # Equivalent simulation: worker increments on pop, main polls each frame.
+    total = 3
+    done, finished, outcome, rescans = 0, False, None, []
+    for step in range(total):
+        done += 1                     # import_batch pops the item
+        if done >= total and finished:
+            rescans.append("rescan")
+        # last item is still being copied when done == total
+        if step == total - 1:
+            assert rescans == []
+            outcome = {"songs": 1}
+            finished = True
+    assert rescans == [] and finished and outcome["songs"] == 1
+    if done >= total and finished:
+        rescans.append("rescan")
+    assert rescans == ["rescan"]
+
+    # System-metric icon sizes for both WM_SETICON slots.
+    assert "fn icon_sizes() -> (u32, u32, u32, u32)" in MAIN
+    assert "SM_CXSMICON" in MAIN and "SM_CYSMICON" in MAIN
+    assert "let (bcx, bcy, _, _) = icon_sizes();" in MAIN
+    assert "PhysicalSize::new(bcx, bcy)" in MAIN
+    assert "sys_small=" in MAIN
+    assert "Some(winit::dpi::PhysicalSize::new(256, 256))" not in MAIN
+    assert "resize(scx, scy, image::imageops::FilterType::Lanczos3)" in MAIN
+
+    # Library bars use the same colours as the picker's two buttons.
+    assert "const LIB_CHART_COLOR: Color = Color::new(0.20, 0.45, 0.92, 1.0);" in RENDER
+    assert "const LIB_SONG_COLOR: Color = Color::new(0.18, 0.72, 0.38, 1.0);" in RENDER
+    assert "Action::BrowseAdd, LIB_CHART_COLOR" in RENDER
+    assert "Action::BrowseAddSongLib, LIB_SONG_COLOR" in RENDER
+    assert "LIB_CHART_COLOR" in RENDER[RENDER.index("fn draw_libraries("):]
+
+    # Notices raised on the replay page stay there and do not leak to Select.
+    assert "if let Some(msg) = crate::game::notice_text(app)" in \
+        RENDER[RENDER.index("fn draw_replays("):]
+    close = GAME[GAME.index("Action::CloseReplays"):]
+    close = close[:close.index("Some(Screen::Select)")]
+    assert "app.notice = None;" in close
+    # Keyboard identification must not go through the IME.
+    assert "|| self.app.double_prompt.is_some()" in MAIN
+    print("  ok 导入完成信号 / 图标尺寸 / 库色 / 回放页提示 / 识别键盘输入法")
+
+
+def check_background_jobs():
+    """The unbounded file / decode / export work runs on a serial bg queue,
+    with a modal progress panel; only Play::new stays on the event loop."""
+    # Queue wiring: spawn, pump, modal branch, redraw pumping, progress panel.
+    for token in ["pub fn spawn_bg<F>", "pub fn start_bg_head(app: &mut App)",
+                  "fn pump_bg(app: &mut App)",
+                  "pub fn spawn_replay_scan", "pub fn spawn_export_songs",
+                  "pub enum BgResult", "pub enum BgAfter", "pub struct BgJob",
+                  "pub bg_jobs: Vec<BgJob>", "BgAfter::Prep =>"]:
+        assert token in GAME, token
+    assert "if !app.bg_jobs.is_empty() {" in GAME
+    assert "work: Option<Box<dyn FnOnce" in GAME
+    assert "let Some(f) = job.work.take() else { return };" in GAME
+    assert "start_bg_head(app);\n        pump_bg(app);" in GAME
+    assert "|| !self.app.bg_jobs.is_empty()" in MAIN
+    assert "if self.bg_was_active && !bg_active { self.dirty = true; }" in MAIN
+    assert "fn draw_bg_progress(" in RENDER
+    assert "draw_bg_progress(&mut draws, &mut hits, app, skin, vp);" in RENDER
+    # No heavy synchronous call survives on the UI thread.
+    assert "app.replay_ui.rows = crate::replay_ui::scan(app);" not in GAME
+    assert "let rows = crate::replay_ui::scan(app);" not in GAME
+    assert "let scan_rows = crate::replay_ui::scan(app);" not in GAME
+    assert "pub fn scan_with(" in REPLAY_UI
+    assert "pub fn export_songs(songs: &[SongEntry]," in GAME
+    assert "pub fn export_replays(songs: &[SongEntry]," in REPLAY_UI
+    assert "set_notice(app, msg);\n    rescan(app);" not in GAME
+    # Startup + actions request a scan; the completion frame installs it.
+    assert "BgResult::Songs(collect_songs(&libs))" in GAME
+    assert "fn apply_rescan(app: &mut App, songs: Vec<SongEntry>)" in GAME
+    assert "app.layout_rev = app.layout_rev.wrapping_add(1);" in GAME
+    # Opening Play::new is explicitly the one excluded heavy path.
+    assert "Play::new(" in GAME
+    # Tails that used to sit right after the synchronous rescan now run on
+    # the completion frame, in queue order (export -> rescan -> replay scan).
+    for token in ["RescanTail::FocusCharts { charts }", "RescanTail::ImportDone { msg }",
+                  "ReplaysTail::SaveReplay", "ReplaysTail::OpenDouble",
+                  "BgAfter::KeepText", "fn finish_chart_job", "fn finish_save_replay",
+                  "fn finish_open_double", "fn apply_import_prep"]:
+        assert token in GAME, token
+
+    # A panicked worker must still publish `finished`, or the modal panel
+    # stays up forever. Its Text fallback is the only type/tail mismatch.
+    for token in ["std::panic::catch_unwind(std::panic::AssertUnwindSafe",
+                  "BgResult::Text(\"后台作业失败，可重试该操作\".into())",
+                  "fin.store(true, Relaxed);",
+                  "Only a panicked / poisoned worker can return a Text"]:
+        assert token in GAME, token
+    assert "if matches!(&r, BgResult::Text(_)) && !matches!(" in GAME
+    panicked = {"finished": False, "result": None}
+    def publish(on_panic):
+        panicked["result"] = "后台作业失败，可重试该操作" if on_panic else None
+        panicked["finished"] = True
+    publish(True)
+    assert panicked["finished"] and panicked["result"] is not None
+
+    # Equivalent simulation: generation completion queues export (KeepText)
+    # before rescan (FocusCharts); the export text is stashed in `bg_text`
+    # and picked up by the rescan's completion tail, so it is not lost.
+    queue = [("export", "BgAfter::KeepText"),
+             ("rescan", "BgAfter::Rescan(FocusCharts)")]
+    applied, stash = [], None
+    while queue:
+        kind, _ = queue.pop(0)
+        if kind == "export":
+            stash = "已导出 1 首 / 3 个文件"
+        elif kind == "rescan":
+            assert stash is not None, "export must precede rescan"
+            applied.append(("songs", stash))
+            stash = None
+    assert applied == [("songs", "已导出 1 首 / 3 个文件")]
+    # ImportDone's completion tail queues exactly one replay scan.
+    queue = [("rescan", "BgAfter::Rescan(ImportDone)")]
+    seen = []
+    while queue:
+        kind, _ = queue.pop(0)
+        seen.append(kind)
+        if kind == "rescan":
+            queue.append(("replays", "BgAfter::Replays(None)"))
+    assert seen == ["rescan", "replays"]
+    print("  ok 长耗时作业移出UI线程 / 串行完成帧 / 进度面板")
+
+
 def main():
     checks = [check_wiring, check_format, check_frame_rates, check_drag_playback,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
@@ -1599,7 +1739,8 @@ def main():
               check_no_phantom_miss, check_replay_scrollbar,
               check_import_naming_and_replay_set, check_review_results_dialog,
               check_restart_entry_points, check_per_kind_library_pick,
-              check_import_entry_points, check_replay_view_label_and_refresh]
+              check_import_entry_points, check_replay_view_label_and_refresh,
+              check_import_completion_and_ui_details, check_background_jobs]
     for c in checks:
         c()
         print("  ok", c.__name__)

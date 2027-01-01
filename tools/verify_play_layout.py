@@ -296,12 +296,15 @@ def check_ui_controls(check):
     check(not accepted(stamp, now_N1, now_N2),
           "one-frame-late edge would wrongly be accepted")
 
-    # 3. Folder picker buttons: blue / green like play / auto-play.
+    # 3. Folder picker buttons share the two library colours with the
+    # manager's enabled bars, so neither can drift from the other.
     check('button_colored(out, hits, "添加此文件夹"' in text
-          and "Color::new(0.20, 0.45, 0.92, 1.0), mouse, None" in text,
+          and "Action::BrowseAdd, LIB_CHART_COLOR" in text
+          and "const LIB_CHART_COLOR: Color = Color::new(0.20, 0.45, 0.92, 1.0);" in text,
           "添加此文件夹 is not blue")
     check('button_colored(out, hits, "添加为无谱面歌曲库"' in text
-          and "Color::new(0.18, 0.72, 0.38, 1.0), mouse, None" in text,
+          and "Action::BrowseAddSongLib, LIB_SONG_COLOR" in text
+          and "const LIB_SONG_COLOR: Color = Color::new(0.18, 0.72, 0.38, 1.0);" in text,
           "添加为无谱面歌曲库 is not green")
 
     # 4. Search button uses activated-toggle fill / text colours while active.

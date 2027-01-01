@@ -102,6 +102,9 @@ static STARTED: AtomicU32 = AtomicU32::new(0);
 static REGISTERED_USAGES: AtomicU32 = AtomicU32::new(0);
 /// All raw-input devices enumerated, not just the ones we registered.
 static SEEN_DEVICES: AtomicU32 = AtomicU32::new(0);
+static SEEN_HID: AtomicU32 = AtomicU32::new(0);
+/// HID collections whose interface name resolved to a known keyboard.
+static BOUND_HID: AtomicU32 = AtomicU32::new(0);
 static SEEN_EDGES: AtomicU32 = AtomicU32::new(0);
 static REGISTER_OK: AtomicU32 = AtomicU32::new(0);
 static WINDOW_OK: AtomicU32 = AtomicU32::new(0);
@@ -189,7 +192,10 @@ fn player_of(h: HANDLE) -> Option<usize> {
     s.keys.iter().position(|k| k.as_deref() == Some(key.as_str()))
 }
 
-/// Register extra HID collections belonging to a known keyboard. Registering
+/// Register every extra HID collection, not just the ones already resolved to
+/// a keyboard: identification may still be in progress when the helper window
+/// starts, so `player_of` cannot be a registration gate. Ownership is resolved
+/// per report instead, where the `hDevice` interface name is final. Registering
 /// an already-registered usage pair REPLACES its `hwndTarget`, so the two
 /// pairs winit owns (`0x01/0x02`, `0x01/0x06`) are skipped: registering
 /// either on our window would silence every `DeviceEvent::Key` on winit's
@@ -208,9 +214,12 @@ fn rescan(hwnd: HWND) {
         list.truncate(got as usize);
         SEEN_DEVICES.store(got, Relaxed);
         let mut usages: Vec<(u16, u16)> = Vec::new();
+        let mut hid = 0u32;
+        let mut bound = 0u32;
         for d in &list {
             if d.dwType != RIM_TYPEHID { continue; }
-            if player_of(d.hDevice).is_none() { continue; }
+            hid += 1;
+            if player_of(d.hDevice).is_some() { bound += 1; }
             let Some(info) = device_info(d.hDevice) else { continue };
             // SAFETY: dwType == RIM_TYPEHID selects the `hid` union arm.
             let hid = info.Anonymous.hid;
@@ -222,6 +231,8 @@ fn rescan(hwnd: HWND) {
             let pair = (hid.usUsagePage, hid.usUsage);
             if !usages.contains(&pair) { usages.push(pair); }
         }
+        SEEN_HID.store(hid, Relaxed);
+        BOUND_HID.store(bound, Relaxed);
         if usages.is_empty() {
             REGISTERED_USAGES.store(0, Relaxed);
             REGISTER_OK.store(0, Relaxed);
@@ -440,8 +451,9 @@ pub fn clear() {
 
 /// Compact diagnostics for the debug log.
 pub fn diag() -> String {
-    format!("nkro_win={} nkro_reg={} nkro_usages={} nkro_devs={} nkro_edges={} nkro_rep={}",
+    format!("nkro_win={} nkro_reg={} nkro_usages={} nkro_devs={} nkro_hid={} nkro_bound={} nkro_edges={} nkro_rep={}",
         WINDOW_OK.load(Relaxed), REGISTER_OK.load(Relaxed),
         REGISTERED_USAGES.load(Relaxed), SEEN_DEVICES.load(Relaxed),
+        SEEN_HID.load(Relaxed), BOUND_HID.load(Relaxed),
         SEEN_EDGES.load(Relaxed), REPORT_SIZE.load(Relaxed))
 }

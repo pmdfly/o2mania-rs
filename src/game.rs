@@ -1460,12 +1460,95 @@ pub struct LibPick {
 
 pub struct ImportJob {
     pub done: Arc<AtomicUsize>,
+    /// Set only after `outcome` is published. `done` reaches `total` while the
+    /// LAST item is still being copied (import_batch increments it on pop), so
+    /// it must not be used as the completion signal: finishing on it rescans
+    /// before the last song folder exists and reports an empty outcome.
+    pub finished: Arc<std::sync::atomic::AtomicBool>,
     pub total: usize,
     /// Kept only for the aggregated duplicate "continue" answer, which
     /// restarts the worker with the same path; song destinations live in
     /// `import_targets` now.
     pub target: PathBuf,
     pub outcome: Arc<std::sync::Mutex<Option<crate::replay_ui::ImportOutcome>>>,
+}
+
+/// A long operation runs on a worker and hands back plain Send data. `App`
+/// owns the audio engine and is deliberately not Send, so the worker never
+/// touches it: the completion frame applies the result on the UI thread.
+pub enum BgResult {
+    Songs(Vec<SongEntry>),
+    Replays(Vec<crate::replay_ui::ReplayRow>),
+    Text(String),
+    Prep(Box<ImportPrep>),
+}
+
+/// Classification of a dropped / picked import batch. Unzipping, walking the
+/// tree and decoding every `.omr` header used to run on the event loop before
+/// the picker could even be drawn.
+pub struct ImportPrep {
+    pub warnings: Vec<String>,
+    pub notice: Option<String>,
+    pub lib_pick: Option<LibPick>,
+    /// (items, target) when no library question is needed.
+    pub direct: Option<(Vec<PathBuf>, PathBuf)>,
+}
+
+/// What the completion frame does with a `BgResult`.
+pub enum BgAfter {
+    None,
+    Notice,
+    /// Stash a Text result in `bg_text` for a later job in the queue.
+    KeepText,
+    /// Install a fresh song table, then run the tail that used to sit right
+    /// after the synchronous `rescan`.
+    Rescan(RescanTail),
+    /// Install the replay rows, then run the tail.
+    Replays(ReplaysTail),
+    /// Show the picker or start the worker import from `ImportPrep`.
+    Prep,
+}
+
+pub enum RescanTail {
+    None,
+    /// Generation finished: focus the new charts, preferring the export text.
+    FocusCharts { charts: Vec<PathBuf> },
+    /// Batch import finished: report, refresh replay rows, clear selection.
+    ImportDone { msg: String },
+}
+
+pub enum ReplaysTail {
+    None,
+    /// SaveReplay: select the just-written files and open the naming dialog.
+    SaveReplay {
+        saved: std::collections::HashSet<PathBuf>,
+        err: String,
+        set_total: usize,
+    },
+    /// Role window: map requested replay paths to the freshly scanned rows,
+    /// then build the per-song candidate lists and open the prompt.
+    OpenDouble {
+        songs: Vec<Row>,
+        picks: Vec<Option<PathBuf>>,
+        roles: [ZoneRole; crate::replay::MAX_ZONES],
+    },
+}
+
+/// Serial queue: only the head job owns a running worker. A tail may push
+/// the next job (export -> rescan -> replay scan), and it starts after the
+/// head's result is applied, so a rescan can never miss files the preceding
+/// export is still writing.
+pub struct BgJob {
+    pub title: &'static str,
+    pub done: Arc<AtomicUsize>,
+    /// 0 until the worker knows the total.
+    pub total: Arc<AtomicUsize>,
+    pub finished: Arc<std::sync::atomic::AtomicBool>,
+    pub result: Arc<std::sync::Mutex<Option<BgResult>>>,
+    pub after: BgAfter,
+    /// Taken once, when this job becomes the queue head.
+    pub work: Option<Box<dyn FnOnce(Arc<AtomicUsize>, Arc<AtomicUsize>) -> BgResult
+                         + Send + 'static>>,
 }
 
 pub struct App {
@@ -1602,6 +1685,10 @@ pub struct App {
     pub replay_viewing: bool,
     /// 批量导入后台任务；Some 时显示进度面板并吞掉输入。
     pub import_job: Option<ImportJob>,
+    /// Long file / decode / export work, serialised off the event loop.
+    pub bg_jobs: Vec<BgJob>,
+    /// One Text result handed from an export job to a later rescan job.
+    pub bg_text: Option<String>,
     /// Destination-library picker shared by song and companion-replay import.
     pub lib_pick: Option<LibPick>,
     /// Per-song-folder library roots chosen in that picker; consumed by the
@@ -1795,6 +1882,8 @@ impl App {
             replay_set: Vec::new(),
             replay_viewing: false,
             import_job: None,
+            bg_jobs: Vec::new(),
+            bg_text: None,
             lib_pick: None,
             import_targets: HashMap::new(),
             import_warnings: Vec::new(),
@@ -4356,13 +4445,222 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
     songs
 }
 
+/// Queue one long job. The worker gets only Send snapshots and two atomics
+/// for the progress panel; its result is applied by `pump_bg` on the UI
+/// thread, so no `App` state ever crosses the thread boundary.
+pub fn spawn_bg<F>(app: &mut App, title: &'static str, after: BgAfter, f: F)
+where F: FnOnce(Arc<AtomicUsize>, Arc<AtomicUsize>) -> BgResult + Send + 'static {
+    let done = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = Arc::new(std::sync::Mutex::new(None));
+    app.bg_jobs.push(BgJob {
+        title, done, total, finished, result, after, work: Some(Box::new(f)),
+    });
+    start_bg_head(app);
+}
+
+/// Launch the queue head's worker exactly once. Idempotent, so a completion
+/// frame that pushes another job does not start it before the head finishes.
+pub fn start_bg_head(app: &mut App) {
+    let Some(job) = app.bg_jobs.first_mut() else { return };
+    let Some(f) = job.work.take() else { return };
+    let (d, t, fin, res) = (job.done.clone(), job.total.clone(),
+                            job.finished.clone(), job.result.clone());
+    std::thread::spawn(move || {
+        // A panic in file IO / decoding must not leave `finished` false
+        // forever: that would pin the modal progress panel on screen.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(d, t)))
+            .unwrap_or_else(|_| BgResult::Text("后台作业失败，可重试该操作".into()));
+        if let Ok(mut g) = res.lock() { *g = Some(r); }
+        fin.store(true, Relaxed);
+    });
+}
+
+/// Replay-directory scan on a worker, with a real done/total for the panel.
+pub fn spawn_replay_scan(app: &mut App, tail: ReplaysTail) {
+    let songs = app.songs.clone();
+    let libs = app.libraries.clone();
+    spawn_bg(app, "正在读取回放列表", BgAfter::Replays(tail), move |done, total| {
+        BgResult::Replays(crate::replay_ui::scan_with(
+            &songs, &libs, Some(&total), Some(&done)))
+    });
+}
+
+/// Apply the queue head's result. Jobs are strictly serial: a tail may queue
+/// the next one, and `update` keeps the modal open until the queue drains.
+fn pump_bg(app: &mut App) {
+    if !app.bg_jobs.first().is_some_and(|j| j.finished.load(Relaxed)) { return }
+    let job = app.bg_jobs.remove(0);
+    let r = job.result.lock().ok().and_then(|mut g| g.take())
+        .unwrap_or(BgResult::Text(String::new()));
+    // Only a panicked / poisoned worker can return a Text for a non-text
+    // tail. Publish the failure before running the tail, which may overwrite
+    // the notice; either way the queue keeps draining.
+    if matches!(&r, BgResult::Text(_)) && !matches!(
+        &job.after, BgAfter::None | BgAfter::Notice | BgAfter::KeepText) {
+        if let BgResult::Text(msg) = &r { set_notice(app, msg.clone()); }
+    }
+    match job.after {
+        BgAfter::None => {}
+        BgAfter::Notice => if let BgResult::Text(s) = r { set_notice(app, s); },
+        BgAfter::KeepText => if let BgResult::Text(s) = r { app.bg_text = Some(s); },
+        BgAfter::Rescan(tail) => {
+            if let BgResult::Songs(songs) = r { apply_rescan(app, songs); }
+            match tail {
+                RescanTail::None => {}
+                RescanTail::FocusCharts { charts } => finish_chart_job(app, charts),
+                RescanTail::ImportDone { msg } => {
+                    set_notice(app, msg);
+                    spawn_replay_scan(app, ReplaysTail::None);
+                    app.replay_ui.selected.clear();
+                }
+            }
+        }
+        BgAfter::Replays(tail) => {
+            if let BgResult::Replays(rows) = r { app.replay_ui.rows = rows; }
+            match tail {
+                ReplaysTail::None => {}
+                ReplaysTail::SaveReplay { saved, err, set_total } =>
+                    finish_save_replay(app, saved, err, set_total),
+                ReplaysTail::OpenDouble { songs, picks, roles } =>
+                    finish_open_double(app, songs, picks, roles),
+            }
+        }
+        BgAfter::Prep => if let BgResult::Prep(p) = r { apply_import_prep(app, *p); },
+    }
+    // Only after this result (and any tail it queued) is applied does the
+    // next worker start, so its input sees the completed previous step.
+    start_bg_head(app);
+}
+
+/// Generation's completion tail, after the fresh song table is installed.
+fn finish_chart_job(app: &mut App, charts: Vec<PathBuf>) {
+    let new_idx: Vec<usize> = charts.iter()
+        .filter_map(|c| app.songs.iter().position(|q| &q.path == c))
+        .collect();
+    if !new_idx.is_empty() {
+        // A generated chart may be hidden inside a collapsed group; scroll to
+        // that group's row instead of leaving the cursor on row 0.
+        if let Some(pos) = display_rows(app).iter().position(|d| match d {
+            DisplayRow::Song(r) => new_idx.contains(&r.song),
+            DisplayRow::Group(g) => g.songs.iter().any(|i| new_idx.contains(i)),
+        }) {
+            app.select.scroll = pos;
+            app.select.cursor = pos;
+        }
+    }
+    if let Some(msg) = app.bg_text.take() {
+        set_notice(app, msg);
+    } else if new_idx.is_empty() {
+        set_notice(app, "谱面已生成，请刷新曲库".to_string());
+    } else {
+        set_notice(app, "谱面已生成，请选择难度播放".to_string());
+    }
+}
+
+/// SaveReplay's tail: rows are fresh, so the new files can be selected and
+/// the naming dialog opened here rather than on the event loop.
+fn finish_save_replay(app: &mut App, saved: std::collections::HashSet<PathBuf>,
+                      err: String, set_total: usize) {
+    app.replay_ui.selected = app.replay_ui.rows.iter().enumerate()
+        .filter(|(_, r)| saved.contains(&r.path))
+        .map(|(i, _)| i).collect();
+    let newest = app.replay_ui.selected.iter().copied()
+        .max_by_key(|&i| app.replay_ui.rows[i].file.created_unix_ms);
+    let Some(i) = newest else {
+        // Keep a real write error; "no replay was produced" applies only when
+        // there was nothing to write in the first place.
+        if err.is_empty() {
+            set_notice(app, "本局没有生成回放（自动演奏不录制或设置过区间练习）".into());
+        }
+        return;
+    };
+    if set_total > 1 {
+        // Only the files that actually landed need the two names.
+        let two_zone_saved = app.replay_ui.selected.iter()
+            .any(|&i| app.replay_ui.rows[i].file.zone_count == 2);
+        if two_zone_saved {
+            app.replay_ui.rename_names_only = true;
+            app.replay_ui.rename = Some((
+                usize::MAX, String::new(), app.config.player_name.clone()));
+            app.replay_ui.rename_player = true;
+            app.replay_ui.rename_two = true;
+            app.replay_ui.rename_player2.clear();
+            open_edit(app, EditField::ReplayPlayer);
+        }
+        return;
+    }
+    let (display, player) = {
+        let r = &app.replay_ui.rows[i];
+        (r.display_name.clone(), r.player_name.clone())
+    };
+    app.replay_ui.rename = Some((i, display, player));
+    app.replay_ui.rename_player2 = String::new();
+    app.replay_ui.rename_player = true;
+    app.replay_ui.rename_two = if let Some(d) = app.double.as_ref() {
+        matches!(d.mode, DoubleMode::Versus | DoubleMode::Ensemble)
+    } else {
+        replay_at(app, app.set_index.max(1))
+            .map_or(false, |f| f.zone_count == 2 && f.auto_zones == 0)
+    };
+    open_edit(app, EditField::ReplayName);
+}
+
+/// Role window's tail: the replay list was scanned on a worker, so candidate
+/// lists and the per-song pairing can be built without stalling the event loop.
+fn finish_open_double(app: &mut App, songs: Vec<Row>, picks: Vec<Option<PathBuf>>,
+                      roles: [ZoneRole; crate::replay::MAX_ZONES]) {
+    let mut candidates = Vec::with_capacity(songs.len());
+    for r in &songs {
+        let mut c = Vec::new();
+        for (i, rr) in app.replay_ui.rows.iter().enumerate() {
+            if rr.missing { continue }
+            if replay_row(app, &rr.file) == Some(*r) { c.push(i); }
+        }
+        candidates.push(c);
+    }
+    let picks0: Vec<Option<usize>> = picks.iter().map(|p| p.as_ref()
+        .and_then(|path| app.replay_ui.rows.iter().position(|q| q.path == *path)))
+        .collect();
+    let picks = if picks0.len() == songs.len() { picks0 }
+        else { candidates.iter().map(|c| c.first().copied()).collect() };
+    app.double_prompt = Some(DoublePrompt {
+        roles,
+        songs, candidates, picks, rows: app.replay_ui.rows.clone(),
+        ensemble: false,
+        challenge_side: 0,
+        pick_open: None,
+        pick_page: 0,
+        device_step: double_device_step(roles),
+    });
+}
+
+fn apply_import_prep(app: &mut App, p: ImportPrep) {
+    if let Some(msg) = p.notice { set_notice(app, msg); }
+    app.import_warnings.extend(p.warnings);
+    if let Some(pick) = p.lib_pick { app.lib_pick = Some(pick); }
+    if let Some((items, target)) = p.direct {
+        start_import(app, items, target, false);
+    }
+}
+
 /// 曲库增删 / 歌曲文件删除后重建整张表，启动时也走这里（`resumed` 中窗口
-/// 与 GPU 就绪后调用一次）。行索引、勾选集合、封面缓存全部按新的 songs
-/// 顺序重置，避免旧索引指向别的歌。
+/// 与 GPU 就绪后调用一次）。整库目录遍历放到 worker；调用方不能再假设
+/// 返回时 `app.songs` 已更新，依赖新表的动作由 `RescanTail` 在完成帧执行。
 pub fn rescan(app: &mut App) {
+    let libs = app.libraries.clone();
+    spawn_bg(app, "正在扫描曲库", BgAfter::Rescan(RescanTail::None), move |_, _| {
+        BgResult::Songs(collect_songs(&libs))
+    });
+}
+
+/// Install a fresh song table on the UI thread. Row indices, the selection
+/// set and the cover cache are all reset against the new `songs` order.
+fn apply_rescan(app: &mut App, songs: Vec<SongEntry>) {
     // 曲库增删可能换掉整张表而歌曲数量恰好不变：显式让布局缓存失效。
     app.layout_rev = app.layout_rev.wrapping_add(1);
-    app.songs = collect_songs(&app.libraries);
+    app.songs = songs;
     app.song_difficulty = app
         .songs
         .iter()
@@ -5670,27 +5968,11 @@ fn open_double_prompt(app: &mut App,
         set_notice(app, "没有选中的歌曲".into());
         return None;
     }
-    let rows = crate::replay_ui::scan(app);
-    let mut candidates = Vec::with_capacity(songs.len());
-    for r in &songs {
-        let mut c = Vec::new();
-        for (i, rr) in rows.iter().enumerate() {
-            if rr.missing { continue }
-            if replay_row(app, &rr.file) == Some(*r) { c.push(i); }
-        }
-        candidates.push(c);
-    }
-    let picks = if picks0.len() == songs.len() { picks0 }
-        else { candidates.iter().map(|c| c.first().copied()).collect() };
-    app.double_prompt = Some(DoublePrompt {
-        roles,
-        songs, candidates, picks, rows,
-        ensemble: false,
-        challenge_side: 0,
-        pick_open: None,
-        pick_page: 0,
-        device_step: double_device_step(roles),
-    });
+    // Row indices from the manager refer to the currently displayed list;
+    // carry their paths so the worker's fresh scan can re-resolve them.
+    let picks: Vec<Option<PathBuf>> = picks0.iter().map(|p| p.and_then(|i|
+        app.replay_ui.rows.get(i).map(|r| r.path.clone()))).collect();
+    spawn_replay_scan(app, ReplaysTail::OpenDouble { songs, picks, roles });
     None
 }
 
@@ -6047,12 +6329,12 @@ fn restart_with_autoplay(app: &mut App, autoplay: bool) -> Option<Screen> {
 /// truth for export / replay-manifest pairing, so the two cannot drift.
 /// `app.selected` holds Rows, so one song may appear under several
 /// difficulties; indices are deduplicated here.
-pub fn export_folder_names(app: &App, indices: &[usize]) -> Vec<(usize, String)> {
+pub fn export_folder_names(songs: &[SongEntry], indices: &[usize]) -> Vec<(usize, String)> {
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for &i in indices.iter().filter(|&&i| seen.insert(i)) {
-        let Some(song) = app.songs.get(i) else { continue };
+        let Some(song) = songs.get(i) else { continue };
         let name = if song.title.trim().is_empty() {
             song.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
         } else {
@@ -6074,15 +6356,24 @@ pub fn export_folder_names(app: &App, indices: &[usize]) -> Vec<(usize, String)>
     out
 }
 
+/// Song export on a worker; the result text is the completion notice (or is
+/// handed to a later rescan job through `bg_text`).
+pub fn spawn_export_songs(app: &mut App, dest: PathBuf, indices: Vec<usize>, after: BgAfter) {
+    let songs = app.songs.clone();
+    spawn_bg(app, "正在导出歌曲", after, move |_, _| {
+        BgResult::Text(export_songs(&songs, &dest, &indices))
+    });
+}
+
 /// Copy every file a song uses into its own subdirectory of `dest`.
 /// Missing files are skipped. Ungenerated no-chart songs are handled by the
 /// export flow's level prompt before this is called, so no chart is written
 /// here and no level is silently chosen on the user's behalf.
-pub fn export_songs(app: &App, dest: &std::path::Path, indices: &[usize]) -> String {
+pub fn export_songs(songs: &[SongEntry], dest: &std::path::Path, indices: &[usize]) -> String {
     let mut copied = 0usize;
     let mut dirs = 0usize;
-    for (i, folder) in export_folder_names(app, indices) {
-        let Some(song) = app.songs.get(i) else { continue };
+    for (i, folder) in export_folder_names(songs, indices) {
+        let Some(song) = songs.get(i) else { continue };
         let dir = dest.join(&folder);
         if std::fs::create_dir_all(&dir).is_err() { continue }
         dirs += 1;
@@ -6143,15 +6434,14 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
     // If the exporter's songs changed underneath us, just finish the copy.
     if let Some(req) = &export_after {
         if songs.is_empty() {
-            let msg = export_songs(app, &req.dest, &req.indices);
-            set_notice(app, msg);
+            spawn_export_songs(app, req.dest.clone(), req.indices.clone(), BgAfter::Notice);
             return None;
         }
     }
     if songs.is_empty() { return None }
     // Analyse each song once and write all its levels on worker threads;
-    // pump_chart_job only mirrors `done` into the panel, does the final
-    // rescan and (when set) resumes the pending export.
+    // pump_chart_job only mirrors `done` into the panel and, on completion,
+    // queues the pending export and the library rescan as background jobs.
     let done = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&done);
     let bg_songs = songs.clone();
@@ -6180,8 +6470,9 @@ fn confirm_chart_prompt(app: &mut App) -> Option<Screen> {
 }
 
 /// Mirror the worker's completed-step counter into the panel every frame.
-/// The modal update branch swallows input while it is running; only the final
-/// rescan and list focus happen on this thread.
+/// The modal update branch swallows input while it is running. On completion
+/// this thread only queues the export and the library rescan: their results
+/// are applied by `pump_bg` (including the list focus in `finish_chart_job`).
 fn pump_chart_job(app: &mut App) {
     let Some(mut job) = app.chart_job.take() else { return };
     let (done, total) = job.progress();
@@ -6196,40 +6487,23 @@ fn pump_chart_job(app: &mut App) {
         return;
     }
     // Export indices address the pre-rescan list: the virtual song entries
-    // are hidden by `rescan` once their charts exist, so copy first.
-    let export_msg = job.export_after.as_ref()
-        .map(|req| export_songs(app, &req.dest, &req.indices));
-    rescan(app);
+    // are hidden once their charts exist, so the export job is queued BEFORE
+    // the rescan job. Its text is picked up by the rescan's completion tail.
+    if let Some(req) = job.export_after.clone() {
+        spawn_export_songs(app, req.dest, req.indices, BgAfter::KeepText);
+    }
+    let charts: Vec<PathBuf> = job.songs.iter()
+        .flat_map(|s| crate::chartgen::charts_for(s))
+        .collect();
+    let libs = app.libraries.clone();
+    spawn_bg(app, "正在扫描曲库",
+        BgAfter::Rescan(RescanTail::FocusCharts { charts }), move |_, _| {
+            BgResult::Songs(collect_songs(&libs))
+        });
     // Generation never starts playback: the set that was kept alive
     // while the prompt was open is dropped, and the list is left on
     // the new charts so the user picks a difficulty to play.
     reset_set(app);
-    let charts: Vec<PathBuf> = job.songs.iter()
-        .flat_map(|s| crate::chartgen::charts_for(s))
-        .collect();
-    let new_idx: Vec<usize> = charts
-        .iter()
-        .filter_map(|c| app.songs.iter().position(|q| &q.path == c))
-        .collect();
-    if !new_idx.is_empty() {
-        // A generated chart may be hidden inside a collapsed group;
-        // scroll to that group's row instead of leaving the cursor on
-        // row 0 where rescan put it.
-        if let Some(pos) = display_rows(app).iter().position(|d| match d {
-            DisplayRow::Song(r) => new_idx.contains(&r.song),
-            DisplayRow::Group(g) => g.songs.iter().any(|i| new_idx.contains(i)),
-        }) {
-            app.select.scroll = pos;
-            app.select.cursor = pos;
-        }
-    }
-    if let Some(msg) = export_msg {
-        set_notice(app, msg);
-    } else if new_idx.is_empty() {
-        set_notice(app, "谱面已生成，请刷新曲库".to_string());
-    } else {
-        set_notice(app, "谱面已生成，请选择难度播放".to_string());
-    }
 }
 
 /// Open the folder picker with the songs to export queued up.
@@ -6260,7 +6534,7 @@ pub const IMPORT_SONG: u8 = 2;
 
 /// Expand zip transport packs before type classification. `unzip` rejects
 /// nested zips, so one level is enough; a bad pack becomes a notice.
-fn expand_zips(app: &mut App, items: Vec<PathBuf>) -> Vec<PathBuf> {
+fn expand_zips(items: Vec<PathBuf>, warnings: &mut Vec<String>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in items {
         if p.extension().and_then(|x| x.to_str())
@@ -6271,7 +6545,7 @@ fn expand_zips(app: &mut App, items: Vec<PathBuf>) -> Vec<PathBuf> {
                         for e in rd.flatten() { out.push(e.path()); }
                     }
                 }
-                Err(e) => set_notice(app, e),
+                Err(e) => warnings.push(e),
             }
         } else {
             out.push(p);
@@ -6325,8 +6599,8 @@ fn split_import(items: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
 
 /// Resolved roots of enabled libraries of one kind. The picker shows at most
 /// six per kind so two kinds still fit inside a 768-high window.
-fn enabled_libs_of(app: &App, want: crate::library::LibraryKind) -> Vec<PathBuf> {
-    app.libraries.iter().filter(|l| l.enabled && l.kind == want)
+fn enabled_libs_of(libs: &[crate::library::Library], want: crate::library::LibraryKind) -> Vec<PathBuf> {
+    libs.iter().filter(|l| l.enabled && l.kind == want)
         .take(6).map(|l| crate::library::resolve(&l.path)).collect()
 }
 
@@ -6339,14 +6613,37 @@ fn kind_name(want: crate::library::LibraryKind) -> &'static str {
 /// question. A kind with no enabled library of that kind is refused with a
 /// notice and contributes nothing -- neither its folders nor the replay files
 /// that would need its companion songs.
-fn request_import(app: &mut App, items: Vec<PathBuf>) {
+/// Single entry for import buttons and drag-and-drop. Unzipping, the 8-level
+/// tree walk, `.omr` decoding and the chart fingerprint checks all used to
+/// freeze the event loop before the picker appeared; they now run in one
+/// worker and come back as an `ImportPrep` value.
+fn request_import(app: &mut App, items: Vec<PathBuf>, kind: u8) {
     if items.is_empty() { return }
     let ctx = crate::replay_ui::ctx(app);
+    let target = default_import_target(app);
+    spawn_bg(app, "正在准备导入", BgAfter::Prep, move |done, total| {
+        total.store(items.len(), Relaxed);
+        BgResult::Prep(Box::new(classify_import(items, kind, &ctx, target, &done, &total)))
+    });
+}
+
+/// Pure classification over Send snapshots; no `App` is touched here.
+fn classify_import(items: Vec<PathBuf>, kind: u8, ctx: &crate::replay_ui::ImportCtx,
+                   target: PathBuf, done: &Arc<AtomicUsize>,
+                   total: &Arc<AtomicUsize>) -> ImportPrep {
+    let mut warnings: Vec<String> = Vec::new();
+    let expanded = expand_zips(items, &mut warnings);
+    let (replays, songs) = split_import(expanded);
+    let picked: Vec<PathBuf> = if kind == IMPORT_REPLAY { replays }
+        else if kind == IMPORT_SONG { songs }
+        else { let mut all = replays; all.extend(songs); all };
+    // The walk above may expand one dropped parent into many song folders.
+    total.store(picked.len(), Relaxed);
+
     let mut plain: Vec<PathBuf> = Vec::new();
     let mut by_kind: std::collections::HashMap<
         crate::library::LibraryKind, (Vec<PathBuf>, Vec<PathBuf>)> =
         std::collections::HashMap::new();
-    let mut warnings: Vec<String> = Vec::new();
 
     let mut add_folder = |dir: PathBuf, files: Vec<PathBuf>,
                           replay: Option<PathBuf>| {
@@ -6359,7 +6656,8 @@ fn request_import(app: &mut App, items: Vec<PathBuf>) {
         if let Some(r) = replay { if !replays.contains(&r) { replays.push(r); } }
     };
 
-    for p in items {
+    for p in picked {
+        done.fetch_add(1, Relaxed);
         if p.is_dir() {
             let files: Vec<PathBuf> = fs::read_dir(&p).ok().into_iter().flatten().flatten()
                 .map(|e| e.path()).filter(|q| q.is_file()
@@ -6370,7 +6668,7 @@ fn request_import(app: &mut App, items: Vec<PathBuf>) {
         } else if p.extension().and_then(|x| x.to_str())
             .map_or(false, |e| e.eq_ignore_ascii_case(crate::replay_ui::EXT)) {
             let f = fs::read(&p).ok().and_then(|b| crate::replay::decode(&b).ok());
-            let companion = f.as_ref().filter(|f| !crate::replay_ui::song_present(&ctx, f))
+            let companion = f.as_ref().filter(|f| !crate::replay_ui::song_present(ctx, f))
                 .and_then(|f| p.parent()
                     .and_then(|d| crate::replay_ui::beside_song_files(f, d))
                     .map(|files| (p.parent().unwrap().to_path_buf(), files)));
@@ -6384,9 +6682,11 @@ fn request_import(app: &mut App, items: Vec<PathBuf>) {
     // Without any enabled library the companion songs have nowhere to go at
     // all. This one notice covers both import buttons and drag-and-drop; a
     // later "missing <kind> library" notice must not stand in for it.
-    if !by_kind.is_empty() && !app.libraries.iter().any(|l| l.enabled) {
-        set_notice(app, "请先添加曲库，再导入歌曲".into());
-        return;
+    if !by_kind.is_empty() && !ctx.libraries.iter().any(|l| l.enabled) {
+        return ImportPrep {
+            notice: Some("请先添加曲库，再导入歌曲".into()),
+            warnings: Vec::new(), lib_pick: None, direct: None,
+        };
     }
     let mut groups: Vec<LibPickGroup> = Vec::new();
     let mut all: Vec<PathBuf> = plain;
@@ -6394,7 +6694,7 @@ fn request_import(app: &mut App, items: Vec<PathBuf>) {
     for want in [crate::library::LibraryKind::Chart,
                  crate::library::LibraryKind::Song] {
         let Some((folders, replays)) = by_kind.remove(&want) else { continue };
-        let options = enabled_libs_of(app, want);
+        let options = enabled_libs_of(&ctx.libraries, want);
         if options.is_empty() {
             warnings.push(format!("缺少{}曲库，{} 首歌曲、{} 个回放未导入",
                 kind_name(want), folders.len(), replays.len()));
@@ -6404,17 +6704,16 @@ fn request_import(app: &mut App, items: Vec<PathBuf>) {
         all.extend(folders.iter().cloned());
         groups.push(LibPickGroup { want, folders, options, choice: None });
     }
-    if !warnings.is_empty() {
-        app.import_warnings.extend(warnings.iter().cloned());
-        // The picker is modal; fold refusals into the completion notice
-        // instead of showing a toast that the dialog would cover.
-        if groups.is_empty() { set_notice(app, warnings.join("；")); }
-    }
-    if !groups.is_empty() {
-        app.lib_pick = Some(LibPick { items: all, groups });
-    } else if !all.is_empty() {
-        let target = default_import_target(app);
-        start_import(app, all, target, false);
+    // The picker is modal; fold refusals into the completion notice instead
+    // of showing a toast that the dialog would cover.
+    let (warnings, notice) = if groups.is_empty() && !warnings.is_empty() {
+        (Vec::new(), Some(warnings.join("；")))
+    } else { (warnings, None) };
+    ImportPrep {
+        warnings, notice,
+        lib_pick: (!groups.is_empty()).then(|| LibPick { items: all, groups }),
+        direct: if groups.is_empty() && !all.is_empty() { Some((all, target)) }
+                else { None },
     }
 }
 
@@ -6425,21 +6724,26 @@ pub fn start_import(app: &mut App, items: Vec<PathBuf>, target: PathBuf, force: 
     let ctx = crate::replay_ui::ctx(app);
     let done = Arc::new(AtomicUsize::new(0));
     let outcome = Arc::new(std::sync::Mutex::new(None));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d = done.clone();
     let o = outcome.clone();
+    let f = finished.clone();
     std::thread::spawn(move || {
         let r = crate::replay_ui::import_batch(&ctx, &items, force, Some(&d));
         if let Ok(mut g) = o.lock() { *g = Some(r); }
         d.store(total, Relaxed);
+        f.store(true, Relaxed);
     });
-    app.import_job = Some(ImportJob { done, total, target, outcome });
+    app.import_job = Some(ImportJob { done, finished, total, target, outcome });
 }
 
 /// Mirror the worker's counter; on completion rescan and repopulate the list.
 fn pump_import_job(app: &mut App) {
-    let (done, total) = app.import_job.as_ref()
-        .map(|j| (j.done.load(Relaxed), j.total)).unwrap_or((0, 0));
-    if done < total { return }
+    // `finished` is set after the outcome and after the last file copy. The
+    // progress counter alone can reach `total` one item early, which used to
+    // rescan too soon: the imported song only appeared after a manual rescan.
+    if !app.import_job.as_ref()
+        .is_some_and(|j| j.finished.load(Relaxed)) { return }
     let Some(job) = app.import_job.take() else { return };
     let out = job.outcome.lock().ok().and_then(|mut x| x.take()).unwrap_or_default();
     if !out.duplicates.is_empty() {
@@ -6466,10 +6770,11 @@ fn pump_import_job(app: &mut App) {
         }
         app.import_targets.clear();
     }
-    set_notice(app, msg);
-    rescan(app);
-    app.replay_ui.rows = crate::replay_ui::scan(app);
-    app.replay_ui.selected.clear();
+    let libs = app.libraries.clone();
+    spawn_bg(app, "正在扫描曲库",
+        BgAfter::Rescan(RescanTail::ImportDone { msg }), move |_, _| {
+            BgResult::Songs(collect_songs(&libs))
+        });
 }
 
 /// A path relative to an enabled library root, written into the chart
@@ -6609,11 +6914,18 @@ fn confirm_replay_import(app: &mut App) -> Option<Screen> {
         if was_export {
             let rows: Vec<&crate::replay_ui::ReplayRow> = app.replay_ui.selected.iter()
                 .filter_map(|&i| app.replay_ui.rows.get(i)).collect();
-            match crate::replay_ui::export_replays(app, &rows, &d,
-                                                  app.replay_ui.export_with_resources) {
-                Ok(n) => set_notice(app, format!("已导出 {n} 个回放")),
-                Err(e) => set_notice(app, e),
-            }
+            let songs = app.songs.clone();
+            let owned: Vec<crate::replay_ui::ReplayRow> =
+                rows.iter().map(|r| (*r).clone()).collect();
+            let with = app.replay_ui.export_with_resources;
+            spawn_bg(app, "正在导出回放", BgAfter::Notice, move |_, _| {
+                let refs: Vec<&crate::replay_ui::ReplayRow> = owned.iter().collect();
+                BgResult::Text(match crate::replay_ui::export_replays(
+                    &songs, &refs, &d, with) {
+                    Ok(n) => format!("已导出 {n} 个回放"),
+                    Err(e) => e,
+                })
+            });
         } else if kind != 0 {
             if kind == IMPORT_SONG && app.replay_ui.import_new_lib {
                 if crate::replay_ui::ensure_library(app, &d,
@@ -6621,14 +6933,12 @@ fn confirm_replay_import(app: &mut App) -> Option<Screen> {
                     let _ = save_libraries(&app.libraries);
                 }
             }
-            let items = expand_zips(app, fs::read_dir(&d).ok().into_iter()
-                .flatten().flatten().map(|e| e.path()).collect::<Vec<_>>());
-            let (replays, songs) = split_import(items);
-            let picked = if kind == IMPORT_REPLAY { replays } else { songs };
+            let items = fs::read_dir(&d).ok().into_iter()
+                .flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
             // Same entry as drag-and-drop: song folders need a destination
             // library of their own kind. Passing the picked folder as the
             // target would copy each song folder back into its own parent.
-            request_import(app, picked);
+            request_import(app, items, kind);
         }
     }
     if kind == IMPORT_SONG { Some(Screen::Libraries) } else { Some(Screen::Replays) }
@@ -6736,12 +7046,17 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
     match a {
         Action::Noop => None,
         Action::OpenReplays => {
-            app.replay_ui.rows = crate::replay_ui::scan(app);
+            spawn_replay_scan(app, ReplaysTail::None);
             app.replay_ui.selected.clear();
             app.replay_ui.scroll = 0;
             Some(Screen::Replays)
         }
-        Action::CloseReplays => Some(Screen::Select),
+        Action::CloseReplays => {
+            // A notice raised here (missing chart, import result) belongs to
+            // the replay page; the select page must not show it a moment later.
+            app.notice = None;
+            Some(Screen::Select)
+        }
         Action::ReplayToggleRow(i) => {
             if i < app.replay_ui.rows.len() && !app.replay_ui.selected.insert(i) {
                 app.replay_ui.selected.remove(&i);
@@ -6767,7 +7082,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             crate::replay_ui::delete(&paths);
             app.replay_ui.selected.clear();
             app.replay_ui.confirm_delete = false;
-            app.replay_ui.rows = crate::replay_ui::scan(app);
+            spawn_replay_scan(app, ReplaysTail::None);
             None
         }
         Action::ReplayDeleteCancel => { app.replay_ui.confirm_delete = false; None }
@@ -6856,7 +7171,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                     }
                     app.config.player_name = p;
                     save_cfg(app);
-                    app.replay_ui.rows = crate::replay_ui::scan(app);
+                    spawn_replay_scan(app, ReplaysTail::None);
                     app.replay_ui.rename_names_only = false;
                     app.edit = None;
                     if from_results { leave_results(app); return Some(Screen::Select) }
@@ -6880,7 +7195,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                     app.config.player_name = p;
                     save_cfg(app);
                 }
-                app.replay_ui.rows = crate::replay_ui::scan(app);
+                spawn_replay_scan(app, ReplaysTail::None);
             }
             app.replay_ui.rename_names_only = false;
             app.edit = None;
@@ -6918,53 +7233,9 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             if !err_text.is_empty() {
                 set_notice(app, format!("回放保存失败: {err_text}"));
             }
-            app.replay_ui.rows = crate::replay_ui::scan(app);
-            app.replay_ui.selected = app.replay_ui.rows.iter().enumerate()
-                .filter(|(_, r)| paths.contains(&r.path))
-                .map(|(i, _)| i).collect();
-            let newest = app.replay_ui.selected.iter().copied()
-                .max_by_key(|&i| app.replay_ui.rows[i].file.created_unix_ms);
-            let Some(i) = newest else {
-                // Keep a real write error; "no replay was produced" applies
-                // only when there was nothing to write in the first place.
-                if err_text.is_empty() {
-                    set_notice(app, "本局没有生成回放（自动演奏不录制或设置过区间练习）".into());
-                }
-                return None;
-            };
-            // Multi-song sets keep the default display name. A two-zone set
-            // still needs both player names, so ask for them (and ONLY them)
-            // in a stripped dialog applied to the whole batch.
-            if app.set_total > 1 {
-                // Only the files that actually landed need the two names.
-                let two_zone_saved = app.replay_ui.selected.iter()
-                    .any(|&i| app.replay_ui.rows[i].file.zone_count == 2);
-                if two_zone_saved {
-                    app.replay_ui.rename_names_only = true;
-                    app.replay_ui.rename = Some((
-                        usize::MAX, String::new(), app.config.player_name.clone()));
-                    app.replay_ui.rename_player = true;
-                    app.replay_ui.rename_two = true;
-                    app.replay_ui.rename_player2.clear();
-                    open_edit(app, EditField::ReplayPlayer);
-                }
-                return None
-            }
-            let r = &app.replay_ui.rows[i];
-            app.replay_ui.rename = Some((i, r.display_name.clone(), r.player_name.clone()));
-            // The settings default feeds 1P only; 2P is entered separately.
-            app.replay_ui.rename_player2 = String::new();
-            app.replay_ui.rename_player = true;
-            // `app.double` is cleared when entering replay viewing, so also
-            // recognise a two-zone run restarted from a replay by F5/F6:
-            // PlayDouble then uses two Player roles and the recording is 2-zone.
-            app.replay_ui.rename_two = if let Some(d) = app.double.as_ref() {
-                matches!(d.mode, DoubleMode::Versus | DoubleMode::Ensemble)
-            } else {
-                replay_at(app, app.set_index.max(1))
-                    .map_or(false, |f| f.zone_count == 2 && f.auto_zones == 0)
-            };
-            open_edit(app, EditField::ReplayName);
+            spawn_replay_scan(app, ReplaysTail::SaveReplay {
+                saved: paths, err: err_text, set_total: app.set_total,
+            });
             None
         }
         Action::ImportDuplicatesContinue => {
@@ -7059,14 +7330,8 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                 set_notice(app, "所选回放没有可用谱面".into());
                 return None;
             }
-            // 管理页行号换成弹窗 scan 快照的行号（按路径匹配）。
-            let scan_rows = crate::replay_ui::scan(app);
-            for p in picks.iter_mut() {
-                if let Some(idx) = *p {
-                    let path = &rows[idx].path;
-                    *p = scan_rows.iter().position(|q| q.path == *path);
-                }
-            }
+            // Manager row indices are re-resolved against a fresh replay
+            // scan on the worker, then the role window opens on Select.
             let _ = open_double_prompt(app,
                 Some((songs, picks, [ZoneRole::Player, ZoneRole::Replay])));
             Some(Screen::Select)
@@ -7171,8 +7436,8 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
             if let Some(d) = dest {
                 // An ungenerated no-chart song needs levels before its charts
                 // can be copied. Ask for them instead of silently writing lv1;
-                // the chosen levels generate in the background, then the
-                // pending export resumes in pump_chart_job.
+                // the chosen levels generate in the background; completion
+                // queues the pending export before the library rescan.
                 let needs = idx.iter().any(|&i| app.songs.get(i).is_some_and(|s| {
                     s.format.is_song() && crate::chartgen::charts_for(s).is_empty()
                 }));
@@ -7185,8 +7450,7 @@ fn apply_action(app: &mut App, a: Action, hits: &[Hit]) -> Option<Screen> {
                     });
                     app.edit = Some((EditField::ChartDiff, String::new()));
                 } else {
-                    let msg = export_songs(app, &d, &idx);
-                    set_notice(app, msg);
+                    spawn_export_songs(app, d, idx, BgAfter::Notice);
                 }
             }
             None
@@ -7882,6 +8146,14 @@ fn context_song_at(app: &App, hits: &[Hit], x: f32, y: f32) -> Option<usize> {
 }
 
 pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
+    // Long file / decode / export work is queued off the event loop. While it
+    // runs, the progress panel swallows input exactly like the generation and
+    // import modals; pump_bg applies the result on this (UI) thread.
+    if !app.bg_jobs.is_empty() {
+        start_bg_head(app);
+        pump_bg(app);
+        return;
+    }
     // 目标曲库选择是模态：除弹窗自身按钮与 Escape 外吞掉所有输入，
     // 避免点击穿透到下面的曲库管理 / 回放管理页。
     if app.lib_pick.is_some() {
@@ -8011,13 +8283,9 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
         if app.chart_prompt.is_some() || app.cover_big.is_some() {
             set_notice(app, "请先完成当前操作再拖入文件".into());
         } else if matches!(app.screen, Screen::Select | Screen::Libraries | Screen::Replays) {
-            let items = expand_zips(app, std::mem::take(&mut input.dropped_files));
-            let (replays, songs) = split_import(items);
-            let mut all = replays;
-            all.extend(songs);
             // The worker dispatches `.omr` to replay import and directories to
             // song import by file type; a parent folder may contain both.
-            request_import(app, all);
+            request_import(app, std::mem::take(&mut input.dropped_files), 0);
         }
     }
     let right = input.right_click.take();

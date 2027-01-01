@@ -53,20 +53,29 @@ pub struct ReplayRow {
     pub missing: bool,
 }
 
-/// Read the replay directory on replay-related actions only, never in
-/// `App::new` / `rescan` / the startup chain.
-pub fn scan(app: &App) -> Vec<ReplayRow> {
+/// Read the replay directory on a worker over a Send snapshot, so the event
+/// loop never decodes a whole replay directory or fingerprints every chart.
+/// `total`/`done` optionally mirror the completed file count for the panel.
+pub fn scan_with(
+    songs: &[SongEntry],
+    libraries: &[Library],
+    total: Option<&std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    done: Option<&std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) -> Vec<ReplayRow> {
     let dir = replay_dir();
     let Ok(rd) = fs::read_dir(&dir) else { return Vec::new() };
+    let paths: Vec<PathBuf> = rd.flatten().map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case(EXT)))
+        .collect();
+    if let Some(t) = total { t.store(paths.len(), std::sync::atomic::Ordering::Relaxed); }
     let mut out: Vec<ReplayRow> = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.extension().and_then(|x| x.to_str())
-            .map_or(false, |e| e.eq_ignore_ascii_case(EXT)) { continue; }
+    for p in paths {
+        if let Some(d) = done { d.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let Ok(bytes) = fs::read(&p) else { continue };
         // A modified / unsupported file is refused with a notice, not shown.
         let Ok(f) = replay::decode(&bytes) else { continue };
-        let title = chart_title(app, &f);
+        let title = chart_title(songs, &f);
         let difficulty = (f.env[0].format == 0)
             .then(|| replay::difficulty_label(f.env[0].difficulty));
         let display_name = if f.display_name.is_empty() {
@@ -78,7 +87,7 @@ pub fn scan(app: &App) -> Vec<ReplayRow> {
                 f.env[0].result.score, &f.player_name,
             )
         } else { f.display_name.clone() };
-        let missing = !chart_present(app, &f);
+        let missing = !chart_present(libraries, &f);
         out.push(ReplayRow {
             path: p, display_name, player_name: f.player_name.clone(), file: f, missing,
         });
@@ -89,9 +98,9 @@ pub fn scan(app: &App) -> Vec<ReplayRow> {
 
 fn level_of(f: &ReplayFile) -> u32 { f.env[0].level as u32 }
 
-fn chart_title(app: &App, f: &ReplayFile) -> String {
+fn chart_title(songs: &[SongEntry], f: &ReplayFile) -> String {
     let rel = Path::new(&f.chart.rel_path);
-    for s in &app.songs {
+    for s in songs {
         if s.path.ends_with(rel) { return s.title.clone(); }
     }
     rel.file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -100,10 +109,10 @@ fn chart_title(app: &App, f: &ReplayFile) -> String {
 /// Resolve the chart by its recorded relative path under each enabled
 /// library, then compare size and fingerprint. The branch arrangement is not
 /// part of this check: `env.random_seed` / `env.random_perm` reproduce it.
-pub fn chart_present(app: &App, f: &ReplayFile) -> bool {
+pub fn chart_present(libraries: &[Library], f: &ReplayFile) -> bool {
     let rel = Path::new(&f.chart.rel_path);
     if rel.is_absolute() || f.chart.rel_path.contains("..") { return false; }
-    for lib in app.libraries.iter().filter(|l| l.enabled) {
+    for lib in libraries.iter().filter(|l| l.enabled) {
         let root = crate::library::resolve(&lib.path);
         let p = root.join(rel);
         if let Ok(md) = fs::metadata(&p) {
@@ -174,7 +183,7 @@ pub fn delete(paths: &[PathBuf]) {
 /// via `export_songs` (safe names + `_2` avoidance), and each replay copy is
 /// ALSO placed inside its own song's folder. Import then finds the chart and
 /// song files next to the replay without any manifest in the file itself.
-pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
+pub fn export_replays(songs: &[SongEntry], rows: &[&ReplayRow], dest: &Path,
                       with_resources: bool) -> Result<usize, String> {
     fs::create_dir_all(dest).map_err(|e| format!("无法创建导出目录: {e}"))?;
     let mut n = 0;
@@ -182,10 +191,10 @@ pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
     let mut targets: Vec<(PathBuf, Option<String>)> = Vec::new();
     let row_idx: Vec<Option<usize>> = rows.iter().map(|r| {
         let rel = Path::new(&r.file.chart.rel_path);
-        app.songs.iter().position(|s| s.path.ends_with(rel))
+        songs.iter().position(|s| s.path.ends_with(rel))
     }).collect();
     let folders = game::export_folder_names(
-        app, &row_idx.iter().flatten().copied().collect::<Vec<_>>());
+        songs, &row_idx.iter().flatten().copied().collect::<Vec<_>>());
     let folder_of = |i: usize| folders.iter().find(|(k, _)| *k == i)
         .map(|(_, f)| f.clone());
     for (r, idx) in rows.iter().zip(row_idx.iter()) {
@@ -197,7 +206,7 @@ pub fn export_replays(app: &App, rows: &[&ReplayRow], dest: &Path,
     }
     if with_resources {
         let indices: Vec<usize> = row_idx.iter().flatten().copied().collect();
-        let _ = game::export_songs(app, dest, &indices);
+        let _ = game::export_songs(songs, dest, &indices);
         for (target, folder) in &targets {
             let Some(folder) = folder else { continue };
             let Some(name) = target.file_name() else { continue };

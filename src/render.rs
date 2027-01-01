@@ -23,6 +23,11 @@ use crate::skin::Skin;
 type Hits = Vec<Hit>;
 type Mouse = (f32, f32);
 
+/// The two library kinds use the same colours everywhere: the enabled bar in
+/// the library manager and the matching "add folder" button in the picker.
+const LIB_CHART_COLOR: Color = Color::new(0.20, 0.45, 0.92, 1.0);
+const LIB_SONG_COLOR: Color = Color::new(0.18, 0.72, 0.38, 1.0);
+
 fn rect(out: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color) {
     out.push(Draw::Rect { x, y, w, h, color });
 }
@@ -752,6 +757,30 @@ fn draw_chart_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin,
     let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
     rect(out, x + 20.0, y + 100.0, w - 40.0, 14.0, skin.field);
     rect(out, x + 20.0, y + 100.0, (w - 40.0) * frac, 14.0, skin.accent);
+}
+
+/// Modal panel for queued background work (library scan, replay scan,
+/// export, import preparation). `done`/`total` come from the worker; a zero
+/// total means the size is not known yet, so no fake progress bar is drawn.
+fn draw_bg_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport) {
+    let Some(job) = app.bg_jobs.first() else { return };
+    backdrop(hits, vp);
+    let w = 420.0;
+    let h = 150.0;
+    let x = (vp.w - w) * 0.5;
+    let y = (vp.h - h) * 0.5;
+    rect(out, 0.0, 0.0, vp.w, vp.h, Color::new(0.0, 0.0, 0.0, 0.72));
+    rect(out, x, y, w, h, skin.key_cap);
+    center(out, job.title, y + 40.0, TXT_LARGE, skin.text);
+    let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
+    let total = job.total.load(std::sync::atomic::Ordering::Relaxed);
+    let text = if total > 0 { format!("{done} / {total}") } else { "处理中…".to_string() };
+    label(out, &text, x + 20.0, y + 78.0, TXT_SMALL, skin.dim);
+    if total > 0 {
+        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+        rect(out, x + 20.0, y + 100.0, w - 40.0, 14.0, skin.field);
+        rect(out, x + 20.0, y + 100.0, (w - 40.0) * frac, 14.0, skin.accent);
+    }
 }
 
 fn draw_select(
@@ -1707,11 +1736,9 @@ fn draw_libraries(
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ExportCancel, skin, mouse);
         } else {
             button_colored(out, hits, "添加此文件夹", [w - 496.0, 98.0, 160.0, 36.0],
-                           TXT_SMALL, Action::BrowseAdd,
-                           Color::new(0.20, 0.45, 0.92, 1.0), mouse, None);
+                           TXT_SMALL, Action::BrowseAdd, LIB_CHART_COLOR, mouse, None);
             button_colored(out, hits, "添加为无谱面歌曲库", [w - 328.0, 98.0, 200.0, 36.0],
-                           TXT_SMALL, Action::BrowseAddSongLib,
-                           Color::new(0.18, 0.72, 0.38, 1.0), mouse, None);
+                           TXT_SMALL, Action::BrowseAddSongLib, LIB_SONG_COLOR, mouse, None);
             button(out, hits, "取消", [w - 120.0, 98.0, 100.0, 36.0], Action::ClosePanel, skin, mouse);
         }
         // 首行到「添加此文件夹」按钮的间隔，与按钮到上方分隔线的 8px 一致；
@@ -1765,7 +1792,7 @@ fn draw_libraries(
         for (k, l) in app.libraries.iter().enumerate().skip(start).take(max_rows) {
             let row = [20.0, y - 22.0, w - 40.0, 50.0];
             // 启用是唯一需要表达的状态：与选曲页已选中歌曲同款的 select_hi
-            // 背景 + 3px 左边线（普通库用 accent 蓝，无谱面歌曲库用绿）。
+            // 背景 + 3px 左边线（两种库色与「添加文件夹」页的两个按钮一致）。
             // 每行都自带重命名 / 启用 / 移除
             // 按钮，没有任何操作需要先选中，所以光标行不加描边、前缀或文字
             // 色差；ui.cursor 只用于滚动定位与键盘上下移动。
@@ -1775,11 +1802,10 @@ fn draw_libraries(
                 rect(out, row[0], row[1], row[2], row[3], skin.hover);
             }
             if l.enabled {
-                // Song libraries are green instead of the usual accent blue.
                 let c = if l.kind == crate::library::LibraryKind::Song {
-                    Color::new(0.25, 0.85, 0.35, 1.0)
+                    LIB_SONG_COLOR
                 } else {
-                    skin.accent
+                    LIB_CHART_COLOR
                 };
                 rect(out, row[0], row[1], 3.0, row[3], c);
             }
@@ -3519,8 +3545,13 @@ fn draw_replays(
         label(out, &format!("有 {} 首歌曲与曲库重复", ui.duplicate_names.len()),
               bx + 256.0, by - 22.0, TXT_SMALL, skin.accent);
     }
+    // 回放管理页产生的提示（例如谱面缺失、导入结果）就留在本页，不再
+    // 等到返回选曲页才由选曲页的信息格显示。
+    if let Some(msg) = crate::game::notice_text(app) {
+        center(out, msg, h - 116.0, TXT_SMALL, skin.error);
+    }
     if app.drop_hint {
-        center(out, "松开以批量导入回放 / 歌曲 / zip 压缩包", h - 130.0, TXT_LARGE, skin.accent);
+        center(out, "松开以批量导入回放 / 歌曲 / zip 压缩包", h - 148.0, TXT_LARGE, skin.accent);
     }
 
     // Batch import progress: same modal shape as the generation panel.
@@ -3969,5 +4000,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
         Screen::Results => draw_results(&mut draws, &mut hits, app, skin, vp, mouse),
     }
     draw_lib_pick(&mut draws, &mut hits, app, skin, vp, mouse);
+    // Last so its backdrop covers every screen and modal underneath.
+    draw_bg_progress(&mut draws, &mut hits, app, skin, vp);
     Scene { draws, hits, cover_songs, list_visible }
 }
