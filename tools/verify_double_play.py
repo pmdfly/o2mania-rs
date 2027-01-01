@@ -610,13 +610,16 @@ def check_nkro_seventh_key():
     assert "let unique_full = match full {" in M
     assert "hardware.or(unique_full)" in M
     assert "let unique_held = {" in M
-    # Debug log includes the icon slots and the shell identity.
+    # Debug log includes the icon slots and the exe icon group count.
     assert "fn write_icon_diag(window: &Window)" in M
     assert "write_icon_diag(w);" in M
-    assert "icon png=" in M
+    assert "icon res_ok=" in M
+    assert "icon png=" not in M
+    assert "icon_256.png" not in M
     assert "nkro::diag()" in M
     assert "icon_state::note_resource(icon.is_ok());" in M
-    assert "aumid=" in M and "fn set_taskbar_identity(window: &Window)" in M
+    assert "groups={}" in M
+    assert "SHGetPropertyStoreForWindow" not in M
     # Engine / format / UI wiring for this round.
     assert "pub auto_zones: u8," in REPLAY
     assert "pub player_name_2: String," in REPLAY

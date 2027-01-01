@@ -45,8 +45,8 @@ jobs:
           public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
           '@
           # -1 returns the number of icon groups. A missing RT_GROUP_ICON (or
-          # an rc.exe that never ran) means Icon::from_resource fails at runtime
-          # and the shell has no icon resource for Alt-Tab or the taskbar entry.
+          # an rc.exe that never ran) leaves both WM_SETICON slots, both window
+          # class icons and the shell's fallback chain with no exe icon to use.
           if ([Win32.Shell]::ExtractIconEx($exe, -1, $null, $null, 0) -lt 1) { throw "$exe has no icon" }
           if ((Get-Item $exe).VersionInfo.ProductName -ne 'o2mania-rs') { throw "$exe has no version details" }
 

@@ -1574,42 +1574,60 @@ def check_replay_view_label_and_refresh():
     assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in MAIN
     assert "o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);" in MAIN
 
-    # Alt-Tab / ICON_BIG needs a resource-backed HICON, not the RGBA one that
-    # only ever renders in the title bar.
+    # Both slots and the class icons come from the exe's icon group; there is
+    # no bundled PNG or runtime RGBA decoding left in the icon path.
     assert "fn resource_taskbar_icon() -> Option<winit::window::Icon>" in MAIN
     assert "Icon::from_resource(" in MAIN
     assert "window.set_taskbar_icon(Some(taskbar));" in MAIN
+    assert "icon_256.png" not in MAIN
+    assert "from_rgba" not in MAIN
+    assert "icon png=" not in MAIN
+    assert "icon res_ok=" in MAIN
     # Enabling the debug log records everything needed to tell a missing
-    # icon resource, a failed load, an unset ICON_BIG, a wrong HICON size
-    # and a missing shell identity apart without a debugger attached.
+    # icon resource, a failed load, an unset ICON_BIG and a wrong HICON
+    # size apart without a debugger attached.
     assert "fn write_icon_diag(window: &Window)" in MAIN
     assert "write_icon_diag(w);" in MAIN
-    assert "icon png=" in MAIN
     assert "GetIconInfo" in MAIN and "ExtractIconExW" in MAIN
     assert "nkro::diag()" in MAIN
-    # The taskbar BUTTON icon is chosen by the shell from the process identity
-    # (exe resource or explicit AppUserModelID), never from ICON_BIG.
-    assert "fn set_taskbar_identity(window: &Window)" in MAIN
-    assert "SHGetPropertyStoreForWindow" in MAIN
-    assert "PKEY_AppUserModel_ID" in MAIN
-    assert "PKEY_AppUserModel_RelaunchIconResource" in MAIN
-    assert "set_taskbar_identity(&window);" in MAIN
-    assert "icon_state::note_aumid(ok);" in MAIN
-    assert "aumid=" in MAIN
-    assert "Win32_UI_Shell_PropertiesSystem" in CARGO
-    assert "Win32_Storage_EnhancedStorage" in CARGO
-    assert "Win32_System_Com_StructuredStorage" in CARGO
-    assert "Win32_System_Variant" in CARGO
-    # Shell String properties need VT_LPWSTR (not VT_BSTR), a documented
-    # AppUserModelID form, and the icon property BEFORE the ID refresh.
-    assert "= PROPVARIANT::from(" not in MAIN
-    assert "vt: VT_LPWSTR," in MAIN
-    assert "CoTaskMemAlloc" in MAIN
-    assert "prop_string(APP_ID)" in MAIN
-    assert "const APP_ID: &str = \"O2Mania.O2ManiaRs.App.1\";" in MAIN
-    assert MAIN.index("PKEY_AppUserModel_RelaunchIconResource, &icon_var") < \
-           MAIN.index("PKEY_AppUserModel_ID, &id_var")
-    assert MAIN.count("store.Commit().is_ok()") == 2
+    # The taskbar button icon comes from the exe's embedded icon group
+    # (build.rs). Setting an explicit AppUserModelID detaches the running
+    # window from the exe identity: the shell then shows the generic icon
+    # while the program is running, even though a pinned shortcut and
+    # Explorer show the correct one. Regression guard, not a feature.
+    assert "groups={}" in MAIN and "ExtractIconExW" in MAIN
+    # Win11 resolves a taskbar button icon through the window -> class ->
+    # LoadIcon fallback chain. winit 0.30.13 registers hIcon = hIconSm = 0,
+    # so both class slots must be filled from the exe resource, and the window
+    # must stay hidden until every startup job is done: only then can an idle
+    # UI thread answer the shell's first WM_GETICON. This removes the race
+    # instead of betting on whether the button later refreshes.
+    resumed = MAIN[MAIN.index("fn resumed(&mut self"):]
+    assert "fn set_class_icons(window: &Window)" in MAIN
+    assert "GCLP_HICON" in MAIN and "GCLP_HICONSM" in MAIN
+    assert "SetClassLongPtrW" in MAIN and "GetClassLongPtrW" in MAIN
+    assert "cls_big=" in MAIN and "cls_small=" in MAIN
+    assert "class_icons: None" in MAIN
+    assert "with_taskbar_icon(icon).with_visible(false)" in resumed
+    assert resumed.index("set_class_icons(&window)") < resumed.index("w.set_visible(true)")
+    assert resumed.index("o2mania_rs::game::rescan(&mut self.app);") < resumed.index("w.set_visible(true)")
+    # The scan runs while the window is hidden: the old comment claiming the
+    # shell is visible during it would describe the opposite startup order.
+    assert "the shell is visible during the scan" not in MAIN
+    # A failed small-frame load must not orphan the big HICON already loaded;
+    # the class only owns them after both SetClassLongPtrW calls.
+    assert "DestroyIcon(big)" in MAIN
+    assert "let Some(small) = load(scx, scy) else" in MAIN
+    assert "SHGetPropertyStoreForWindow" not in MAIN
+    assert "SetCurrentProcessExplicitAppUserModelID" not in MAIN
+    assert "RelaunchIconResource" not in MAIN
+    assert "PKEY_AppUserModel_ID" not in MAIN
+    assert "aumid=" not in MAIN
+    assert "Win32_UI_Shell_PropertiesSystem" not in CARGO
+    assert "Win32_Storage_EnhancedStorage" not in CARGO
+    assert "Win32_System_Com_StructuredStorage" not in CARGO
+    assert "Win32_System_Variant" not in CARGO
+    assert "Win32_UI_Shell" in CARGO and "Win32_Foundation" in CARGO
 
     # Equivalent simulation of the mode label: a frozen VsAuto replay is
     # still just "回放" when viewed, but a live challenge keeps its label.
@@ -1656,7 +1674,8 @@ def check_import_completion_and_ui_details():
     assert "PhysicalSize::new(bcx, bcy)" in MAIN
     assert "sys_small=" in MAIN
     assert "Some(winit::dpi::PhysicalSize::new(256, 256))" not in MAIN
-    assert "resize(scx, scy, image::imageops::FilterType::Lanczos3)" in MAIN
+    assert "PhysicalSize::new(scx, scy)" in MAIN
+    assert "imageops::FilterType::Lanczos3" not in MAIN
 
     # Library bars use the same colours as the picker's two buttons.
     assert "const LIB_CHART_COLOR: Color = Color::new(0.20, 0.45, 0.92, 1.0);" in RENDER

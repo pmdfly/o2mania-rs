@@ -83,27 +83,16 @@ fn key_code(name: &str) -> Option<KeyCode> {
     KEY_CODES.get(id).copied()
 }
 
-/// Icon facts collected while the two slots and the shell identity are set.
-/// The debug log writes them once when logging is switched on, so a missing
-/// taskbar icon can be traced to the resource, the ICON_BIG channel, the icon
-/// size or the AppUserModelID without a debugger attached.
+/// Whether the exe's icon group loaded for the ICON_BIG slot. The debug log
+/// writes it once when logging is switched on, so a missing resource, a
+/// failed load or a wrong HICON size can be told apart without a debugger
+/// attached. Every icon now comes from that one exe resource.
 #[cfg(target_os = "windows")]
 mod icon_state {
     use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
-    pub static PNG_W: AtomicI32 = AtomicI32::new(0);
-    pub static PNG_H: AtomicI32 = AtomicI32::new(0);
     /// -1 = not tried, 0 = failed, 1 = loaded.
     pub static RES_OK: AtomicI32 = AtomicI32::new(-1);
-    /// -1 = not tried, 0 = identity not applied (no Win32 HWND, property
-    /// store, string allocation, SetValue or Commit failed),
-    /// 1 = explicit AppUserModelID and RelaunchIconResource committed.
-    pub static AUMID: AtomicI32 = AtomicI32::new(-1);
-    pub fn note_png(w: u32, h: u32) {
-        PNG_W.store(w as i32, Relaxed);
-        PNG_H.store(h as i32, Relaxed);
-    }
     pub fn note_resource(ok: bool) { RES_OK.store(i32::from(ok), Relaxed); }
-    pub fn note_aumid(ok: bool) { AUMID.store(i32::from(ok), Relaxed); }
 }
 
 /// (big cx, big cy, small cx, small cy) as the system currently expects them.
@@ -122,50 +111,23 @@ fn icon_sizes() -> (u32, u32, u32, u32) {
     (metric(SM_CXICON), metric(SM_CYICON), metric(SM_CXSMICON), metric(SM_CYSMICON))
 }
 
-/// The bundled 256x256 PNG is downscaled to the system small-icon size and
-/// becomes winit's `CreateIcon` HICON for ICON_SMALL (the title bar).
-/// `resumed` also passes it as the initial ICON_BIG, then replaces that slot
-/// with `resource_taskbar_icon()`'s `LoadImageW` HICON from the exe's icon
-/// group ID 1 (build.rs). ICON_BIG feeds Alt-Tab; the taskbar button icon is
-/// chosen by the shell from the exe identity, handled by `set_taskbar_identity`.
+/// ICON_SMALL (the title bar) uses the exe's icon group ID 1 (build.rs) at
+/// SM_CXSMICON x SM_CYSMICON. `resumed` also passes it as the initial
+/// ICON_BIG, then replaces that slot with `resource_taskbar_icon()`'s frame at
+/// the large-icon size. Both slots, both class icons and Explorer therefore
+/// read the same exe resource; no runtime image decoding is involved.
 #[cfg(target_os = "windows")]
 fn app_icon() -> Option<winit::window::Icon> {
-    let decode = (|| {
-        use image::ImageFormat;
-        let img = image::load_from_memory_with_format(
-            include_bytes!("../assets/icon_256.png"), ImageFormat::Png)
-            .map_err(|e| e.to_string())?.into_rgba8();
-        let (_, _, scx, scy) = icon_sizes();
-        let img = if img.dimensions() == (scx, scy) {
-            img
-        } else {
-            image::DynamicImage::ImageRgba8(img)
-                .resize(scx, scy, image::imageops::FilterType::Lanczos3)
-                .into_rgba8()
-        };
-        let (w, h) = img.dimensions();
-        icon_state::note_png(w, h);
-        winit::window::Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
-    })();
-    if let Err(ref e) = decode {
-        // windows_subsystem = "windows" hides stderr. OutputDebugStringW is
-        // the only visible channel that needs neither a console nor a dialog.
-        use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-        let mut msg = format!("o2mania-rs: window icon failed: {e}")
-            .encode_utf16().collect::<Vec<u16>>();
-        msg.push(0);
-        unsafe { OutputDebugStringW(windows::core::PCWSTR(msg.as_ptr())) };
-    }
-    decode.ok()
+    let (_, _, scx, scy) = icon_sizes();
+    winit::window::Icon::from_resource(
+        1, Some(winit::dpi::PhysicalSize::new(scx, scy))).ok()
 }
 
 /// Alt-Tab (and the large-icon slot generally) uses ICON_BIG at
-/// SM_CXICON x SM_CYICON. A `CreateIcon` HICON made from raw RGBA is what the
-/// title bar uses, but the shell does not always render it for the large icon.
-/// Load that frame of the exe's own icon resource instead: this is a real
-/// resource-backed HICON at the size the slot expects, without changing the
-/// title bar icon. The taskbar BUTTON icon is a separate shell decision
-/// (see `set_taskbar_identity`).
+/// SM_CXICON x SM_CYICON. Load that frame of the exe's own icon resource: a
+/// resource-backed HICON at the size the slot expects, from the same group as
+/// the title-bar icon. The taskbar button is not one of these slots: it uses
+/// the shell's fallback chain, which is why the class icons are set too.
 #[cfg(target_os = "windows")]
 fn resource_taskbar_icon() -> Option<winit::window::Icon> {
     let (bcx, bcy, _, _) = icon_sizes();
@@ -182,94 +144,58 @@ fn resource_taskbar_icon() -> Option<winit::window::Icon> {
     icon.ok()
 }
 
-/// Windows 7+ taskbar buttons take their icon from the process identity: the
-/// executable's embedded icon, or an explicit AppUserModelID with an icon
-/// resource. WM_SETICON/ICON_BIG does NOT decide the taskbar button icon --
-/// MSDN's WM_GETICON documentation assigns ICON_BIG to the ALT+TAB dialog and
-/// ICON_SMALL to the caption. So all the HICON sizing above can be correct
-/// (as the debug line shows) while the button still shows the generic icon.
-///
-/// Setting an explicit AppUserModelID plus RelaunchIconResource gives the
-/// taskbar a distinct identity and a direct icon resource. The resource string
-/// uses the standard `-<ordinal id>` form; build.rs pins the .ico group to
-/// ordinal 1. The ID follows the documented
-/// `CompanyName.ProductName.SubProduct.VersionInformation` form (<=128 chars,
-/// no spaces), otherwise the shell may reject or ignore the whole identity.
-///
-/// MSDN requires the other window properties to be set BEFORE
-/// System.AppUserModel.ID: setting that property notifies the taskbar to
-/// refresh its information immediately, so an icon resource committed
-/// afterwards can miss that refresh.
-#[cfg(target_os = "windows")]
-fn set_taskbar_identity(window: &Window) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Storage::EnhancedStorage::{
-        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchIconResource,
-    };
-    use windows::Win32::System::Com::CoTaskMemAlloc;
-    use windows::Win32::System::Com::StructuredStorage::{
-        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
-    };
-    use windows::Win32::System::Variant::VT_LPWSTR;
-    use windows::Win32::UI::Shell::PropertiesSystem::{
-        IPropertyStore, SHGetPropertyStoreForWindow,
-    };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    const APP_ID: &str = "O2Mania.O2ManiaRs.App.1";
-
-    // Shell String properties are VT_LPWSTR allocated with CoTaskMemAlloc.
-    // `PROPVARIANT::from(&str)` produces VT_BSTR; the window property bag is
-    // not guaranteed to coerce it. PropVariantClear in PROPVARIANT's Drop
-    // frees this buffer after SetValue has copied the value into the store.
-    fn prop_string(s: &str) -> Option<PROPVARIANT> {
-        let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-        let ptr = unsafe { CoTaskMemAlloc(wide.len() * 2) } as *mut u16;
-        if ptr.is_null() { return None }
-        unsafe {
-            core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-        }
-        Some(PROPVARIANT {
-            Anonymous: PROPVARIANT_0 {
-                Anonymous: core::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
-                    vt: VT_LPWSTR,
-                    wReserved1: 0, wReserved2: 0, wReserved3: 0,
-                    Anonymous: PROPVARIANT_0_0_0 {
-                        pwszVal: windows::core::PWSTR(ptr),
-                    },
-                }),
-            },
-        })
-    }
-
-    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(w)) => HWND(w.hwnd.get() as *mut core::ffi::c_void),
-        _ => { icon_state::note_aumid(false); return }
-    };
-    let store: IPropertyStore = match unsafe { SHGetPropertyStoreForWindow(hwnd) } {
-        Ok(s) => s,
-        Err(_) => { icon_state::note_aumid(false); return }
-    };
-    let exe = std::env::current_exe().unwrap_or_default();
-    let icon = format!("{},-1", exe.to_string_lossy());
-    let (Some(icon_var), Some(id_var)) =
-        (prop_string(&icon), prop_string(APP_ID)) else {
-            icon_state::note_aumid(false);
-            return
-        };
-    let ok = unsafe {
-        // Commit the icon first so it is visible to the shell (a different
-        // process) before setting the ID triggers the taskbar refresh.
-        store.SetValue(&PKEY_AppUserModel_RelaunchIconResource, &icon_var).is_ok()
-            && store.Commit().is_ok()
-            && store.SetValue(&PKEY_AppUserModel_ID, &id_var).is_ok()
-            && store.Commit().is_ok()
-    };
-    icon_state::note_aumid(ok);
-}
-
 #[cfg(not(target_os = "windows"))]
 fn app_icon() -> Option<winit::window::Icon> {
     None
+}
+
+/// The shell resolves a window's icon through WM_GETICON on the window, then
+/// the window class icons, then LoadIcon. winit 0.30.13 registers its class
+/// with `hIcon = 0` and `hIconSm = 0`, so the last two links are the system's
+/// generic application icon. Fill both class slots from the exe's icon group
+/// before the window is ever shown: whichever link the shell reaches, it gets
+/// this icon. These are raw HICONs, not `winit::Icon` wrappers: those call
+/// DestroyIcon on drop while the class still refers to the handle. Nothing
+/// frees them either -- the class owns them until the process exits. A debug
+/// log reads both class slots back to confirm they were actually set.
+#[cfg(target_os = "windows")]
+fn set_class_icons(window: &Window) -> Option<(
+    windows::Win32::UI::WindowsAndMessaging::HICON,
+    windows::Win32::UI::WindowsAndMessaging::HICON,
+)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, LoadImageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, HICON,
+        IMAGE_ICON, LR_DEFAULTCOLOR,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => HWND(w.hwnd.get() as *mut core::ffi::c_void),
+        _ => return None,
+    };
+    let (bcx, bcy, scx, scy) = icon_sizes();
+    let module = unsafe { GetModuleHandleW(None).ok()? };
+    // MAKEINTRESOURCE(1): build.rs pins the icon group to ID 1.
+    let load = |cx: u32, cy: u32| -> Option<HICON> {
+        let h = unsafe {
+            LoadImageW(Some(HINSTANCE(module.0)), PCWSTR(1 as *const u16),
+                IMAGE_ICON, cx as i32, cy as i32, LR_DEFAULTCOLOR).ok()?
+        };
+        Some(HICON(h.0))
+    };
+    let big = load(bcx, bcy)?;
+    let Some(small) = load(scx, scy) else {
+        // The class does not hold `big` yet, so no owner would free it.
+        unsafe { let _ = DestroyIcon(big); }
+        return None;
+    };
+    unsafe {
+        SetClassLongPtrW(hwnd, GCLP_HICON, big.0 as isize);
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, small.0 as isize);
+    }
+    Some((big, small))
 }
 
 /// Size of a live HICON's colour bitmap, or the mask height halved for a
@@ -303,15 +229,17 @@ fn icon_bitmap_size(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> (i
 
 /// One line of icon facts, written once when logging is switched on. It separates
 /// "no icon resource in the exe", "resource load failed", "ICON_BIG not set",
-/// "HICON is the wrong size" and "explicit AppUserModelID not committed".
+/// "class icons left at the system default" and "HICON is the wrong size".
+/// `groups` counts the exe's icon groups; `cls_big` / `cls_small` read back
+/// the class slots, the shell's fallback link in that same chain.
 #[cfg(target_os = "windows")]
 fn write_icon_diag(window: &Window) {
     use std::io::Write;
     use windows::Win32::Foundation::{HWND, WPARAM};
     use windows::Win32::UI::Shell::ExtractIconExW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SendMessageW, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON,
-        SM_CYICON, SM_CYSMICON, WM_GETICON,
+        GetClassLongPtrW, GetSystemMetrics, SendMessageW, GCLP_HICON, GCLP_HICONSM, HICON,
+        ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_GETICON,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let hwnd = match window.window_handle().map(|h| h.as_raw()) {
@@ -319,6 +247,7 @@ fn write_icon_diag(window: &Window) {
         _ => HWND(std::ptr::null_mut()),
     };
     let (big_set, big_w, big_h, small_set, small_w, small_h,
+         cls_big_set, cls_bw, cls_bh, cls_small_set, cls_sw, cls_sh,
          sys_cx, sys_cy, sys_sx, sys_sy, groups) = unsafe {
         let big = HICON(SendMessageW(hwnd, WM_GETICON,
             Some(WPARAM(ICON_BIG as usize)), None).0 as *mut core::ffi::c_void);
@@ -326,23 +255,26 @@ fn write_icon_diag(window: &Window) {
             Some(WPARAM(ICON_SMALL as usize)), None).0 as *mut core::ffi::c_void);
         let (bw, bh, bs) = icon_bitmap_size(big);
         let (sw, sh, ss) = icon_bitmap_size(small);
+        let cls_big = HICON(GetClassLongPtrW(hwnd, GCLP_HICON) as *mut core::ffi::c_void);
+        let cls_small = HICON(GetClassLongPtrW(hwnd, GCLP_HICONSM) as *mut core::ffi::c_void);
+        let (cbw, cbh, cbs) = icon_bitmap_size(cls_big);
+        let (csw, csh, css) = icon_bitmap_size(cls_small);
         let exe = std::env::current_exe().unwrap_or_default();
         let name: Vec<u16> = exe.to_string_lossy().encode_utf16()
             .chain(std::iter::once(0)).collect();
         let g = ExtractIconExW(windows::core::PCWSTR(name.as_ptr()),
             -1, None, None, 0);
         (u8::from(bs), bw, bh, u8::from(ss), sw, sh,
+         u8::from(cbs), cbw, cbh, u8::from(css), csw, csh,
          GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
          GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), g)
     };
     let line = format!(
-        "icon png={}x{} res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} sys={}x{} sys_small={}x{} groups={} aumid={} {}",
-        icon_state::PNG_W.load(std::sync::atomic::Ordering::Relaxed),
-        icon_state::PNG_H.load(std::sync::atomic::Ordering::Relaxed),
+        "icon res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} cls_big={} cls_big_bmp={}x{} cls_small={} cls_small_bmp={}x{} sys={}x{} sys_small={}x{} groups={} {}",
         icon_state::RES_OK.load(std::sync::atomic::Ordering::Relaxed),
         big_set, big_w, big_h, small_set, small_w, small_h,
-        sys_cx, sys_cy, sys_sx, sys_sy, groups,
-        icon_state::AUMID.load(std::sync::atomic::Ordering::Relaxed), nkro::diag());
+        cls_big_set, cls_bw, cls_bh, cls_small_set, cls_sw, cls_sh,
+        sys_cx, sys_cy, sys_sx, sys_sy, groups, nkro::diag());
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(o2mania_rs::settings::log_path()) {
         let _ = writeln!(f, "{line}");
@@ -399,6 +331,15 @@ fn accumulate(pending: &mut Input, batch: Input) {
 struct State {
     gfx: Option<Gfx>,
     window: Option<Arc<Window>>,
+    /// HICONs handed to the window class by SetClassLongPtrW. They are raw
+    /// handles with no Drop: the class keeps them for its lifetime and frees
+    /// them with the process, so nothing here destroys them. This field only
+    /// documents that ownership; no runtime path reads it.
+    #[cfg(target_os = "windows")]
+    class_icons: Option<(
+        windows::Win32::UI::WindowsAndMessaging::HICON,
+        windows::Win32::UI::WindowsAndMessaging::HICON,
+    )>,
     app: App,
     held: HashSet<PhysicalKey>,
     /// Winit's raw-input edges are the only one of ITS TWO event streams with
@@ -511,6 +452,8 @@ impl State {
         Self {
             gfx: None,
             window: None,
+            #[cfg(target_os = "windows")]
+            class_icons: None,
             applied_vsync: app.config.vsync,
             present_paces: true,
             app,
@@ -961,9 +904,11 @@ impl ApplicationHandler for State {
         if self.window.is_some() {
             return;
         }
-        // The PNG-backed icon serves the title bar (ICON_SMALL). The large
-        // icon slot gets the same icon initially, then is replaced right after
-        // creation by a resource-backed HICON at SM_CXICON (see below).
+        // Both slots start from the exe's icon group ID 1; ICON_BIG is
+        // replaced right after creation by the frame at SM_CXICON (see below).
+        // winit sends both WM_SETICON messages inside create_window, before it
+        // applies the visible flag, so hiding the window here does not delay
+        // either slot.
         let icon = app_icon();
         let attrs = WindowAttributes::default()
             .with_title("o2mania-rs")
@@ -975,8 +920,11 @@ impl ApplicationHandler for State {
             .with_min_inner_size(winit::dpi::LogicalSize::new(BASE_W as f64, BASE_H as f64))
             .with_window_icon(icon.clone());
         // Shadow the base attributes on Windows only; no `mut` needed.
+        // The window stays hidden until every startup job has finished: the
+        // shell asks for the icon as the window becomes visible, and a UI
+        // thread busy with Gfx::new / rescan cannot answer WM_GETICON.
         #[cfg(target_os = "windows")]
-        let attrs = attrs.with_taskbar_icon(icon);
+        let attrs = attrs.with_taskbar_icon(icon).with_visible(false);
         let window = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(_) => {
@@ -984,17 +932,23 @@ impl ApplicationHandler for State {
                 return;
             }
         };
-        // WM_SETICON/ICON_BIG with a resource HICON: Alt-Tab and the large
-        // icon slot use this, while ICON_SMALL keeps the PNG title-bar icon.
+        // WM_SETICON/ICON_BIG with the large frame of the same exe resource:
+        // Alt-Tab and the large icon slot use this, while ICON_SMALL keeps the
+        // small frame for the title bar.
         #[cfg(target_os = "windows")]
         if let Some(taskbar) = resource_taskbar_icon() {
             window.set_taskbar_icon(Some(taskbar));
         }
-        // The taskbar BUTTON icon is chosen by the shell from the process
-        // identity, not from ICON_BIG. Setting the ID after window creation
-        // still works: that property notifies the taskbar to refresh.
+        // Fill the class icons while the window is still hidden. Together with
+        // the two WM_SETICON slots this makes every link of the shell's icon
+        // fallback chain (window -> class -> LoadIcon) resolve to the exe's
+        // icon group, so the answer does not depend on which link is reached.
+        // No explicit AppUserModelID: an unpackaged exe must keep the process
+        // identity Windows derives from its path.
         #[cfg(target_os = "windows")]
-        set_taskbar_identity(&window);
+        {
+            self.class_icons = set_class_icons(&window);
+        }
         self.scale = (window.scale_factor() as f32).max(1.0);
         self.sync_monitor(&window);
         // Media Foundation used to be started lazily by the first video BGA /
@@ -1030,11 +984,19 @@ impl ApplicationHandler for State {
         #[cfg(target_os = "windows")]
         nkro::start(&self.app.config.p1_device, &self.app.config.p2_device);
         // Full library walk happens after the window and GPU exist, not in
-        // App::new before run_app: the shell is visible during the scan and
-        // the first RedrawRequested draws a complete song list.
+        // App::new before run_app. The window is still hidden here; the first
+        // RedrawRequested after set_visible(true) draws a complete song list.
         o2mania_rs::game::rescan(&mut self.app);
         self.dirty = true;
         el.set_control_flow(ControlFlow::Poll);
+        // Show only now: both WM_SETICON slots and both class icons are set, and
+        // the UI thread is about to return to the event loop, so it can answer
+        // the shell's first WM_GETICON instead of the button falling back to
+        // the generic application icon and never refreshing.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.window.as_ref() {
+            w.set_visible(true);
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1575,8 +1537,9 @@ impl ApplicationHandler for State {
         if self.app.config.debug_log != self.perf_log_active {
             self.perf_log_active = self.app.config.debug_log;
             if self.perf_log_active {
-                // Icon / shell-identity facts, once, at the point logging
-                // becomes active (window and both icon slots exist).
+                // Icon facts, once, at the point logging becomes active:
+                // window, both WM_SETICON slots, both class slots and the
+                // exe's icon group all exist by then.
                 if let Some(w) = &self.window {
                     write_icon_diag(w);
                 }
