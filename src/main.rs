@@ -8,7 +8,9 @@ use o2mania_rs::game::{self, App, Input, Screen, ZoneRole};
 use o2mania_rs::replay::MAX_ZONES;
 use o2mania_rs::gfx::Gfx;
 use o2mania_rs::render::{BASE_H, BASE_W};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
+#[cfg(target_os = "windows")]
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -20,7 +22,12 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use o2mania_rs::keys::{self, KeyBindings};
 
 #[cfg(target_os = "windows")]
-use winit::platform::windows::{DeviceIdExtWindows, WindowAttributesExtWindows};
+mod nkro;
+
+#[cfg(target_os = "windows")]
+use winit::platform::windows::{
+    DeviceIdExtWindows, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows,
+};
 
 /// Windows raw-input exposes a durable device interface name; other winit
 /// backends have no equivalent, so identification stays session-only there.
@@ -76,11 +83,29 @@ fn key_code(name: &str) -> Option<KeyCode> {
     KEY_CODES.get(id).copied()
 }
 
-/// The exe resource (build.rs) only serves Explorer / Start menu. The window
-/// and taskbar icon is built at runtime from the bundled 256x256 PNG, so the
-/// two slots do not depend on the resource ID that `LoadImageW` resolves:
-/// `with_taskbar_icon` sets ICON_BIG and winit turns this RGBA into its own
-/// HICON at the full 256x256 size.
+/// Icon facts collected while the two slots are set. The debug log writes
+/// them once when logging is switched on, so a missing taskbar icon can be
+/// traced to the resource, the ICON_BIG channel or the icon size without a
+/// debugger attached.
+#[cfg(target_os = "windows")]
+mod icon_state {
+    use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+    pub static PNG_W: AtomicI32 = AtomicI32::new(0);
+    pub static PNG_H: AtomicI32 = AtomicI32::new(0);
+    /// -1 = not tried, 0 = failed, 1 = loaded.
+    pub static RES_OK: AtomicI32 = AtomicI32::new(-1);
+    pub fn note_png(w: u32, h: u32) {
+        PNG_W.store(w as i32, Relaxed);
+        PNG_H.store(h as i32, Relaxed);
+    }
+    pub fn note_resource(ok: bool) { RES_OK.store(i32::from(ok), Relaxed); }
+}
+
+/// The bundled 256x256 PNG becomes winit's `CreateIcon` HICON for ICON_SMALL
+/// (the title bar). `resumed` also passes it as the initial ICON_BIG, then
+/// replaces that slot with `resource_taskbar_icon()`'s `LoadImageW` HICON
+/// from the exe's icon group ID 1 (build.rs), so the taskbar button DOES
+/// depend on the embedded resource being present and loadable.
 #[cfg(target_os = "windows")]
 fn app_icon() -> Option<winit::window::Icon> {
     let decode = (|| {
@@ -89,6 +114,7 @@ fn app_icon() -> Option<winit::window::Icon> {
             include_bytes!("../assets/icon_256.png"), ImageFormat::Png)
             .map_err(|e| e.to_string())?.into_rgba8();
         let (w, h) = img.dimensions();
+        icon_state::note_png(w, h);
         winit::window::Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
     })();
     if let Err(ref e) = decode {
@@ -103,10 +129,107 @@ fn app_icon() -> Option<winit::window::Icon> {
     decode.ok()
 }
 
+/// Taskbar / Alt-Tab wants the BIG window icon. A `CreateIcon` HICON made from
+/// raw RGBA is what the title bar uses, but the shell does not always render
+/// it for the taskbar button. Load the 256x256 frame of the exe's own icon
+/// resource instead: this is a real resource-backed HICON, so ICON_BIG can be
+/// shown on its own without changing the title bar icon.
+#[cfg(target_os = "windows")]
+fn resource_taskbar_icon() -> Option<winit::window::Icon> {
+    let icon = winit::window::Icon::from_resource(
+        1, Some(winit::dpi::PhysicalSize::new(256, 256)));
+    icon_state::note_resource(icon.is_ok());
+    if let Err(ref e) = icon {
+        use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+        let mut msg = format!("o2mania-rs: taskbar icon failed: {e}")
+            .encode_utf16().collect::<Vec<u16>>();
+        msg.push(0);
+        unsafe { OutputDebugStringW(windows::core::PCWSTR(msg.as_ptr())) };
+    }
+    icon.ok()
+}
+
 #[cfg(not(target_os = "windows"))]
 fn app_icon() -> Option<winit::window::Icon> {
     None
 }
+
+/// Size of a live HICON's colour bitmap, or the mask height halved for a
+/// monochrome icon, plus whether the icon slot is set: `(0, 0, false)` means
+/// no handle, `(0, 0, true)` means a handle whose bitmap query failed.
+#[cfg(target_os = "windows")]
+fn icon_bitmap_size(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> (i32, i32, bool) {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, HGDIOBJ, BITMAP};
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    unsafe {
+        if hicon.0.is_null() { return (0, 0, false) }
+        let mut info: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(hicon, &mut info).is_err() { return (0, 0, true) }
+        let color = !info.hbmColor.0.is_null();
+        let bm_handle = if color { info.hbmColor.0 } else { info.hbmMask.0 };
+        let mut bm: BITMAP = std::mem::zeroed();
+        let got = GetObjectW(HGDIOBJ(bm_handle),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut core::ffi::c_void));
+        // GetIconInfo hands out two owned bitmaps; the caller must free them.
+        if !info.hbmColor.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        }
+        if !info.hbmMask.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        }
+        if got == 0 { return (0, 0, true) }
+        (bm.bmWidth, if color { bm.bmHeight } else { bm.bmHeight / 2 }, true)
+    }
+}
+
+/// One line of icon facts, written when the debug log is enabled. It separates
+/// "no icon resource in the exe", "resource load failed", "ICON_BIG not set"
+/// and "HICON is the wrong size" -- the four things the taskbar button needs.
+#[cfg(target_os = "windows")]
+fn write_icon_diag(window: &Window) {
+    use std::io::Write;
+    use windows::Win32::Foundation::{HWND, WPARAM};
+    use windows::Win32::UI::Shell::ExtractIconExW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SendMessageW, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CYICON,
+        WM_GETICON,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => HWND(w.hwnd.get() as *mut core::ffi::c_void),
+        _ => HWND(std::ptr::null_mut()),
+    };
+    let (big_set, big_w, big_h, small_set, small_w, small_h, sys_cx, sys_cy, groups) = unsafe {
+        let big = HICON(SendMessageW(hwnd, WM_GETICON,
+            Some(WPARAM(ICON_BIG as usize)), None).0 as *mut core::ffi::c_void);
+        let small = HICON(SendMessageW(hwnd, WM_GETICON,
+            Some(WPARAM(ICON_SMALL as usize)), None).0 as *mut core::ffi::c_void);
+        let (bw, bh, bs) = icon_bitmap_size(big);
+        let (sw, sh, ss) = icon_bitmap_size(small);
+        let exe = std::env::current_exe().unwrap_or_default();
+        let name: Vec<u16> = exe.to_string_lossy().encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        let g = ExtractIconExW(windows::core::PCWSTR(name.as_ptr()),
+            -1, None, None, 0);
+        (u8::from(bs), bw, bh, u8::from(ss), sw, sh,
+         GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), g)
+    };
+    let line = format!(
+        "icon png={}x{} res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} sys={}x{} groups={} {}",
+        icon_state::PNG_W.load(std::sync::atomic::Ordering::Relaxed),
+        icon_state::PNG_H.load(std::sync::atomic::Ordering::Relaxed),
+        icon_state::RES_OK.load(std::sync::atomic::Ordering::Relaxed),
+        big_set, big_w, big_h, small_set, small_w, small_h,
+        sys_cx, sys_cy, groups, nkro::diag());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true).append(true).open(o2mania_rs::settings::log_path()) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_icon_diag(_window: &Window) {}
 
 
 
@@ -159,35 +282,33 @@ struct State {
     window: Option<Arc<Window>>,
     app: App,
     held: HashSet<PhysicalKey>,
-    /// Raw-input edges are the only path that carries a real device id:
-    /// WindowEvent::KeyboardInput has a constant device id on winit 0.30's
-    /// Windows backend. The pair in the key makes same-key presses on two
-    /// keyboards independent (including auto-repeat filtering). The window
-    /// path can fill a key the raw report omitted, but never resolves a device.
+    /// Winit's raw-input edges are the only one of ITS TWO event streams with
+    /// a real device id: WindowEvent::KeyboardInput has a constant device id.
+    /// The pair in the key makes same-key presses on two keyboards independent
+    /// (including auto-repeat filtering). The merged window stream only
+    /// de-duplicates these six-slot keys; keys beyond the report get their
+    /// keyboard from the separate NKRO channel, never from a zone guess.
     raw_held: HashSet<(DeviceId, PhysicalKey)>,
     /// Cached device id -> player key index (0 / 1), -1 when unbound.
     dev_zone: std::collections::HashMap<DeviceId, i8>,
+    /// Devices already used to identify a player in the role window. One
+    /// keyboard pressing seven different keys must still count as ONE device:
+    /// `dev_zone` only remembers a slot value, and a hotplug / Added event
+    /// can leave it out of sync with this session's identification.
+    ident_devices: Vec<DeviceId>,
     /// Raw lane edges awaiting pairing with a `WindowEvent::KeyboardInput`,
-    /// with the zone each was resolved to. winit registers only the standard
-    /// keyboard HID top-level collection, whose report carries six key codes;
-    /// the keyboard class driver merges NKRO collections into the full
-    /// WM_KEYDOWN stream, so a seventh simultaneous lane key has no raw
-    /// counterpart. Consuming these lets the window path fill in exactly that
-    /// missing key without double-firing anything the raw path already sent.
-    raw_edges: VecDeque<(Instant, PhysicalKey, bool, u8)>,
-    /// Zone of the most recent raw edge. Only a tie-break inside `fill_lane`
-    /// when two zones have the same raw-held lane count and both bind this key;
-    /// the window event itself carries no device information.
-    last_raw_zone: Option<u8>,
-    /// Per-zone timestamp of the most recent raw edge, used instead of one
-    /// global "last zone" when the two keyboards interleave.
-    last_raw_at: [Option<Instant>; MAX_ZONES],
-    /// Synthetic (NKRO) lane presses and the zone they were emitted for, so
-    /// the paired release cannot be attributed to the other zone. Keyed by
-    /// zone as well: both keyboards may bind the SAME physical key, and each
-    /// can have its own seventh key missing from its 6-slot raw report.
-    /// Window events carry no device id, so this is the only exact pairing.
-    filled: HashMap<(u8, PhysicalKey), usize>,
+    /// carrying their device id, physical key and edge direction. Consuming
+    /// these is pure de-duplication: `device_event` already emitted that key
+    /// with a real device id, so the merged `WM_KEYDOWN` must not fire it
+    /// twice. No zone is stored here; the window stream has no device id and
+    /// could consume the other keyboard's same-key edge.
+    raw_edges: VecDeque<(Instant, DeviceId, PhysicalKey, bool)>,
+    /// Presses whose device identity came from the NKRO channel, keyed by
+    /// keyboard index and physical key name. Both keyboards may bind the SAME
+    /// key and each can have its own overflow, so the release must reuse the
+    /// keyboard the press was claimed for. Also feeds `lane_down`, otherwise
+    /// focus loss / device removal would think the hold was released.
+    nkro_held: HashSet<(usize, String)>,
     /// A held Backspace's auto-repeat, consumed into the next input batch.
     /// `just` filters repeats, so text fields would otherwise delete once.
     repeat_backspace: bool,
@@ -275,10 +396,9 @@ impl State {
             held: HashSet::new(),
             raw_held: HashSet::new(),
             dev_zone: std::collections::HashMap::new(),
+            ident_devices: Vec::new(),
             raw_edges: VecDeque::new(),
-            last_raw_zone: None,
-            last_raw_at: [None; MAX_ZONES],
-            filled: HashMap::new(),
+            nkro_held: HashSet::new(),
             repeat_backspace: false,
             just: Vec::new(),
             typed: Vec::new(),
@@ -422,95 +542,92 @@ impl State {
         self.player_of(id).and_then(|p| zones[p])
     }
 
-    /// Which zone owns a lane key that the 6-slot standard keyboard HID report
-    /// left out. The decisive signal is the OTHER keyboard's report: a zone
-    /// whose raw report already contains this key cannot own its NKRO overflow,
-    /// since that key arrived through the normal 6-slot report there. Counting
-    /// raw-held lane keys and the per-zone last raw edge only break ties; a
-    /// single global "last raw zone" mis-attributes the key whenever the two
-    /// keyboards interleave -- the common shape in a 2P run.
-    fn fill_lane(&mut self, pk: PhysicalKey, name: &str) -> Option<(u8, usize)> {
+    /// A six-slot standard keyboard report is full only when six keys on that
+    /// one device are held -- the condition under which an NKRO collection
+    /// can own a key. Also returns the usages the standard report already
+    /// carries, so a boot-report key cannot be claimed as an overflow.
+    #[cfg(target_os = "windows")]
+    fn nkro_state(&mut self) -> ([bool; 2], HashSet<(usize, u16)>) {
         let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();
-        let resolved: Vec<(u8, PhysicalKey)> = held.into_iter()
-            .filter_map(|(id, pk)| self.zone_for_device(id).map(|z| (z, pk)))
-            .collect();
-        let kb = &self.app.config.keybinds;
-        let zones = self.player_zones();
-        let mut counts = [0usize; MAX_ZONES];
-        let mut has_key = [false; MAX_ZONES];
-        for (z, pk) in &resolved {
-            let Some(n) = key_name(*pk) else { continue };
-            let table = Self::lane_table_for(&zones, *z, kb);
-            if table.iter().any(|s| s.as_str() == n) { counts[*z as usize] += 1; }
-            if n == name { has_key[*z as usize] = true; }
-        }
-        let mut candidates: Vec<(u8, usize)> = Vec::new();
-        // Only Player zones own a keyboard; synthesising into an AUTO / Replay
-        // zone would inject unrecorded input into the opponent's judgement.
-        for z in zones.iter().flatten().copied() {
-            let table = Self::lane_table_for(&zones, z, kb);
-            if self.filled.contains_key(&(z, pk)) || has_key[z as usize] { continue; }
-            if let Some(i) = table.iter().position(|s| s.as_str() == name) {
-                candidates.push((z, i));
+        let mut dev_counts: HashMap<DeviceId, usize> = HashMap::new();
+        for (id, _) in &held { *dev_counts.entry(*id).or_default() += 1; }
+        let mut full = [false; 2];
+        let mut blocked = HashSet::new();
+        for (id, pk) in held {
+            let Some(p) = self.player_of(id) else { continue };
+            if p >= 2 { continue }
+            if dev_counts[&id] >= 6 { full[p] = true; }
+            if let Some(name) = key_name(pk) {
+                if let Some(u) = nkro::name_usage(name) { blocked.insert((p, u)); }
             }
         }
-        candidates.sort_by_key(|(z, _)| (
-            std::cmp::Reverse(counts[*z as usize]),
-            std::cmp::Reverse(self.last_raw_at[*z as usize]),
-            std::cmp::Reverse(usize::from(Some(*z) == self.last_raw_zone)),
-            *z,
-        ));
-        candidates.into_iter().next()
+        (full, blocked)
     }
 
-    /// Pair one `WindowEvent::KeyboardInput` with the raw edge it belongs to.
-    /// If no raw edge is waiting, this key was missing from the standard 6KRO
-    /// HID report but did reach the keyboard class driver (NKRO keyboard):
-    /// emit it for the zone whose report is full. `edge` is false for
-    /// auto-repeat and for a second keyboard holding the same physical key;
-    /// `repeat` separates the two: auto-repeat never pairs or synthesises.
-    fn fill_window_edge(&mut self, pk: PhysicalKey, down: bool, edge: bool, repeat: bool) {
+    /// Route one merged `WM_KEYDOWN` edge in a live two-keyboard play. The raw
+    /// path already emitted the six boot-report keys; the remaining edge has
+    /// no device id, so its keyboard comes from the NKRO channel's `hDevice`.
+    /// With no claimable hardware edge the key is dropped, never guessed into
+    /// a zone.
+    fn route_double_edge(&mut self, pk: PhysicalKey, down: bool, repeat: bool) {
         if repeat { return }
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_millis(250)).unwrap_or(now);
         while self.raw_edges.front().is_some_and(|(t, ..)| *t < cutoff) {
             self.raw_edges.pop_front();
         }
+        // A raw edge is only a match when ITS OWN device currently agrees
+        // with the edge (held on press, released on release). Two keyboards
+        // can press the same physical key.
         if let Some(pos) = self.raw_edges.iter()
-            .position(|(_, k, d, _)| *k == pk && *d == down) {
-            let (_, _, _, z) = self.raw_edges.remove(pos).unwrap();
-            self.last_raw_zone = Some(z);
-            self.last_raw_at[z as usize] = Some(now);
+            .position(|(_, id, k, d)| {
+                *k == pk && *d == down
+                    && self.raw_held.contains(&(*id, pk)) == down
+            }) {
+            self.raw_edges.remove(pos);
             return;
         }
-        // `held` is device-oblivious: a key already down on the OTHER keyboard
-        // reports edge=false too. That is exactly the second NKRO seventh key
-        // when both players play the same binding. Gating edge=false on an
-        // existing `filled` entry silently dropped 2P's seventh key; instead
-        // let `fill_lane` decide by the raw reports, and keep `repeat` as the
-        // sole guard against auto-repeat (which never carries a raw edge).
-        let _ = edge;
         let Some(name) = key_name(pk) else { return };
-        // A filled press records its zone; the release reuses it so the pair
-        // cannot straddle two zones. Ranking by raw-held count is only needed
-        // when a press had no raw counterpart to pair with.
-        let lane = if down {
-            let Some(l) = self.fill_lane(pk, name) else { return };
-            self.filled.insert((l.0, pk), l.1);
-            l
-        } else {
-            let key = self.filled.keys().filter(|(_, k)| *k == pk).copied()
-                .min_by_key(|(z, _)| (std::cmp::Reverse(self.last_raw_at[*z as usize]), *z));
-            match key.and_then(|k| self.filled.remove(&k).map(|i| (k.0, i))) {
-                Some(l) => l,
-                None => { let Some(l) = self.fill_lane(pk, name) else { return }; l },
+        #[cfg(target_os = "windows")]
+        {
+            let Some(usage) = nkro::name_usage(name) else { return };
+            let (full, blocked) = self.nkro_state();
+            // Also drains the matching hardware edge on release so the queue
+            // cannot accumulate stale identities.
+            let hardware = nkro::claim(usage, down, &full, &blocked);
+            let player = if down {
+                let Some(p) = hardware else { return };
+                p
+            } else {
+                // Two keyboards may hold the SAME seventh key, so searching
+                // `nkro_held` by name alone picks a random one and leaves the
+                // other zone's hold stuck. The NKRO report carries hDevice,
+                // so its release says exactly which keyboard let go; only
+                // fall back to the recorded press if that edge already expired.
+                let preferred = hardware.filter(|p| {
+                    self.nkro_held.contains(&(*p, name.to_string()))
+                });
+                let Some(p) = preferred.or_else(|| self.nkro_held.iter()
+                    .find(|(_, n)| n == name).map(|(p, _)| *p)) else { return };
+                p
+            };
+            let zones = self.player_zones();
+            let Some(z) = zones.get(player).copied().flatten() else { return };
+            let kb = &self.app.config.keybinds;
+            let Some(i) = Self::lane_table_for(&zones, z, kb)
+                .iter().position(|n| n.as_str() == name) else { return };
+            if down {
+                self.nkro_held.insert((player, name.to_string()));
+            } else {
+                self.nkro_held.remove(&(player, name.to_string()));
             }
-        };
-        let (z, i) = lane;
-        if let Some(t) = o2mania_rs::game::chart_time_at(&self.app, now) {
-            self.pending_input.lane_events.push(
-                ((z as usize * LANE_COUNT + i) as u8, down, t));
+            if let Some(t) = o2mania_rs::game::chart_time_at(&self.app, now) {
+                self.pending_input.lane_events.push(
+                    ((z as usize * LANE_COUNT + i) as u8, down, t));
+            }
         }
+        #[cfg(not(target_os = "windows"))]
+        { let _ = (name, down); }
     }
 
     fn direct_keys(&self) -> bool {
@@ -702,9 +819,9 @@ impl ApplicationHandler for State {
         if self.window.is_some() {
             return;
         }
-        // One `Icon` shared by both slots: it is an Arc-backed HICON, so
-        // cloning does not duplicate the resource. winit applies them while
-        // creating the window, before it becomes visible.
+        // The PNG-backed icon serves the title bar (ICON_SMALL). The taskbar
+        // slot gets the same icon initially, then is replaced right after
+        // creation by the resource-backed 256x256 HICON (see below).
         let icon = app_icon();
         let attrs = WindowAttributes::default()
             .with_title("o2mania-rs")
@@ -725,6 +842,12 @@ impl ApplicationHandler for State {
                 return;
             }
         };
+        // WM_SETICON/ICON_BIG with a resource HICON: the taskbar button and
+        // Alt-Tab use this, while ICON_SMALL keeps the PNG title-bar icon.
+        #[cfg(target_os = "windows")]
+        if let Some(taskbar) = resource_taskbar_icon() {
+            window.set_taskbar_icon(Some(taskbar));
+        }
         self.scale = (window.scale_factor() as f32).max(1.0);
         self.sync_monitor(&window);
         // Media Foundation used to be started lazily by the first video BGA /
@@ -754,6 +877,11 @@ impl ApplicationHandler for State {
         self.present_paces = gfx.refresh_paced();
         self.gfx = Some(gfx);
         self.window = Some(window);
+        // The extra HID collections are registered by their durable
+        // interface names, so they can be resolved from the same settings
+        // the identification window writes.
+        #[cfg(target_os = "windows")]
+        nkro::start(&self.app.config.p1_device, &self.app.config.p2_device);
         // Full library walk happens after the window and GPU exist, not in
         // App::new before run_app: the shell is visible during the scan and
         // the first RedrawRequested draws a complete song list.
@@ -780,9 +908,9 @@ impl ApplicationHandler for State {
                     self.held.clear();
                     self.raw_held.clear();
                     self.raw_edges.clear();
-                    self.filled.clear();
-                    self.last_raw_zone = None;
-                    self.last_raw_at = [None; MAX_ZONES];
+                    self.nkro_held.clear();
+                    #[cfg(target_os = "windows")]
+                    nkro::clear();
                     self.left_held = false;
                     self.pending_input.mouse_held = false;
                     for lane in 0..o2mania_rs::game::ZONE_LANES {
@@ -839,10 +967,11 @@ impl ApplicationHandler for State {
                 // Convert to chart milliseconds at arrival time, not at the
                 // next frame's Clock::tick(): the original Judge uses message
                 // timestamps.
-                // 双打演奏局：raw 路径负责区分两把键盘，窗口路径补齐
-                // raw HID 报告里没有的第 7 个同时按下的轨道键。
+                // 双打演奏局：raw 路径发过前 6 键，窗口路径只处理其余
+                // 边沿，其设备身份由 NKRO 通道的 hDevice 提供；认领不到
+                // 就丢弃，不猜区。
                 if self.double_live() && self.app.keybind_capture.is_none() {
-                    self.fill_window_edge(pk, key.state == ElementState::Pressed, edge, key.repeat);
+                    self.route_double_edge(pk, key.state == ElementState::Pressed, key.repeat);
                 }
                 if edge && !self.double_live() {
                     if let Some(name) = key_name(pk) {
@@ -1033,27 +1162,30 @@ impl ApplicationHandler for State {
                 let rev_before = self.app.layout_rev;
                 let screen_before = std::mem::discriminant(&self.app.screen);
                 game::update(&mut self.app, &input, &scene.hits);
-                // A synthetic seventh key has no device id, so it belongs to
-                // the play that just ended. Leaving it around would mask the
-                // next play's lane_down and steal its 7th-key pairing; every
+                // NKRO presses carry a keyboard identity instead of a device
+                // id, so they belong to the play that just ended. Leaving
+                // them around would mask the next play's lane_down; every
                 // normal finish passes through a non-Playing screen first.
                 if !matches!(self.app.screen, Screen::Playing(_)) {
-                    self.filled.clear();
+                    self.nkro_held.clear();
                     self.raw_edges.clear();
-                    self.last_raw_zone = None;
-                    self.last_raw_at = [None; MAX_ZONES];
+                    #[cfg(target_os = "windows")]
+                    nkro::clear();
                 }
                 let upd_done = Instant::now();
                 self.sync_ime(&window);
                 // `update` bumps layout_rev when filters / sort / selection
-                // change, and swaps `screen` on a screen transition. Those are
-                // the only reasons the hits-producing build above is stale.
-                // The play screen has no filter or sort, so it normally reuses
-                // the first scene and builds its (note-heavy) draw list once.
+                // change, when a batch import finishes and rescans the
+                // libraries, and swaps `screen` on a transition. Those are
+                // the reasons the hits-producing build above is stale. Sync
+                // the list cache on any non-playing screen, so a rescan done
+                // while the library / replay page is open is already visible
+                // when the user returns to Select. The play screen has no
+                // filter or sort, so it never pays for list_rows here.
                 let rebuild = self.app.layout_rev != rev_before
                     || std::mem::discriminant(&self.app.screen) != screen_before;
                 let scene = if rebuild {
-                    if matches!(self.app.screen, Screen::Select) {
+                    if !matches!(self.app.screen, Screen::Playing(_)) {
                         o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);
                     }
                     o2mania_rs::render::build(
@@ -1133,11 +1265,24 @@ impl ApplicationHandler for State {
         }
     }
 
-    /// Raw keyboard events are the ONLY path that carries a real device id on
-    /// winit 0.30's Windows backend (WindowEvent::KeyboardInput always reports
-    /// the root device). Two identical keyboards therefore stay independent.
+    /// Raw keyboard events are the ONLY one of winit 0.30's two event streams
+    /// that carries a real device id (WindowEvent::KeyboardInput always
+    /// reports the root device). Two identical keyboards therefore stay
+    /// independent; the separate NKRO channel supplies the same hardware
+    /// identity for keys outside the six-slot report.
     fn device_event(&mut self, _el: &ActiveEventLoop, device_id: DeviceId,
                     event: DeviceEvent) {
+        // A role change or "重新识别" rewinds device_step. Compare it with
+        // the number of devices already identified: the old set belongs to
+        // the previous round and would otherwise reject the FIRST keyboard
+        // of the new round as "already known".
+        if let Some(pr) = &self.app.double_prompt {
+            if pr.device_step as usize <= self.ident_devices.len() {
+                self.ident_devices.clear();
+            }
+        } else {
+            self.ident_devices.clear();
+        }
         match event {
             DeviceEvent::Added => {
                 // An Added event is emitted for every raw-input device. Keep
@@ -1157,14 +1302,14 @@ impl ApplicationHandler for State {
                 // may still be holding the very same physical key.
                 self.raw_held.retain(|(id, _)| *id != device_id);
                 if was_bound {
-                    // Synthetic presses carry a zone instead of a device id,
-                    // so drop only that zone's entries. Clearing all of them
-                    // would erase the OTHER keyboard's seventh key and leave
-                    // its hold stuck on focus loss / device removal.
-                    let zones = self.player_zones();
-                    if let Some(z) = zones.get(prev as usize).copied().flatten() {
-                        self.filled.retain(|(fz, _), _| *fz != z);
-                    }
+                    // Claimed presses are keyed by KEYBOARD (player index),
+                    // and `dev_zone` stored that same index, so drop this
+                    // keyboard's entries directly. Clearing all of them would
+                    // erase the OTHER keyboard's seventh key and leave its
+                    // hold stuck on focus loss / device removal. Consulting
+                    // the current roles here would wrongly skip the cleanup
+                    // when the device is unplugged outside a double play.
+                    self.nkro_held.retain(|(p, _)| *p != prev as usize);
                     if let Some(p) = self.app.double_prompt.as_mut() {
                         // Back to "waiting for the 1P keyboard" when two
                         // keyboards must be identified; a single-player
@@ -1173,6 +1318,7 @@ impl ApplicationHandler for State {
                         // rejected every subsequent key press.
                         p.device_step = o2mania_rs::game::double_device_step(p.roles);
                     }
+                    self.ident_devices.clear();
                 }
                 self.dirty = true;
             }
@@ -1192,13 +1338,18 @@ impl ApplicationHandler for State {
                     let total = pr.roles.iter()
                         .filter(|r| **r == ZoneRole::Player).count() as u8;
                     if total > 1 && pr.device_step > 0 && pr.device_step <= total {
-                        // The same keyboard must not bind to two players:
-                        // pressing the 1P keyboard again while waiting for 2P
-                        // would overwrite its dev_zone slot and leave 1P with
-                        // no device. Wait for a genuinely different device.
+                        // Only a PRESS identifies a device, and a device that
+                        // already identified one player can never identify
+                        // another. Seven keys on the first keyboard are still
+                        // one keyboard: without this set, each press bumped
+                        // device_step and the window claimed two keyboards
+                        // were recognised. `dev_zone` alone cannot express
+                        // this because hotplug / Added events can rewrite it.
+                        if !down { return }
                         let idx = pr.device_step - 1;
-                        if self.dev_zone.get(&device_id)
-                            .is_some_and(|&v| v >= 0 && (v as usize) < idx as usize) {
+                        if self.ident_devices.contains(&device_id)
+                            || self.dev_zone.get(&device_id)
+                                .is_some_and(|&v| v >= 0 && (v as usize) < idx as usize) {
                             self.app.notice = Some("请按另一把键盘".into());
                             self.dirty = true;
                             return;
@@ -1214,14 +1365,20 @@ impl ApplicationHandler for State {
                         } else {
                             // No durable interface name: keep the session-only
                             // id and do not write settings.ini.
-                            self.dev_zone.insert(device_id,
-                                (pr.device_step - 1) as i8);
+                            self.dev_zone.insert(device_id, idx as i8);
                             pr.device_step += 1;
                         }
-                        self.app.notice = Some(format!(
-                            "已识别 {} 的键盘", if pr.device_step <= total { "下一把" } else { "全部" }));
+                        let notice = format!(
+                            "已识别 {} 的键盘", if pr.device_step <= total { "下一把" } else { "全部" });
+                        self.ident_devices.push(device_id);
+                        self.app.notice = Some(notice);
                         self.dirty = true;
                         let _ = self.app.config.save();
+                        // The NKRO channel registers collections by durable
+                        // interface name; a new identification changes them.
+                        #[cfg(target_os = "windows")]
+                        nkro::update_keys(&self.app.config.p1_device,
+                                          &self.app.config.p2_device);
                         return;
                     }
                 }
@@ -1245,13 +1402,11 @@ impl ApplicationHandler for State {
                     self.pending_input.lane_events.push(
                         ((zone as usize * LANE_COUNT + i) as u8, down, t));
                 }
-                // Raw edge actually sent: remember its zone so the matching
-                // window event can consume it instead of firing twice. The
-                // zone also feeds the tie-break in `fill_lane` when two zones
-                // have an equally full raw report.
-                self.last_raw_zone = Some(zone);
-                self.last_raw_at[zone as usize] = Some(Instant::now());
-                self.raw_edges.push_back((Instant::now(), pk, down, zone));
+                // Raw edge actually sent: remember its device so the merged
+                // window event can consume exactly this edge instead of
+                // firing twice. Keys beyond the six-slot report are handled
+                // by the NKRO channel, not by this queue.
+                self.raw_edges.push_back((Instant::now(), device_id, pk, down));
                 if self.raw_edges.len() > 256 { self.raw_edges.pop_front(); }
             }
             _ => {}
@@ -1268,6 +1423,11 @@ impl ApplicationHandler for State {
         if self.app.config.debug_log != self.perf_log_active {
             self.perf_log_active = self.app.config.debug_log;
             if self.perf_log_active {
+                // Everything the taskbar icon needs, once, at the point
+                // logging becomes active (window and both icon slots exist).
+                if let Some(w) = &self.window {
+                    write_icon_diag(w);
+                }
                 if let Some(gfx) = self.gfx.as_mut() {
                     let _ = gfx.take_perf();
                 }
@@ -1358,11 +1518,17 @@ impl ApplicationHandler for State {
                 }
             }
             // The keyboard class driver sees the merged NKRO stream, so a
-            // seventh simultaneous lane key never enters `raw_held`. Its zone
-            // was recorded when the press was filled; use that same pairing
-            // here, or focus-loss / device-removal would think it is released.
-            for (&(z, _), &i) in self.filled.iter() {
-                input.lane_down[z as usize * LANE_COUNT + i] = true;
+            // seventh simultaneous lane key never enters `raw_held`. Its
+            // keyboard was recorded when the press was claimed; use that
+            // same pairing here, or focus-loss / device-removal would think
+            // the hold was released.
+            let nkro_held: Vec<(usize, String)> = self.nkro_held.iter().cloned().collect();
+            for (p, name) in nkro_held {
+                let Some(z) = zones.get(p).copied().flatten() else { continue };
+                let table = Self::lane_table_for(&zones, z, kb);
+                if let Some(i) = table.iter().position(|n| n.as_str() == name) {
+                    input.lane_down[z as usize * LANE_COUNT + i] = true;
+                }
             }
         } else {
             for (lane, name) in self.app.config.keybinds.lanes.iter().enumerate() {
@@ -1492,6 +1658,12 @@ impl ApplicationHandler for State {
             }
             el.set_control_flow(ControlFlow::Poll);
         } else {
+            // Worker-driven modals have no input events while they run; keep
+            // requesting frames so pump_import_job / pump_chart_job can run
+            // to completion instead of stalling until the next mouse move.
+            if self.app.chart_job.is_some() || self.app.import_job.is_some() {
+                self.dirty = true;
+            }
             // Static screens: on-demand draws. The gate only suppresses the
             // high-frequency Moved/CursorMoved burst of a window drag.
             let gated = frame.is_some() && Instant::now() < self.next_frame;

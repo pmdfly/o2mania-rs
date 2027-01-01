@@ -413,7 +413,7 @@ def check_dedup_and_zip():
     assert "pub fn ensure_library" in REPLAY_UI
     assert "relative_declarations" in REPLAY_UI
     # Replay import dedups silently; song duplicates come back as one prompt.
-    assert "request_import(app, picked, kind);" in GAME
+    assert "request_import(app, picked);" in GAME
     assert "let target = default_import_target(app);" in GAME
     assert "let picked = if kind == IMPORT_REPLAY { replays } else { songs };" in GAME
     assert "if kind == IMPORT_SONG && app.replay_ui.import_new_lib" in GAME
@@ -1179,7 +1179,7 @@ def check_import_naming_and_replay_set():
 
     # --- 2. results "save replay": naming window only, then back to Select ---
     dr = RENDER[RENDER.index("fn draw_results("):RENDER.index("fn draw_replays(")]
-    assert "if !app.replay_viewing {" in dr and "Action::SaveReplay" in dr
+    assert "if !app.replay_viewing && !app.pending_replays.is_empty() {" in dr and "Action::SaveReplay" in dr
     assert "draw_rename_dialog(out, hits, app, skin, vp, mouse);" in dr
     assert "Action::SaveReplay => {" in GAME
     save_arm = GAME[GAME.index("Action::SaveReplay => {"):]
@@ -1358,7 +1358,7 @@ def check_review_results_dialog():
     # --- comments match the code ---
     assert "the difference still needs" not in GAME
     assert "button writes them; leaving the results screen discards them silently" in GAME
-    assert "回放观看\n    // 时隐藏中间的「保存回放」" in RENDER
+    assert "或本局没有待保存回放（自动演奏、区间练习）时隐藏中间的「保存回放」" in RENDER
     assert "Companion song folders were already classified and grouped" in REPLAY_UI
 
     # Equivalent simulation: three Esc presses close focus, dialog, screen.
@@ -1487,13 +1487,14 @@ def check_per_kind_library_pick():
 def check_import_entry_points():
     """Both import buttons and drag-and-drop go through the same per-kind
     picker; no silent state loss on an early confirm or a cancelled duplicate."""
-    assert "request_import(app, picked, kind);" in GAME
-    assert "request_import(app, all, 0);" in GAME
+    assert "request_import(app, picked);" in GAME
+    assert "request_import(app, all);" in GAME
     assert "start_import(app, picked, d.clone(), false);" not in GAME
     # No enabled library at all: refuse the batch with the "add a library"
     # notice (the earlier single-target picker dropped this).
-    assert "请先添加曲库再导入歌曲" in GAME
-    assert "请先添加曲库，再导入含歌曲的回放" in GAME
+    assert "请先添加曲库，再导入歌曲" in GAME
+    assert "fn request_import(app: &mut App, items: Vec<PathBuf>)" in GAME
+    assert "请先添加曲库，再导入含歌曲的回放" not in GAME
     assert "if !by_kind.is_empty() && !app.libraries.iter().any(|l| l.enabled)" in GAME
     # Confirm must not take the picker before checking every group.
     assert ".is_none_or(|p| p.groups.iter().any(|g| g.choice.is_none()))" in GAME
@@ -1541,6 +1542,54 @@ def check_import_entry_points():
     print("  ok 按钮导入走同一分组询问；提前确定不丢弹窗")
 
 
+def check_replay_view_label_and_refresh():
+    """Replay viewing wins over the frozen double mode; a long display name
+    wraps, MISS keeps the table's wording, and an auto-play results screen
+    has nothing to save."""
+    assert "let mode = if replay_viewing {" in RENDER
+    assert 'None if play.autoplay => "  自动演奏",' in RENDER
+    assert 'None if play.replay.is_some() => "  回放",' not in RENDER
+    assert "app.replay_viewing," in RENDER
+    assert "let heading_lines = label_wrap(" in RENDER
+    assert "heading_lines.saturating_sub(1)" in RENDER
+    assert "scroll: true," not in RENDER[RENDER.index("fn draw_replays("):]
+    assert 'format!("COOL {} · GOOD {} · BAD {} · MISS {}",' in RENDER
+    assert "if !app.replay_viewing && !app.pending_replays.is_empty() {" in RENDER
+
+    # A song import finishing on the library / replay page must refresh the
+    # list before the user goes back to Select, and relative library roots
+    # must be resolved the same way the import target was.
+    assert "scan(&crate::library::resolve(&l.path), &l.name," in GAME
+    assert "if self.app.chart_job.is_some() || self.app.import_job.is_some() {" in MAIN
+    assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in MAIN
+    assert "o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);" in MAIN
+
+    # Taskbar ICON_BIG needs a resource-backed HICON, not the RGBA one that
+    # only ever renders in the title bar.
+    assert "fn resource_taskbar_icon() -> Option<winit::window::Icon>" in MAIN
+    assert "Icon::from_resource(" in MAIN
+    assert "window.set_taskbar_icon(Some(taskbar));" in MAIN
+    # Enabling the debug log records everything needed to tell a missing
+    # icon resource, a failed load, an unset ICON_BIG and a wrong HICON size
+    # apart without a debugger attached.
+    assert "fn write_icon_diag(window: &Window)" in MAIN
+    assert "write_icon_diag(w);" in MAIN
+    assert "icon png=" in MAIN
+    assert "GetIconInfo" in MAIN and "ExtractIconExW" in MAIN
+    assert "nkro::diag()" in MAIN
+
+    # Equivalent simulation of the mode label: a frozen VsAuto replay is
+    # still just "回放" when viewed, but a live challenge keeps its label.
+    modes = {None: "玩家演奏", "Versus": "玩家对战", "VsAuto": "自动挑战",
+             "Challenge": "回放挑战", "Ensemble": "玩家合奏"}
+    label_of = lambda mode, viewing: "回放" if viewing else modes[mode]
+    assert label_of("VsAuto", True) == "回放"
+    assert label_of("Versus", True) == "回放"
+    assert label_of("Challenge", False) == "回放挑战"
+    assert label_of(None, False) == "玩家演奏"
+    print("  ok 回放观看统一显示回放；换行 / MISS / 导入刷新 / 任务栏图标")
+
+
 def main():
     checks = [check_wiring, check_format, check_frame_rates, check_drag_playback,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
@@ -1550,7 +1599,7 @@ def main():
               check_no_phantom_miss, check_replay_scrollbar,
               check_import_naming_and_replay_set, check_review_results_dialog,
               check_restart_entry_points, check_per_kind_library_pick,
-              check_import_entry_points]
+              check_import_entry_points, check_replay_view_label_and_refresh]
     for c in checks:
         c()
         print("  ok", c.__name__)

@@ -30,6 +30,7 @@ SETTINGS = src("settings.rs")
 CONFIG = src("config.rs")
 AUDIO = src("audio.rs")
 CHARTGEN = src("chartgen.rs")
+NKRO = src("nkro.rs")
 with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as _f:
     CARGO = _f.read()
 
@@ -86,7 +87,7 @@ def check_input_wiring():
     # Windows cfg import must be present for the trait method to resolve.
     assert "fn device_name(id: DeviceId) -> Option<String>" in MAIN
     assert "#[cfg(target_os = \"windows\")]\n    { id.persistent_identifier() }" in MAIN
-    assert "use winit::platform::windows::{DeviceIdExtWindows" in MAIN
+    assert "DeviceIdExtWindows, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows," in MAIN
     assert "let name = device_name(id);" in MAIN
     assert "if let Some(name) = device_name(device_id) {" in MAIN
     assert "if edge && !self.double_live()" in MAIN
@@ -258,7 +259,7 @@ def check_review_layout_and_devices():
     # goes back to step 1 (never 0, which the prompt could not recover from).
     assert "let prev = self.dev_zone.remove(&device_id).unwrap_or(-1);" in MAIN
     assert "let was_bound = prev >= 0;" in MAIN
-    assert "self.filled.retain(|(fz, _), _| *fz != z);" in MAIN
+    assert "self.nkro_held.retain(|(p, _)| *p != prev as usize);" in MAIN
     assert "p.device_step = o2mania_rs::game::double_device_step(p.roles);" in MAIN
     assert "p.device_step = 0;" not in MAIN
     assert "Never 0: device_event only accepts" in GAME
@@ -535,36 +536,76 @@ def check_play_screen_fixes():
 
 def check_nkro_seventh_key():
     """A raw keyboard TLC reports only six key codes; the keyboard class
-    driver's WM_KEYDOWN stream carries the full NKRO chord. Both keyboards may
-    bind the SAME seven keys, so prove each gets its own filled seventh key and
-    that the paired release cannot cross zones."""
+    driver's WM_KEYDOWN stream carries the full NKRO chord. Prove the merged
+    edge takes its keyboard identity from the NKRO channel's hDevice, that the
+    release reuses that keyboard, and that an unclaimable key is DROPPED
+    rather than guessed into the other zone."""
     M = MAIN
     G = GAME
     R = RENDER
-    assert "raw_edges: VecDeque<(Instant, PhysicalKey, bool, u8)>" in M
-    assert "filled: HashMap<(u8, PhysicalKey), usize>" in M
-    assert "fn fill_lane(&mut self, pk: PhysicalKey, name: &str) -> Option<(u8, usize)>" in M
-    assert "fn fill_window_edge(&mut self, pk: PhysicalKey, down: bool, edge: bool, repeat: bool)" in M
-    assert "self.fill_window_edge(pk, key.state == ElementState::Pressed, edge, key.repeat);" in M
+    N = NKRO
+    # The old recency / scoring-table guesswork is gone.
+    for dead in ("fill_lane", "fill_window_edge", "last_raw_zone", "last_raw_at",
+                 "HID_REPORT_KEYS", "self.filled", "candidates.sort_by_key"):
+        assert dead not in M, dead
+    # Wiring: raw de-dup, hardware claim, exact release pairing, held mask.
+    assert "mod nkro;" in M
+    assert "raw_edges: VecDeque<(Instant, DeviceId, PhysicalKey, bool)>" in M
+    assert "nkro_held: HashSet<(usize, String)>" in M
+    assert "fn nkro_state(&mut self) -> ([bool; 2], HashSet<(usize, u16)>)" in M
+    assert "fn route_double_edge(&mut self, pk: PhysicalKey, down: bool, repeat: bool)" in M
+    assert "self.route_double_edge(pk, key.state == ElementState::Pressed, key.repeat);" in M
     assert "if repeat { return }" in M
-    assert "self.raw_edges.push_back((Instant::now(), pk, down, zone));" in M
-    assert "self.raw_edges.clear();" in M
-    assert "self.filled.clear();" in M
-    # A zone whose raw report already holds this key cannot own its NKRO
-    # overflow; and edge=false must not be gated on an existing `filled`
-    # entry (that silently dropped 2P's seventh key).
-    assert "let mut has_key = [false; MAX_ZONES];" in M
-    assert "if n == name { has_key[*z as usize] = true; }" in M
-    assert "|| has_key[z as usize] { continue; }" in M
-    assert "std::cmp::Reverse(self.last_raw_at[*z as usize])," in M
-    assert "last_raw_at: [Option<Instant>; MAX_ZONES]," in M
-    assert "let _ = edge;" in M
-    assert "let second = self.filled.keys().any" not in M
-    assert "candidates.sort_by_key(|(z, _)| (" in M
-    assert "self.filled.insert((l.0, pk), l.1);" in M
-    assert "for (&(z, _), &i) in self.filled.iter()" in M
+    assert "self.raw_edges.remove(pos);" in M
+    assert "self.raw_held.contains(&(*id, pk)) == down" in M
+    assert "let hardware = nkro::claim(usage, down, &full, &blocked);" in M
+    assert "let Some(usage) = nkro::name_usage(name) else { return };" in M
+    assert "nkro::start(&self.app.config.p1_device" in M
+    assert "nkro::update_keys(&self.app.config.p1_device" in M
+    assert "nkro::clear();" in M
+    assert "self.nkro_held.insert((player, name.to_string()));" in M
+    assert "self.nkro_held.remove(&(player, name.to_string()));" in M
+    assert "let nkro_held: Vec<(usize, String)> = self.nkro_held.iter().cloned().collect();" in M
+    assert "self.dev_zone.get(id).is_some_and(|&v| v >= 0" not in M
+    # Identification counts DEVICES, not key presses.
+    assert "ident_devices: Vec<DeviceId>," in M
+    assert "if !down { return }" in M
+    assert "self.ident_devices.contains(&device_id)" in M
+    assert "self.ident_devices.push(device_id);" in M
     assert "repeat_backspace: bool," in M
     assert "if std::mem::take(&mut self.repeat_backspace)" in M
+    # The dedicated channel: own window, extra usages only, hardware identity.
+    assert "fn claim(usage: u16, down: bool, full: &[bool; 2]," in N
+    assert "fn interface_key(name: &str) -> String" in N
+    assert "fn name_usage(name: &str) -> Option<u16>" in N
+    assert "fn bitmap_usages(report: &[u8])" in N
+    assert "fn update_keys(p1: &str, p2: &str)" in N
+    assert "fn diag() -> String" in N
+    assert "RegisterRawInputDevices(" in N
+    assert "RIDEV_DEVNOTIFY" in N
+    assert "WM_INPUT_DEVICE_CHANGE" in N
+    assert "CreateWindowExW(" in N
+    assert "HWND_MESSAGE" not in N
+    assert "RIDEV_INPUTSINK" not in N
+    assert "Win32_UI_Input" in CARGO and "Win32_UI_WindowsAndMessaging" in CARGO
+    # Review fixes: never replace winit's 0x01/0x06 registration; bound HID
+    # report slices by the bytes copied; match releases by hDevice; free the
+    # two GDI bitmaps that GetIconInfo hands out.
+    assert "HID_USAGE_GENERIC_KEYBOARD" in N and "HID_USAGE_PAGE_GENERIC" in N
+    assert "Win32_Devices_HumanInterfaceDevice" in CARGO
+    assert "HID_DATA_OFF" in N
+    assert "got as usize >= std::mem::size_of::<RAWINPUT>()" not in N
+    assert "(!down || full[e.player])" in N
+    assert "preferred.or_else" in M
+    assert "DeleteObject(HGDIOBJ(info.hbmColor.0))" in M
+    assert "while buf.last() == Some(&0) { buf.pop(); }" in N
+    assert "spawned.is_err()" in N
+    # Debug log includes everything the taskbar icon needs.
+    assert "fn write_icon_diag(window: &Window)" in M
+    assert "write_icon_diag(w);" in M
+    assert "icon png=" in M
+    assert "nkro::diag()" in M
+    assert "icon_state::note_resource(icon.is_ok());" in M
     # Engine / format / UI wiring for this round.
     assert "pub auto_zones: u8," in REPLAY
     assert "pub player_name_2: String," in REPLAY
@@ -578,156 +619,260 @@ def check_nkro_seventh_key():
     assert "pub pick_open: Option<u8>," in G
     assert "Action::DoublePickSelect(i, k)" in G and "Action::DoubleChallengeSide(z)" in G
     assert "fn saved_at(ms: u64) -> String" in R
-    # Dropdown hits must be registered after every row's button, and the
-    # modal must not resize when a dropdown opens.
+    assert "let mode = if replay_viewing {" in R
+    assert "app.replay_viewing," in R
     assert "The dropdown is drawn AFTER every row" in R
     assert "pr.pick_open.map(|v| v as usize)" in R
     assert "if pr.roles.contains(&crate::game::ZoneRole::Replay) { 160.0 } else { 0.0 }" in R
     assert '("重命名", Action::ReplayName)' in R
     assert "left_text(out, &b[i]" in R
     assert "if f.ensemble != 0 && view { DoubleMode::Ensemble }" in G
-    # Lane tables follow PLAYER identity, not the left/right zone, and the
-    # synthetic seventh key may only be handed to a Player zone.
+    # Lane tables follow PLAYER identity, not the left/right zone.
     assert "let table = Self::lane_table_for(&zones, zone, kb);" in M
-    assert "for z in zones.iter().flatten().copied() {" in M
-    # Challenging a two-zone replay uses the CHOSEN side's frozen lane_first,
-    # not the current key-count setting, for opponent edge injection.
     assert "opp.file.env.get(side as usize)" in G
-    # Synthetic seventh keys belong to one play only.
     assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in M
     assert "center_in(out, play.zone_labels[zone]" in R
     assert "2P 玩家名" in R
     assert "Draw::Cover { song: si, x: dx + 12.0" in R
     assert "let use_thumb = want_thumb;" in G
 
-    # Equivalent simulation of both keyboards' two event streams.
-    tables = {0: [f"K{i}" for i in range(7)],
-              1: [f"K{i}" for i in range(7)]}   # identical bindings are allowed
+    # Equivalent simulation of the three streams: winit raw (6 slots), the
+    # NKRO bitmap (all usages, tagged by keyboard), and the merged window
+    # events (exact key, no device id).
+    tables = {0: [f"K{i}" for i in range(7)], 1: [f"K{i}" for i in range(7)]}
+    usage = {f"K{i}": 0x04 + i for i in range(7)}
+    zones = {0: 0, 1: 1}
 
-    def fill_lane(pk, name, raw_held, last_zone, last_at, filled):
-        counts = [0, 0]
-        present = [set(), set()]
-        for (dev, k), z in raw_held.items():
-            counts[z] += 1
-            present[z].add(k)
-        cand = [(z, tables[z].index(name)) for z in (0, 1)
-                if name in tables[z] and (z, pk) not in filled
-                and name not in present[z]]
-        cand.sort(key=lambda ci: (-counts[ci[0]], -last_at[ci[0]],
-                                  -int(ci[0] == last_zone), ci[0]))
-        return cand[0] if cand else None
+    def claim(edges, u, down, full, blocked):
+        # full guards presses only: on release the six boot keys usually
+        # arrive first, so the report is already empty.
+        idx = next((i for i, (p, eu, d) in enumerate(edges)
+                    if eu == u and d == down and (not down or full[p])
+                    and (p, eu) not in blocked), None)
+        if idx is None:
+            return None
+        return edges.pop(idx)[0]
 
     def simulate(events):
-        raw_held = {}      # (device, key) -> zone
-        q = []             # raw edges awaiting a window partner
-        filled = {}        # (zone, key) -> lane index
+        raw_held = {}      # (device, key) -> player
+        raw_edges = []     # (device, key, down)
+        nkro_edges = []    # (player, usage, down)
+        nkro_held = set()  # (player, key)
         emitted = []
-        held = set()       # window path is device-oblivious
-        last_zone = None
-        last_at = [0, 0]   # per-zone recency, not one global last zone
-        tick = 0
         for e in events:
-            tick += 1
             if e[0] == "rep":
-                continue                  # key.repeat: never pairs or fills
+                continue                  # key.repeat: never pairs or claims
             if e[0] == "raw":
-                _, dev, k, down, z = e
+                _, dev, k, down, p = e
                 if down:
                     if (dev, k) in raw_held: continue
-                    raw_held[(dev, k)] = z
+                    raw_held[(dev, k)] = p
                 else:
                     if raw_held.pop((dev, k), None) is None: continue
-                emitted.append((z, tables[z].index(k), down))
-                last_zone = z
-                last_at[z] = tick
-                q.append((k, down, z))
+                emitted.append((zones[p], tables[p].index(k), down))
+                raw_edges.append((dev, k, down))
+                nkro_edges.append((p, usage[k], down))  # bitmap covers all keys
                 continue
-            _, k, down, edge = e
-            if down:
-                if k in held: edge = False
-                else: held.add(k)
-            else:
-                if k not in held: edge = False
-                else: held.discard(k)
-            pos = next((i for i, (rk, rd, _) in enumerate(q)
-                        if rk == k and rd == down), None)
+            if e[0] == "hw":
+                _, p, k, down = e
+                nkro_edges.append((p, usage[k], down))
+                continue
+            _, k, down = e              # merged window edge
+            pos = next((i for i, (dev, rk, rd) in enumerate(raw_edges)
+                        if rk == k and rd == down
+                        and ((dev, k) in raw_held) == down), None)
             if pos is not None:
-                _, _, z = q.pop(pos)
-                last_zone = z
-                last_at[z] = tick
+                raw_edges.pop(pos)
                 continue
+            dev_counts = {}
+            for (dev, _), p in raw_held.items():
+                dev_counts[(dev, p)] = dev_counts.get((dev, p), 0) + 1
+            full = [any(dev_counts.get((d, p), 0) >= 6 for d in ("A", "B"))
+                    for p in (0, 1)]
+            blocked = {(p, usage[kk]) for (_, kk), p in raw_held.items()}
+            hardware = claim(nkro_edges, usage[k], down, full, blocked)
             if down:
-                lane = fill_lane(k, k, raw_held, last_zone, last_at, filled)
-                if lane is None: continue
-                filled[(lane[0], k)] = lane[1]
-                last_at[lane[0]] = tick
+                if hardware is None: continue
+                p = hardware
+                nkro_held.add((p, k))
             else:
-                key = min((fk for fk in filled if fk[1] == k),
-                          key=lambda fk: (-last_at[fk[0]], fk[0]), default=None)
-                if key is not None:
-                    lane = (key[0], filled.pop(key))
-                else:
-                    lane = fill_lane(k, k, raw_held, last_zone, last_at, filled)
-                    if lane is None: continue
-            emitted.append((lane[0], lane[1], down))
-        return emitted, filled
+                # The NKRO report says which keyboard let go; searching the
+                # held set by name alone would pick a random zone when both
+                # keyboards hold the same overflow key.
+                preferred = hardware if hardware is not None \
+                    and (hardware, k) in nkro_held else None
+                p = preferred if preferred is not None else \
+                    next((q for (q, kk) in nkro_held if kk == k), None)
+                if p is None: continue
+                nkro_held.discard((p, k))
+            emitted.append((zones[p], tables[p].index(k), down))
+        return emitted, nkro_held
 
     keys = [f"K{i}" for i in range(7)]
-    # Two keyboards, identical bindings, interleaved: each sends six raw edges
-    # and seven window edges. The window stream has no device id, so the
-    # second keyboard's identical keys report edge=false.
-    ev = [("raw", "A", k, True, 0) for k in keys[:6]]
-    ev += [("raw", "B", k, True, 1) for k in keys[:6]]
-    ev += [("win", k, True, True) for k in keys]
-    ev += [("win", k, True, False) for k in keys]   # 2nd keyboard, same keys
-    out, filled = simulate(ev)
+    # Two keyboards, identical bindings, interleaved raw edges. Each keyboard
+    # overflows into its own HID collection; the window stream is a single
+    # device-oblivious list of 7 + 7 identical keys.
+    ev = []
+    for k in keys[:6]:
+        ev.append(("raw", "A", k, True, 0))
+        ev.append(("raw", "B", k, True, 1))
+    ev += [("hw", 0, "K6", True), ("hw", 1, "K6", True)]
+    ev += [("win", k, True) for k in keys]
+    ev += [("win", k, True) for k in keys]
+    out, held = simulate(ev)
     assert (0, 6, True) in out and (1, 6, True) in out, out
-    assert filled == {(0, "K6"): 6, (1, "K6"): 6}, filled
+    assert held == {(0, "K6"), (1, "K6")}, held
     assert len(out) == 14, out
 
-    # Releases: each filled press keeps its own zone even after every raw
-    # report is empty and the held counts have dropped to zero.
-    rel = [("raw", "A", k, False, 0) for k in keys[:6]]
-    rel += [("raw", "B", k, False, 1) for k in keys[:6]]
-    rel += [("win", k, False, True) for k in keys]
-    rel += [("win", k, False, False) for k in keys]
-    out2, filled2 = simulate(ev + rel)
-    assert (0, 6, False) in out2 and (1, 6, False) in out2
-    assert filled2 == {}
-    # Auto-repeat while BOTH seventh keys are held is the real trap: without
-    # the key.repeat check, `second` is true and the other zone would get a
-    # phantom lane press. The explicit repeat marker is ignored outright.
-    assert simulate(ev + [("rep", "K6", True, False)])[0] == out
-    assert simulate(ev + [("win", "K6", True, False)])[0] == out
-    # Ordinary auto-repeat with no filled entry must not synthesise a lane.
-    assert simulate(ev + [("win", "K0", True, False)])[0] == out
+    # Reversed interleaving: 2P reports LAST. No recency signal is consulted,
+    # so the seventh keys still land on their own keyboards.
+    rev = []
+    for k in keys[:6]:
+        rev.append(("raw", "B", k, True, 1))
+        rev.append(("raw", "A", k, True, 0))
+    rev += [("hw", 1, "K6", True), ("hw", 0, "K6", True)]
+    rev += [("win", k, True) for k in keys]
+    rev += [("win", k, True) for k in keys]
+    out_r, held_r = simulate(rev)
+    assert (0, 6, True) in out_r and (1, 6, True) in out_r, out_r
+    assert held_r == {(0, "K6"), (1, "K6")}
 
-    # Only 1P plays a 7-key chord while 2P holds two keys and its raw edges
-    # arrive LAST: the seventh key must still land in 1P, not be stolen by the
-    # most recent raw zone. The other zone's raw report contains this key, so
-    # it is excluded outright.
+    # Releases reuse the keyboard recorded for the press, so two identical
+    # bindings cannot cross zones even after raw_held is empty.
+    rel = []
+    for k in keys[:6]:
+        rel.append(("raw", "A", k, False, 0))
+        rel.append(("raw", "B", k, False, 1))
+    rel += [("hw", 0, "K6", False), ("hw", 1, "K6", False)]
+    rel += [("win", k, False) for k in keys]
+    rel += [("win", k, False) for k in keys]
+    out2, held2 = simulate(ev + rel)
+    assert (0, 6, False) in out2 and (1, 6, False) in out2
+    assert held2 == set()
+    # Auto-repeat must not synthesise anything.
+    assert simulate(ev + [("rep", "K6", True)])[0] == out
+    assert simulate(ev + [("win", "K6", True)])[0] == out
+
+    # Only 1P plays a 7-key chord; 2P's report is not full and has no
+    # overflow edge. 1P's seventh key still lands on 1P only.
     one = [("raw", "A", k, True, 0) for k in keys[:6]]
     one += [("raw", "B", k, True, 1) for k in keys[:2]]
-    one += [("win", k, True, True) for k in keys[:6]]
-    one += [("win", k, True, False) for k in keys[:2]]
-    one += [("win", "K6", True, True)]
-    o1, f1 = simulate(one)
+    one += [("hw", 0, "K6", True)]
+    one += [("win", k, True) for k in keys]
+    one += [("win", k, True) for k in keys[:2]]
+    o1, h1 = simulate(one)
     assert (0, 6, True) in o1 and (1, 6, True) not in o1, o1
-    assert f1 == {(0, "K6"): 6}, f1
-    print("  ok interleave: 1P 7-key chord keeps its seventh key")
-
-    # Held mask: both synthetic presses appear, keyed by zone as well.
+    assert h1 == {(0, "K6")}, h1
+    # No claimable hardware edge -> DROP, never inject into the other zone.
+    no_hw = [e for e in ev if e[0] != "hw"]
+    o2, h2 = simulate(no_hw)
+    assert (0, 6, True) not in o2 and (1, 6, True) not in o2, o2
+    assert h2 == set()
+    # Held mask: both claimed presses appear.
     mask = {(z, i) for z, i, _ in out}
-    mask |= {(z, i) for (z, _), i in filled.items()}
+    mask |= {(zones[p], tables[p].index(k)) for p, k in held}
     assert (0, 6) in mask and (1, 6) in mask
-    print("  ok 7th key on BOTH keyboards; paired releases; auto-repeat ignored")
+
+    # Both keyboards hold the SAME seventh key, but only 1P lets go. The
+    # release must take 1P's zone from the NKRO report's hDevice; searching
+    # the held set by name alone could pick either zone and leave 1P's hold
+    # stuck forever (the other keyboard's key is still down).
+    one_rel = [("hw", 0, "K6", False), ("win", "K6", False)]
+    o3, h3 = simulate(ev + one_rel)
+    assert (0, 6, False) in o3 and (1, 6, False) not in o3, o3
+    assert h3 == {(1, "K6")}, h3
+    # The other keyboard's release then pairs with its own hDevice.
+    o4, h4 = simulate(ev + one_rel + [("hw", 1, "K6", False), ("win", "K6", False)])
+    assert (1, 6, False) in o4 and h4 == set(), (o4, h4)
+    print("  ok 7th key: hardware identity on BOTH keyboards; same-key releases paired")
+
+def check_identification_counts_devices():
+    """Seven keys pressed on the first keyboard still identify ONE keyboard.
+    Independent of the NKRO run-time fix: no device-set guard existed here."""
+    M = MAIN
+    assert "if !down { return }" in M
+    assert "self.ident_devices.contains(&device_id)" in M
+    assert "self.ident_devices.push(device_id);" in M
+    assert "self.ident_devices.clear();" in M
+    assert "ident_step" not in M
+    assert "if pr.device_step as usize <= self.ident_devices.len()" in M
+    assert "let idx = pr.device_step - 1;" in M
+
+    # Equivalent simulation of the role window: a press on an already-known
+    # device asks for the other keyboard and does not advance `device_step`.
+    total, step, ident = 2, 1, []
+    notice = []
+    def press(dev):
+        nonlocal step
+        if step > total or dev in ident:
+            notice.append("请按另一把键盘")
+            return
+        ident.append(dev)
+        step += 1
+    for _ in range(7):
+        press("A")
+    assert ident == ["A"] and step == 2, (ident, step)
+    assert notice == ["请按另一把键盘"] * 6
+    assert "已识别 2 把键盘" not in "".join(notice)
+    press("B")
+    assert ident == ["A", "B"] and step == 3
+    # The window's completion text is keyed off step > players.
+    assert step > total
+    print("  ok 7 keys on one keyboard identify only 1 device")
+
+
+def check_review_followup():
+    """The last review's leftovers: a role change / 重新识别 must free the
+    first keyboard again, and consuming a raw edge must not re-stamp zone
+    signals with another device's zone."""
+    M = MAIN
+    assert "ident_step" not in M
+    assert "if pr.device_step as usize <= self.ident_devices.len()" in M
+    assert "fn route_double_edge(&mut self, pk: PhysicalKey, down: bool, repeat: bool)" in M
+    assert "self.raw_edges.remove(pos);" in M
+    assert "self.dev_zone.get(id).is_some_and(|&v| v >= 0" not in M
+    # The device-oblivious edge flag no longer reaches the fill-in path.
+    assert "self.route_double_edge(pk, key.state == ElementState::Pressed, key.repeat);" in M
+
+    # Equivalent simulation: device_step is rewound by a role change while
+    # one device is already known. The old set must be dropped so the FIRST
+    # keyboard of the new round can identify again.
+    ident, step = ["A"], 2
+    def on_device_event(step):
+        if step <= len(ident):
+            ident.clear()
+        return ident
+    ident = on_device_event(1)          # role change rewinds to 1
+    step = 1
+    assert ident == []
+    def press(dev):
+        nonlocal step
+        if dev in ident:
+            return "请按另一把键盘"
+        ident.append(dev)
+        step += 1
+        return "已识别"
+    assert press("A") == "已识别" and ident == ["A"] and step == 2
+    assert press("A") == "请按另一把键盘"
+    assert press("B") == "已识别" and step == 3
+    # The normal path keeps a completed set (step 3 > len 2).
+    assert on_device_event(3) == ["A", "B"]
+
+    # Consuming a raw edge consults no zone signal at all: the merged window
+    # event never decides a zone for a key the raw path already emitted.
+    raw_edges = [("dev-A", "K6", True), ("dev-B", "K6", True)]
+    raw_edges.pop(0)                    # window event can match either device
+    assert len(raw_edges) == 1
+    print("  ok 识别回退 / 配对不接触区信号 / 死参数清理")
+
 
 def main():
     checks = [check_engine_wiring, check_input_wiring, check_ui_wiring,
               check_2p_channels, check_mode_table, check_same_key_edges,
               check_pair_and_shuffle, check_review_layout_and_devices,
               check_device_binding_and_mask, check_play_screen_fixes,
-              check_nkro_seventh_key]
+              check_nkro_seventh_key, check_identification_counts_devices,
+              check_review_followup]
     for c in checks:
         c()
         print("  ok", c.__name__)

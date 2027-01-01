@@ -4306,8 +4306,12 @@ pub fn collect_songs(libraries: &[Library]) -> Vec<SongEntry> {
         .filter(|l| l.kind == LibraryKind::Song)
         .map(|l| l.path.as_path())
         .collect();
+    // Resolve relative library paths against the exe directory: the import
+    // picker writes song folders to that same resolved root, so scanning the
+    // raw (possibly relative) path against the process CWD would miss them.
     let parts = crate::songdb::parallel_jobs(enabled, |l| {
-        scan(&l.path, &l.name, l.kind == LibraryKind::Song)
+        scan(&crate::library::resolve(&l.path), &l.name,
+             l.kind == LibraryKind::Song)
     });
     let mut songs: Vec<SongEntry> = parts.into_iter().flatten().collect();
     // Generated charts live in assets/chart, an implicit scan source that is
@@ -6335,7 +6339,7 @@ fn kind_name(want: crate::library::LibraryKind) -> &'static str {
 /// question. A kind with no enabled library of that kind is refused with a
 /// notice and contributes nothing -- neither its folders nor the replay files
 /// that would need its companion songs.
-fn request_import(app: &mut App, items: Vec<PathBuf>, kind: u8) {
+fn request_import(app: &mut App, items: Vec<PathBuf>) {
     if items.is_empty() { return }
     let ctx = crate::replay_ui::ctx(app);
     let mut plain: Vec<PathBuf> = Vec::new();
@@ -6377,12 +6381,11 @@ fn request_import(app: &mut App, items: Vec<PathBuf>, kind: u8) {
         }
     }
 
-    // Without any enabled library a song import has nowhere to go at all;
-    // do not let a later "missing <kind> library" notice stand in for this.
+    // Without any enabled library the companion songs have nowhere to go at
+    // all. This one notice covers both import buttons and drag-and-drop; a
+    // later "missing <kind> library" notice must not stand in for it.
     if !by_kind.is_empty() && !app.libraries.iter().any(|l| l.enabled) {
-        set_notice(app, if kind == IMPORT_SONG {
-            "请先添加曲库再导入歌曲".into()
-        } else { "请先添加曲库，再导入含歌曲的回放".into() });
+        set_notice(app, "请先添加曲库，再导入歌曲".into());
         return;
     }
     let mut groups: Vec<LibPickGroup> = Vec::new();
@@ -6625,7 +6628,7 @@ fn confirm_replay_import(app: &mut App) -> Option<Screen> {
             // Same entry as drag-and-drop: song folders need a destination
             // library of their own kind. Passing the picked folder as the
             // target would copy each song folder back into its own parent.
-            request_import(app, picked, kind);
+            request_import(app, picked);
         }
     }
     if kind == IMPORT_SONG { Some(Screen::Libraries) } else { Some(Screen::Replays) }
@@ -8014,7 +8017,7 @@ pub fn update(app: &mut App, input: &Input, hits: &[Hit]) {
             all.extend(songs);
             // The worker dispatches `.omr` to replay import and directories to
             // song import by file type; a parent folder may contain both.
-            request_import(app, all, 0);
+            request_import(app, all);
         }
     }
     let right = input.right_click.take();

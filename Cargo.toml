@@ -57,6 +57,12 @@ windows = { version = "0.101", optional = true, features = [
     "Win32_System_Com",
     "Win32_System_Time",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_Devices_HumanInterfaceDevice",
 ] }
 
 # Local-time conversion for the replay save timestamp on non-Windows hosts.

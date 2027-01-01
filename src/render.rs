@@ -2561,6 +2561,7 @@ fn draw_play(
     play_bga: bool,
     field_pos: FieldPosition,
     favorited: bool,
+    replay_viewing: bool,
     kb: &KeyBindings,
     skin: &Skin,
     vp: Viewport,
@@ -2958,16 +2959,22 @@ fn draw_play(
             play.chart.difficulty.label(), play.chart.level, play.chart.base_bpm
         )
     };
-    // 双打按左右角色显示模式名；单打沿用演奏方式。
-    let dim_text = format!("{}{}", dim_text, match play.double_mode {
-        Some(DoubleMode::Versus) => "  玩家对战",
-        Some(DoubleMode::VsAuto) => "  自动挑战",
-        Some(DoubleMode::Challenge) => "  回放挑战",
-        Some(DoubleMode::Ensemble) => "  玩家合奏",
-        None if play.replay.is_some() => "  回放",
-        None if play.autoplay => "  自动演奏",
-        None => "  玩家演奏",
-    });
+    // 回放观看优先于冻结的双打模式：从管理页播放一份双区回放时，冻结的
+    // 角色仍可能是玩家对战 / 自动挑战，显示的却必须是「回放」。挑战局
+    // 有真人演奏区，仍按双打模式名显示。
+    let mode = if replay_viewing {
+        "  回放"
+    } else {
+        match play.double_mode {
+            Some(DoubleMode::Versus) => "  玩家对战",
+            Some(DoubleMode::VsAuto) => "  自动挑战",
+            Some(DoubleMode::Challenge) => "  回放挑战",
+            Some(DoubleMode::Ensemble) => "  玩家合奏",
+            None if play.autoplay => "  自动演奏",
+            None => "  玩家演奏",
+        }
+    };
+    let dim_text = format!("{}{}", dim_text, mode);
     if !single {
         center_in(out, &dim_text, [info_x, 48.0, center_info_w, 24.0], TXT_SMALL, skin.dim);
     } else if right_hud {
@@ -3257,10 +3264,11 @@ fn draw_results(
         box_text(out, &format!("帧率 {:.0}", app.fps), [vp.w - 28.0 - 108.0, 28.0, 108.0, 36.0], TXT_SMALL, skin.accent, true);
     }
     // 三格居中：重新开始 / 保存回放 / 返回，各 120 宽、间隔 20；回放观看
-    // 时隐藏中间的「保存回放」，另两格位置不变。
+    // 或本局没有待保存回放（自动演奏、区间练习）时隐藏中间的「保存回放」，
+    // 另两格位置不变。
     let bx = vp.w * 0.5 - 200.0;
     button(out, hits, "重新开始", [bx, vp.h - 88.0, 120.0, 40.0], Action::RestartSong, skin, mouse);
-    if !app.replay_viewing {
+    if !app.replay_viewing && !app.pending_replays.is_empty() {
         button(out, hits, "保存回放", [bx + 140.0, vp.h - 88.0, 120.0, 40.0],
                Action::SaveReplay, skin, mouse);
     }
@@ -3422,20 +3430,20 @@ fn draw_replays(
     if let Some(i) = detail {
         if let Some(r) = ui.rows.get(i) {
             let e = &r.file.env[0];
-            // Heading: no label, large, and scrolling when too long for the
-            // panel (the same clipped-text path the song list uses).
+            // Heading: no label, large, wrapped over up to three lines when
+            // too long for the panel; the detail block starts below the last
+            // line so a long name never overlaps it.
             let panel_w = w - dx - 28.0;
-            out.push(Draw::TextClip {
-                text: r.display_name.clone(), x: dx + 12.0, y: y0 + 30.0,
-                w: panel_w - 24.0, size: TXT_LARGE, color: skin.accent, scroll: true,
-            });
+            let heading_lines = label_wrap(
+                out, &r.display_name, dx + 12.0, y0 + 30.0, panel_w - 24.0,
+                TXT_LARGE, TXT_LARGE + 6.0, skin.accent, 3);
             let speed = (0.2 * e.music_gear as f64).max(0.3);
             let lanes = format!("{} 键（第 {}–{} 轨）", e.lane_count,
                                 e.lane_first + 1, e.lane_first + e.lane_count);
             // Grade counts follow the results table's grouping, so one glance
             // at the panel says the same thing as the end-of-song metrics.
             let grade_line = if e.judge_mode == 0 {
-                format!("COOL {} · GOOD {} · BAD {} · 失误 {}",
+                format!("COOL {} · GOOD {} · BAD {} · MISS {}",
                         e.result.counts[3], e.result.counts[2],
                         e.result.counts[1], e.result.miss)
             } else {
@@ -3445,7 +3453,8 @@ fn draw_replays(
                         e.result.counts[1..=4].iter().sum::<u32>(),
                         e.result.miss)
             };
-            let mut ly = y0 + 62.0;
+            let mut ly = y0 + 62.0
+                + heading_lines.saturating_sub(1) as f32 * (TXT_LARGE + 6.0);
             for line_text in [
                 format!("玩家名：{}", r.player_name),
                 if r.file.zone_count == 2 && r.file.pvp != 0 {
@@ -3953,6 +3962,7 @@ pub fn build(app: &App, vp: Viewport, mouse: Mouse, cache: &ListCache) -> Scene 
                 app.config.play_bga,
                 app.config.field_position,
                 app.favorites.contains(&p.song.path),
+                app.replay_viewing,
                 &app.config.keybinds, skin, vp, mouse,
             )
         }
