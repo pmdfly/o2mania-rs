@@ -1574,19 +1574,42 @@ def check_replay_view_label_and_refresh():
     assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in MAIN
     assert "o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);" in MAIN
 
-    # Taskbar ICON_BIG needs a resource-backed HICON, not the RGBA one that
+    # Alt-Tab / ICON_BIG needs a resource-backed HICON, not the RGBA one that
     # only ever renders in the title bar.
     assert "fn resource_taskbar_icon() -> Option<winit::window::Icon>" in MAIN
     assert "Icon::from_resource(" in MAIN
     assert "window.set_taskbar_icon(Some(taskbar));" in MAIN
     # Enabling the debug log records everything needed to tell a missing
-    # icon resource, a failed load, an unset ICON_BIG and a wrong HICON size
-    # apart without a debugger attached.
+    # icon resource, a failed load, an unset ICON_BIG, a wrong HICON size
+    # and a missing shell identity apart without a debugger attached.
     assert "fn write_icon_diag(window: &Window)" in MAIN
     assert "write_icon_diag(w);" in MAIN
     assert "icon png=" in MAIN
     assert "GetIconInfo" in MAIN and "ExtractIconExW" in MAIN
     assert "nkro::diag()" in MAIN
+    # The taskbar BUTTON icon is chosen by the shell from the process identity
+    # (exe resource or explicit AppUserModelID), never from ICON_BIG.
+    assert "fn set_taskbar_identity(window: &Window)" in MAIN
+    assert "SHGetPropertyStoreForWindow" in MAIN
+    assert "PKEY_AppUserModel_ID" in MAIN
+    assert "PKEY_AppUserModel_RelaunchIconResource" in MAIN
+    assert "set_taskbar_identity(&window);" in MAIN
+    assert "icon_state::note_aumid(ok);" in MAIN
+    assert "aumid=" in MAIN
+    assert "Win32_UI_Shell_PropertiesSystem" in CARGO
+    assert "Win32_Storage_EnhancedStorage" in CARGO
+    assert "Win32_System_Com_StructuredStorage" in CARGO
+    assert "Win32_System_Variant" in CARGO
+    # Shell String properties need VT_LPWSTR (not VT_BSTR), a documented
+    # AppUserModelID form, and the icon property BEFORE the ID refresh.
+    assert "= PROPVARIANT::from(" not in MAIN
+    assert "vt: VT_LPWSTR," in MAIN
+    assert "CoTaskMemAlloc" in MAIN
+    assert "prop_string(APP_ID)" in MAIN
+    assert "const APP_ID: &str = \"O2Mania.O2ManiaRs.App.1\";" in MAIN
+    assert MAIN.index("PKEY_AppUserModel_RelaunchIconResource, &icon_var") < \
+           MAIN.index("PKEY_AppUserModel_ID, &id_var")
+    assert MAIN.count("store.Commit().is_ok()") == 2
 
     # Equivalent simulation of the mode label: a frozen VsAuto replay is
     # still just "回放" when viewed, but a live challenge keeps its label.

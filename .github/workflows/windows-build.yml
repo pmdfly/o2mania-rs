@@ -46,7 +46,7 @@ jobs:
           '@
           # -1 returns the number of icon groups. A missing RT_GROUP_ICON (or
           # an rc.exe that never ran) means Icon::from_resource fails at runtime
-          # and the portable zip ships an unbranded window and taskbar entry.
+          # and the shell has no icon resource for Alt-Tab or the taskbar entry.
           if ([Win32.Shell]::ExtractIconEx($exe, -1, $null, $null, 0) -lt 1) { throw "$exe has no icon" }
           if ((Get-Item $exe).VersionInfo.ProductName -ne 'o2mania-rs') { throw "$exe has no version details" }
 

@@ -83,10 +83,10 @@ fn key_code(name: &str) -> Option<KeyCode> {
     KEY_CODES.get(id).copied()
 }
 
-/// Icon facts collected while the two slots are set. The debug log writes
-/// them once when logging is switched on, so a missing taskbar icon can be
-/// traced to the resource, the ICON_BIG channel or the icon size without a
-/// debugger attached.
+/// Icon facts collected while the two slots and the shell identity are set.
+/// The debug log writes them once when logging is switched on, so a missing
+/// taskbar icon can be traced to the resource, the ICON_BIG channel, the icon
+/// size or the AppUserModelID without a debugger attached.
 #[cfg(target_os = "windows")]
 mod icon_state {
     use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -94,17 +94,22 @@ mod icon_state {
     pub static PNG_H: AtomicI32 = AtomicI32::new(0);
     /// -1 = not tried, 0 = failed, 1 = loaded.
     pub static RES_OK: AtomicI32 = AtomicI32::new(-1);
+    /// -1 = not tried, 0 = identity not applied (no Win32 HWND, property
+    /// store, string allocation, SetValue or Commit failed),
+    /// 1 = explicit AppUserModelID and RelaunchIconResource committed.
+    pub static AUMID: AtomicI32 = AtomicI32::new(-1);
     pub fn note_png(w: u32, h: u32) {
         PNG_W.store(w as i32, Relaxed);
         PNG_H.store(h as i32, Relaxed);
     }
     pub fn note_resource(ok: bool) { RES_OK.store(i32::from(ok), Relaxed); }
+    pub fn note_aumid(ok: bool) { AUMID.store(i32::from(ok), Relaxed); }
 }
 
 /// (big cx, big cy, small cx, small cy) as the system currently expects them.
 /// WM_SETICON slots are sized by these metrics, not by the largest frame in
 /// the .ico: handing ICON_BIG a 256x256 HICON on a 150%-DPI display (where
-/// SM_CXICON is 48) leaves the taskbar button with the generic icon.
+/// SM_CXICON is 48) leaves the Alt-Tab entry with a stretched / generic icon.
 #[cfg(target_os = "windows")]
 fn icon_sizes() -> (u32, u32, u32, u32) {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -121,8 +126,8 @@ fn icon_sizes() -> (u32, u32, u32, u32) {
 /// becomes winit's `CreateIcon` HICON for ICON_SMALL (the title bar).
 /// `resumed` also passes it as the initial ICON_BIG, then replaces that slot
 /// with `resource_taskbar_icon()`'s `LoadImageW` HICON from the exe's icon
-/// group ID 1 (build.rs), so the taskbar button DOES depend on the embedded
-/// resource being present and loadable.
+/// group ID 1 (build.rs). ICON_BIG feeds Alt-Tab; the taskbar button icon is
+/// chosen by the shell from the exe identity, handled by `set_taskbar_identity`.
 #[cfg(target_os = "windows")]
 fn app_icon() -> Option<winit::window::Icon> {
     let decode = (|| {
@@ -154,12 +159,13 @@ fn app_icon() -> Option<winit::window::Icon> {
     decode.ok()
 }
 
-/// Taskbar / Alt-Tab wants the BIG window icon at SM_CXICON x SM_CYICON. A
-/// `CreateIcon` HICON made from raw RGBA is what the title bar uses, but the
-/// shell does not always render it for the taskbar button. Load that frame of
-/// the exe's own icon resource instead: this is a real resource-backed HICON
-/// at the size the slot expects, so ICON_BIG can be shown on its own without
-/// changing the title bar icon.
+/// Alt-Tab (and the large-icon slot generally) uses ICON_BIG at
+/// SM_CXICON x SM_CYICON. A `CreateIcon` HICON made from raw RGBA is what the
+/// title bar uses, but the shell does not always render it for the large icon.
+/// Load that frame of the exe's own icon resource instead: this is a real
+/// resource-backed HICON at the size the slot expects, without changing the
+/// title bar icon. The taskbar BUTTON icon is a separate shell decision
+/// (see `set_taskbar_identity`).
 #[cfg(target_os = "windows")]
 fn resource_taskbar_icon() -> Option<winit::window::Icon> {
     let (bcx, bcy, _, _) = icon_sizes();
@@ -168,12 +174,97 @@ fn resource_taskbar_icon() -> Option<winit::window::Icon> {
     icon_state::note_resource(icon.is_ok());
     if let Err(ref e) = icon {
         use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-        let mut msg = format!("o2mania-rs: taskbar icon failed: {e}")
+        let mut msg = format!("o2mania-rs: large icon failed: {e}")
             .encode_utf16().collect::<Vec<u16>>();
         msg.push(0);
         unsafe { OutputDebugStringW(windows::core::PCWSTR(msg.as_ptr())) };
     }
     icon.ok()
+}
+
+/// Windows 7+ taskbar buttons take their icon from the process identity: the
+/// executable's embedded icon, or an explicit AppUserModelID with an icon
+/// resource. WM_SETICON/ICON_BIG does NOT decide the taskbar button icon --
+/// MSDN's WM_GETICON documentation assigns ICON_BIG to the ALT+TAB dialog and
+/// ICON_SMALL to the caption. So all the HICON sizing above can be correct
+/// (as the debug line shows) while the button still shows the generic icon.
+///
+/// Setting an explicit AppUserModelID plus RelaunchIconResource gives the
+/// taskbar a distinct identity and a direct icon resource. The resource string
+/// uses the standard `-<ordinal id>` form; build.rs pins the .ico group to
+/// ordinal 1. The ID follows the documented
+/// `CompanyName.ProductName.SubProduct.VersionInformation` form (<=128 chars,
+/// no spaces), otherwise the shell may reject or ignore the whole identity.
+///
+/// MSDN requires the other window properties to be set BEFORE
+/// System.AppUserModel.ID: setting that property notifies the taskbar to
+/// refresh its information immediately, so an icon resource committed
+/// afterwards can miss that refresh.
+#[cfg(target_os = "windows")]
+fn set_taskbar_identity(window: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchIconResource,
+    };
+    use windows::Win32::System::Com::CoTaskMemAlloc;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    const APP_ID: &str = "O2Mania.O2ManiaRs.App.1";
+
+    // Shell String properties are VT_LPWSTR allocated with CoTaskMemAlloc.
+    // `PROPVARIANT::from(&str)` produces VT_BSTR; the window property bag is
+    // not guaranteed to coerce it. PropVariantClear in PROPVARIANT's Drop
+    // frees this buffer after SetValue has copied the value into the store.
+    fn prop_string(s: &str) -> Option<PROPVARIANT> {
+        let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+        let ptr = unsafe { CoTaskMemAlloc(wide.len() * 2) } as *mut u16;
+        if ptr.is_null() { return None }
+        unsafe {
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        }
+        Some(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: core::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_LPWSTR,
+                    wReserved1: 0, wReserved2: 0, wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        pwszVal: windows::core::PWSTR(ptr),
+                    },
+                }),
+            },
+        })
+    }
+
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => HWND(w.hwnd.get() as *mut core::ffi::c_void),
+        _ => { icon_state::note_aumid(false); return }
+    };
+    let store: IPropertyStore = match unsafe { SHGetPropertyStoreForWindow(hwnd) } {
+        Ok(s) => s,
+        Err(_) => { icon_state::note_aumid(false); return }
+    };
+    let exe = std::env::current_exe().unwrap_or_default();
+    let icon = format!("{},-1", exe.to_string_lossy());
+    let (Some(icon_var), Some(id_var)) =
+        (prop_string(&icon), prop_string(APP_ID)) else {
+            icon_state::note_aumid(false);
+            return
+        };
+    let ok = unsafe {
+        // Commit the icon first so it is visible to the shell (a different
+        // process) before setting the ID triggers the taskbar refresh.
+        store.SetValue(&PKEY_AppUserModel_RelaunchIconResource, &icon_var).is_ok()
+            && store.Commit().is_ok()
+            && store.SetValue(&PKEY_AppUserModel_ID, &id_var).is_ok()
+            && store.Commit().is_ok()
+    };
+    icon_state::note_aumid(ok);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -210,9 +301,9 @@ fn icon_bitmap_size(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> (i
     }
 }
 
-/// One line of icon facts, written when the debug log is enabled. It separates
-/// "no icon resource in the exe", "resource load failed", "ICON_BIG not set"
-/// and "HICON is the wrong size" -- the four things the taskbar button needs.
+/// One line of icon facts, written once when logging is switched on. It separates
+/// "no icon resource in the exe", "resource load failed", "ICON_BIG not set",
+/// "HICON is the wrong size" and "explicit AppUserModelID not committed".
 #[cfg(target_os = "windows")]
 fn write_icon_diag(window: &Window) {
     use std::io::Write;
@@ -245,12 +336,13 @@ fn write_icon_diag(window: &Window) {
          GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), g)
     };
     let line = format!(
-        "icon png={}x{} res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} sys={}x{} sys_small={}x{} groups={} {}",
+        "icon png={}x{} res_ok={} big={} big_bmp={}x{} small={} small_bmp={}x{} sys={}x{} sys_small={}x{} groups={} aumid={} {}",
         icon_state::PNG_W.load(std::sync::atomic::Ordering::Relaxed),
         icon_state::PNG_H.load(std::sync::atomic::Ordering::Relaxed),
         icon_state::RES_OK.load(std::sync::atomic::Ordering::Relaxed),
         big_set, big_w, big_h, small_set, small_w, small_h,
-        sys_cx, sys_cy, sys_sx, sys_sy, groups, nkro::diag());
+        sys_cx, sys_cy, sys_sx, sys_sy, groups,
+        icon_state::AUMID.load(std::sync::atomic::Ordering::Relaxed), nkro::diag());
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(o2mania_rs::settings::log_path()) {
         let _ = writeln!(f, "{line}");
@@ -259,8 +351,6 @@ fn write_icon_diag(window: &Window) {
 
 #[cfg(not(target_os = "windows"))]
 fn write_icon_diag(_window: &Window) {}
-
-
 
 /// Merge one about_to_wait batch into the not-yet-consumed input.
 /// Key edges and clicks are kept until a RedrawRequested consumes them; held
@@ -871,9 +961,9 @@ impl ApplicationHandler for State {
         if self.window.is_some() {
             return;
         }
-        // The PNG-backed icon serves the title bar (ICON_SMALL). The taskbar
-        // slot gets the same icon initially, then is replaced right after
-        // creation by the resource-backed 256x256 HICON (see below).
+        // The PNG-backed icon serves the title bar (ICON_SMALL). The large
+        // icon slot gets the same icon initially, then is replaced right after
+        // creation by a resource-backed HICON at SM_CXICON (see below).
         let icon = app_icon();
         let attrs = WindowAttributes::default()
             .with_title("o2mania-rs")
@@ -894,12 +984,17 @@ impl ApplicationHandler for State {
                 return;
             }
         };
-        // WM_SETICON/ICON_BIG with a resource HICON: the taskbar button and
-        // Alt-Tab use this, while ICON_SMALL keeps the PNG title-bar icon.
+        // WM_SETICON/ICON_BIG with a resource HICON: Alt-Tab and the large
+        // icon slot use this, while ICON_SMALL keeps the PNG title-bar icon.
         #[cfg(target_os = "windows")]
         if let Some(taskbar) = resource_taskbar_icon() {
             window.set_taskbar_icon(Some(taskbar));
         }
+        // The taskbar BUTTON icon is chosen by the shell from the process
+        // identity, not from ICON_BIG. Setting the ID after window creation
+        // still works: that property notifies the taskbar to refresh.
+        #[cfg(target_os = "windows")]
+        set_taskbar_identity(&window);
         self.scale = (window.scale_factor() as f32).max(1.0);
         self.sync_monitor(&window);
         // Media Foundation used to be started lazily by the first video BGA /
@@ -1480,8 +1575,8 @@ impl ApplicationHandler for State {
         if self.app.config.debug_log != self.perf_log_active {
             self.perf_log_active = self.app.config.debug_log;
             if self.perf_log_active {
-                // Everything the taskbar icon needs, once, at the point
-                // logging becomes active (window and both icon slots exist).
+                // Icon / shell-identity facts, once, at the point logging
+                // becomes active (window and both icon slots exist).
                 if let Some(w) = &self.window {
                     write_icon_diag(w);
                 }

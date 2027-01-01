@@ -13,8 +13,9 @@ fn main() {
     }
 
     let mut res = winresource::WindowsResource::new();
-    // Explorer picks the group icon with the numerically lowest ID, and
-    // main.rs loads that same resource with Icon::from_resource(1, Some(256)).
+    // Explorer / the taskbar shell picks the group icon with the numerically
+    // lowest ID; main.rs loads that same resource with Icon::from_resource(1,
+    // Some(SM_CXICON)) and points RelaunchIconResource at it as "<exe>,-1".
     // set_icon's default ID drifted across 0.1.x releases, so pin it.
     res.set_icon_with_id("assets/o2mania-rs.ico", "1");
     res.set("ProductName", "o2mania-rs")
