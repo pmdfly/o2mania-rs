@@ -6709,11 +6709,20 @@ fn classify_import(items: Vec<PathBuf>, kind: u8, ctx: &crate::replay_ui::Import
     let (warnings, notice) = if groups.is_empty() && !warnings.is_empty() {
         (Vec::new(), Some(warnings.join("；")))
     } else { (warnings, None) };
-    ImportPrep {
-        warnings, notice,
-        lib_pick: (!groups.is_empty()).then(|| LibPick { items: all, groups }),
-        direct: if groups.is_empty() && !all.is_empty() { Some((all, target)) }
-                else { None },
+    // `all` and `groups` are moved into exactly one of the two branches. A
+    // `bool::then(|| ...)` closure would move them unconditionally (even when
+    // the bool is false), so the other branch could no longer borrow them.
+    if !groups.is_empty() {
+        ImportPrep {
+            warnings, notice,
+            lib_pick: Some(LibPick { items: all, groups }),
+            direct: None,
+        }
+    } else {
+        ImportPrep {
+            warnings, notice, lib_pick: None,
+            direct: if all.is_empty() { None } else { Some((all, target)) },
+        }
     }
 }
 

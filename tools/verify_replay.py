@@ -1517,6 +1517,11 @@ def check_import_entry_points():
     assert "fn import_song_folder(ctx: &ImportCtx, dir: &Path, files: &[PathBuf]," in REPLAY_UI
     assert "pub fn import_batch(ctx: &ImportCtx, items: &[PathBuf], force: bool," in REPLAY_UI
     assert "import_batch(&ctx, &items, force, Some(&d))" in GAME
+    # `all` / `groups` are moved into exactly one branch each: a `then(|| ...)`
+    # closure moves them unconditionally and the other branch cannot borrow.
+    assert "(!groups.is_empty()).then(|| LibPick" not in GAME
+    assert "lib_pick: Some(LibPick { items: all, groups })," in GAME
+    assert "direct: if all.is_empty() { None } else { Some((all, target)) }," in GAME
 
     # Equivalent simulation: a mixed folder picked through the SONG button.
     # Both kinds enter the picker and neither is copied back into its parent.
