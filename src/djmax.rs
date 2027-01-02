@@ -107,6 +107,11 @@ pub struct PtFile {
     /// Sorted BPM changes, including `(0, initial_bpm)` as the first entry.
     pub bpm_changes: Vec<(u32, f32)>,
     pub tracks: Vec<PtTrack>,
+    /// Scan-only: the same section walk, without building `PtNote` objects.
+    /// `tick_end` and the "all tracks empty" test read these two facts instead.
+    scan: bool,
+    scan_tick_end: u32,
+    scan_has_note: bool,
 }
 
 impl PtFile {
@@ -115,7 +120,22 @@ impl PtFile {
         Self::from_bytes(&bytes)
     }
 
+    /// Song-list scan entry for a `.pt` on disk.
+    pub fn load_scan(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes_scan(&bytes)
+    }
+
     pub fn from_bytes(d: &[u8]) -> Result<Self> {
+        Self::from_bytes_impl(d, false)
+    }
+
+    /// Song-list scan entry for `.pt` bytes (including pak entries).
+    pub fn from_bytes_scan(d: &[u8]) -> Result<Self> {
+        Self::from_bytes_impl(d, true)
+    }
+
+    fn from_bytes_impl(d: &[u8], scan: bool) -> Result<Self> {
         if d.len() < 0x18 || !is_marker(d, 0, b"PTFF") {
             return Err(parse_err("PTFF 文件头无效"));
         }
@@ -167,6 +187,7 @@ impl PtFile {
 
         // Every following section is a note track.
         let mut tracks = Vec::new();
+        let (mut scan_tick_end, mut scan_has_note) = (0u32, false);
         while p < d.len() {
             while p + 4 <= d.len() && !is_marker(d, p, b"EZTR") {
                 p += 1;
@@ -180,13 +201,21 @@ impl PtFile {
             while p + EVENT_SIZE <= d.len() && !is_marker(d, p, b"EZTR") {
                 let e = &d[p..p + EVENT_SIZE];
                 if e[4] == 1 {
-                    notes.push(PtNote {
-                        pos: u16le(e, 0).unwrap_or(0) as u32,
-                        id: e[5],
-                        vol: e[6],
-                        pan: e[7],
-                        length: u16le(e, 9).unwrap_or(0),
-                    });
+                    let pos = u16le(e, 0).unwrap_or(0) as u32;
+                    let length = u16le(e, 9).unwrap_or(0);
+                    if scan {
+                        // Same `pos + length` maximum `tick_end` reads back.
+                        scan_has_note = true;
+                        scan_tick_end = scan_tick_end.max(pos + length as u32);
+                    } else {
+                        notes.push(PtNote {
+                            pos,
+                            id: e[5],
+                            vol: e[6],
+                            pan: e[7],
+                            length,
+                        });
+                    }
                 }
                 p += EVENT_SIZE;
             }
@@ -195,7 +224,16 @@ impl PtFile {
         if tracks.is_empty() {
             return Err(parse_err("PTFF 没有谱面轨道"));
         }
-        Ok(Self { oggs, bpm_changes, tracks })
+        Ok(Self { oggs, bpm_changes, tracks, scan, scan_tick_end, scan_has_note })
+    }
+
+    /// Whether any note exists, in both full and scan-only parses.
+    pub fn has_notes(&self) -> bool {
+        if self.scan {
+            self.scan_has_note
+        } else {
+            self.tracks.iter().any(|t| !t.notes.is_empty())
+        }
     }
 
     pub fn initial_bpm(&self) -> f32 {
@@ -240,6 +278,9 @@ impl PtFile {
     }
 
     pub fn tick_end(&self) -> u32 {
+        if self.scan {
+            return self.scan_tick_end;
+        }
         self.tracks
             .iter()
             .flat_map(|t| t.notes.iter().map(|n| n.pos + n.length as u32))

@@ -3,7 +3,7 @@
 
 use o2mania_rs::chart::LANE_COUNT;
 use o2mania_rs::config::Config;
-use o2mania_rs::draw::{BgaImage, Viewport};
+use o2mania_rs::draw::{BgaImage, Draw, Viewport};
 use o2mania_rs::game::{self, App, Input, Screen, ZoneRole};
 use o2mania_rs::replay::MAX_ZONES;
 use o2mania_rs::gfx::Gfx;
@@ -41,6 +41,13 @@ fn device_name(id: DeviceId) -> Option<String> {
 /// Frame-rate measurement window. Short enough to follow changes, long enough
 /// that one scheduler jitter cannot swing the displayed number.
 const FPS_WINDOW: Duration = Duration::from_millis(500);
+
+/// Cap for the only animation on a non-playing screen: a clipped `TextClip`
+/// line scrolling (a hovered song row, or the info line while multi-select is
+/// on). Deliberately NOT `fps_limit` / refresh -- those are play rates, and
+/// reusing them made an idle screen rebuild the whole scene up to 300 times a
+/// second. A screen with no clipped line still draws on demand only.
+const IDLE_ANIM_FRAME: Duration = Duration::from_micros(33_333);
 
 /// Index-aligned with `keys::KEY_NAMES`: a binding's numeric id indexes this
 /// table to get the winit key. Kept here so the core crate stays winit-free.
@@ -346,8 +353,8 @@ struct State {
     /// a real device id: WindowEvent::KeyboardInput has a constant device id.
     /// The pair in the key makes same-key presses on two keyboards independent
     /// (including auto-repeat filtering). The merged window stream only
-    /// de-duplicates these six-slot keys; keys beyond the report get their
-    /// keyboard from the separate NKRO channel, never from a zone guess.
+    /// de-duplicates the boot-report keys; keys outside that report get
+    /// their keyboard from the separate NKRO channel, never a zone guess.
     raw_held: HashSet<(DeviceId, PhysicalKey)>,
     /// Cached device id -> player key index (0 / 1), -1 when unbound.
     dev_zone: std::collections::HashMap<DeviceId, i8>,
@@ -418,10 +425,11 @@ struct State {
     /// Whether the debug log was on during the previous fps window; used to
     /// discard counters accumulated before it was enabled.
     perf_log_active: bool,
-    /// yield_now spins spent in the final GATE_SPIN_MARGIN of each gate this
-    /// window: the remaining CPU cost of high-resolution pacing after the
-    /// bulk of the wait was moved back to sleep.
-    perf_spin: u64,
+    /// Silent about_to_wait wake-ups this window: winit wakes on raw input /
+    /// DWM / modifier chatter that owes no frame. The fast path parks again
+    /// without building an Input, so a high number here costs almost nothing;
+    /// it is logged to make that distinction visible on a real machine.
+    perf_silent: u64,
     /// layout_rev at the previous log window; the per-window delta shows
     /// whether the select-layout invalidation ever fires on play frames.
     perf_lrev_last: u64,
@@ -430,7 +438,9 @@ struct State {
     hits: Vec<o2mania_rs::draw::Hit>,
     /// Topmost hit under the pointer last frame; `None` = no hovered control.
     hover: Option<o2mania_rs::draw::Action>,
-    /// Absolute deadline of the next paced frame (not reset after each draw).
+    /// Absolute deadline of the next paced frame; on a static screen it also
+    /// doubles as the gate that suppresses a window-drag's Moved/CursorMoved
+    /// burst, so an on-demand draw re-anchors it to that draw's instant.
     next_frame: Instant,
     pending_input: Input,
     /// True while the background queue was non-empty on the previous frame.
@@ -496,7 +506,7 @@ impl State {
             perf_upd_sum: 0.0,
             perf_post_sum: 0.0,
             perf_log_active: false,
-            perf_spin: 0,
+            perf_silent: 0,
             perf_lrev_last: 0,
             hits: Vec::new(),
             hover: None,
@@ -607,10 +617,12 @@ impl State {
         self.player_of(id).and_then(|p| zones[p])
     }
 
-    /// A six-slot standard keyboard report is full only when six keys on that
-    /// one device are held -- the condition under which an NKRO collection
-    /// can own a key. Also returns the usages the standard report already
-    /// carries, so a boot-report key cannot be claimed as an overflow.
+    /// Returns the usages the standard report already carries (so a boot key
+    /// is never claimed as an overflow), plus `full[p]` = six raw-held keys on
+    /// one of p's devices. `full` is now ONLY the no-NKRO-channel fallback:
+    /// when the dedicated channel registered nothing, "exactly one keyboard
+    /// has a full boot report" is the one deterministic identity left. It is
+    /// deliberately not a precondition for `nkro::claim` -- see there.
     #[cfg(target_os = "windows")]
     fn nkro_state(&mut self) -> ([bool; 2], HashSet<(usize, u16)>) {
         let held: Vec<(DeviceId, PhysicalKey)> = self.raw_held.iter().copied().collect();
@@ -630,8 +642,9 @@ impl State {
     }
 
     /// Route one merged `WM_KEYDOWN` edge in a live two-keyboard play. The raw
-    /// path already emitted the six boot-report keys; the remaining edge has
-    /// no device id, so its keyboard comes from the NKRO channel's `hDevice`.
+    /// path already emitted whatever the boot report carried (up to six keys --
+    /// some keyboards expose fewer usable slots); the remaining edge has no
+    /// device id, so its keyboard comes from the NKRO channel's `hDevice`.
     /// With no claimable hardware edge the key is dropped, never guessed into
     /// a zone.
     fn route_double_edge(&mut self, pk: PhysicalKey, down: bool, repeat: bool) {
@@ -659,13 +672,15 @@ impl State {
             let (full, blocked) = self.nkro_state();
             // Also drains the matching hardware edge on release so the queue
             // cannot accumulate stale identities.
-            let hardware = nkro::claim(usage, down, &full, &blocked);
+            let hardware = nkro::claim(usage, down, &blocked);
             let player = if down {
-                // When the NKRO collection could not be registered there is a
-                // second, still deterministic signal: only ONE keyboard has a
-                // full six-slot report, so its overflow key cannot belong to
-                // the other one. Never fall back to time/order heuristics --
-                // those were what put 1P's seventh key into 2P's zone.
+                // ONLY reached when no NKRO collection was registered: if
+                // exactly ONE keyboard has a full six-slot report, its
+                // overflow key cannot belong to the other one. A keyboard
+                // with fewer boot slots never satisfies `full`, so this is
+                // a fallback, never the primary identity (that is `hardware`).
+                // Never use time/order heuristics -- those were what put
+                // 1P's seventh key into 2P's zone.
                 let unique_full = match full {
                     [true, false] => Some(0usize),
                     [false, true] => Some(1usize),
@@ -736,24 +751,38 @@ impl State {
         }
     }
 
-    /// Software pacing deadline, and the only frame pacer when it applies.
-    /// With vsync on the gate is the measured refresh rate (the settings page
-    /// promises "follow the monitor"); with vsync off it is `fps_limit`.
-    /// Mailbox / Immediate present on or near the refresh but never block
-    /// acquire, so this gate is not serially stacked on a present-side wait:
-    /// they are exactly the modes where `frame_interval()` returns Some.
+    /// Absolute pacing interval, and the only frame pacer when it returns Some.
+    /// `WaitUntil` at this deadline is the wait; Mailbox / Immediate present
+    /// on or near the refresh but never block acquire, so no second interval
+    /// is stacked on a present-side wait.
     ///
-    /// `present_paces` is the Fifo-only fallback: acquire / present is already
-    /// the sole pacer, so no gate is added. The 240 / 118 / 22.5 fps buckets
-    /// seen earlier were NOT a Fifo phase problem -- the debug log placed
-    /// ~44 ms in the build segment, from Select-only layout work running on
-    /// every play frame. Mailbox is still preferred so the gate is explicit.
+    /// Two screen classes, in this order:
+    ///  - A non-Playing screen gets `IDLE_ANIM_FRAME` regardless of vsync,
+    ///    `fps_limit`, refresh rate or present mode. Those are PLAY rates;
+    ///    reusing them rebuilt the whole scene 60..300 times a second on an
+    ///    idle screen. A clipped-title marquee is happy at 30 fps, and a
+    ///    screen with no marquee still draws on demand only.
+    ///  - A Playing screen gets the measured refresh rate with vsync on (the
+    ///    settings page promises "follow the monitor"), else `fps_limit`.
+    ///    The 240 / 118 / 22.5 fps buckets seen earlier were NOT a Fifo phase
+    ///    problem -- the debug log placed ~44 ms in the build segment, from
+    ///    Select-only layout work running on every play frame.
+    ///
+    /// The non-Playing check MUST precede the Fifo fallback. `present_paces`
+    /// is Fifo-only, where acquire / present can be the sole pacer -- but only
+    /// while playing. Returning None on a static screen put the whole event
+    /// loop into `ControlFlow::Poll` even while sitting idle on Settings /
+    /// Libraries / Replays; that was one of the sustained-CPU paths.
     fn frame_interval(&self) -> Option<Duration> {
-        let limit = self.app.config.fps_limit.max(1);
+        if !matches!(self.app.screen, Screen::Playing(_)) {
+            return Some(IDLE_ANIM_FRAME);
+        }
         if self.present_paces {
-            // Fifo-only fallback: present() is the sole pacer.
+            // Fifo-only fallback: present() is the sole pacer, but only while
+            // playing -- a static screen never needs present() to pace it.
             return None;
         }
+        let limit = self.app.config.fps_limit.max(1);
         // With vsync on, the settings page promises "follow the monitor";
         // gate explicitly at the measured refresh rate instead of letting the
         // swapchain's acquire/present phase pick a divisor of it. Mailbox
@@ -802,15 +831,34 @@ impl State {
         let d = o2mania_rs::game::diag::take();
         let lrev = self.app.layout_rev.wrapping_sub(self.perf_lrev_last);
         self.perf_lrev_last = self.app.layout_rev;
-        let spin = self.perf_spin;
-        self.perf_spin = 0;
         let songs = self.app.songs.len();
         let libs = self.app.libraries.iter().filter(|l| l.enabled).count();
         let bank = self.app.audio.len();
         let dec_n = d.dec.max(1) as f64;
         let n = self.perf_dt_count.max(1) as f64;
-        let line = format!(
-            "t={}ms fps={:.1} frames={} span={:.1} limit={} vsync={} paced={} pmode={} refresh={} gate_us={} gate_skip={} timer={} dt_avg={:.2} dt_min={:.2} dt_max={:.2} cache_avg={:.2} upd_avg={:.2} post_avg={:.2} build_avg={:.2} build_max={:.2} cpu_avg={:.2} cpu_max={:.2} acq_avg={:.2} acq_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={} mf={} songs={} libs={} bank={} lrev={} layout={} wk={} snap={} dec={} dec_avg={:.2} dec_max={:.2} vtex={} vtw={} vth={} glyph={} spin={}",
+        // Level 1 is the default diagnostic line: only what is needed to tell
+        // "wakes are many but no frame is produced" from "still drawing every
+        // frame". Level 2 keeps the full field set for deep profiling.
+        let line = if self.app.config.debug_level == 1 {
+            format!(
+                "t={}ms fps={:.1} frames={} span={:.1} build_avg={:.2} build_max={:.2} cpu_avg={:.2} cpu_max={:.2} acq_avg={:.2} quads={} screen={} lrev={} silent={}",
+                self.perf_start.elapsed().as_millis(),
+                fps,
+                frames,
+                span_ms,
+                self.perf_build_sum / n,
+                self.perf_build_max,
+                self.perf_cpu_sum / n,
+                self.perf_cpu_max,
+                p.present_ms_sum / n,
+                p.quads,
+                screen,
+                lrev,
+                std::mem::take(&mut self.perf_silent),
+            )
+        } else {
+            format!(
+            "t={}ms fps={:.1} frames={} span={:.1} limit={} vsync={} paced={} pmode={} refresh={} gate_us={} gate_skip={} timer={} dt_avg={:.2} dt_min={:.2} dt_max={:.2} cache_avg={:.2} upd_avg={:.2} post_avg={:.2} build_avg={:.2} build_max={:.2} cpu_avg={:.2} cpu_max={:.2} acq_avg={:.2} acq_max={:.2} gate_avg={:.2} quads={} compose={} uploads={} video={}x{} fmt={} screen={} bga={} mf={} songs={} libs={} bank={} lrev={} layout={} wk={} snap={} dec={} dec_avg={:.2} dec_max={:.2} vtex={} vtw={} vth={} glyph={} silent={}",
             self.perf_start.elapsed().as_millis(),
             fps,
             frames,
@@ -859,8 +907,9 @@ impl State {
             p.video_tex_w,
             p.video_tex_h,
             p.glyph_replays,
-            spin,
-        );
+            std::mem::take(&mut self.perf_silent),
+            )
+        };
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -897,6 +946,29 @@ impl State {
             }
         }
     }
+}
+
+impl State {
+    /// Submit one background-only frame. A Win32 window is composited with the
+    /// default (white) class background between ShowWindow and the first
+    /// RedrawRequested, which showed as a white flash on slow startups; a
+    /// Clear on the surface removes that gap. Startup counters are discarded
+    /// so they do not leak into the first 0.5 s debug line.
+    fn paint_startup_bg(&mut self) {
+        let bg = self.app.skin.bg;
+        if let (Some(gfx), Some(win)) = (self.gfx.as_mut(), self.window.as_ref()) {
+            let size = win.inner_size();
+            let vp = Viewport {
+                w: size.width.max(1) as f32 / self.scale,
+                h: size.height.max(1) as f32 / self.scale,
+                scale: self.scale,
+            };
+            let _ = gfx.draw(&[Draw::Clear(bg)], &self.app.font,
+                             None, &[], &[], vp, None);
+            let _ = gfx.take_perf();
+        }
+    }
+
 }
 
 impl ApplicationHandler for State {
@@ -953,7 +1025,7 @@ impl ApplicationHandler for State {
         self.sync_monitor(&window);
         // Media Foundation used to be started lazily by the first video BGA /
         // WMA keysound. `init_media_foundation` now also owns the 1 ms timer
-        // resolution directly, so short gate sleeps and WaitUntil are not
+        // resolution directly, so short WaitUntil deadlines are not
         // quantised to the ~15.6 ms default. Call once here, after winit's
         // own COM setup: neither the timer resolution nor MF availability
         // then depends on which song was chosen first. (The ~22 fps play
@@ -978,6 +1050,8 @@ impl ApplicationHandler for State {
         self.present_paces = gfx.refresh_paced();
         self.gfx = Some(gfx);
         self.window = Some(window);
+        // Linux leaves the window visible for the whole startup sequence.
+        self.paint_startup_bg();
         // The extra HID collections are registered by their durable
         // interface names, so they can be resolved from the same settings
         // the identification window writes.
@@ -988,7 +1062,12 @@ impl ApplicationHandler for State {
         // RedrawRequested after set_visible(true) draws a complete song list.
         o2mania_rs::game::rescan(&mut self.app);
         self.dirty = true;
-        el.set_control_flow(ControlFlow::Poll);
+        // Never enter the loop in Poll: the first about_to_wait requests the
+        // startup frame (dirty=true) and then parks the loop according to the
+        // screen. Poll here used to leave a polling pacer in place until the
+        // first about_to_wait, and made the control flow depend on winit's
+        // default being overridden correctly on every path.
+        el.set_control_flow(ControlFlow::Wait);
         // Show only now: both WM_SETICON slots and both class icons are set, and
         // the UI thread is about to return to the event loop, so it can answer
         // the shell's first WM_GETICON instead of the button falling back to
@@ -996,6 +1075,11 @@ impl ApplicationHandler for State {
         #[cfg(target_os = "windows")]
         if let Some(w) = self.window.as_ref() {
             w.set_visible(true);
+            // ShowWindow and this present happen inside the same callback,
+            // with no message pump in between: DWM's first composite cannot
+            // observe the default white class background. The hidden-window
+            // clear above covers backends that never hid the window at all.
+            self.paint_startup_bg();
         }
     }
 
@@ -1038,7 +1122,17 @@ impl ApplicationHandler for State {
             // CursorMoved is handled below: a static screen only owes a frame
             // when the hovered control actually changes, not on every report.
             WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. } => {}
-            _ => self.dirty = true,
+            // Whitelist, NOT `_ => dirty`. Windows keeps a message-only wake
+            // stream alive (modifier / occlusion / axis / gesture / activation
+            // notifications, raw-input-adjacent chatter); the catch-all turned
+            // every one of them into a full scene rebuild on EVERY screen,
+            // which is why the CPU stayed high even when nothing changed and
+            // no page had an animation. Only events handled below as visible
+            // state changes may owe a frame.
+            WindowEvent::Resized(_) | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Ime(_) => self.dirty = true,
+            _ => {}
         }
         // Play and key capture read the keyboard directly; IME preedit/commit
         // events belong to text fields on the other screens only.
@@ -1213,7 +1307,7 @@ impl ApplicationHandler for State {
                 // Keep the timestamp current even with logging off, so
                 // switching it on cannot produce a multi-second first dt.
                 // A long gap after a static screen is not a slow frame.
-                if self.app.config.debug_log && dt < 1000.0 {
+                if self.app.config.debug_level != 0 && dt < 1000.0 {
                     self.perf_dt_sum += dt;
                     self.perf_dt_max = self.perf_dt_max.max(dt);
                     self.perf_dt_min = self.perf_dt_min.min(dt);
@@ -1344,7 +1438,7 @@ impl ApplicationHandler for State {
                 // Same sample condition as dt. dt = build + cpu + gate +
                 // event-loop remainder; these three columns locate which part
                 // of the period is actually consumed.
-                if self.app.config.debug_log && dt < 1000.0 {
+                if self.app.config.debug_level != 0 && dt < 1000.0 {
                     let cpu = cpu0.elapsed().as_secs_f64() * 1000.0;
                     self.perf_cpu_sum += cpu;
                     self.perf_cpu_max = self.perf_cpu_max.max(cpu);
@@ -1378,7 +1472,7 @@ impl ApplicationHandler for State {
     /// that carries a real device id (WindowEvent::KeyboardInput always
     /// reports the root device). Two identical keyboards therefore stay
     /// independent; the separate NKRO channel supplies the same hardware
-    /// identity for keys outside the six-slot report.
+    /// identity for keys outside the boot report.
     fn device_event(&mut self, _el: &ActiveEventLoop, device_id: DeviceId,
                     event: DeviceEvent) {
         // A role change or "重新识别" rewinds device_step. Compare it with
@@ -1513,8 +1607,8 @@ impl ApplicationHandler for State {
                 }
                 // Raw edge actually sent: remember its device so the merged
                 // window event can consume exactly this edge instead of
-                // firing twice. Keys beyond the six-slot report are handled
-                // by the NKRO channel, not by this queue.
+                // firing twice. Keys outside the boot report are handled by
+                // the NKRO channel, not by this queue.
                 self.raw_edges.push_back((Instant::now(), device_id, pk, down));
                 if self.raw_edges.len() > 256 { self.raw_edges.pop_front(); }
             }
@@ -1534,8 +1628,8 @@ impl ApplicationHandler for State {
         // The renderer's counters accumulate from Gfx::new. Discard that
         // backlog when logging is switched on, so the first logged window
         // contains only its own 0.5 s of compose / upload / quad counts.
-        if self.app.config.debug_log != self.perf_log_active {
-            self.perf_log_active = self.app.config.debug_log;
+        if (self.app.config.debug_level != 0) != self.perf_log_active {
+            self.perf_log_active = self.app.config.debug_level != 0;
             if self.perf_log_active {
                 // Icon facts, once, at the point logging becomes active:
                 // window, both WM_SETICON slots, both class slots and the
@@ -1547,7 +1641,7 @@ impl ApplicationHandler for State {
                     let _ = gfx.take_perf();
                 }
                 let _ = o2mania_rs::game::diag::take();
-                self.perf_spin = 0;
+                self.perf_silent = 0;
                 self.perf_lrev_last = self.app.layout_rev;
                 self.perf_dt_sum = 0.0;
                 self.perf_dt_max = 0.0;
@@ -1581,7 +1675,7 @@ impl ApplicationHandler for State {
                 self.dirty = true;
             }
             self.fps_window = now;
-            if self.app.config.debug_log {
+            if self.app.config.debug_level != 0 {
                 self.write_debug_line(measured, self.fps_frames, span * 1000.0);
             }
             self.fps_frames = 0;
@@ -1593,6 +1687,41 @@ impl ApplicationHandler for State {
         if self.ime_skip_until.map_or(false, |t| Instant::now() >= t) {
             self.ime_skip.clear();
             self.ime_skip_until = None;
+        }
+        // Silent-wake fast path. winit's Windows backend waits with
+        // MsgWaitForMultipleObjectsEx(QS_ALLINPUT), which also wakes on raw
+        // input / DWM / modifier / occlusion chatter that never changes the
+        // picture. Every such wake used to run the whole Input build below:
+        // held-mask resolution, device -> player lookups, KEY_CODES linear
+        // searches, 16 shortcut string comparisons and accumulate(). With
+        // several thousand wake-ups a second that alone is a sustained load
+        // on EVERY screen. Nothing here can produce a frame, so park again
+        // immediately. Input stays queued in self.clicks / self.just / etc.
+        // and is consumed on the first real frame; no event is lost, because
+        // any event that owes a frame went through window_event's dirty
+        // whitelist, or through the fps / worker / background checks above.
+        let playing = matches!(self.app.screen, Screen::Playing(_));
+        let animate = playing || (self.animating && self.focused);
+        // Worker-driven modals have no input events while they run; they need
+        // frames so pump_import_job / pump_chart_job / pump_bg can complete.
+        // Treat that as dirty HERE, before the fast path, so a running job can
+        // never be parked into an indefinite Wait. Computed once and reused by
+        // both branches below.
+        let busy = self.app.chart_job.is_some() || self.app.import_job.is_some()
+            || !self.app.bg_jobs.is_empty();
+        if busy { self.dirty = true; }
+        if !animate && !self.dirty {
+            if self.app.config.debug_level != 0 { self.perf_silent += 1; }
+            let deadline = if self.app.config.show_fps {
+                Some((self.fps_window + FPS_WINDOW).max(Instant::now()))
+            } else {
+                None
+            };
+            el.set_control_flow(match deadline {
+                Some(d) => ControlFlow::WaitUntil(d),
+                None => ControlFlow::Wait,
+            });
+            return;
         }
         let mut input = Input::default();
         if std::mem::take(&mut self.repeat_backspace) { input.backspace = true; }
@@ -1713,74 +1842,80 @@ impl ApplicationHandler for State {
             }
         }
         accumulate(&mut self.pending_input, input);
-        // Play needs a steady clock; Select only needs frames while a clipped
-        // line is scrolling. request_redraw belongs here: winit emits
-        // RedrawRequested right after the event batch for a requested redraw.
-        // Worker-driven modals (generation, import and the background queue)
-        // need frames to mirror their progress and apply their results.
-        if self.app.chart_job.is_some() || self.app.import_job.is_some()
-            || !self.app.bg_jobs.is_empty() { self.dirty = true; }
-        let playing = matches!(self.app.screen, Screen::Playing(_));
-        let animate = playing || (self.animating && self.focused);
+        // Play needs a steady clock; a static screen needs frames only for
+        // on-demand draws and its clipped-title marquee. request_redraw
+        // belongs here: winit emits RedrawRequested right after the event
+        // batch for a requested redraw. `playing` / `animate` / `dirty` come
+        // from the fast-path computation above; no screen, animation or
+        // worker state can change between the two.
         let frame = self.frame_interval();
         if animate {
-            if let Some(f) = frame {
-                // Absolute deadline. The process holds a 1 ms timer
-                // resolution (timer=0 in the log), so short sleeps no longer
-                // quantise to the old 15.6 / 31.2 ms buckets that produced
-                // the discrete ~120 / ~30 fps rates. (The ~22 fps stall was
-                // a separate build-segment problem.) Sleep the bulk of
-                // the wait and spin only the last millisecond to absorb
-                // wake-up jitter: a pure yield_now spin burned a whole core
-                // (~2.6M spins per 0.5 s window at 240 fps) for the same
-                // deadline, with fps / gate_avg identical.
-                let now = Instant::now();
+            // Absolute deadline, absolute pacer. The wait belongs to the event
+            // loop, not to this callback: winit's WaitUntil blocks in
+            // MsgWaitForMultipleObjectsEx (plus its high-resolution timer) so
+            // the gap between two frames costs no CPU, while any input message
+            // still wakes it immediately. The old sleep + 1 ms yield_now spin
+            // and ControlFlow::Poll kept a core busy for the entire session,
+            // including an idle Select screen with one scrolling title.
+            let now = Instant::now();
+            let due = if let Some(f) = frame {
                 if self.next_frame <= now {
                     // Behind schedule (draw + GPU cost exceeded one gate):
                     // resume immediately instead of paying another interval.
-                    if self.app.config.debug_log {
+                    if self.app.config.debug_level != 0 {
                         self.perf_gate_skip += 1;
                     }
                     self.next_frame = now;
+                    true
                 } else if self.next_frame > now + f {
                     // Only a wildly stale deadline needs re-anchoring.
                     self.next_frame = now + f;
+                    false
+                } else {
+                    false
                 }
-                let wait = self.next_frame.saturating_duration_since(now);
-                if self.app.config.debug_log {
-                    self.perf_gate_sum += wait.as_secs_f64() * 1000.0;
+            } else {
+                // Fifo-only backend: present() is the sole pacer, so every
+                // pass through about_to_wait owes a frame -- but only while
+                // playing. `frame_interval` guarantees this branch is
+                // unreachable on a static screen; guarding it anyway makes a
+                // static screen park in Wait instead of re-posting WM_PAINT
+                // forever.
+                playing
+            };
+            if let Some(f) = frame {
+                if self.app.config.debug_level != 0 && !due {
+                    self.perf_gate_sum +=
+                        self.next_frame.saturating_duration_since(now).as_secs_f64() * 1000.0;
                 }
-                const GATE_SPIN_MARGIN: Duration = Duration::from_millis(1);
-                if wait > GATE_SPIN_MARGIN {
-                    std::thread::sleep(wait - GATE_SPIN_MARGIN);
-                }
-                while Instant::now() < self.next_frame {
-                    if self.app.config.debug_log {
-                        self.perf_spin += 1;
-                    }
-                    std::thread::yield_now();
-                }
-                self.next_frame += f;
+                if due { self.next_frame += f; }
             }
-            // When present, the software gate is the sole pacer: with vsync
-            // on it is the measured refresh rate, otherwise fps_limit.
-            // Mailbox presents on the refresh but never blocks acquire, so no
-            // second interval is folded into the period. Only a Fifo-only
-            // backend returns None here and lets present() pace alone.
-            self.dirty = false;
-            if let Some(window) = &self.window {
-                window.request_redraw();
+            // A wake-up that arrived BEFORE the deadline (mouse move, key,
+            // worker message) is not a frame. Requesting one anyway used to
+            // turn each input burst into extra full scene rebuilds.
+            if due {
+                self.dirty = false;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
-            el.set_control_flow(ControlFlow::Poll);
+            // Mailbox / Immediate present on the refresh but never block
+            // acquire, so WaitUntil is the only interval; no second interval
+            // is folded into the period. frame_interval() now returns None
+            // ONLY on a Playing + Fifo backend: there acquire/present is the
+            // sole pacer. A static screen must never land on Poll even if a
+            // backend reports Fifo -- that was one of the paths that kept the
+            // CPU busy on every page.
+            el.set_control_flow(match (frame, playing) {
+                (Some(_), _) => ControlFlow::WaitUntil(self.next_frame),
+                (None, true) => ControlFlow::Poll,
+                (None, false) => ControlFlow::Wait,
+            });
         } else {
-            // Worker-driven modals have no input events while they run; keep
-            // requesting frames so pump_import_job / pump_chart_job / pump_bg
-            // can run to completion instead of stalling until the next mouse move.
-            if self.app.chart_job.is_some() || self.app.import_job.is_some()
-                || !self.app.bg_jobs.is_empty() {
-                self.dirty = true;
-            }
-            // Static screens: on-demand draws. The gate only suppresses the
+            // Static screens: on-demand draws. A running worker already set
+            // `dirty` before the fast path, so pump_import_job / pump_chart_job
+            // / pump_bg keep getting frames without a second check here.
+            // The gate only suppresses the
             // high-frequency Moved/CursorMoved burst of a window drag.
             let gated = frame.is_some() && Instant::now() < self.next_frame;
             if self.dirty && !gated {
@@ -1817,7 +1952,7 @@ impl ApplicationHandler for State {
 fn main() {
     // The game binary takes no command-line flags. Offset / volume / speed
     // live in the GUI settings, song folders in the library manager, auto-play
-    // on a button. The `ojninfo` diagnostic binary does take flags.
+    // on a button.
     let config = Config::load();
     let event_loop = match EventLoop::new() {
         Ok(e) => e,

@@ -103,9 +103,9 @@ fn choose_present_mode(caps: &[wgpu::PresentMode], vsync: bool) -> wgpu::Present
     // phase, but the debug log placed ~44 ms per play frame in the build
     // segment (Select-only layout work); they were NOT a Fifo phase problem.
     // Mailbox still presents on the display refresh (no tearing) but never
-    // blocks acquire, so the event loop owns the cadence explicitly via its
-    // high-resolution gate. Fifo is only the fallback on backends that
-    // expose nothing else.
+    // blocks acquire, so the event loop owns the cadence explicitly via
+    // ControlFlow::WaitUntil (winit backs it with a high-resolution timer).
+    // Fifo is only the fallback on backends that expose nothing else.
     let want: &[P] = if vsync {
         &[P::Mailbox, P::Fifo, P::FifoRelaxed]
     } else {

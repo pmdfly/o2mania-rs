@@ -33,9 +33,17 @@ REPLAY_UI = src("replay_ui.rs")
 GAME = src("game.rs")
 RENDER = src("render.rs")
 MAIN = src("main.rs")
+AUDIO = src("audio.rs")
+TAGS = src("tags.rs")
+MIDI = src("midi.rs")
 DRAW = src("draw.rs")
 SETTINGS = src("settings.rs")
 SONGDB = src("songdb.rs")
+CONFIG = src("config.rs")
+BMS = src("bms.rs")
+BMSON = src("bmson.rs")
+VOS = src("vos.rs")
+DJMAX = src("djmax.rs")
 CHART = src("chart.rs")
 BMS = src("bms.rs")
 with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as _f:
@@ -352,7 +360,25 @@ def check_drag_playback():
     resized = MAIN[MAIN.index("WindowEvent::Resized(size) => {"):]
     resized = resized[:resized.index("WindowEvent::KeyboardInput")]
     assert "self.pending_size = Some(" in resized and "audio" not in resized
-    assert "GATE_SPIN_MARGIN" in MAIN  # 1100 Hz gate spin remains a known cost
+    # Idle CPU: the frame gate waits in the event loop's kernel wait, not in
+    # a user-space sleep + yield_now spin. No polling pacer may come back.
+    assert "GATE_SPIN_MARGIN" not in MAIN and "yield_now()" not in MAIN
+    assert "(Some(_), _) => ControlFlow::WaitUntil(self.next_frame)" in MAIN
+    assert "(None, false) => ControlFlow::Wait" in MAIN
+    assert "IDLE_ANIM_FRAME" in MAIN
+    # Every screen, not just Select: the idle gate must be checked BEFORE the
+    # Fifo fallback, or a Fifo-only backend has frame_interval() == None on
+    # every static screen and the loop falls back to Poll.
+    fi = MAIN[MAIN.index("fn frame_interval(&self)"):]
+    fi = fi[:fi.index("/// One row per fps window")]
+    assert fi.index("!matches!(self.app.screen, Screen::Playing(_))") \
+        < fi.index("if self.present_paces")
+    # No catch-all dirty: unrelated window messages must not rebuild a scene.
+    assert "_ => self.dirty = true" not in MAIN
+    assert "WindowEvent::Resized(_) | WindowEvent::KeyboardInput { .. }" in MAIN
+    assert "_ => {}" in MAIN
+    # Startup must not enter the loop in Poll either.
+    assert "el.set_control_flow(ControlFlow::Wait);" in MAIN
     assert "FPS_MAX: u32 = 300" in SETTINGS
     assert "refresh_hz" in MAIN and "frame_interval" in MAIN
 
@@ -609,7 +635,14 @@ def check_random_replay():
     # hidden-lane filter cannot drop opponent edges recorded for 7 lanes.
     assert "let challenge_env = challenge.as_ref().and_then(|f| {" in GAME
     assert "let key_count = env.as_ref().or(challenge_env)" in GAME
-    assert "        key_count," in GAME
+    assert "            song, difficulty, &config, &mut audio, autoplay," in GAME
+    # Play::new now runs on the song-start worker, not the UI thread.
+    assert "spawn_bg(app, \"正在读取谱面\", BgAfter::Play" in GAME
+    assert "audio: &mut AudioPrep," in GAME
+    assert "BgAfter::Play => if let BgResult::Play(start) = r" in GAME
+    assert "app.audio.install_prep(&mut start.audio);" in GAME
+    assert "if !app.bg_jobs.is_empty() || app.chart_prompt.is_some()" in GAME
+    assert "if !app.bg_jobs.is_empty() { return None; }" in GAME
     assert "if view {" in GAME
     assert "let setup = rf.as_ref().map(|f| (f, true));" in GAME  # replay set
     assert "rf.as_ref().map(|f| (f, false))" in GAME     # shortcut restart paths
@@ -679,7 +712,7 @@ def check_random_replay():
 
     # A live restart with the frozen env must still record a replay of itself.
     assert "if let Some(e) = &env {" in GAME
-    assert "p.recorder = None;" in GAME
+    assert "play.recorder = None;" in GAME
 
 
 def check_multi_select_set():
@@ -717,7 +750,8 @@ def check_multi_select_set():
     assert "replay_from_play(" not in abort
     # AUTO sets and replay viewing do not record.
     assert "app.pending_replays.clear();   // replay viewing must not record replays" in GAME
-    assert "if !autoplay {\n                p.recorder = Some(ReplayRecorder {" in GAME
+    assert "if !tail.autoplay {" in GAME
+    assert "play.recorder = Some(ReplayRecorder {" in GAME
     # Filename carries a content id, so two different songs of one set differ.
     assert 'format!("{safe}_{}_{id:08x}.{EXT}", file.created_unix_ms)' in REPLAY_UI
     assert "let bytes = replay::encode(file)" in REPLAY_UI
@@ -1570,7 +1604,11 @@ def check_replay_view_label_and_refresh():
     # list before the user goes back to Select, and relative library roots
     # must be resolved the same way the import target was.
     assert "scan(&crate::library::resolve(&l.path), &l.name," in GAME
-    assert "if self.app.chart_job.is_some() || self.app.import_job.is_some()\n            || !self.app.bg_jobs.is_empty() { self.dirty = true; }" in MAIN
+    # Worker-driven modals must keep owing frames so pump_* can complete;
+    # the three former duplicates collapsed into one `busy` computed before
+    # the silent-wake fast path.
+    assert "let busy = self.app.chart_job.is_some() || self.app.import_job.is_some()\n            || !self.app.bg_jobs.is_empty();" in MAIN
+    assert "if busy { self.dirty = true; }" in MAIN
     assert "if !matches!(self.app.screen, Screen::Playing(_)) {" in MAIN
     assert "o2mania_rs::game::ensure_list_cache(&self.app, &mut self.list_cache);" in MAIN
 
@@ -1697,7 +1735,7 @@ def check_import_completion_and_ui_details():
 
 def check_background_jobs():
     """The unbounded file / decode / export work runs on a serial bg queue,
-    with a modal progress panel; only Play::new stays on the event loop."""
+    with a modal progress panel; Play::new is a job on the same queue now."""
     # Queue wiring: spawn, pump, modal branch, redraw pumping, progress panel.
     for token in ["pub fn spawn_bg<F>", "pub fn start_bg_head(app: &mut App)",
                   "fn pump_bg(app: &mut App)",
@@ -1725,8 +1763,22 @@ def check_background_jobs():
     assert "BgResult::Songs(collect_songs(&libs))" in GAME
     assert "fn apply_rescan(app: &mut App, songs: Vec<SongEntry>)" in GAME
     assert "app.layout_rev = app.layout_rev.wrapping_add(1);" in GAME
-    # Opening Play::new is explicitly the one excluded heavy path.
+    # Play::new no longer runs on the event loop: the worker owns the whole
+    # chart / bank / BGA / MIDI build and returns a prepared Play.
     assert "Play::new(" in GAME
+    assert "spawn_bg(app, \"正在读取谱面\", BgAfter::Play" in GAME
+    assert "audio: &mut AudioPrep," in GAME
+    assert "fn finish_start_song(app: &mut App, mut start: PlayStart)" in GAME
+    assert "pub struct PlayStart" in GAME and "pub struct PlayTail" in GAME
+    assert "pub fn install_prep(&mut self, prep: &mut AudioPrep)" in AUDIO
+    assert "pub struct DecodedBank" in AUDIO and "pub fn decode_bank(" in AUDIO
+    assert "self.install_decoded(decode_bank" not in AUDIO  # no UI-thread decode
+    # Determinate bars only for jobs with a real total; everything else is a
+    # moving Busy Indicator, never a fake 0/N bar.
+    assert "let tri = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 };" in RENDER
+    assert "let bw = track_w * 0.28;" in RENDER
+    assert "let frac = (done as f32 / total as f32).clamp(0.0, 1.0);" in RENDER
+    assert "moving Busy Indicator instead of a fake progress bar" in RENDER
     # Tails that used to sit right after the synchronous rescan now run on
     # the completion frame, in queue order (export -> rescan -> replay scan).
     for token in ["RescanTail::FocusCharts { charts }", "RescanTail::ImportDone { msg }",
@@ -1740,7 +1792,7 @@ def check_background_jobs():
     for token in ["std::panic::catch_unwind(std::panic::AssertUnwindSafe",
                   "BgResult::Text(\"后台作业失败，可重试该操作\".into())",
                   "fin.store(true, Relaxed);",
-                  "Only a panicked / poisoned worker can return a Text"]:
+                  "or `Play::new` reporting a chart / bank read error"]:
         assert token in GAME, token
     assert "if matches!(&r, BgResult::Text(_)) && !matches!(" in GAME
     panicked = {"finished": False, "result": None}
@@ -1777,6 +1829,552 @@ def check_background_jobs():
     print("  ok 长耗时作业移出UI线程 / 串行完成帧 / 进度面板")
 
 
+def check_idle_cpu_all_screens():
+    """The reported symptom is a sustained high CPU on EVERY screen, not just
+    Select's marquee. Prove the event loop parks on every screen and that no
+    unrelated window message can turn into a full scene rebuild.
+
+    Equivalent simulation of about_to_wait's two branches and frame_interval:
+    screens x animating x Fifo backend x dirty from a junk event.
+    """
+    IDLE_US = 33_333           # IDLE_ANIM_FRAME
+    PLAY_US = 1_000_000 // 60  # fps_limit default for the Playing interval
+    screens = ["Select", "Libraries", "Settings", "Playing", "Results", "Replays"]
+
+    def frame_interval(playing, present_paces):
+        # Order matters: the non-playing gate must come BEFORE the Fifo
+        # fallback or a Fifo-only backend has no gate on any static screen.
+        if not playing:
+            return IDLE_US
+        if present_paces:
+            return None
+        return PLAY_US  # fps_limit default (60); vsync / refresh omitted --
+                        # both only change the Playing interval's divisor.
+
+    builds = [0]  # equivalent of the Input build / accumulate / shortcut pass
+
+    def about_to_wait(playing, animating, focused, present_paces, dirty,
+                      now_us, next_frame_us, show_fps=False, busy=False):
+        """Returns (control_flow, redraw, next_frame_us, dirty)."""
+        f = frame_interval(playing, present_paces)
+        animate = playing or (animating and focused)
+        # Real code does `if busy { self.dirty = true; }` BEFORE the fast
+        # path, so a running worker can never be parked in an indefinite Wait.
+        if busy:
+            dirty = True
+        # Silent-wake fast path: park again WITHOUT building an Input.
+        if not animate and not dirty:
+            deadline = now_us + 500_000 if show_fps else None
+            return (("WaitUntil", deadline) if deadline is not None
+                    else ("Wait", None)), False, next_frame_us, dirty
+        builds[0] += 1
+        if animate:
+            if f is not None:
+                if next_frame_us <= now_us:
+                    due, next_frame_us = True, now_us
+                elif next_frame_us > now_us + f:
+                    due, next_frame_us = False, now_us + f
+                else:
+                    due = False
+                if due:
+                    next_frame_us += f
+            else:
+                due = playing
+            redraw = due
+            if due:
+                dirty = False
+            flow = ("WaitUntil", next_frame_us) if f is not None else (
+                ("Poll", None) if playing else ("Wait", None))
+            return flow, redraw, next_frame_us, dirty
+        gated = f is not None and now_us < next_frame_us
+        redraw = False
+        if dirty and not gated:
+            dirty = False
+            if f is not None:
+                next_frame_us = now_us + f
+            redraw = True
+        deadline = now_us + 500_000 if show_fps else None
+        if dirty and f is not None:
+            d = max(next_frame_us, now_us)
+            deadline = d if deadline is None else min(deadline, d)
+        flow = ("WaitUntil", deadline) if deadline is not None else ("Wait", None)
+        return flow, redraw, next_frame_us, dirty
+
+    # 1) Idle, no animation, no junk events: all NON-PLAYING screens park in
+    # Wait (zero CPU). Playing legitimately runs at its play rate.
+    for s in screens:
+        for fifo in (False, True):
+            playing = s == "Playing"
+            flow, redraw, _, _ = about_to_wait(
+                playing, False, True, fifo, False, 1_000_000, 0)
+            if not playing:
+                assert flow[0] == "Wait", (s, fifo, flow)
+                assert not redraw, (s, fifo)
+            else:
+                assert flow[0] == ("Poll" if fifo else "WaitUntil"), (fifo, flow)
+                assert redraw
+    # 2) A junk window event (modifier / occlusion / gesture) no longer sets
+    # dirty, so it cannot produce a redraw on any static screen. The old
+    # `_ => self.dirty = true` catch-all did exactly that on every wake.
+    junk_sets_dirty = False
+    for s in screens:
+        if s == "Playing":
+            continue
+        _, redraw, _, _ = about_to_wait(
+            False, False, True, False, junk_sets_dirty, 1_000_000, 0)
+        assert not redraw, s
+    # 3) An animated static screen (hover marquee) waits in the event loop at
+    # 30 fps, never Poll, on both normal and Fifo-only backends.
+    for s in screens:
+        if s == "Playing":
+            continue
+        for fifo in (False, True):
+            flow, redraw, nf, _ = about_to_wait(
+                False, True, True, fifo, False, 1_000_000, 1_000_000 + IDLE_US)
+            assert flow[0] == "WaitUntil" and flow[1] > 1_000_000, (s, fifo, flow)
+            assert not redraw, (s, fifo)  # early wake is not a frame
+            flow2, redraw2, _, _ = about_to_wait(
+                False, True, True, fifo, False, nf, nf)
+            assert flow2[0] == "WaitUntil" and redraw2, (s, fifo, flow2)
+    # 4) Playing + Fifo is the ONLY Poll path; playing + Mailbox is WaitUntil.
+    for fifo in (False, True):
+        flow, redraw, nf, _ = about_to_wait(
+            True, False, True, fifo, False, 1_000_000, 1_000_000)
+        assert flow[0] == ("Poll" if fifo else "WaitUntil"), (fifo, flow)
+        assert redraw
+        if not fifo:
+            assert nf > 1_000_000  # software deadline advanced one interval
+    # 5) An early wake from any input message must not earn an extra frame.
+    for s in screens:
+        playing = s == "Playing"
+        f = frame_interval(playing, False)
+        next_frame = 1_000_000 + f
+        flow, redraw, _, _ = about_to_wait(
+            playing, True, True, False, False, 1_000_001, next_frame)
+        assert not redraw and flow[0] == "WaitUntil", (s, flow)
+    # 6) Sustained high CPU on every idle screen came from winit's
+    # QS_ALLINPUT wake stream: thousands of wake-ups a second each ran the
+    # whole Input build. The fast path must skip ALL of them on every screen.
+    for s in screens:
+        if s == "Playing":
+            continue
+        builds[0] = 0
+        for i in range(1000):
+            flow, redraw, _, _ = about_to_wait(
+                False, False, True, False, False, 1_000_000 + i * 100, 0)
+            assert flow[0] == "Wait" and not redraw, (s, i, flow)
+        assert builds[0] == 0, (s, builds[0])
+    # An actual input event (dirty) or a worker job must bypass the fast path
+    # AND owe a frame -- a running worker must never be parked in Wait.
+    _, redraw, _, _ = about_to_wait(False, False, True, False, True, 1_000_000, 0)
+    assert builds[0] == 1 and redraw
+    flow, redraw, _, _ = about_to_wait(
+        False, False, True, False, False, 1_000_000, 0, busy=True)
+    assert builds[0] == 2 and redraw and flow[0] == "Wait", flow
+    # Wiring assertions on the real implementation.
+    assert "if busy { self.dirty = true; }" in MAIN
+    assert "if !animate && !self.dirty {" in MAIN
+    assert "if self.app.config.debug_level != 0 { self.perf_silent += 1; }" in MAIN
+    assert "silent={}" in MAIN and "perf_silent" in MAIN
+    assert "IDLE_ANIM_FRAME: Duration = Duration::from_micros(33_333)" in MAIN
+    print("  ok idle CPU: every screen parks; no catch-all dirty; silent wakes build no Input")
+
+
+def check_nested_libraries_and_single_binary():
+    """Nested library roots resolve to one song, and ojninfo is gone."""
+
+    def under(root, p):
+        return p == root or p.startswith(root + "/")
+
+    # 1) collect_songs: two independent walks of a parent and an inner
+    # library produce the same path twice. Keeping the first occurrence in
+    # library order leaves one row for the group / cover / progress paths.
+    parts = [["P/C/song.ojn", "P/other.ojn"], ["P/C/song.ojn"]]
+    seen, songs = set(), []
+    for part in parts:
+        for p in part:
+            if p not in seen:
+                seen.add(p)
+                songs.append(p)
+    assert songs == ["P/C/song.ojn", "P/other.ojn"], songs
+
+    # 2) identity_rel picks the shallowest covering root, so the recorded
+    # relative path no longer depends on the library list order.
+    def identity_rel(libs, p):
+        best = None
+        for root in libs:
+            if p.startswith(root + "/"):
+                d = len(root.split("/"))
+                if best is None or d < best[0]:
+                    best = (d, p[len(root) + 1:])
+        return best[1] if best else p.rsplit("/", 1)[-1]
+
+    p = "P/C/song.ojn"
+    rel = identity_rel(["P", "P/C"], p)
+    assert rel == "C/song.ojn" and rel == identity_rel(["P/C", "P"], p), rel
+
+    # 3) chart_present must not reject on the first root that happens to
+    # hold a same-sized but different file; the next root may be exact.
+    def chart_present(roots, rel, files, size, fp, old=False):
+        for root in roots:
+            cand = root + "/" + rel
+            if cand in files:
+                if files[cand] == (size, fp):
+                    return True
+                if files[cand][0] == size:
+                    if old:
+                        return False
+                    continue
+        return False
+
+    files = {"P/C/song.ojn": (100, "wrong"), "P/C/C/song.ojn": (100, "right")}
+    assert chart_present(["P", "P/C"], rel, files, 100, "right")
+    assert not chart_present(["P", "P/C"], rel, files, 100, "right", old=True)
+
+    # 4) ensure_library matches the requested kind and the deepest root.
+    def ensure_library(libs, d, kind):
+        cands = [(len(root.split("/")), i) for i, (root, k) in enumerate(libs)
+                 if k == kind and under(root, d)]
+        return max(cands)[1] if cands else None
+
+    libs = [("P", "Chart"), ("P/C", "Song"), ("P/C/D", "Song")]
+    assert ensure_library(libs, "P/C/D/x", "Song") == 2
+    assert ensure_library(libs, "P/C/D/x", "Chart") == 0
+    assert ensure_library(libs, "P/C/D/x", "Vos") is None
+
+    # 5) Deleting a library clears only hidden records no other root covers.
+    def delete_hidden(removed, remaining, hidden):
+        return [h for h in hidden
+                if not (under(removed, h) and not any(under(r, h) for r in remaining))]
+
+    hidden = ["P/C/hidden.mp3", "P/other.mp3", "elsewhere.mp3"]
+    # Deleting the outer root drops its own hidden record but keeps the one
+    # still covered by the inner library; the old clear_hidden_under("P")
+    # erased both.
+    assert delete_hidden("P", ["P/C"], hidden) == [hidden[0], hidden[2]]
+    assert delete_hidden("P/C", ["P/D"], hidden) == hidden[1:]
+    old_keep = [h for h in hidden if not h.startswith("P")]
+    assert "P/C/hidden.mp3" not in old_keep
+
+    # 6) find_duplicate falls through to size + fingerprint when a covering
+    # library has no matching row in the song table.
+    def duplicate(covered, table, candidates, fallback):
+        for p in candidates:
+            for root in covered:
+                if under(root, p):
+                    hit = next((i for i, s in enumerate(table) if s == p), None)
+                    if hit is not None:
+                        return hit
+        return fallback()
+
+    assert duplicate(["P", "P/C"], ["P/other.ojn"], ["P/C/song.ojn"], lambda: 7) == 7
+
+    # Rust wiring assertions.
+    assert "seen_paths" in GAME and "if seen_paths.insert(s.path.clone()) { songs.push(s); }" in GAME
+    assert "depth < *d" in GAME and "fn identity_rel" in GAME
+    assert "l.kind == kind && game::path_under" in REPLAY_UI
+    assert "max_by_key" in REPLAY_UI
+    assert "if md.len() == f.chart.size { return false; }" not in REPLAY_UI
+    assert "Another enabled library may still" in REPLAY_UI
+    assert "if let Some(i) = ctx.songs.iter()" in REPLAY_UI
+    assert "clear_hidden_under" not in SETTINGS and "clear_hidden_under" not in GAME
+    assert "path_under(&removed.path, p)" in GAME
+
+    # The headless inspector is gone: no bin target, no source, no CI step,
+    # no packaging copy, no stale command in a runtime warning.
+    def repo(name):
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            return f.read()
+    cargo = repo("Cargo.toml")
+    ci = repo(".github/workflows/windows-build.yml")
+    notices = repo("THIRD_PARTY_NOTICES.md")
+    assert 'name = "ojninfo"' not in cargo
+    assert "--bin ojninfo" not in ci and "ojninfo.exe" not in ci
+    assert "ojninfo.exe" not in notices
+    assert not os.path.isfile(os.path.join(ROOT, "src", "bin", "ojninfo.rs"))
+    for text in (GAME, REPLAY_UI, SETTINGS, REPLAY, RENDER, MAIN, AUDIO,
+                 MIDI, DRAW, SONGDB, cargo, ci):
+        assert "ojninfo" not in text
+    assert "did not decode to OggS; M30 encryption_flag=32" in src("ojm.rs")
+    print("  ok nested libraries: one row, outermost identity, kind-safe import; single binary")
+
+
+def check_optimizations_wiring():
+    """The five landed optimizations, plus their regression contracts."""
+    # 1) Sine-law constant-power panning, no linear gain left.
+    assert "angle.cos() * k" in AUDIO and "angle.sin() * k" in AUDIO
+    assert "std::f32::consts::SQRT_2" in AUDIO
+    assert "1.0 - p.max(0.0)" not in AUDIO
+    # Unnormalised sine law drops 3 dB crossing the 1e-3 panned threshold;
+    # SQRT_2 makes the centre exactly the unpanned (1, 1).
+    assert "SQRT_2" in AUDIO and "panned = pan.abs() >= 1e-3" in AUDIO
+
+    # 2) Scan-only: every format with a fixture has an entry point, the song
+    #    list actually calls it, and a full-vs-scan SongEntry equivalence test
+    #    exists. The "should this be listed" tests survive the missing notes.
+    for name, token in [("bms", "load_scan"), ("bmson", "load_scan"),
+                        ("vos", "load_scan"), ("djmax", "from_bytes_scan")]:
+        text = {"bms": BMS, "bmson": BMSON, "vos": VOS, "djmax": DJMAX}[name]
+        assert f"pub fn {token}" in text, (name, token)
+    assert "BmsFile::load_scan(path)" in SONGDB
+    assert "BmsonFile::load_scan(path)" in SONGDB
+    assert "VosFile::load_scan(path)" in SONGDB
+    assert "PtFile::from_bytes_scan(&bytes)" in SONGDB
+    assert "if scan { BmsFile::load_scan(path) } else { BmsFile::load_fixed(path) }" in SONGDB
+    assert "song_from_path(&job.path, library, db, paks, song_lib, true)" in SONGDB
+    assert "from_pak_pt(path.as_path(), pak, e, library, &db, &paks, true)" in SONGDB
+    assert "mod scan_only_equivalence" in SONGDB
+    assert "pub fn has_notes(&self)" in BMS and "pub fn has_notes(&self)" in DJMAX
+
+    # 3) One-off pak-prep share measurement, no clock read on the normal path.
+    assert "scan_impl(dir, library, song_lib, false)" in SONGDB
+    assert "pub fn scan_timed" in SONGDB
+    assert "pub struct ScanTiming" in SONGDB
+    assert "mod scan_paks_share_report" in SONGDB
+    assert "SCAN_TIMING dir=" in SONGDB
+
+    # 4) Two independent offsets + autosync. The display offset must only
+    #    reach the drawing clock, never Clock / replay env / input stamps.
+    for text in (CONFIG, SETTINGS):
+        assert "display_offset_ms" in text
+    assert "display_offset_ms = {:.2}" in SETTINGS
+    assert '"display_offset_ms" =>' in SETTINGS
+    assert "pub fn draw_now_ms(&self)" in GAME
+    # Display lag must reach ONLY the geometry clock. Feedback fades, the
+    # lead-in countdown and the progress bar stay on the judgement clock.
+    assert "let now = play.now_ms;" in RENDER
+    assert "let draw_now = play.draw_now_ms();" in RENDER
+    assert "play.chart.visual_delta(draw_now, t)" in RENDER
+    assert "play.chart.chart_pos(draw_now)" in RENDER
+    assert "let mut lo = draw_now - play.chart.duration_ms" in RENDER
+    assert "if now < crate::chart::LEAD_IN_MS" in RENDER
+    assert "let age = now - play.last_judge_ms[zone]" in RENDER
+    assert "let raw = now - t;" in RENDER
+    assert "clock: Clock::new(config.offset_ms, music_rate(music_gear))" in GAME
+    assert "AUTOSYNC_SAMPLES" in GAME and "autosync_result" in GAME
+    assert "self.autosync_note(now - note_time)" in GAME
+    assert "p.autosync_result.take()" in GAME
+    assert "app.config.offset_ms - median" in GAME
+    assert "Action::AutosyncOffset" in GAME and "EditField::DisplayOffset" in GAME
+    assert "Action::FocusDisplayOffset" in RENDER and "Action::AutosyncOffset" in RENDER
+    assert "app.config.display_offset_ms = d.display_offset_ms;" in GAME
+    assert "app.config.autosync_arm = false;" in GAME
+    assert "let was_off = app.config.debug_level == 0;" in GAME
+    assert "toggle_button(out, hits, dl," in RENDER
+
+    # 5) Debug log levels: 0 off / 1 basic / 2 detailed.
+    assert "pub debug_level: u8" in CONFIG
+    assert "+ 1) % 3" in GAME
+    assert '["关", "基础", "详细"]' in RENDER
+    assert "if self.app.config.debug_level == 1 {" in MAIN
+    assert "debug_log" not in MAIN and "debug_log" not in GAME and "debug_log" not in RENDER
+    print("  ok optimizations: panning, scan-only, pak timing, dual offsets+autosync, log levels")
+
+
+def check_multichannel_and_interpolation():
+    """Downmix-only ceiling + frame-based resampling, mirrored from audio.rs."""
+    # ---- static wiring -------------------------------------------------
+    assert "pub fn output_channels(&self) -> u16" in AUDIO
+    assert "sink.config().channel_count().get()" in AUDIO
+    assert "pub fn decode_bank(bank: &SampleBank, out_channels: u16)" in AUDIO
+    assert "decode(&s.data, &s.name, s.path.as_deref(), out_channels)" in AUDIO
+    assert "let out_channels = app.audio.output_channels();" in GAME
+    assert "AudioPrep::new(out_channels)" in GAME
+    assert "decode_bank(bank, self.out_channels)" in AUDIO
+    assert "crate::audio::decode(&data, &name, Some(path), 2)" in TAGS
+    assert "fn downmix(pcm: &[Sample], from: u16, to: u16)" in AUDIO
+    assert "debug_assert!(from > to" in AUDIO
+    assert "let keep: Vec<usize> = (0..from).filter(|&c| !is_lfe(c)).collect()" in AUDIO
+    assert "out.push(src[keep[c]])" in AUDIO
+    assert "let (pcm, channels) = if channels > out_channels {" in AUDIO
+    assert "(downmix(&pcm, channels, out_channels), out_channels)" in AUDIO
+    assert "(pcm, channels)" in AUDIO
+    assert "fn decoded_sample(" in AUDIO and "fn advance_frame(&mut self)" in AUDIO
+    assert "out_ch: usize" in AUDIO and "end_frame: usize" in AUDIO
+    assert "(self.pos + 1) * self.src_channels + ch" in AUDIO
+    assert "self.pcm.get(self.pos + 1)" not in AUDIO  # no flat-index interpolation
+    assert "self.pos % self.src_channels" not in AUDIO  # no index-derived pan
+    assert "interpolating across a channel" not in AUDIO and "harmless at these short" not in AUDIO
+
+    # ---- equivalent simulation: downmix -------------------------------
+    K = 0.70710678
+    def downmix(pcm, frm, to):
+        assert frm > to, "downmix is only called when the source exceeds the device"
+        frm, to = max(frm, 1), max(to, 1)
+        is_lfe = lambda c: c == 3 and frm >= 6
+        is_centre = lambda c: c == 2 and frm >= 3 and frm != 4
+        keep = [c for c in range(frm) if not is_lfe(c)]
+        assert to <= len(keep)
+        out = []
+        for f in range(len(pcm) // frm):
+            s = pcm[f * frm:(f + 1) * frm]
+            l, r = s[0], s[1]
+            for extra in range(2, frm):
+                if is_lfe(extra):
+                    continue
+                if is_centre(extra):
+                    l += s[extra] * K; r += s[extra] * K
+                elif extra % 2 == 0:
+                    l += s[extra] * K
+                else:
+                    r += s[extra] * K
+            if to == 1:
+                out.append((l + r) * 0.5)
+            else:
+                out += [l, r] + [s[keep[c]] for c in range(2, to)]
+        return out
+
+    def decoded(pcm, frm, to):
+        """`decoded_sample`'s gate: a ceiling, never an upmix target."""
+        to = max(to, 1)
+        if frm > to:
+            return downmix(pcm, frm, to), to
+        return list(pcm), frm
+
+    def close(a, b):
+        assert len(a) == len(b), (len(a), len(b))
+        for x, y in zip(a, b):
+            assert abs(x - y) < 1e-5, (x, y)
+
+    # 5.1: FL FR C LFE SL SR -> C into both, SL into L, SR into R, LFE dropped.
+    f6 = [1.0, 0.5, 0.2, 9.0, 0.4, 0.6, 0.8, 0.1, 0.3, 9.0, 0.7, 0.9]
+    d62 = downmix(f6, 6, 2)
+    close(d62, [1.0 + K * (0.2 + 0.4), 0.5 + K * (0.2 + 0.6),
+                0.8 + K * (0.3 + 0.7), 0.1 + K * (0.3 + 0.9)])
+    assert 9.0 not in d62                       # LFE never reaches L/R
+    assert len(d62) == 2 * (len(f6) // 6)       # frame count preserved
+    # 3ch centre, 4ch quad, 8ch 7.1, mono out: no non-LFE input is discarded.
+    close(downmix([1.0, 0.5, 0.2], 3, 2), [1.0 + K * 0.2, 0.5 + K * 0.2])
+    close(downmix([1.0, 0.5, 0.2, 0.4], 4, 2), [1.0 + K * 0.2, 0.5 + K * 0.4])
+    f8 = [1.0, 0.5, 0.2, 9.0, 0.1, 0.3, 0.4, 0.6]
+    assert len(downmix(f8, 8, 2)) == 2 and 9.0 not in downmix(f8, 8, 2)
+    # A >2-channel device gets discrete outputs; LFE (index 3) must not be
+    # parked on one of them, and 6->5 must land on C/SL/SR in that order.
+    d64 = downmix(f6, 6, 4)
+    assert 9.0 not in d64 and len(d64) == 4 * (len(f6) // 6)
+    close(d64[2:4], [0.2, 0.4])
+    d65 = downmix(f6, 6, 5)
+    assert 9.0 not in d65 and len(d65) == 5 * (len(f6) // 6)
+    close(d65[:5], [1.0 + K * 0.6, 0.5 + K * 0.8, 0.2, 0.4, 0.6])
+    d86 = downmix(f8, 8, 6)
+    assert 9.0 not in d86 and len(d86) == 6
+    close(d86[2:], [0.2, 0.1, 0.3, 0.4])
+    d61 = downmix(f6, 6, 1)
+    assert len(d61) == 2
+    for i, v in enumerate(d61):
+        assert abs(v - (d62[2 * i] + d62[2 * i + 1]) * 0.5) < 1e-5
+    # The ceiling gate: narrower / equal sources are NEVER upmixed. A 6-channel
+    # device must leave mono and stereo PCM byte-identical (rodio pads later),
+    # and rodio's own converter stays identity for an exact match.
+    mono4 = [1.0, 2.0, 3.0, 4.0]
+    stereo2 = [1.0, 2.0, 3.0, 4.0]
+    p, c = decoded(mono4, 1, 6)
+    assert p == mono4 and c == 1
+    p, c = decoded(stereo2, 2, 6)
+    assert p == stereo2 and c == 2
+    p, c = decoded(stereo2, 2, 2)
+    assert p == stereo2 and c == 2
+    p, c = decoded(f6, 6, 6)
+    assert p == f6 and c == 6
+    # Only the > device case reaches downmix; 6->2 on a 2-channel device is
+    # exactly what the gate admits.
+    p, c = decoded(f6, 6, 2)
+    assert c == 2 and len(p) == 2 * (len(f6) // 6)
+    close(p, d62)
+    # No decoded buffer can exceed the device count.
+    for frm in range(1, 9):
+        for to in (1, 2, 6):
+            _, c = decoded([float(i) for i in range(frm * 3)], frm, to)
+            assert c <= to
+
+    # ---- equivalent simulation: frame-based SharedSamples::next -------
+    def emit(pcm, src_ch, out_ch, rate, dup=False, frames=40):
+        """Return (samples, channel labels) for the frame-based iterator."""
+        end_frame = len(pcm) // src_ch
+        frame, pos, out_c, pending = 0.0, 0, 0, None
+        vals, labels = [], []
+        for _ in range(frames * out_ch + 4):
+            if pos >= end_frame:
+                break
+            if pending is not None:
+                vals.append(pending); labels.append(1 if dup else out_c)
+                pending = None
+                continue
+            t = min(max(frame - pos, 0.0), 1.0)
+            ch = 0 if dup else out_c
+            a = pcm[pos * src_ch + ch] if pos * src_ch + ch < len(pcm) else 0.0
+            b = (pcm[(pos + 1) * src_ch + ch]
+                 if pos + 1 < end_frame and (pos + 1) * src_ch + ch < len(pcm) else a)
+            v = a + (b - a) * t
+            if dup:
+                pending = v  # R half of the same mono frame
+                frame += rate; pos = min(int(frame), end_frame)
+                vals.append(v); labels.append(0)
+                continue
+            vals.append(v); labels.append(out_c)
+            out_c += 1
+            if out_c >= out_ch:
+                out_c = 0
+                frame += rate; pos = min(int(frame), end_frame)
+        return vals, labels
+
+    def expect_ch(n, out_ch):
+        return [i % out_ch for i in range(n)]
+
+    # Distinct recognisable values per (frame, channel); interpolation must
+    # only ever combine the SAME channel of two adjacent frames.
+    def stereo(n=12):
+        return [float(100 * f + 1 + c) for f in range(n) for c in range(2)]
+
+    for rate in (1.0, 1.2, 1.5, 0.6, 2.0):
+        pcm = stereo()
+        vals, labels = emit(pcm, 2, 2, rate)
+        assert labels == expect_ch(len(labels), 2), (rate, labels)
+        # Re-derive each value from the same-channel pair; no cross-channel mix.
+        frame, pos, out_c = 0.0, 0, 0
+        for v, lab in zip(vals, labels):
+            if lab == 1:
+                pass
+            t = min(max(frame - pos, 0.0), 1.0)
+            a = pcm[pos * 2 + lab]
+            b = pcm[(pos + 1) * 2 + lab] if pos + 1 < len(pcm) // 2 else a
+            assert abs(v - (a + (b - a) * t)) < 1e-5, (rate, v, a, b, t)
+            out_c += 1
+            if out_c >= 2:
+                out_c = 0
+                frame += rate; pos = min(int(frame), len(pcm) // 2)
+
+    # The old flat-index iterator swapped L/R at rate != 1.0; the new one
+    # cannot. Model the old one to prove the defect was real and is gone.
+    def old_emit(pcm, src_ch, rate, n=12):
+        frac, pos, labels = 0.0, 0, []
+        for _ in range(n):
+            if pos >= len(pcm):
+                break
+            labels.append(pos % src_ch)
+            frac += rate; pos = int(frac)
+        return labels
+    assert old_emit(stereo(), 2, 1.5) != expect_ch(len(old_emit(stereo(), 2, 1.5)), 2)
+    assert emit(stereo(), 2, 2, 1.5)[1] == expect_ch(len(emit(stereo(), 2, 2, 1.5)[1]), 2)
+
+    # Multichannel source (pre-downmix shape must also be channel-stable).
+    pcm6 = [float(100 * f + 1 + c) for f in range(8) for c in range(6)]
+    v6, l6 = emit(pcm6, 6, 6, 1.5)
+    assert l6 == expect_ch(len(l6), 6), l6
+    # Mono + panned dup: two scalars per frame, same source value.
+    mono = [float(10 * f + 1) for f in range(10)]
+    vd, ld = emit(mono, 1, 2, 1.5, dup=True)
+    assert ld == expect_ch(len(ld), 2)
+    assert all(abs(vd[2 * i] - vd[2 * i + 1]) < 1e-5
+               for i in range(len(vd) // 2))
+    # Downmixed 6->2 buffer then resampled: the matrix result is preserved.
+    dm = downmix(pcm6, 6, 2)
+    vdm, ldm = emit(dm, 2, 2, 1.0)
+    assert ldm == expect_ch(len(ldm), 2)
+    close(vdm, dm)
+    print("  ok multichannel: downmix-only ceiling, frame interpolation, no L/R swap")
+
+
 def main():
     checks = [check_wiring, check_format, check_frame_rates, check_drag_playback,
               check_dedup_and_zip, check_batch_and_ui, check_review_fixes,
@@ -1787,7 +2385,9 @@ def main():
               check_import_naming_and_replay_set, check_review_results_dialog,
               check_restart_entry_points, check_per_kind_library_pick,
               check_import_entry_points, check_replay_view_label_and_refresh,
-              check_import_completion_and_ui_details, check_background_jobs]
+              check_import_completion_and_ui_details, check_background_jobs,
+              check_idle_cpu_all_screens, check_nested_libraries_and_single_binary,
+              check_optimizations_wiring, check_multichannel_and_interpolation]
     for c in checks:
         c()
         print("  ok", c.__name__)

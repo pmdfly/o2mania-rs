@@ -226,6 +226,8 @@ pub enum Action {
     RenameCancel,
     /// 判定偏移输入框（单位毫秒，整数 -500..500）。
     FocusOffset,
+    FocusDisplayOffset,
+    AutosyncOffset,
     /// 音量滑块拖动：u8 是 0=主音量 / 1=按键音 / 2=背景音。
     /// 命中矩形本身给出轨道范围，game.rs 按鼠标 x 精确算 0..100%。
     VolumeSlider(u8),
@@ -239,7 +241,8 @@ pub enum Action {
     ToggleShowFps,
     /// 播放界面 BGA / 视频背景播放开关。
     TogglePlayBga,
-    /// 调试模式：把帧时间与渲染计数写入 exe 旁的 log.txt（仅数值，无隐私）。
+    /// 调试日志分级：循环 0 关 / 1 基础 / 2 详细，写入 exe 旁的 log.txt
+    /// （仅数值，无隐私）；会话态，不进 settings.ini。
     ToggleDebugLog,
     /// 弹奏区位置互斥单选：0 居左 / 1 居中 / 2 居右。
     FieldPositionSet(u8),

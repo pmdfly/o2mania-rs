@@ -2,8 +2,9 @@
 //! that winit 0.30 does not register.
 //!
 //! winit registers only `Generic Desktop / Keyboard` (`0x01 / 0x06`), whose
-//! boot report carries six key codes. An NKRO keyboard publishes the keys
-//! beyond those six on another HID top-level collection; the keyboard class
+//! boot report carries up to six key codes (some keyboards expose fewer
+//! usable slots). An NKRO keyboard publishes the keys outside that bitmap
+//! on another HID top-level collection; the keyboard class
 //! driver merges them into `WM_KEYDOWN`, but winit's `WindowEvent` gives that
 //! merged stream a constant device id. This channel registers those extra
 //! collections on its own window, so every overflow edge arrives with the
@@ -202,7 +203,7 @@ fn player_of(h: HANDLE) -> Option<usize> {
 /// own channel. Anything else goes to our window, leaving winit's `WM_INPUT`
 /// untouched. A keyboard whose NKRO collection reports that same 0x01/0x06
 /// pair therefore yields no extra usages: its overflow key is dropped (the
-/// documented degradation) instead of losing the six-key raw path entirely.
+/// documented degradation) instead of losing the boot-report raw path.
 fn rescan(hwnd: HWND) {
     let mut count = 0u32;
     let cb = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
@@ -421,14 +422,22 @@ pub fn update_keys(p1: &str, p2: &str) {
 }
 
 /// Claim the hardware identity of one window edge that has no raw partner.
-/// `full[p]` says player p's six-slot standard report is full and guards
-/// PRESSES only: on release the six boot keys usually arrive first, so the
-/// report is already empty while the overflow release still has to be paired.
-/// `blocked` holds the (player, usage) pairs the standard report currently
-/// carries, so a boot-report key cannot be mistaken for an overflow in either
-/// direction. Returns the keyboard index, never a guessed zone. No match ->
-/// None -> drop the key.
-pub fn claim(usage: u16, down: bool, full: &[bool; 2],
+/// Every `Edge.player` already came from the reporting collection's `hDevice`,
+/// so an edge's existence IS the proof that this keyboard owns that key: no
+/// inference from the six-slot standard report is needed. `blocked` holds the
+/// (player, usage) pairs the standard report currently carries, so a boot
+/// key cannot be claimed as an overflow in either direction.
+///
+/// The old `full[e.player]` gate required six raw-held keys on that device
+/// before ANY overflow press could be claimed. That assumption is false on
+/// keyboards whose boot stream carries fewer usable slots (or whose extra
+/// keys are all published by the NKRO collection): `full` stays false, the
+/// channel sees every edge, and the player silently loses every key past the
+/// boot slots. Dropping the gate also fixes releases, where the boot keys
+/// normally arrive first and the report is already empty.
+/// Returns the keyboard index, never a guessed zone. No match -> None ->
+/// drop the key.
+pub fn claim(usage: u16, down: bool,
              blocked: &HashSet<(usize, u16)>) -> Option<usize> {
     let mut s = shared().lock().ok()?;
     let now = Instant::now();
@@ -436,7 +445,7 @@ pub fn claim(usage: u16, down: bool, full: &[bool; 2],
         s.edges.pop_front();
     }
     let pos = s.edges.iter().position(|e| {
-        e.usage == usage && e.down == down && (!down || full[e.player])
+        e.usage == usage && e.down == down
             && !blocked.contains(&(e.player, e.usage))
     })?;
     let player = s.edges.remove(pos)?.player;

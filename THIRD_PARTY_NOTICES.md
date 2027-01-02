@@ -1,7 +1,7 @@
 # Third-party notices for o2mania-rs
 
 This file accompanies the portable Windows build (`o2mania-rs.exe`,
-`ojninfo.exe`, `assets/`) and the source distribution. It lists the
+`assets/`) and the source distribution. It lists the
 copyright/license status of third-party components that are compiled into, or
 shipped alongside, the binaries. The license texts referenced below are
 included in the same distribution: `LICENSE-APACHE`, `LICENSE-MIT`,

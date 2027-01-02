@@ -294,6 +294,38 @@ def main():
               for i in range(-3, 4)),
           "lyric position jumps at the line switch")
     print("lyric shifts: " + " ".join("%.3f" % x for x in shifts))
+
+    # Background panel: a bar only when the worker knows its step count.
+    # Otherwise a fixed-width block sweeps the track with time; `done` must
+    # never influence the indeterminate position or imply a percentage.
+    def panel_bar(done, total, t):
+        if total > 0:
+            return ("determinate", min(max(done / total, 0.0), 1.0))
+        phase = (t / 1.4) % 1.0
+        tri = phase * 2.0 if phase < 0.5 else 2.0 - phase * 2.0
+        return ("indeterminate", 0.28 * tri)
+    check(panel_bar(2, 5, 0.0) == ("determinate", 0.4), "real total lost its bar")
+    check(panel_bar(9, 5, 0.0) == ("determinate", 1.0), "determinate bar overflowed")
+    kinds = {panel_bar(0, 0, t)[0] for t in (0.0, 0.35, 0.7, 1.05, 1.4)}
+    check(kinds == {"indeterminate"}, "unknown total drew a fake progress bar")
+    pos = [panel_bar(0, 0, t)[1] for t in (0.0, 0.35, 0.7, 1.05)]
+    check(len(set(pos)) > 2, "Busy Indicator does not move")
+    check(all(0.0 <= v <= 0.28 for v in pos), "Busy Indicator left its track")
+    check(all(panel_bar(d, 0, 0.35) == panel_bar(0, 0, 0.35)
+              for d in (0, 1, 99)), "indeterminate bar tracked `done`")
+
+    # Play::new now returns None as its NORMAL path. start_at / start_prev
+    # must wait for the queued job instead of walking to the next song.
+    def after_start_song(queued):
+        return "wait" if queued else "next"
+    check(after_start_song(True) == "wait", "queued Play job walked the set")
+    check(after_start_song(False) == "next", "start_at stopped advancing")
+    def play_completion(result):
+        # Ok -> BgAfter::Play installs it; Err -> Text notice via pump_bg.
+        return ("playing",) if result == "Play" else ("notice", result)
+    check(play_completion("Play") == ("playing",), "prepared Play not installed")
+    check(play_completion("无法读取谱面：x") == ("notice", "无法读取谱面：x"),
+          "song read failure became a silent skip")
     print("UI + EXPORT + LYRIC + PROGRESS CHECK PASS" if ok else "FAILED")
     return 0 if ok else 1
 

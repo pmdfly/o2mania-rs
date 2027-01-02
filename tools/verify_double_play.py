@@ -535,8 +535,9 @@ def check_play_screen_fixes():
 
 
 def check_nkro_seventh_key():
-    """A raw keyboard TLC reports only six key codes; the keyboard class
-    driver's WM_KEYDOWN stream carries the full NKRO chord. Prove the merged
+    """A raw keyboard TLC reports up to six key codes (some expose fewer
+    usable slots); the keyboard class driver's WM_KEYDOWN stream carries
+    the full NKRO chord. Prove the merged
     edge takes its keyboard identity from the NKRO channel's hDevice, that the
     release reuses that keyboard, and that an unclaimable key is DROPPED
     rather than guessed into the other zone."""
@@ -558,7 +559,7 @@ def check_nkro_seventh_key():
     assert "if repeat { return }" in M
     assert "self.raw_edges.remove(pos);" in M
     assert "self.raw_held.contains(&(*id, pk)) == down" in M
-    assert "let hardware = nkro::claim(usage, down, &full, &blocked);" in M
+    assert "let hardware = nkro::claim(usage, down, &blocked);" in M
     assert "let Some(usage) = nkro::name_usage(name) else { return };" in M
     assert "nkro::start(&self.app.config.p1_device" in M
     assert "nkro::update_keys(&self.app.config.p1_device" in M
@@ -575,7 +576,8 @@ def check_nkro_seventh_key():
     assert "repeat_backspace: bool," in M
     assert "if std::mem::take(&mut self.repeat_backspace)" in M
     # The dedicated channel: own window, extra usages only, hardware identity.
-    assert "fn claim(usage: u16, down: bool, full: &[bool; 2]," in N
+    assert "fn claim(usage: u16, down: bool," in N
+    assert "full: &[bool; 2]" not in N
     assert "fn interface_key(name: &str) -> String" in N
     assert "fn name_usage(name: &str) -> Option<u16>" in N
     assert "fn bitmap_usages(report: &[u8])" in N
@@ -595,7 +597,11 @@ def check_nkro_seventh_key():
     assert "Win32_Devices_HumanInterfaceDevice" in CARGO
     assert "HID_DATA_OFF" in N
     assert "got as usize >= std::mem::size_of::<RAWINPUT>()" not in N
-    assert "(!down || full[e.player])" in N
+    # A six-raw-key gate used to swallow every overflow press on keyboards
+    # whose boot stream has fewer usable slots; the hDevice identity is the
+    # only proof a claim needs, `blocked` already excludes boot keys.
+    assert "(!down || full[e.player])" not in N
+    assert "&& !blocked.contains(&(e.player, e.usage))" in N
     assert "preferred.or(unique_held)" in M
     assert "DeleteObject(HGDIOBJ(info.hbmColor.0))" in M
     assert "while buf.last() == Some(&0) { buf.pop(); }" in N
@@ -626,7 +632,7 @@ def check_nkro_seventh_key():
     assert "pub zone_labels: [&'static str; crate::replay::MAX_ZONES]" in G
     assert "fn double_challenge_at(app: &App, idx: usize)" in G
     assert "let challenge = double_challenge_at(app, idx);" in G
-    assert "if f.auto_zones != 0 { p.rebuild_auto_events(); }" in G
+    assert "if f.auto_zones != 0 { play.rebuild_auto_events(); }" in G
     assert "if self.zone_auto[zone as usize] { return false }" in G
     assert "zone_filter: two.then_some(side)," in G
     assert "pub challenge_side: u8," in G
@@ -657,12 +663,11 @@ def check_nkro_seventh_key():
     usage = {f"K{i}": 0x04 + i for i in range(7)}
     zones = {0: 0, 1: 1}
 
-    def claim(edges, u, down, full, blocked):
-        # full guards presses only: on release the six boot keys usually
-        # arrive first, so the report is already empty.
+    def claim(edges, u, down, blocked):
+        # Edge.player already came from the reporting collection's hDevice;
+        # `blocked` alone keeps boot-report keys out of the overflow path.
         idx = next((i for i, (p, eu, d) in enumerate(edges)
-                    if eu == u and d == down and (not down or full[p])
-                    and (p, eu) not in blocked), None)
+                    if eu == u and d == down and (p, eu) not in blocked), None)
         if idx is None:
             return None
         return edges.pop(idx)[0]
@@ -706,7 +711,7 @@ def check_nkro_seventh_key():
             full = [any(dev_counts.get((d, p), 0) >= 6 for d in ("A", "B"))
                     for p in (0, 1)]
             blocked = {(p, usage[kk]) for (_, kk), p in raw_held.items()}
-            hardware = claim(nkro_edges, usage[k], down, full, blocked)
+            hardware = claim(nkro_edges, usage[k], down, blocked)
             if down:
                 # Only one full boot report is a deterministic identity when
                 # the NKRO collection registered nothing.
@@ -786,6 +791,25 @@ def check_nkro_seventh_key():
     o1, h1 = simulate(one)
     assert (0, 6, True) in o1 and (1, 6, True) not in o1, o1
     assert h1 == {(0, "K6")}, h1
+
+    # Regression for the reported "2P caps at five keys": 2P's boot stream
+    # carries only five usable slots, so its 6th and 7th keys exist ONLY in
+    # the NKRO collection. `full[1]` can never reach six, and the old
+    # `(!down || full[e.player])` gate dropped both claims -- leaving 2P at
+    # exactly five keys while 1P (six boot + one collection key) got seven.
+    # With the gate gone, `hDevice` + `blocked` give both keys their own zone.
+    short = [("raw", "A", k, True, 0) for k in keys[:6]]
+    short += [("raw", "B", k, True, 1) for k in keys[:5]]
+    short += [("hw", 0, "K6", True), ("hw", 1, "K5", True), ("hw", 1, "K6", True)]
+    short += [("win", k, True) for k in keys]
+    short += [("win", k, True) for k in keys]
+    out_s, held_s = simulate(short)
+    assert (0, 6, True) in out_s, out_s
+    assert (1, 5, True) in out_s and (1, 6, True) in out_s, out_s
+    assert held_s == {(0, "K6"), (1, "K5"), (1, "K6")}, held_s
+    assert len(out_s) == 14, out_s
+    # 2P must now hold the same seven-key chord as 1P.
+    assert len([e for e in out_s if e[0] == 1 and e[2]]) == 7, out_s
     # No claimable hardware edge -> DROP, never inject into the other zone.
     no_hw = [e for e in ev if e[0] != "hw"]
     o2, h2 = simulate(no_hw)

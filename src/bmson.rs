@@ -246,6 +246,11 @@ pub struct BmsonFile {
     timing_events: Vec<(u64, u8, f64)>,
     pub dir: PathBuf,
     pub chart_stem: String,
+    /// Scan-only: the JSON DOM cannot be avoided, but `from_value` skips
+    /// building `Vec<BmsonNote>` and only accumulates the largest pulse that
+    /// `estimate_duration_s` would read back from the notes.
+    scan: bool,
+    scan_last_pulse: u64,
 }
 
 fn opt_str(v: Option<&Value>) -> Option<String> {
@@ -265,8 +270,9 @@ fn parse_bga_notes(v: Option<&Value>, aliases: &[&str]) -> Vec<BgaNote> {
 }
 
 impl BmsonFile {
-    /// Load a `.bmson` file. bmson has no `#RANDOM` / `#SWITCH` branching, so
-    /// `load` and `load_fixed` are the same deterministic parse.
+    /// Load a `.bmson` file for playback. bmson has no `#RANDOM` / `#SWITCH`
+    /// branching, so `load` and `load_fixed` are the same deterministic parse;
+    /// the song-list scan uses `load_scan` to skip retaining note objects.
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_fixed(path)
     }
@@ -279,7 +285,22 @@ impl BmsonFile {
         let root: Value = serde_json::from_slice(&data)
             .map_err(|e| Error::Parse(format!("bmson JSON 解析失败：{e}")))?;
         let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        let mut file = Self::from_value(root, dir)?;
+        let mut file = Self::from_value(root, dir, false)?;
+        file.set_chart_stem(path);
+        Ok(file)
+    }
+
+    /// Song-list scan entry: same deterministic parse, without retaining the
+    /// note objects of every sound channel.
+    pub fn load_scan(path: &Path) -> Result<Self> {
+        let mut data = std::fs::read(path)?;
+        if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            data.drain(..3);
+        }
+        let root: Value = serde_json::from_slice(&data)
+            .map_err(|e| Error::Parse(format!("bmson JSON 解析失败：{e}")))?;
+        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let mut file = Self::from_value(root, dir, true)?;
         file.set_chart_stem(path);
         Ok(file)
     }
@@ -288,10 +309,10 @@ impl BmsonFile {
     pub fn from_json(text: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(text)
             .map_err(|e| Error::Parse(format!("bmson JSON 解析失败：{e}")))?;
-        Self::from_value(root, PathBuf::new())
+        Self::from_value(root, PathBuf::new(), false)
     }
 
-    pub fn from_value(root: Value, dir: PathBuf) -> Result<Self> {
+    pub fn from_value(root: Value, dir: PathBuf, scan: bool) -> Result<Self> {
         if !root.is_object() {
             return Err(parse_err("bmson 顶层不是对象"));
         }
@@ -344,6 +365,7 @@ impl BmsonFile {
                 .filter(|s| s.duration > 0)
                 .collect();
 
+        let mut scan_last_pulse = 0u64;
         let sound_channels: Vec<SoundChannel> =
             array(f.get(&["sound_channels", "soundChannel"]))
                 .iter()
@@ -352,19 +374,32 @@ impl BmsonFile {
                     if name.trim().is_empty() {
                         return None;
                     }
-                    let notes: Vec<BmsonNote> =
-                        sub_array(Some(e), &["notes", "note_events"])
-                            .iter()
-                            .map(|n| BmsonNote {
-                                x: uint_val(item(Some(n), &["x"]), 0) as u32,
-                                y: uint_val(item(Some(n), &["y"]), 0),
-                                l: uint_val(item(Some(n), &["l"]), 0),
-                                c: bool_val(item(Some(n), &["c"]), false),
-                                up: bool_val(item(Some(n), &["up"]), false),
-                                vol: num_val(item(Some(n), &["vol"]), 0.0) as f32,
-                                pan: num_val(item(Some(n), &["pan"]), 0.0) as f32,
-                            })
-                            .collect();
+                    let raw_notes = sub_array(Some(e), &["notes", "note_events"]);
+                    if scan {
+                        if raw_notes.is_empty() {
+                            return None;
+                        }
+                        // Same `y + l` maximum `estimate_duration_s` reads
+                        // from the retained notes; no `BmsonNote` is built.
+                        for n in raw_notes {
+                            let y = uint_val(item(Some(n), &["y"]), 0);
+                            let l = uint_val(item(Some(n), &["l"]), 0);
+                            scan_last_pulse = scan_last_pulse.max(y.saturating_add(l));
+                        }
+                        return Some(SoundChannel { name, notes: Vec::new() });
+                    }
+                    let notes: Vec<BmsonNote> = raw_notes
+                        .iter()
+                        .map(|n| BmsonNote {
+                            x: uint_val(item(Some(n), &["x"]), 0) as u32,
+                            y: uint_val(item(Some(n), &["y"]), 0),
+                            l: uint_val(item(Some(n), &["l"]), 0),
+                            c: bool_val(item(Some(n), &["c"]), false),
+                            up: bool_val(item(Some(n), &["up"]), false),
+                            vol: num_val(item(Some(n), &["vol"]), 0.0) as f32,
+                            pan: num_val(item(Some(n), &["pan"]), 0.0) as f32,
+                        })
+                        .collect();
                     (!notes.is_empty()).then_some(SoundChannel { name, notes })
                 })
                 .collect();
@@ -428,6 +463,8 @@ impl BmsonFile {
             timing_events,
             dir,
             chart_stem: String::new(),
+            scan,
+            scan_last_pulse,
         })
     }
 
@@ -554,14 +591,18 @@ impl BmsonFile {
 
     /// Upper bound on the song length for the song-list duration column.
     pub fn estimate_duration_s(&self) -> u32 {
-        let last = self
-            .sound_channels
-            .iter()
-            .flat_map(|c| c.notes.iter())
-            .map(|n| n.y.saturating_add(n.l))
-            .chain(self.lines.iter().flatten().copied())
-            .max()
-            .unwrap_or(0);
+        let notes_last = if self.scan {
+            self.scan_last_pulse
+        } else {
+            self.sound_channels
+                .iter()
+                .flat_map(|c| c.notes.iter())
+                .map(|n| n.y.saturating_add(n.l))
+                .max()
+                .unwrap_or(0)
+        };
+        let last = notes_last
+            .max(self.lines.iter().flatten().copied().max().unwrap_or(0));
         ((self.pulse_ms(last) + LEAD_IN_MS) / 1000.0).ceil() as u32
     }
 
@@ -616,8 +657,9 @@ impl BmsonFile {
     }
 
     /// Build the playable chart, its BGA timeline and the stem/slice bank.
-    /// The bank carries complete file bytes only; `AudioEngine::load_bank`
-    /// decodes each stem once and shares its PCM across all slices.
+    /// The bank carries complete file bytes only; `decode_bank` (on the
+    /// song-start worker) decodes each stem once, folds down only stems that
+    /// exceed the device's channel count, and shares its PCM across slices.
     pub fn build(&self, difficulty: Difficulty) -> Result<(Chart, BgaTimeline, SampleBank)> {
         if self.sound_channels.is_empty() {
             return Err(Error::Parse("bmson 谱面没有音轨".into()));

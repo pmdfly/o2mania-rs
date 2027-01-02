@@ -343,6 +343,16 @@ pub struct BmsFile {
     /// 谱面文件主名（不含扩展名），给「同目录同名封面」兜底使用；
     /// `parse` 系列没有路径，故为空串。
     pub chart_stem: String,
+    /// Scan-only: reuse the same line scan and Flow state, but do not build
+    /// `events`. Only the quantities `estimate_duration_s` needs are kept, so
+    /// the song-list scan never allocates one `BmsEvent` per object.
+    scan: bool,
+    scan_has_event: bool,
+    scan_last: u32,
+    /// (measure, position-in-measure, channel, object value). BPM definitions
+    /// are resolved when the duration is requested: a `#BPMxx` line may appear
+    /// after the message line that references it, exactly as in `load_fixed`.
+    scan_changes: Vec<(u32, f64, u16, u16)>,
 }
 
 /// Control-flow stack for `#RANDOM` and `#SWITCH` blocks. Directives are
@@ -512,7 +522,8 @@ impl BmsFile {
     }
 
     /// Playing a chart rolls its branches on each load, as BMS players do.
-    /// The song-list scan uses `load_fixed` (branch 1) so metadata is stable.
+    /// The song-list scan uses `load_scan` (deterministic branch 1, no events)
+    /// so metadata is stable without building a full chart for every song.
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_seeded(path, Self::seed_for(path))
     }
@@ -522,13 +533,14 @@ impl BmsFile {
     pub fn load_seeded(path: &Path, seed: u64) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        let mut f = Self::parse_seeded(&decode_text(&bytes), dir, Some(seed | 1));
+        let mut f = Self::parse_seeded(&decode_text(&bytes), dir, Some(seed | 1), false);
         f.chart_stem = path_stem(path);
         Ok(f)
     }
 
-    /// Same as `load` but branch blocks always take branch 1. Used by the
-    /// song-list scan so metadata (title, level, duration) never flickers.
+    /// Same as `load` but branch blocks always take branch 1, so metadata
+    /// (title, level, duration) never flickers. Used by the full-parse side of
+    /// the scan-equivalence test; playback uses `load` / `load_seeded`.
     pub fn load_fixed(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
@@ -537,16 +549,27 @@ impl BmsFile {
         Ok(f)
     }
 
+    /// Song-list scan entry: identical deterministic parse to `load_fixed`,
+    /// with `scan` set so `push_message` accumulates only the duration and
+    /// emptiness facts instead of retaining every `BmsEvent`.
+    pub fn load_scan(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let mut f = Self::parse_seeded(&decode_text(&bytes), dir, None, true);
+        f.chart_stem = path_stem(path);
+        Ok(f)
+    }
+
     /// Deterministic parse: branch blocks always take branch 1.
     pub fn parse(text: &str, dir: PathBuf) -> Self {
-        Self::parse_seeded(text, dir, None)
+        Self::parse_seeded(text, dir, None, false)
     }
 
     pub fn parse_random(text: &str, dir: PathBuf, seed: u64) -> Self {
-        Self::parse_seeded(text, dir, Some(seed))
+        Self::parse_seeded(text, dir, Some(seed), false)
     }
 
-    fn parse_seeded(text: &str, dir: PathBuf, seed: Option<u64>) -> Self {
+    fn parse_seeded(text: &str, dir: PathBuf, seed: Option<u64>, scan: bool) -> Self {
         let mut f = BmsFile {
             title: String::new(),
             artist: String::new(),
@@ -568,6 +591,10 @@ impl BmsFile {
             events: Vec::new(),
             dir,
             chart_stem: String::new(),
+            scan,
+            scan_has_event: false,
+            scan_last: 0,
+            scan_changes: Vec::new(),
         };
         let mut flow = match seed {
             Some(s) => Flow::seeded(s),
@@ -717,6 +744,21 @@ impl BmsFile {
             if channel != 2 && value == 0 && !allow_zero {
                 continue; // "00" = no object
             }
+            if self.scan {
+                // Same facts `estimate_duration_s` extracts from `events`,
+                // accumulated here so the events never have to exist.
+                self.scan_has_event = true;
+                self.scan_last = self.scan_last.max(measure);
+                if channel == 3 || channel == 8 {
+                    self.scan_changes.push((
+                        measure,
+                        index as f64 / count.max(1) as f64,
+                        channel,
+                        value,
+                    ));
+                }
+                continue;
+            }
             self.events.push(BmsEvent {
                 measure,
                 channel,
@@ -729,21 +771,42 @@ impl BmsFile {
         }
     }
 
+    /// Whether the chart has any message object. Scan-only has no `events`,
+    /// so the emptiness test used before adding a song to the list goes here.
+    pub fn has_notes(&self) -> bool {
+        if self.scan { self.scan_has_event } else { !self.events.is_empty() }
+    }
+
     /// Upper bound on the song length, for the song-list duration column.
     /// Tempo changes (channel 03 hex / 08 #BPMxx) are integrated exactly as
     /// `build` walks the events; stops and measure-length changes are still
     /// not folded in here (the real `Chart` is).
     pub fn estimate_duration_s(&self) -> u32 {
-        let last = self.events.iter().map(|e| e.measure).max().unwrap_or(0);
-        let mut changes: Vec<(u32, f64, f64)> = self.events.iter()
-            .filter(|e| e.measure <= last && (e.channel == 3 || e.channel == 8))
-            .filter_map(|e| {
-                let b = if e.channel == 3 { e.value as f64 }
-                        else { *self.bpm_defs.get(&e.value)? as f64 };
-                if b <= 0.0 { return None }
-                Some((e.measure, e.index as f64 / e.count.max(1) as f64, b))
-            })
-            .collect();
+        let last = if self.scan {
+            self.scan_last
+        } else {
+            self.events.iter().map(|e| e.measure).max().unwrap_or(0)
+        };
+        let mut changes: Vec<(u32, f64, f64)> = if self.scan {
+            self.scan_changes.iter()
+                .filter(|&&(m, _, _, _)| m <= last)
+                .filter_map(|&(m, pos, ch, v)| {
+                    let b = if ch == 3 { v as f64 }
+                            else { *self.bpm_defs.get(&v)? as f64 };
+                    (b > 0.0).then_some((m, pos, b))
+                })
+                .collect()
+        } else {
+            self.events.iter()
+                .filter(|e| e.measure <= last && (e.channel == 3 || e.channel == 8))
+                .filter_map(|e| {
+                    let b = if e.channel == 3 { e.value as f64 }
+                            else { *self.bpm_defs.get(&e.value)? as f64 };
+                    if b <= 0.0 { return None }
+                    Some((e.measure, e.index as f64 / e.count.max(1) as f64, b))
+                })
+                .collect()
+        };
         changes.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
         let mut bpm = self.bpm.max(1.0) as f64;
         let (mut m, mut pos, mut ms) = (0u32, 0.0f64, 0.0f64);
@@ -889,7 +952,8 @@ impl BmsFile {
     }
 
     /// A `SampleBank` of the `#WAVxx` files, keyed by the same base-36 id the
-    /// chart events carry. `AudioEngine::load_bank` decodes each one.
+    /// chart events carry. `decode_bank` decodes each one on the song-start
+    /// worker, folding down only those that exceed the device's channel count.
     pub fn sample_bank(&self) -> SampleBank {
         let mut bank = SampleBank {
             format: OjmFormat::M30,

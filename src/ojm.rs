@@ -42,8 +42,9 @@ impl OjmFormat {
 /// How to treat M30 `encryption_flag == 32`.
 ///
 /// open2jam and O2Game apply the `0412` XOR; RenderOJN's corpus work reports
-/// flag-32 packages as plain Ogg. Both readings exist in the wild, so the CLI
-/// exposes `ojninfo --m30-32-plain` for the rare package that fails to decode.
+/// flag-32 packages as plain Ogg. Both readings exist in the wild, so the
+/// caller can select `Plain32` for the rare package that fails to decode; the
+/// game itself always uses `Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M30Mode {
     Auto,
@@ -64,8 +65,9 @@ pub struct Sample {
 }
 
 /// bmson: one keysound id that plays a time window of a whole-file stem.
-/// `AudioEngine::load_bank` decodes the stem once and lets every slice share
-/// its PCM, so a 19-stem bmson chart does not duplicate decoded audio.
+/// `decode_bank` decodes the stem once (folded down only if it has more
+/// channels than the device) and lets every slice share its PCM, so a
+/// 19-stem bmson chart does not duplicate decoded audio.
 #[derive(Debug, Clone)]
 pub struct SampleSlice {
     /// Ref id of the stem in `SampleBank::samples`.
@@ -187,7 +189,7 @@ fn parse_m30(raw: &[u8], mode: M30Mode) -> Result<SampleBank> {
         }
         if !data.starts_with(b"OggS") {
             bank.warnings.push(format!(
-                "sample `{name}` (ref {ref_id}) did not decode to OggS; try ojninfo --m30-32-plain"
+                "sample `{name}` (ref {ref_id}) did not decode to OggS; M30 encryption_flag=32 may be the plain-Ogg variant"
             ));
         }
         bank.samples

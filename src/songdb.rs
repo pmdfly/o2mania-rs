@@ -367,9 +367,9 @@ fn from_file(path: &Path, library: &str) -> Option<SongEntry> {
     })
 }
 
-fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
-    let bms = BmsFile::load_fixed(path).ok()?;
-    if bms.events.is_empty() {
+fn from_bms_file(path: &Path, library: &str, scan: bool) -> Option<SongEntry> {
+    let bms = if scan { BmsFile::load_scan(path) } else { BmsFile::load_fixed(path) }.ok()?;
+    if !bms.has_notes() {
         return None;
     }
     let file_stem = path
@@ -409,8 +409,8 @@ fn from_bms_file(path: &Path, library: &str) -> Option<SongEntry> {
     })
 }
 
-fn from_bmson_file(path: &Path, library: &str) -> Option<SongEntry> {
-    let file = BmsonFile::load_fixed(path).ok()?;
+fn from_bmson_file(path: &Path, library: &str, scan: bool) -> Option<SongEntry> {
+    let file = if scan { BmsonFile::load_scan(path) } else { BmsonFile::load_fixed(path) }.ok()?;
     if file.sound_channels.is_empty() {
         return None;
     }
@@ -457,8 +457,9 @@ fn from_pt_file(
     library: &str,
     db: &DjmaxDb,
     paks: &[(PathBuf, PakArchive)],
+    scan: bool,
 ) -> Option<SongEntry> {
-    let pt = PtFile::load(path).ok()?;
+    let pt = if scan { PtFile::load_scan(path) } else { PtFile::load(path) }.ok()?;
     let file_stem = path
         .file_stem()
         .map(|n| n.to_string_lossy().into_owned())
@@ -488,7 +489,7 @@ fn make_pt_entry(
     eyecatch_pak: Option<String>,
     mini_eyecatch_pak: Option<String>,
 ) -> Option<SongEntry> {
-    if pt.tracks.iter().all(|t| t.notes.is_empty()) {
+    if !pt.has_notes() {
         return None;
     }
     let stem = parse_stem(&file_stem);
@@ -551,9 +552,10 @@ fn from_pak_pt(
     library: &str,
     db: &DjmaxDb,
     paks: &[(PathBuf, PakArchive)],
+    scan: bool,
 ) -> Option<SongEntry> {
     let bytes = pak.read(entry).ok()?;
-    let pt = PtFile::from_bytes(&bytes).ok()?;
+    let pt = if scan { PtFile::from_bytes_scan(&bytes) } else { PtFile::from_bytes(&bytes) }.ok()?;
     let internal = entry.name.replace('\\', "/");
     let file_name = internal.rsplit('/').next().unwrap_or(&internal);
     let file_stem = file_name.strip_suffix(".pt")
@@ -600,8 +602,8 @@ fn from_pak_pt(
 /// VOS: one file carries its own metadata, 17 channels of notes and the SMF
 /// tempo map. Unlike DJMAX there is no external resource directory to match,
 /// so every `.vos` in a library is directly playable.
-fn from_vos_file(path: &Path, library: &str) -> Option<SongEntry> {
-    let vos = VosFile::load(path).ok()?;
+fn from_vos_file(path: &Path, library: &str, scan: bool) -> Option<SongEntry> {
+    let vos = if scan { VosFile::load_scan(path) } else { VosFile::load(path) }.ok()?;
     let file_stem = path
         .file_stem()
         .map(|n| n.to_string_lossy().into_owned())
@@ -637,12 +639,16 @@ fn from_vos_file(path: &Path, library: &str) -> Option<SongEntry> {
 
 /// One directory entry -> its song. Split out of `walk` so the top level can
 /// hand each entry (subdirectory or file) to an independent worker.
+/// `scan=true` uses the note-less scan entries; `false` is the full parse,
+/// used only by the scan-equivalence tests to prove both produce the same
+/// `SongEntry`.
 fn song_from_path(
     p: &Path,
     library: &str,
     db: &DjmaxDb,
     paks: &[(PathBuf, PakArchive)],
     song_lib: bool,
+    scan: bool,
 ) -> Option<SongEntry> {
     let e = p.extension().and_then(|x| x.to_str())?;
     if e.eq_ignore_ascii_case("ojn") {
@@ -651,15 +657,15 @@ fn song_from_path(
         || e.eq_ignore_ascii_case("bme")
         || e.eq_ignore_ascii_case("bml")
     {
-        from_bms_file(p, library)
+        from_bms_file(p, library, scan)
     } else if e.eq_ignore_ascii_case("bmson") {
-        from_bmson_file(p, library)
+        from_bmson_file(p, library, scan)
     } else if e.eq_ignore_ascii_case("pt") {
-        from_pt_file(p, library, db, paks)
+        from_pt_file(p, library, db, paks, scan)
     } else if e.eq_ignore_ascii_case("vos") || e.eq_ignore_ascii_case("vow") {
         // `.vow` is VOS Creator's own output (VOS022 / VOS006);
         // the game reads both extensions from Album/.
-        from_vos_file(p, library)
+        from_vos_file(p, library, scan)
     } else if song_lib {
         // The headless core has no rodio decoder and never scans song libs.
         #[cfg(feature = "game")]
@@ -747,7 +753,7 @@ fn walk_parallel(
                         cv.notify_all();
                     }
                 } else if job.depth <= depth_cap {
-                    if let Some(song) = song_from_path(&job.path, library, db, paks, song_lib) {
+                    if let Some(song) = song_from_path(&job.path, library, db, paks, song_lib, true) {
                         local.push(song);
                     }
                 }
@@ -795,11 +801,35 @@ pub fn parallel_jobs<T: Send, R: Send, F: Fn(&T) -> R + Sync>(jobs: Vec<T>, f: F
         .collect()
 }
 
+/// One-off profiling result. `pak_prep_ms` is the whole "read every pak into
+/// memory + parse its index + load/merge the DJMAX song tables" setup; `total_ms`
+/// is the complete scan including the directory walk and every `.pt` parse.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanTiming {
+    pub pak_prep_ms: f64,
+    pub total_ms: f64,
+}
+
 pub fn scan(dir: &Path, library: &str, song_lib: bool) -> Vec<SongEntry> {
+    scan_impl(dir, library, song_lib, false).0
+}
+
+/// One-off measurement entry point. Production `scan` passes `timed=false`,
+/// so no clock read happens on the normal path.
+pub fn scan_timed(dir: &Path, library: &str, song_lib: bool) -> (Vec<SongEntry>, ScanTiming) {
+    let (songs, t) = scan_impl(dir, library, song_lib, true);
+    (songs, t.unwrap_or_default())
+}
+
+fn scan_impl(dir: &Path, library: &str, song_lib: bool, timed: bool)
+    -> (Vec<SongEntry>, Option<ScanTiming>)
+{
+    let t0 = timed.then(std::time::Instant::now);
     let mut songs = Vec::new();
     // A song library has no paks or DJMAX tables; skip that setup entirely.
     let paks = if song_lib { Vec::new() } else { scan_paks(dir) };
     let db = if song_lib { DjmaxDb::default() } else { DjmaxDb::load_near_with(dir, &paks) };
+    let pak_prep_ms = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
     walk_parallel(dir, library, &db, &paks, song_lib, &mut songs);
     // XIP2 paks are read in place, exactly like the original client: every
     // `.pt` inside becomes a playable song without unpacking anything. Each
@@ -812,8 +842,136 @@ pub fn scan(dir: &Path, library: &str, song_lib: bool) -> Vec<SongEntry> {
                 .map(move |e| (path, pak, e)))
             .collect();
     let found = parallel_jobs(pt_jobs, |&(path, pak, e)| {
-        from_pak_pt(path.as_path(), pak, e, library, &db, &paks)
+        from_pak_pt(path.as_path(), pak, e, library, &db, &paks, true)
     });
     songs.extend(found.into_iter().flatten());
-    songs
+    let timing = t0.map(|t| ScanTiming {
+        pak_prep_ms: pak_prep_ms.unwrap_or(0.0),
+        total_ms: t.elapsed().as_secs_f64() * 1000.0,
+    });
+    (songs, timing)
+}
+
+
+/// One-off measurement of how much of a rescan is the pak preparation step.
+/// Run with `cargo test --no-default-features scan_paks_share_report -- --nocapture`.
+/// It is a measurement, not an assertion: fixture paks are small, so the share
+/// here is a lower bound on a real DJMAX library.
+#[cfg(test)]
+mod scan_paks_share_report {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn measure_pak_prep_share() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for rel in ["real", "discstock_pak", "multipak", ""] {
+            let dir = if rel.is_empty() { base.clone() } else { base.join(rel) };
+            if !dir.is_dir() { continue; }
+            let (songs, t) = scan_timed(&dir, "timing", false);
+            let share = if t.total_ms > 0.0 { t.pak_prep_ms / t.total_ms * 100.0 } else { 0.0 };
+            eprintln!(
+                "SCAN_TIMING dir={} pak_prep_ms={:.3} total_ms={:.3} share={:.1}% songs={}",
+                rel, t.pak_prep_ms, t.total_ms, share, songs.len());
+        }
+    }
+}
+
+/// The song-list scan must produce exactly the same `SongEntry` as a full
+/// parse, even though scan-only retains no note objects. Every format with a
+/// fixture is checked against its own full parse.
+#[cfg(test)]
+mod scan_only_equivalence {
+    use super::*;
+    use crate::djmax::scan_paks;
+    use std::path::PathBuf;
+
+    fn fixture(rel: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(rel)
+    }
+
+    fn same(path: &Path, db: &DjmaxDb, paks: &[(PathBuf, PakArchive)], song_lib: bool) {
+        let full = song_from_path(path, "eq", db, paks, song_lib, false);
+        let scan = song_from_path(path, "eq", db, paks, song_lib, true);
+        assert_eq!(format!("{full:?}"), format!("{scan:?}"), "{}", path.display());
+    }
+
+    #[test]
+    fn vos_and_ojn_are_identical() {
+        let db = DjmaxDb::default();
+        let paks = Vec::new();
+        for rel in [
+            "example.vos",
+            "example_rank.vos",
+            "example_tempo.vos",
+            "example_vos006.vos",
+            "example_vos022.vos",
+            "real_vos/Contra.vos",
+            "real_vos/salamander(沙罗曼蛇)super ver.vos",
+        ] {
+            let path = fixture(rel);
+            if path.is_file() {
+                same(&path, &db, &paks, false);
+            }
+        }
+        let ojn = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/songs/london_bridge/london_bridge.ojn");
+        if ojn.is_file() {
+            same(&ojn, &db, &paks, false);
+        }
+    }
+
+    #[test]
+    fn pt_on_disk_is_identical() {
+        let dir = fixture("real");
+        let paks = scan_paks(&dir);
+        let db = DjmaxDb::load_near_with(&dir, &paks);
+        for name in ["ai_5k.pt", "ai_5kMX.pt", "ai_7k.pt", "ai_7kMX.pt"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                same(&path, &db, &paks, false);
+            }
+        }
+    }
+
+    #[test]
+    fn pt_inside_pak_is_identical() {
+        let dir = fixture("discstock_pak");
+        let paks = scan_paks(&dir);
+        let db = DjmaxDb::load_near_with(&dir, &paks);
+        for (path, pak) in &paks {
+            for e in pak.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".pt")) {
+                let full = from_pak_pt(path, pak, e, "eq", &db, &paks, false);
+                let scan = from_pak_pt(path, pak, e, "eq", &db, &paks, true);
+                assert_eq!(format!("{full:?}"), format!("{scan:?}"), "{} / {}", path.display(), e.name);
+            }
+        }
+    }
+
+    /// BMS / bmson fixtures live in memory in the other test files; write the
+    /// same minimal shapes to a temp file so both parse paths see real bytes.
+    #[test]
+    fn bms_and_bmson_are_identical() {
+        let db = DjmaxDb::default();
+        let paks = Vec::new();
+        let dir = std::env::temp_dir().join("o2mania_scan_eq");
+        let _ = std::fs::create_dir_all(&dir);
+        let bms = dir.join("eq.bms");
+        let bmson = dir.join("eq.bmson");
+        std::fs::write(&bms,
+            "#TITLE Scan Eq\n#ARTIST A\n#GENRE Test\n#BPM 140\n#PLAYLEVEL 3\n#WAV01 a.ogg\n#BPM01 180\n#00111:01\n#00203:80\n#00308:0101\n").unwrap();
+        std::fs::write(&bmson, r#"{"version":"1.0.0","info":{"title":"Scan Eq","artist":"A","genre":"Test","level":3,"init_bpm":140.0,"resolution":240},"sound_channels":[{"name":"a.ogg","notes":[{"x":0,"y":0,"c":false},{"x":1,"y":960,"l":240,"c":false}]}],"bpm_events":[{"y":480,"bpm":180.0}],"lines":[{"y":0},{"y":960}]}"#).unwrap();
+        same(&bms, &db, &paks, false);
+        same(&bmson, &db, &paks, false);
+        // `#BPMxx` declared AFTER the channel-08 message that references it:
+        // scan_changes stores the raw object value and resolves bpm_defs only
+        // when the duration is requested, exactly like the full parse.
+        let late = dir.join("eq_late_bpm.bms");
+        std::fs::write(&late,
+            "#TITLE Late Bpm\n#BPM 140\n#PLAYLEVEL 3\n#WAV01 a.ogg\n#00111:01\n#00308:0101\n#BPM01 180\n").unwrap();
+        same(&late, &db, &paks, false);
+        let _ = std::fs::remove_file(&bms);
+        let _ = std::fs::remove_file(&bmson);
+        let _ = std::fs::remove_file(&late);
+    }
 }

@@ -760,8 +760,10 @@ fn draw_chart_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin,
 }
 
 /// Modal panel for queued background work (library scan, replay scan,
-/// export, import preparation). `done`/`total` come from the worker; a zero
-/// total means the size is not known yet, so no fake progress bar is drawn.
+/// export, import preparation, song start). `done`/`total` come from the
+/// worker: only the jobs that report a real total (import preparation, replay
+/// scan) get a determinate bar. A zero total means the size is NOT known, so
+/// the panel shows a moving Busy Indicator instead of a fake progress bar.
 fn draw_bg_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp: Viewport) {
     let Some(job) = app.bg_jobs.first() else { return };
     backdrop(hits, vp);
@@ -776,10 +778,27 @@ fn draw_bg_progress(out: &mut Frame, hits: &mut Hits, app: &App, skin: &Skin, vp
     let total = job.total.load(std::sync::atomic::Ordering::Relaxed);
     let text = if total > 0 { format!("{done} / {total}") } else { "处理中…".to_string() };
     label(out, &text, x + 20.0, y + 78.0, TXT_SMALL, skin.dim);
+    let track_w = w - 40.0;
+    rect(out, x + 20.0, y + 100.0, track_w, 14.0, skin.field);
     if total > 0 {
+        // Determinate: the worker knows its step count and advances `done`
+        // once per step (classification entries / replay files).
         let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-        rect(out, x + 20.0, y + 100.0, w - 40.0, 14.0, skin.field);
-        rect(out, x + 20.0, y + 100.0, (w - 40.0) * frac, 14.0, skin.accent);
+        rect(out, x + 20.0, y + 100.0, track_w * frac, 14.0, skin.accent);
+    } else {
+        // Indeterminate: a fixed-width accent block sweeps the track back and
+        // forth. No progress is implied, so a stalled or slow worker cannot
+        // make a bar sit at a misleading percentage. The modal already owes
+        // a frame every gate while `bg_jobs` is non-empty, so this animates.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let phase = (t / 1.4) % 1.0;
+        let tri = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 };
+        let bw = track_w * 0.28;
+        let bx = x + 20.0 + (track_w - bw) * tri as f32;
+        rect(out, bx, y + 100.0, bw, 14.0, skin.accent);
     }
 }
 
@@ -1886,21 +1905,29 @@ fn draw_settings(
     volume_row(out, hits, "按键音音量", app.config.key_volume, 1, ry(1.0), x, row_w, skin);
     volume_row(out, hits, "背景音音量", app.config.bg_volume, 2, ry(2.0), x, row_w, skin);
 
-    // 判定偏移：整数毫秒，接受 -500 .. 500。
+    // 两条独立偏移，整数毫秒，各接受 -500 .. 500。判定偏移改音频 / 判定时钟，
+    // 显示偏移只平移音符绘制时刻；两者不共用一行说明，所以不新增行高。
     let y_offset = ry(3.0);
     let offset_text = format!("{:+.0}", app.config.offset_ms);
     let off_shown = edit_text(app, EditField::Offset).unwrap_or(offset_text.as_str());
     let off_focused = matches!(&app.edit, Some((EditField::Offset, _)));
     label(out, "判定偏移", x, baseline(y_offset), TXT_SMALL, skin.text);
     edit_box(
-        out, hits, [x + 160.0, y_offset, 160.0, SET_H], off_shown, "-500 ~ 500",
+        out, hits, [x + 110.0, y_offset, 110.0, SET_H], off_shown, "-500 ~ 500",
         off_focused, Action::FocusOffset, skin, None,
     );
-    label(out, "毫秒（整数 -500 ~ 500）", x + 336.0, baseline(y_offset), TXT_SMALL, skin.dim);
+    let disp_text = format!("{:+.0}", app.config.display_offset_ms);
+    let disp_shown = edit_text(app, EditField::DisplayOffset).unwrap_or(disp_text.as_str());
+    let disp_focused = matches!(&app.edit, Some((EditField::DisplayOffset, _)));
+    label(out, "显示偏移", x + 236.0, baseline(y_offset), TXT_SMALL, skin.text);
+    edit_box(
+        out, hits, [x + 306.0, y_offset, 110.0, SET_H], disp_shown, "-500 ~ 500",
+        disp_focused, Action::FocusDisplayOffset, skin, None,
+    );
     // 默认玩家名：保存回放时写回 settings.ini 作下次默认值。
     let name_shown = edit_text(app, EditField::PlayerName).unwrap_or(&app.config.player_name);
     let name_focus = matches!(&app.edit, Some((EditField::PlayerName, _)));
-    label(out, "默认玩家名", x + 520.0, baseline(y_offset), TXT_SMALL, skin.text);
+    label(out, "默认玩家名", x + 440.0, baseline(y_offset), TXT_SMALL, skin.text);
     edit_box(
         out, hits, [x + 620.0, y_offset, 200.0, SET_H], name_shown, "留空则不显示",
         name_focus, Action::FocusPlayerName, skin, None,
@@ -1983,9 +2010,14 @@ fn draw_settings(
     let y_show = y_fps + SET_GAP;
     label(out, "帧率显示", x, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.show_fps { "显示" } else { "隐藏" }, [x + 120.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.show_fps, Action::ToggleShowFps, skin, mouse);
-    // 调试模式占该行中间空档，左右都不新增行高；仅当前会话有效，重启即关。
-    label(out, "调试模式", x + 240.0, baseline(y_show), TXT_SMALL, skin.text);
-    toggle_button(out, hits, if app.config.debug_log { "开" } else { "关" }, [x + 330.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.debug_log, Action::ToggleDebugLog, skin, mouse);
+    // 调试日志分级占该行中间空档，左右都不新增行高；仅当前会话有效，重启即关。
+    label(out, "调试日志", x + 240.0, baseline(y_show), TXT_SMALL, skin.text);
+    let dl = ["关", "基础", "详细"][(app.config.debug_level as usize).min(2)];
+    toggle_button(out, hits, dl, [x + 330.0, y_show, 96.0, SET_H],
+        TXT_SMALL, app.config.debug_level != 0, Action::ToggleDebugLog, skin, mouse);
+    // 自动校准占同一行中间空档：武装下一局采集命中偏差，不新增行高。
+    toggle_button(out, hits, "自动校准", [x + 440.0, y_show, 108.0, SET_H],
+        TXT_SMALL, app.config.autosync_arm, Action::AutosyncOffset, skin, mouse);
     // BGA 开关占同一行右半，列坐标与上方「垂直同步」一致，不新增行高。
     label(out, "播放 BGA", x + 560.0, baseline(y_show), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.play_bga { "开" } else { "关" }, [x + 660.0, y_show, 96.0, SET_H], TXT_SMALL, app.config.play_bga, Action::TogglePlayBga, skin, mouse);
@@ -2038,8 +2070,10 @@ fn draw_settings(
     label(out, "合唱", x + 596.0, baseline(y_midi), TXT_SMALL, skin.text);
     toggle_button(out, hits, if app.config.midi_chorus { "开" } else { "关" }, [x + 660.0, y_midi, 96.0, SET_H], TXT_SMALL, app.config.midi_chorus, Action::ToggleMidiChorus, skin, mouse);
         label(out, &format!("配置保存在 {}", crate::settings::path().display()), x, h - 46.0, TXT_SMALL, skin.dim);
-    if app.config.debug_log {
-        label(out, &format!("性能数据写入 {}（仅帧时间等数值，不含歌曲名或路径）", crate::settings::log_path().display()), x, h - 62.0, TXT_SMALL, skin.dim);
+    if app.config.debug_level != 0 {
+        label(out, &format!("{}性能数据写入 {}（仅数值，不含歌曲名或路径）",
+            if app.config.debug_level == 1 { "基础" } else { "详细" },
+            crate::settings::log_path().display()), x, h - 62.0, TXT_SMALL, skin.dim);
     }
     if let Some(err) = crate::game::notice_text(app) {
         center(out, err, h - 78.0, TXT_SMALL, skin.error);
@@ -2702,7 +2736,11 @@ fn draw_play(
     };
     let tone = |lane: usize| skin.lane_color(lane % LANE_COUNT);
     let score = &play.scores[zone];
+    // `now` stays on the judgement / chart clock: press_ms, release_ms,
+    // hit_fx, last_judge_ms, the lead-in countdown and the progress bar are
+    // all stamped on it. Display lag shifts ONLY the geometry clock below.
     let now = play.now_ms;
+    let draw_now = play.draw_now_ms();
     // 社区实测：BPM × speed × T(秒) ≈ 275，T 是音符从出现到判定线的耗时。
     // 原版按谱面坐标绘制：可见窗口恒为 (275/240)/speed 小节，即固定像素/
     // 小节；speed 只改这个比例，不改 now_ms，音乐与判定恒按真实时间。
@@ -2714,16 +2752,16 @@ fn draw_play(
     let speed_f64 = play.speeds[zone].max(0.01) as f64;
     let window_measures = SCROLL_CONSTANT / 240.0 / speed_f64;
     // 音符高度、判定线高度为原尺寸的 66%，再随窗口高度线性放大（取整）；
-    // 判定线仍以 judge_line 为中心，判定点 y_at(now) 也落在 judge_line，
+    // 判定线仍以 judge_line 为中心，判定点 y_at(draw_now) 也落在 judge_line，
     // 所以放大后判定点依旧在判定线正中。
     let note_h = (skin.note_height * 0.66 * (vp.h / BASE_H)).round().max(1.0);
-    // 判定线中心 == 判定点：判定线矩形以 judge_line 为中心绘制，y_at(now)
+    // 判定线中心 == 判定点：判定线矩形以 judge_line 为中心绘制，y_at(draw_now)
     // 也落在 judge_line。两者共用一个基准，改 judge_y_offset / note_height
     // 时不会分叉；l.judge_y 只作为判定线下方键帽、血条等的布局基准。
     let judge_line = l.judge_y - note_h;
     let px_per_measure = (judge_line as f64 - l.top as f64) / window_measures;
-    let pos_now = play.chart.chart_pos(now);
-    let visual_pos = |t: f64| play.chart.visual_delta(now, t);
+    let pos_now = play.chart.chart_pos(draw_now);
+    let visual_pos = |t: f64| play.chart.visual_delta(draw_now, t);
     let y_at = |t: f64| -> f32 {
         (judge_line as f64 - visual_pos(t) * px_per_measure) as f32
     };
@@ -2741,7 +2779,7 @@ fn draw_play(
     };
     // visual_delta 对 t1 单调，二分反解像素窗口对应的时间边界。
     let time_for_visual = |v: f64| -> f64 {
-        let mut lo = now - play.chart.duration_ms - 10_000.0;
+        let mut lo = draw_now - play.chart.duration_ms - 10_000.0;
         let mut hi = play.chart.duration_ms + 10_000.0;
         for _ in 0..48 {
             let mid = (lo + hi) * 0.5;
@@ -2882,8 +2920,8 @@ fn draw_play(
         }
     }
 
-    // 判定线与键帽。判定线以 judge_line 为中心，即 y_at(now) 的落点；
-    // 判定时刻由 chart_delta 的时间基准决定，绘制不再另加偏移。
+    // 判定线与键帽。判定线以 judge_line 为中心，即 y_at(draw_now) 的落点；
+    // 判定时刻仍由 chart_delta 的时间基准决定，只有几何时钟带显示偏移。
     // 闪烁周期 1s、强度更大、更透。
     let blink = 0.25 + 0.70 * (0.5 + 0.5 * (now as f64 / 1000.0 * std::f64::consts::TAU).sin());
     rect(

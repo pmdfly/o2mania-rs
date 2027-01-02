@@ -119,9 +119,11 @@ pub fn chart_present(libraries: &[Library], f: &ReplayFile) -> bool {
             if md.len() == f.chart.size && partial_fingerprint(&p) == f.chart.fingerprint {
                 return true;
             }
-            // Same resolved relative path but different bytes: prefer the
-            // content mismatch to a silent substitute chart.
-            if md.len() == f.chart.size { return false; }
+            // Same resolved relative path but different bytes: no silent
+            // substitute from this root. Another enabled library may still
+            // hold the exact chart, so keep looking instead of rejecting
+            // on the first mismatch (nested roots resolve the same rel to
+            // different files).
         }
     }
     false
@@ -227,8 +229,12 @@ pub fn song_present(ctx: &ImportCtx, f: &ReplayFile) -> bool {
             if md.len() == f.chart.size && partial_fingerprint(&p) == f.chart.fingerprint {
                 // When the song table knows this chart, its companion files
                 // (OJM / keysounds / eyecatch / ...) must all be present too.
-                return ctx.songs.iter().find(|s| s.path == p)
-                    .map_or(true, |s| song_files(s).iter().all(|q| q.is_file()));
+                // A missing companion here does not rule out another library
+                // root holding the same chart with its files intact.
+                if ctx.songs.iter().find(|s| s.path == p)
+                    .map_or(true, |s| song_files(s).iter().all(|q| q.is_file())) {
+                    return true;
+                }
             }
         }
     }
@@ -273,8 +279,15 @@ fn unique_path(p: &Path) -> PathBuf {
 pub fn find_duplicate(ctx: &ImportCtx, files: &[PathBuf]) -> Option<usize> {
     for p in files {
         for lib in ctx.libraries.iter().filter(|l| l.enabled) {
-            if game::path_under(&lib.path, p) { return ctx.songs.iter()
-                .position(|s| s.path == *p || song_files(s).contains(p)); }
+            if game::path_under(&lib.path, p) {
+                // A nested library may cover p without the song table having
+                // an entry for it; fall through to the size + fingerprint
+                // check instead of returning None from the first match.
+                if let Some(i) = ctx.songs.iter()
+                    .position(|s| s.path == *p || song_files(s).contains(p)) {
+                    return Some(i);
+                }
+            }
         }
     }
     let sizes: Vec<u64> = files.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).collect();
@@ -511,9 +524,16 @@ fn relativise_generated(dir: &Path) {
 }
 
 /// Create or reuse a library for song import. `dir` already exists on disk.
+/// With nested libraries, match the requested kind and the most specific
+/// (deepest) covering root: a Song folder under a Chart library must not be
+/// attributed to that Chart library just because it comes first in the list.
 pub fn ensure_library(app: &mut App, dir: &Path, kind: LibraryKind) -> bool {
-    if let Some(l) = app.libraries.iter_mut().find(|l| game::path_under(&l.path, dir)) {
-        if !l.enabled { l.enabled = true; }
+    let idx = app.libraries.iter().enumerate()
+        .filter(|(_, l)| l.kind == kind && game::path_under(&l.path, dir))
+        .max_by_key(|(_, l)| crate::library::resolve(&l.path).components().count())
+        .map(|(i, _)| i);
+    if let Some(i) = idx {
+        if !app.libraries[i].enabled { app.libraries[i].enabled = true; }
         return false;
     }
     let mut l = Library::new(dir.to_path_buf());

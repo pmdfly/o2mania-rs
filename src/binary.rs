@@ -345,9 +345,9 @@ pub fn decode_text_with(bytes: &[u8], enc: TextEncoding) -> String {
 /// mojibake" symptom. Deciding once per file lets the long fields carry the
 /// short ones, and applying it uniformly keeps a song's metadata consistent.
 ///
-/// `ojninfo --encoding` short-circuits the guess. On a score tie GBK wins
+/// `set_text_encoding` short-circuits the guess. On a score tie GBK wins
 /// (candidate order), which is right for Chinese libraries; Korean libraries
-/// can be inspected with `ojninfo --encoding euc-kr`.
+/// rely on the hangul / kana scoring to select EUC-KR instead.
 pub fn detect_encoding(fields: &[&[u8]]) -> TextEncoding {
     let forced = current_encoding();
     if forced != TextEncoding::Auto {

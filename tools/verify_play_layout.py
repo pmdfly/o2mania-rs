@@ -270,8 +270,18 @@ def check_ui_controls(check):
           "mouse key-cap click code is still present")
     check("mouse_lane" not in main_src and "self.lane_events" not in main_src,
           "lane edge staging vector is still present")
-    check("use o2mania_rs::draw::{BgaImage, Viewport};" in main_src,
-          "main.rs draw import is not back to the plain pair")
+    check("use o2mania_rs::draw::{BgaImage, Draw, Viewport};" in main_src,
+          "main.rs draw import lost BgaImage / Draw / Viewport")
+    # Startup white flash: one Clear frame is submitted both right after the
+    # GPU comes up and immediately after the window is shown.
+    check("fn paint_startup_bg(&mut self)" in main_src and
+          main_src.count("self.paint_startup_bg();") == 2,
+          "startup background clear is missing")
+    show = main_src.index("w.set_visible(true);")
+    check(show < main_src.index("self.paint_startup_bg();", show),
+          "background clear does not follow ShowWindow in the same callback")
+    check("gfx.draw(&[Draw::Clear(bg)]," in main_src,
+          "startup clear frame is not a background-only draw")
     check("pending.lane_events.extend(batch.lane_events);" not in main_src,
           "accumulate still stages lane edges")
     check("self.pending_input.lane_events" in main_src,

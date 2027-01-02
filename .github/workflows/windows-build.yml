@@ -32,10 +32,6 @@ jobs:
         shell: pwsh
         run: cargo build --release --bin o2mania-rs
 
-      - name: Build headless inspector
-        shell: pwsh
-        run: cargo build --release --no-default-features --bin ojninfo
-
       - name: Verify embedded icon
         shell: pwsh
         run: |
@@ -56,7 +52,6 @@ jobs:
           $dist = 'dist\o2mania-rs-windows-x86_64'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item 'target\release\o2mania-rs.exe' $dist
-          Copy-Item 'target\release\ojninfo.exe' $dist
           # assets/di.csv is the editable DJMAX song table (artist / genre /
           # level / BPM); the same bytes are embedded in the exe as a fallback.
           Copy-Item -Recurse -Force 'assets' "$dist\assets"

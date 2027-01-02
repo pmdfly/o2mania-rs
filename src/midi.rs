@@ -120,6 +120,15 @@ mod sys {
 
     pub struct Out(HMIDIOUT);
 
+    // The handle is opened with CALLBACK_NULL (see `Out::open`): no callback,
+    // no window message, no instance data and therefore no thread affinity.
+    // WinMM's short/long message, reset and close entry points are callable
+    // from any thread, and `Out` is owned exclusively by one `MidiPlayer`
+    // inside one `Play`. Marking it Send lets the whole prepared `Play` move
+    // from the song-start worker back to the UI thread; the handle is only
+    // ever used again on that thread.
+    unsafe impl Send for Out {}
+
     impl Out {
         pub fn open(id: u32) -> Option<Self> {
             let mut h = unsafe { std::mem::zeroed::<HMIDIOUT>() };

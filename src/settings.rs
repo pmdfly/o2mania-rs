@@ -54,8 +54,12 @@ impl FieldPosition {
 /// reference or use `..Settings::default()`, neither of which needs `Copy`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// Audio/visual offset in milliseconds.
+    /// Audio / judgement-clock offset in milliseconds. The display lag is
+    /// calibrated separately; see `display_offset_ms`.
     pub offset_ms: f64,
+    /// Display-only lag in milliseconds. Advances the note drawing clock
+    /// without touching judgement, input stamping or replay input streams.
+    pub display_offset_ms: f64,
     pub master_volume: f32,
     /// Note scroll speed multiplier.
     pub scroll_speed: f32,
@@ -78,7 +82,8 @@ pub struct Settings {
     pub show_fps: bool,
     /// 播放界面是否播放 BGA（含视频背景）；设置页开关，立即生效。
     pub play_bga: bool,
-    // 调试模式刻意不在这里：它只活在当前会话的 Config 中，不进 settings.ini。
+    // 调试日志分级与自动校准武装都刻意不在这里：它们只活在当前会话的
+    // Config 中，不进 settings.ini。
     /// 弹奏区（轨道及两侧竖条、判定/连击文字、特效）的水平位置。
     pub field_position: FieldPosition,
     /// 系统 MIDI 输出端口名（原版 `[Config] MidiPort`）：VOS 谱面用它发声。
@@ -102,6 +107,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             offset_ms: 0.0,
+            display_offset_ms: 0.0,
             master_volume: 1.0,
             scroll_speed: 1.0,
             judge_mode: JudgeMode::O2Jam,
@@ -184,8 +190,10 @@ pub fn serialize(s: &Settings) -> String {
         "; o2mania-rs 设置与曲库\n\
          ; 修改后重启游戏生效；音量用百分比，开关用 1/0；BGA 不透明度见 skin.ini。\n\
          [设置]\n\
-         ; 音画 / 判定偏移，单位毫秒（-500 ~ 500）\n\
+         ; 音频 / 判定偏移，单位毫秒（-500 ~ 500）\n\
          offset_ms = {:.2}\n\
+         ; 显示偏移，单位毫秒（-500 ~ 500）；只改音符绘制时刻，不改判定\n\
+         display_offset_ms = {:.2}\n\
          ; 主音量\n\
          master_volume = {:.0}%\n\
          ; 按键音音量\n\
@@ -218,6 +226,7 @@ pub fn serialize(s: &Settings) -> String {
          ; 回放默认玩家名\n\
          player_name = {}\n",
         s.offset_ms,
+        s.display_offset_ms,
         s.master_volume * 100.0,
         s.key_volume * 100.0,
         s.bg_volume * 100.0,
@@ -263,6 +272,11 @@ pub fn parse(text: &str) -> Settings {
                     s.offset_ms = x.clamp(-500.0, 500.0);
                 }
             }
+            "display_offset_ms" => {
+                if let Ok(x) = v.trim_start_matches('+').parse::<f64>() {
+                    s.display_offset_ms = x.clamp(-500.0, 500.0);
+                }
+            }
             "master_volume" => {
                 if let Some(x) = pct(v) { s.master_volume = x; }
             }
@@ -299,7 +313,8 @@ pub fn parse(text: &str) -> Settings {
             "vsync" => s.vsync = flag(v, s.vsync),
             "show_fps" => s.show_fps = flag(v, s.show_fps),
             "play_bga" => s.play_bga = flag(v, s.play_bga),
-            // 旧版本写下的 `debug_log` 行落进 `_ => {}`，被静默忽略。
+            // 会话态的 debug_level / autosync_arm 不写进 ini；旧版本写下的
+            // `debug_log` 行也落进 `_ => {}`，被静默忽略。
             "field_position" => {
                 if let Ok(x) = v.parse::<usize>() {
                     s.field_position = FieldPosition::from_index(x);
@@ -398,8 +413,3 @@ pub fn save_hidden_songs(paths: &[std::path::PathBuf]) -> std::io::Result<()> {
     std::fs::write(hidden_path(), s)
 }
 
-pub fn clear_hidden_under(root: &std::path::Path) {
-    let keep: Vec<std::path::PathBuf> = load_hidden_songs().into_iter()
-        .filter(|p| !p.starts_with(root)).collect();
-    let _ = save_hidden_songs(&keep);
-}

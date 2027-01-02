@@ -8,6 +8,12 @@
 //! eight-layer `Source` chain for every hit, and every old player kept feeding
 //! silence into the mixer forever -- that is what made notes stutter mid-song.
 //!
+//! When a decoded sample has MORE channels than the output device it is folded
+//! down on the worker (see `downmix`); narrower sources keep their own channel
+//! count and rodio pads them in the playback chain. `SharedSamples` reads by
+//! FRAME with an independent channel counter, so rate changes never swap or
+//! smear channels.
+//!
 //! O2Mania 1.4.2 (`0x45d970`) splits playback in two:
 //! * channels 2..8 (the 7 playable lanes) use three rotating voice slots per
 //!   lane (`0xa0fc` slot index, `0xa0f0`/`0xa0f6` ref tags, channel id
@@ -70,8 +76,143 @@ impl Voice {
     }
 }
 
+/// The decoded half of `load_bank`: pure data, Send, produced on the
+/// song-start worker. Installing it is one HashMap move on the UI thread.
+pub struct DecodedBank {
+    pub(crate) samples: HashMap<u32, DecodedSample>,
+    pub misses: Vec<u32>,
+    pub bgm_ref: Option<u32>,
+    pub bgm_seconds: f64,
+}
+
+/// What `Play::new` would do to the audio engine. It records the three setter
+/// calls and decodes the bank in place, so the whole function can run on a
+/// worker even though `AudioEngine` itself cannot cross threads.
+pub struct AudioPrep {
+    pub pitch_locked: bool,
+    pub rate: f32,
+    pub muted: bool,
+    /// Channel count of the open output device; only samples with MORE
+    /// channels are folded down to it on the worker. Narrower samples keep
+    /// their original channel count.
+    out_channels: u16,
+    pub decoded: Option<DecodedBank>,
+}
+
+impl AudioPrep {
+    pub fn new(out_channels: u16) -> Self {
+        Self { pitch_locked: false, rate: 1.0, muted: false,
+               out_channels: out_channels.max(1), decoded: None }
+    }
+    pub fn set_pitch_locked(&mut self, locked: bool) { self.pitch_locked = locked; }
+    pub fn set_music_rate(&mut self, rate: f32) { self.rate = rate; }
+    pub fn set_muted(&mut self, muted: bool) { self.muted = muted; }
+    pub fn load_bank(&mut self, bank: &SampleBank, _mode: M30Mode) {
+        self.decoded = Some(decode_bank(bank, self.out_channels));
+    }
+    pub fn clear_bank(&mut self) { self.decoded = None; }
+    /// Mirrors `AudioEngine::decode_failures` so the chart warning is built
+    /// on the worker with the decoded bank, not after installation.
+    pub fn decode_failures(&self) -> usize {
+        self.decoded.as_ref().map_or(0, |d| d.misses.len())
+    }
+}
+
+/// Decode every sample in `bank` on a bounded worker set, fold down only the
+/// ones with MORE channels than the output device, then resolve bmson slices
+/// against the decoded stems. Pure: no AudioEngine state is touched.
+/// `out_channels` is a Copy value sampled from the sink before the job was
+/// spawned; it is a ceiling, not a target to upmix to.
+pub fn decode_bank(bank: &SampleBank, out_channels: u16) -> DecodedBank {
+    let mut samples: HashMap<u32, DecodedSample> = HashMap::new();
+    let mut misses: Vec<u32> = Vec::new();
+    let bgm_ref = bank.bgm_ref;
+    let mut ids: Vec<u32> = bank.samples.keys().copied().collect();
+    ids.sort_unstable();
+    // Independent files: decode them on a bounded set of worker threads so
+    // a large bank does not stall the song-start worker on one core. Workers
+    // only write disjoint result slots; the id order -- hence the
+    // diagnostics -- is unchanged.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let chunk = ((ids.len() + workers - 1) / workers).max(1);
+    let mut decoded: Vec<Option<Result<DecodedSample>>> =
+        (0..ids.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        for (ids_part, out_part) in ids.chunks(chunk).zip(decoded.chunks_mut(chunk)) {
+            let samples = &bank.samples;
+            scope.spawn(move || {
+                for (i, &id) in ids_part.iter().enumerate() {
+                    let s = &samples[&id];
+                    out_part[i] = Some(decode(&s.data, &s.name, s.path.as_deref(), out_channels));
+                }
+            });
+        }
+    });
+    for (&id, r) in ids.iter().zip(decoded) {
+        match r {
+            Some(Ok(d)) => { samples.insert(id, d); }
+            Some(Err(e)) => { eprintln!("[audio] {e}"); misses.push(id); }
+            None => {} // every slot is written by a worker
+        }
+    }
+    // bmson slices: share the stem's already-decoded PCM, no second
+    // decode and no copy. Ids are sorted so diagnostics stay deterministic.
+    let mut slice_ids: Vec<u32> = bank.slices.keys().copied().collect();
+    slice_ids.sort_unstable();
+    let mut slice_count = 0usize;
+    for rid in slice_ids {
+        let sl = &bank.slices[&rid];
+        let (pcm, channels, rate, name, src_end) = match samples.get(&sl.source) {
+            Some(s) => (Arc::clone(&s.pcm), s.channels, s.rate, s.name.clone(), s.end),
+            None => continue, // stem failure is already in `misses`
+        };
+        let per_ms = rate.max(1) as f64 * channels.max(1) as f64 / 1000.0;
+        let at = |ms: f64| -> usize { ((ms.max(0.0) * per_ms) as usize).min(src_end) };
+        let start = at(sl.start_ms);
+        let end = sl.end_ms.map(at).unwrap_or(src_end).clamp(start, src_end);
+        if end <= start {
+            misses.push(rid);
+            continue;
+        }
+        samples.insert(
+            rid,
+            DecodedSample {
+                pcm,
+                channels,
+                rate,
+                name: format!("{name} [{start}..{end}]"),
+                start,
+                end,
+            },
+        );
+        slice_count += 1;
+    }
+    let bgm_seconds = match bgm_ref.and_then(|r| samples.get(&r)) {
+        Some(s) => {
+            let frames = (s.end - s.start) as f64 / s.channels.max(1) as f64;
+            frames / s.rate.max(1) as f64
+        }
+        None => 0.0,
+    };
+    for w in &bank.warnings {
+        eprintln!("[audio] {w}");
+    }
+    eprintln!(
+        "[audio] {} stems/samples decoded, {} slices, {} failed, BGM {:.1}s",
+        bank.samples.len(), slice_count, misses.len(), bgm_seconds
+    );
+    DecodedBank { samples, misses, bgm_ref, bgm_seconds }
+}
+
 pub struct AudioEngine {
     _stream: Option<MixerDeviceSink>,
+    /// Channel count of the open sink (or 2 with no device): a ceiling for
+    /// the worker's downmix, never an upmix target. `start_song` copies it
+    /// into the job.
+    out_channels: u16,
     /// Clone of `_stream.mixer()`; `Mixer` is an `Arc` handle, so it can be
     /// held separately from the stream that owns the playback sink.
     handle: Option<Mixer>,
@@ -151,7 +292,92 @@ fn mp3_in_wav_payload(data: &[u8]) -> Option<Vec<u8>> {
     Some(data[p..p + n].to_vec())
 }
 
-pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<DecodedSample> {
+/// Fold decoded interleaved PCM DOWN to the device's channel count. Only
+/// called with `from > to`; narrower sources are left alone (see
+/// `decoded_sample`) and rodio's `ChannelCountConverter` pads them.
+///
+/// rodio's `ChannelCountConverter` DISCARDS surplus input per frame (its own
+/// test: 3->2 maps `[1,2,3,4,5,6]` to `[1,2,4,5]`), so a 5.1 FLAC / WAV /
+/// WMA used as a no-chart song's `#WAV01` would silently lose C, LFE and the
+/// surrounds. Doing this in `decode` (on the song-start worker) fixes playback
+/// and `chartgen`'s mid-side analysis together, caps the resident PCM at the
+/// device channel count, and makes rodio's conversion an identity for these
+/// samples. It also keeps OJN `vol_pan` alive: a 1/2-channel source is never
+/// inflated to a >2-channel device count, so `SharedSamples`' pan test still
+/// sees the source layout.
+///
+/// Layout is inferred from the channel count: `1=M`, `2=L/R`, `3=L/R/C`,
+/// `4=FL/FR/BL/BR`, `5=FL/FR/C/SL/SR`, `6=5.1`, `8=7.1`. Front L/R are kept
+/// verbatim, centre and surrounds fold in at -3 dB (`0.70710678`), LFE is
+/// dropped ENTIRELY -- never folded into L/R, never emitted as a discrete
+/// output channel (standard practice: it carries no musical timing data).
+/// Output channels past the front pair come from the non-LFE input channels
+/// in source order (skipping the LFE slot), so a 5.1 stem folded to 5 channels
+/// puts C/SL/SR on their own outputs instead of parking LFE on the SL slot.
+/// Layout is inferred from the channel COUNT only: for folds that pass a
+/// layout boundary (e.g. 7.1 to 5.1) the discrete channels are the first
+/// non-LFE ones, not a full speaker-map remix. No non-LFE input channel is
+/// thrown away: it is folded into L/R and/or kept as a discrete channel.
+/// This follows the original's bare-sum mixer: no limiter.
+fn downmix(pcm: &[Sample], from: u16, to: u16) -> Vec<Sample> {
+    let (from, to) = (from.max(1) as usize, to.max(1) as usize);
+    debug_assert!(from > to, "downmix is a ceiling fold; caller must gate");
+    let k: Sample = 0.70710678;
+    let is_lfe = |c: usize| c == 3 && from >= 6;
+    let is_centre = |c: usize| c == 2 && from >= 3 && from != 4;
+    // `to <= from - 1`, so `keep[c]` is always in range for c in 2..to.
+    let keep: Vec<usize> = (0..from).filter(|&c| !is_lfe(c)).collect();
+    let frames = pcm.len() / from;
+    let mut out: Vec<Sample> = Vec::with_capacity(frames * to);
+    for f in 0..frames {
+        let src = &pcm[f * from..(f + 1) * from];
+        let (mut l, mut r) = (src[0], src[1]);
+        for extra in 2..from {
+            if is_lfe(extra) { continue; }
+            if is_centre(extra) {
+                l += src[extra] * k;
+                r += src[extra] * k;
+            } else if extra % 2 == 0 {
+                l += src[extra] * k;
+            } else {
+                r += src[extra] * k;
+            }
+        }
+        if to == 1 {
+            out.push((l + r) * 0.5);
+        } else {
+            out.push(l);
+            out.push(r);
+            for c in 2..to { out.push(src[keep[c]]); }
+        }
+    }
+    out
+}
+
+/// Wrap freshly decoded PCM. `out_channels` is a CEILING: only a sample with
+/// more channels is folded down to it; one with fewer or equal keeps its own
+/// layout and rodio pads it to the device count when mixing. Both decoder
+/// paths end here, and `start`/`end` stay flat indices into the resulting
+/// buffer (bmson slices and `bgm_seconds` derive from them unchanged).
+fn decoded_sample(pcm: Vec<Sample>, channels: u16, rate: u32, name: &str,
+                  out_channels: u16) -> DecodedSample {
+    let out_channels = out_channels.max(1);
+    let (pcm, channels) = if channels > out_channels {
+        (downmix(&pcm, channels, out_channels), out_channels)
+    } else {
+        (pcm, channels)
+    };
+    let n = pcm.len();
+    DecodedSample { pcm: Arc::new(pcm), channels, rate,
+                    name: name.to_string(), start: 0, end: n }
+}
+
+/// Decode one sample, folding its channels down only when they exceed the
+/// device's `out_channels`; see `downmix`. Both the Symphonia and Media
+/// Foundation paths go through it, so no decoded buffer exceeds the mixer's
+/// channel count (and narrower ones keep their source layout).
+pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>,
+                     out_channels: u16) -> Result<DecodedSample> {
     // ASF/WMA has no demuxer in Symphonia; on Windows decode it with the same
     // Media Foundation Source Reader the video BGA uses.
     let _ = path; // Windows-only below; keep the signature uniform.
@@ -162,16 +388,8 @@ pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<Dec
                 if let Some((pcm, channels, rate)) = crate::wma::decode_pcm(p) {
                     // MF gives f32; `Sample` is rodio's configured float type.
                     let pcm: Vec<Sample> = pcm.into_iter().map(|v| v as Sample).collect();
-                    let n = pcm.len();
-                    if n > 0 {
-                        return Ok(DecodedSample {
-                            pcm: Arc::new(pcm),
-                            channels,
-                            rate,
-                            name: name.to_string(),
-                            start: 0,
-                            end: n,
-                        });
+                    if !pcm.is_empty() {
+                        return Ok(decoded_sample(pcm, channels, rate, name, out_channels));
                     }
                 }
             }
@@ -193,15 +411,7 @@ pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<Dec
     if pcm.is_empty() {
         return Err(Error::Audio(format!("{name}: decoded to zero samples")));
     }
-    let n = pcm.len();
-    Ok(DecodedSample {
-        pcm: Arc::new(pcm),
-        channels,
-        rate,
-        name: name.to_string(),
-        start: 0,
-        end: n,
-    })
+    Ok(decoded_sample(pcm, channels, rate, name, out_channels))
 }
 
 /// A keysound source that borrows the decoded PCM instead of owning a copy.
@@ -210,18 +420,25 @@ pub(crate) fn decode(data: &[u8], name: &str, path: Option<&Path>) -> Result<Dec
 /// whole PCM window on the render thread for every panned OJN note.
 struct SharedSamples {
     pcm: Arc<Vec<Sample>>,
+    /// Fractional INPUT-FRAME position (not a flat interleaved index), so a
+    /// live rate change resamples without a discontinuity. `pos` is its
+    /// integer part; `frame - pos` is the within-frame interpolation phase.
+    frame: f64,
     pos: usize,
-    /// Fractional read position, so a live rate change resamples without a
-    /// discontinuity; `pos` is always `frac as usize`.
-    frac: f64,
-    end: usize,
-    src_channels: u16,
-    out_channels: u16,
+    /// Output channel within the current frame: 0..out_channels-1. Kept
+    /// independent of `pos` so a rate jump can never swap L/R or rotate the
+    /// channels of a multichannel source.
+    out_ch: usize,
+    /// Exclusive frame limit; `start`/`end` flat indices are aligned down to
+    /// whole frames here, which also fixes bmson slice alignment.
+    end_frame: usize,
+    src_channels: usize,
+    out_channels: usize,
     rate: u32,
     gain: Sample,
     pan_l: Sample,
     pan_r: Sample,
-    /// Mono + panned: output stereo by emitting L then R for the same sample.
+    /// Mono + panned: output stereo by emitting L then R for the same frame.
     dup: bool,
     pending: Option<Sample>,
     voice: Arc<Voice>,
@@ -240,26 +457,38 @@ impl SharedSamples {
         offset_ms: f64,
     ) -> Self {
         let panned = pan.abs() >= 1e-3 && s.channels <= 2;
+        // Sine-law constant-power panning, normalised so the centre is exactly
+        // the unpanned (1, 1): √2·(cos θ, sin θ) with θ = (p+1)·π/4. Total
+        // power is then 2 for every p, matching the unpanned case, so crossing
+        // the 1e-3 `panned` threshold is continuous (an unnormalised sine law
+        // would drop 3 dB there). A linear gain instead halved the total power
+        // at intermediate positions; the OJN vol_pan nibble was designed as
+        // "not hard panning", so those positions are the common case.
         let (pan_l, pan_r) = if panned {
             let p = pan.clamp(-1.0, 1.0) as Sample;
-            ((1.0 - p.max(0.0)).clamp(0.0, 1.0), (1.0 + p.min(0.0)).clamp(0.0, 1.0))
+            let angle = (p + 1.0) * (std::f32::consts::PI * 0.25);
+            let k = std::f32::consts::SQRT_2;
+            ((angle.cos() * k) as Sample, (angle.sin() * k) as Sample)
         } else {
             (1.0, 1.0)
         };
         let dup = panned && s.channels == 1;
-        let mut out = Self {
+        let src_channels = s.channels.max(1) as usize;
+        let len = s.pcm.len().min(s.end.max(s.start));
+        let start_frame = s.start.min(s.end).min(len) / src_channels;
+        let end_frame = len / src_channels;
+        // bmson 切片按 (start..end) 的样本索引记录；整曲 BGM 重同步时按帧
+        // 偏移谱面时间对应的样本数。`rate/1000` 是每毫秒的帧数。
+        let offset_frames = (offset_ms.max(0.0) * s.rate.max(1) as f64 / 1000.0) as usize;
+        let frame = (start_frame + offset_frames).min(end_frame) as f64;
+        Self {
             pcm: Arc::clone(&s.pcm),
-            pos: {
-                // bmson 切片按 (start..end) 的样本索引；整曲 BGM 重同步时
-                // 从这里再偏移谱面时间对应的样本数。
-                let start = s.start.min(s.end) as f64;
-                let per_ms = s.rate.max(1) as f64 * s.channels.max(1) as f64 / 1000.0;
-                ((start + offset_ms.max(0.0) * per_ms) as usize).min(s.end.min(s.pcm.len()))
-            },
-            frac: 0.0, // set from pos below
-            end: s.end.min(s.pcm.len()),
-            src_channels: s.channels.max(1),
-            out_channels: if dup { 2 } else { s.channels.max(1) },
+            frame,
+            pos: frame as usize,
+            out_ch: 0,
+            end_frame,
+            src_channels,
+            out_channels: if dup { 2 } else { src_channels },
             rate: s.rate,
             gain: gain.clamp(0.0, 1.0) as Sample,
             pan_l,
@@ -269,19 +498,24 @@ impl SharedSamples {
             voice,
             rate_bits,
             silent,
-        };
-        out.frac = out.pos as f64;
-        out
+        }
     }
 
     fn rate_scale(&self) -> f64 {
         f32::from_bits(self.rate_bits.load(Ordering::Relaxed)).clamp(0.05, 8.0) as f64
     }
 
+    /// One OUTPUT frame (out_channels scalars) == `rate_scale` INPUT frames.
+    /// This is the old flat-index speed semantics expressed in frames: at
+    /// 1.0 a frame is consumed per output frame, at 1.5 the music runs 1.5x.
+    fn advance_frame(&mut self) {
+        self.frame += self.rate_scale();
+        self.pos = (self.frame as usize).min(self.end_frame);
+    }
+
     fn output_left(&self) -> usize {
-        let mult = if self.dup { 2 } else { 1 };
-        let left = ((self.end as f64 - self.frac) / self.rate_scale()).max(0.0) as usize;
-        left * mult + if self.pending.is_some() { 1 } else { 0 }
+        let left = ((self.end_frame as f64 - self.frame) / self.rate_scale()).max(0.0) as usize;
+        left * self.out_channels + if self.pending.is_some() { 1 } else { 0 }
     }
 }
 
@@ -294,33 +528,44 @@ impl Iterator for SharedSamples {
             // position frozen: unpausing resumes exactly where it stopped.
             return Some(0.0);
         }
-        if self.voice.stop.load(Ordering::Relaxed) || self.pos >= self.end {
+        if self.voice.stop.load(Ordering::Relaxed) || self.pos >= self.end_frame {
             self.voice.done.store(true, Ordering::Relaxed);
             return None;
         }
         if let Some(v) = self.pending.take() {
             return Some(v);
         }
-        // Linear resampling against the live rate. `end` is a flat sample
-        // index (channels interleaved); interpolating across a channel
-        // boundary is harmless at these short window sizes.
-        let a = self.pcm.get(self.pos).copied()?;
-        let b = self.pcm.get((self.pos + 1).min(self.end.saturating_sub(1))).copied().unwrap_or(a);
-        let t = (self.frac - self.pos as f64).clamp(0.0, 1.0);
+        // Interpolate the SAME channel of two adjacent frames. `pcm` is
+        // interleaved, so the stride is `src_channels`, never 1: taking
+        // `pos+1` used to mix L[n] with R[n] and, worse, let `pos % channels`
+        // decide the pan at a jumping flat index -- L/R swapped periodically
+        // (or all N channels rotated) whenever music_rate != 1.0.
+        let t = (self.frame - self.pos as f64).clamp(0.0, 1.0);
+        let ch = if self.dup { 0 } else { self.out_ch };
+        let a = self.pcm.get(self.pos * self.src_channels + ch).copied().unwrap_or(0.0);
+        let b = if self.pos + 1 < self.end_frame {
+            self.pcm.get((self.pos + 1) * self.src_channels + ch).copied().unwrap_or(a)
+        } else {
+            a
+        };
         let v = a + (b - a) * (t as Sample);
-        let ch = self.pos % self.src_channels as usize;
-        self.frac += self.rate_scale();
-        self.pos = (self.frac as usize).min(self.end);
         if self.dup {
             self.pending = Some(v * self.gain * self.pan_r);
+            self.advance_frame();
             return Some(v * self.gain * self.pan_l);
         }
         let g = if self.src_channels == 2 {
-            if ch == 0 { self.pan_l } else { self.pan_r }
+            if self.out_ch == 0 { self.pan_l } else { self.pan_r }
         } else {
             1.0
         };
-        Some(v * self.gain * g)
+        let out = v * self.gain * g;
+        self.out_ch += 1;
+        if self.out_ch >= self.out_channels {
+            self.out_ch = 0;
+            self.advance_frame();
+        }
+        Some(out)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -335,7 +580,7 @@ impl Source for SharedSamples {
     }
 
     fn channels(&self) -> NonZero<u16> {
-        NonZero::new(self.out_channels).unwrap_or(NonZero::<u16>::MIN)
+        NonZero::new(self.out_channels as u16).unwrap_or(NonZero::<u16>::MIN)
     }
 
     fn sample_rate(&self) -> NonZero<u32> {
@@ -352,19 +597,21 @@ impl Source for SharedSamples {
 
 impl AudioEngine {
     pub fn new(master_volume: f32) -> Self {
-        let (stream, handle) = match DeviceSinkBuilder::open_default_sink() {
+        let (stream, handle, out_channels) = match DeviceSinkBuilder::open_default_sink() {
             Ok(sink) => {
+                let out_channels = sink.config().channel_count().get();
                 let mixer = sink.mixer().clone();
-                (Some(sink), Some(mixer))
+                (Some(sink), Some(mixer), out_channels)
             }
             Err(e) => {
                 eprintln!("[audio] no output device ({e:?}); running silently");
-                (None, None)
+                (None, None, 2)
             }
         };
         Self {
             _stream: stream,
             handle,
+            out_channels,
             bank: HashMap::new(),
             master_volume: master_volume.clamp(0.0, 1.0),
             key_volume: 1.0,
@@ -385,6 +632,12 @@ impl AudioEngine {
 
     pub fn is_silent(&self) -> bool {
         self.handle.is_none()
+    }
+
+    /// Channel count the mixer consumes; the worker downmixes only samples
+    /// that exceed it, never upmixes narrower ones.
+    pub fn output_channels(&self) -> u16 {
+        self.out_channels
     }
 
     /// 播放→速度：与原版 `setFrequency = default_freq x rate` 等价。倍率
@@ -501,101 +754,30 @@ impl AudioEngine {
         }
     }
 
-    /// Replace the current sample bank (called when a song starts).
-    pub fn load_bank(&mut self, bank: &SampleBank, _mode: M30Mode) {
+    /// Replace the current sample bank from an already-decoded bank. The
+    /// decoding half lives in `decode_bank` and runs on the song-start worker;
+    /// `AudioEngine` has RefCell/Cell and is not Send. This is an O(1) move of
+    /// the result map, so the UI thread never joins a decode again.
+    fn install_decoded(&mut self, d: DecodedBank) {
         self.stop_bgm();
         self.clear_lane_slots();
         self.clear_auto();
-        self.bank.clear();
-        self.misses.clear();
-        self.bgm_ref = bank.bgm_ref;
-        let mut ids: Vec<u32> = bank.samples.keys().copied().collect();
-        ids.sort_unstable();
-        // Independent files: decode them on a bounded set of worker threads so
-        // a large bank does not stall the song-start frame on one core. Workers
-        // only write disjoint result slots; the bank and misses stay on this
-        // thread (AudioEngine has RefCell/Cell and is not Send), and the id
-        // order -- hence the diagnostics -- is unchanged.
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8);
-        let chunk = ((ids.len() + workers - 1) / workers).max(1);
-        let mut decoded: Vec<Option<Result<DecodedSample>>> =
-            (0..ids.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            for (ids_part, out_part) in ids.chunks(chunk).zip(decoded.chunks_mut(chunk)) {
-                let samples = &bank.samples;
-                scope.spawn(move || {
-                    for (i, &id) in ids_part.iter().enumerate() {
-                        let s = &samples[&id];
-                        out_part[i] = Some(decode(&s.data, &s.name, s.path.as_deref()));
-                    }
-                });
-            }
-        });
-        for (&id, r) in ids.iter().zip(decoded) {
-            match r {
-                Some(Ok(d)) => {
-                    self.bank.insert(id, d);
-                }
-                Some(Err(e)) => {
-                    eprintln!("[audio] {e}");
-                    self.misses.push(id);
-                }
-                None => {} // every slot is written by a worker
-            }
+        self.bank = d.samples;
+        self.misses = d.misses;
+        self.bgm_ref = d.bgm_ref;
+        self.bgm_seconds = d.bgm_seconds;
+    }
+
+    /// Apply everything `Play::new` recorded, in the order it recorded it:
+    /// pitch lock and rate first (VOS locks the rate to 1.0), then the bank.
+    pub fn install_prep(&mut self, prep: &mut AudioPrep) {
+        self.set_pitch_locked(prep.pitch_locked);
+        self.set_music_rate(prep.rate);
+        self.set_muted(prep.muted);
+        match prep.decoded.take() {
+            Some(d) => self.install_decoded(d),
+            None => self.clear_bank(),
         }
-        // bmson slices: share the stem's already-decoded PCM, no second
-        // decode and no copy. Ids are sorted so diagnostics stay deterministic.
-        let mut slice_ids: Vec<u32> = bank.slices.keys().copied().collect();
-        slice_ids.sort_unstable();
-        let mut slice_count = 0usize;
-        for rid in slice_ids {
-            let sl = &bank.slices[&rid];
-            let (pcm, channels, rate, name, src_end) = match self.bank.get(&sl.source) {
-                Some(s) => (Arc::clone(&s.pcm), s.channels, s.rate, s.name.clone(), s.end),
-                None => continue, // stem failure is already in `misses`
-            };
-            let per_ms = rate.max(1) as f64 * channels.max(1) as f64 / 1000.0;
-            let at = |ms: f64| -> usize { ((ms.max(0.0) * per_ms) as usize).min(src_end) };
-            let start = at(sl.start_ms);
-            let end = sl.end_ms.map(at).unwrap_or(src_end).clamp(start, src_end);
-            if end <= start {
-                self.misses.push(rid);
-                continue;
-            }
-            self.bank.insert(
-                rid,
-                DecodedSample {
-                    pcm,
-                    channels,
-                    rate,
-                    name: format!("{name} [{start}..{end}]"),
-                    start,
-                    end,
-                },
-            );
-            slice_count += 1;
-        }
-        let bgm_seconds = match self.bgm_ref.and_then(|r| self.bank.get(&r)) {
-            Some(s) => {
-                let frames = (s.end - s.start) as f64 / s.channels.max(1) as f64;
-                frames / s.rate.max(1) as f64
-            }
-            None => 0.0,
-        };
-        self.bgm_seconds = bgm_seconds;
-        for w in &bank.warnings {
-            eprintln!("[audio] {w}");
-        }
-        eprintln!(
-            "[audio] {} stems/samples decoded, {} slices, {} failed, BGM {:.1}s",
-            bank.samples.len(),
-            slice_count,
-            self.misses.len(),
-            self.bgm_seconds
-        );
     }
 
     pub fn clear_bank(&mut self) {

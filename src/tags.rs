@@ -540,7 +540,11 @@ fn parse_asf(data: &[u8], t: &mut AudioTags) {
 pub fn accompaniment_pcm(path: &Path) -> Option<(Vec<f32>, u32)> {
     let data = fs::read(path).ok()?;
     let name = path.to_string_lossy();
-    let d = crate::audio::decode(&data, &name, Some(path)).ok()?;
+    // Analysis needs stereo for the mid-side cancel below, so use 2 as the
+    // ceiling: multichannel sources fold down on the same matrix playback
+    // uses (centre / surround reach c[0]/c[1]); mono / stereo stay untouched
+    // and the `ch < 2` branch handles mono without upmixing.
+    let d = crate::audio::decode(&data, &name, Some(path), 2).ok()?;
     let ch = d.channels.max(1) as usize;
     if ch < 2 {
         return Some((d.pcm.iter().map(|&x| x as f32).collect(), d.rate));

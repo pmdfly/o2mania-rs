@@ -182,6 +182,10 @@ pub struct VosFile {
     /// chart clock (the DirectMusic loader's job in the original).
     pub smf_msgs: Vec<SmfMsg>,
     pub notes: Vec<VosNote>,
+    /// Scan-only: no `VosNote` is retained. `duration_ms` reads this value,
+    /// computed with the same `ms_at_quarter` walk over the same tempo map.
+    scan: bool,
+    scan_duration_ms: f64,
 }
 
 fn le_u32(data: &[u8], at: usize) -> Result<u32> {
@@ -276,9 +280,32 @@ fn metadata_v2(data: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, usize, u8, u3
 /// `(notes, end)`. Requiring the end to hit `midi_addr` exactly is what makes
 /// the padding length harmless: only a real channel block can consume the
 /// bytes up to the declared SMF address.
-fn channels_v1(data: &[u8], start: usize, midi_addr: usize) -> Result<Option<(Vec<VosNote>, usize)>> {
+/// Facts `duration_ms` would read back from the notes, accumulated during a
+/// scan-only parse. `ms_at_quarter` is monotonic in its quarter argument, so
+/// the maximum end tick is enough to reproduce the exact maximum.
+#[derive(Debug, Default, Clone, Copy)]
+struct VosScanFacts {
+    has_note: bool,
+    max_end_tick: u32,
+}
+
+impl VosScanFacts {
+    fn note(&mut self, tick: u32, length: u32) {
+        self.has_note = true;
+        self.max_end_tick = self.max_end_tick.max(tick.saturating_add(length));
+    }
+    fn duration_ms(&self, tempos: &[VosTempo]) -> f64 {
+        ms_at_quarter(self.max_end_tick as f64 / TICKS_PER_QUARTER, tempos)
+            .max(LEAD_IN_MS)
+    }
+}
+
+fn channels_v1(data: &[u8], start: usize, midi_addr: usize, scan: bool)
+    -> Result<Option<(Vec<VosNote>, usize, VosScanFacts)>>
+{
     let mut r = Reader::at(data, start);
     let mut notes = Vec::new();
+    let mut facts = VosScanFacts::default();
     for channel in 0..CHANNEL_COUNT {
         if r.pos() + CHANNEL_HEAD > midi_addr {
             return Ok(None);
@@ -319,28 +346,34 @@ fn channels_v1(data: &[u8], start: usize, midi_addr: usize) -> Result<Option<(Ve
             } else {
                 None
             };
-            notes.push(VosNote {
-                tick, length, pitch, velocity, instrument, track, lane, hold, channel,
-            });
+            if scan {
+                facts.note(tick, length);
+            } else {
+                notes.push(VosNote {
+                    tick, length, pitch, velocity, instrument, track, lane, hold, channel,
+                });
+            }
         }
     }
     // Some generations insert 4 bytes between the note data and the SMF.
     if r.pos() != midi_addr && r.pos() + 4 != midi_addr {
         return Ok(None);
     }
-    Ok(Some((notes, r.pos())))
+    Ok(Some((notes, r.pos(), facts)))
 }
 
 /// Real charts put the channel block one byte after `meta_end + 1022`
 /// (the metadata tail has one extra byte before the padding), so scan a small
 /// window around the documented offset rather than pinning it. The exact-fit
 /// check in `channels_v1` still guarantees we land on real data.
-fn locate_channels_v1(data: &[u8], hint: usize, midi_addr: usize) -> Result<Vec<VosNote>> {
+fn locate_channels_v1(data: &[u8], hint: usize, midi_addr: usize, scan: bool)
+    -> Result<(Vec<VosNote>, VosScanFacts)>
+{
     let lo = hint.saturating_sub(32);
     let hi = hint.saturating_add(32).min(midi_addr);
     for start in lo..=hi {
-        if let Some((notes, _)) = channels_v1(data, start, midi_addr)? {
-            return Ok(notes);
+        if let Some((notes, _, facts)) = channels_v1(data, start, midi_addr, scan)? {
+            return Ok((notes, facts));
         }
     }
     Err(parse_err("VOS 频道信息无法与 MIDI 段对齐"))
@@ -528,12 +561,27 @@ impl VosFile {
         Self::from_bytes(&data)
     }
 
+    /// Song-list scan entry: same parse, without retaining the note objects.
+    pub fn load_scan(path: impl AsRef<Path>) -> Result<Self> {
+        let data = std::fs::read(path.as_ref())
+            .map_err(|e| parse_err(format!("{}: {e}", path.as_ref().display())))?;
+        Self::from_bytes_scan(&data)
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::from_bytes_impl(data, false)
+    }
+
+    pub fn from_bytes_scan(data: &[u8]) -> Result<Self> {
+        Self::from_bytes_impl(data, true)
+    }
+
+    fn from_bytes_impl(data: &[u8], scan: bool) -> Result<Self> {
         let format = detect(data)?;
         if format.is_creator() {
-            parse_creator(data, format)
+            parse_creator(data, format, scan)
         } else {
-            parse_original(data, format)
+            parse_original(data, format, scan)
         }
     }
 
@@ -543,6 +591,9 @@ impl VosFile {
 
     /// Latest note-off in chart time (ms), for the list's duration column.
     pub fn duration_ms(&self) -> f64 {
+        if self.scan {
+            return self.scan_duration_ms;
+        }
         self.notes
             .iter()
             .map(|n| ms_at_quarter((n.tick + n.length) as f64 / TICKS_PER_QUARTER, &self.tempos))
@@ -675,7 +726,7 @@ impl VosFile {
 /// Original / VOS1 (rank) parser. The segment table is
 /// `u32 3, u32 0x40, "inf"+13 zeros, u32 mid_addr, "mid"+13 zeros,
 ///  u32 EOF_addr, "EOF"+13 zeros`, with metadata starting at 0x40.
-fn parse_original(data: &[u8], format: VosFormat) -> Result<VosFile> {
+fn parse_original(data: &[u8], format: VosFormat, scan: bool) -> Result<VosFile> {
     let midi_addr = le_u32(data, 0x18)? as usize;
     let _file_len = le_u32(data, 0x2c)? as usize;
     if midi_addr == 0 || midi_addr >= data.len() {
@@ -684,10 +735,11 @@ fn parse_original(data: &[u8], format: VosFormat) -> Result<VosFile> {
     let (fields, meta_end, genre_code, total_ms, level) = metadata_v1(data, 0x40)?;
     let text = decode_fields(&fields);
     let (division, tempos, smf_msgs) = smf(data, find_smf(data, midi_addr)?)?;
-    let notes = locate_channels_v1(data, meta_end + 1022, midi_addr)?;
-    if notes.is_empty() {
+    let (notes, facts) = locate_channels_v1(data, meta_end + 1022, midi_addr, scan)?;
+    if if scan { !facts.has_note } else { notes.is_empty() } {
         return Err(parse_err("VOS 谱面没有音符"));
     }
+    let scan_duration_ms = if scan { facts.duration_ms(&tempos) } else { 0.0 };
     Ok(VosFile {
         format,
         title: text[0].clone(),
@@ -701,12 +753,14 @@ fn parse_original(data: &[u8], format: VosFormat) -> Result<VosFile> {
         tempos,
         smf_msgs,
         notes,
+        scan,
+        scan_duration_ms,
     })
 }
 
 /// VOS022 / VOS006 parser. Every offset after the header is derived by
 /// walking the documented blocks in order; only `MThd` is searched for.
-fn parse_creator(data: &[u8], format: VosFormat) -> Result<VosFile> {
+fn parse_creator(data: &[u8], format: VosFormat, scan: bool) -> Result<VosFile> {
     let (fields, meta_end, song_type, rtime_ms) = metadata_v2(data, 0x20)?;
     let text = decode_fields(&fields);
     let p = meta_end.checked_add(1024)
@@ -818,23 +872,34 @@ fn parse_creator(data: &[u8], format: VosFormat) -> Result<VosFile> {
     let midi_addr = find_smf(data, q)?;
     let (division, tempos, smf_msgs) = smf(data, midi_addr)?;
 
-    let notes: Vec<VosNote> = raw
-        .iter()
-        .map(|r| VosNote {
-            tick: r.tick,
-            length: r.length,
-            pitch: r.pitch,
-            velocity: r.velocity,
-            instrument: r.instrument,
-            track: r.track,
-            lane: if r.playable { keys.get(&(r.track, r.tone)).copied() } else { None },
-            hold: r.hold,
-            channel: r.channel,
-        })
-        .collect();
-    if !notes.iter().any(|n| n.lane.is_some()) {
+    let mut facts = VosScanFacts::default();
+    for r in &raw {
+        facts.note(r.tick, r.length);
+    }
+    let notes: Vec<VosNote> = if scan {
+        if !raw.iter().any(|r| r.playable && keys.contains_key(&(r.track, r.tone))) {
+            return Err(parse_err("VOS 弹奏信息没有可演奏的音符"));
+        }
+        Vec::new()
+    } else {
+        raw.iter()
+            .map(|r| VosNote {
+                tick: r.tick,
+                length: r.length,
+                pitch: r.pitch,
+                velocity: r.velocity,
+                instrument: r.instrument,
+                track: r.track,
+                lane: if r.playable { keys.get(&(r.track, r.tone)).copied() } else { None },
+                hold: r.hold,
+                channel: r.channel,
+            })
+            .collect()
+    };
+    if !scan && !notes.iter().any(|n| n.lane.is_some()) {
         return Err(parse_err("VOS 弹奏信息没有可演奏的音符"));
     }
+    let scan_duration_ms = if scan { facts.duration_ms(&tempos) } else { 0.0 };
     Ok(VosFile {
         format,
         title: text[0].clone(),
@@ -848,6 +913,8 @@ fn parse_creator(data: &[u8], format: VosFormat) -> Result<VosFile> {
         tempos,
         smf_msgs,
         notes,
+        scan,
+        scan_duration_ms,
     })
 }
 
